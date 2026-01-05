@@ -46,6 +46,9 @@ trait OptimizeTableStrategy {
    */
   def maxBinSize: Long
 
+  /** Size in bytes to use when packing a file into a bin. */
+  def fileSizeForBin(file: AddFile): Long = file.size
+
   /**
    * Utility method to prepare files in a partition for optimization.
    *
@@ -53,7 +56,8 @@ trait OptimizeTableStrategy {
    *
    * @return Prepared files for the subsequent optimization.
    */
-  def prepareFilesPerPartition(inputFiles: Seq[AddFile]): Seq[AddFile] = inputFiles.sortBy(_.size)
+  def prepareFilesPerPartition(inputFiles: Seq[AddFile]): Seq[AddFile] =
+    inputFiles.sortBy(fileSizeForBin)
 
   /** The optimize mode the strategy instance is created for. */
   def optimizeTableMode: OptimizeTableMode.Value
@@ -145,6 +149,11 @@ case class CompactionStrategy(
   override val maxBinSize: Long = {
     optimizeContext.maxFileSize.getOrElse(
       sparkSession.sessionState.conf.getConf(DeltaSQLConf.DELTA_OPTIMIZE_MAX_FILE_SIZE))
+  }
+
+  override def fileSizeForBin(file: AddFile): Long = {
+    // Estimate the bytes that compaction will write after applying the deletion vector.
+    if (file.deletionVector == null) file.size else file.estLogicalFileSize.getOrElse(file.size)
   }
 
   override def curve: String = {

@@ -195,12 +195,16 @@ trait OptimizeCompactionSuiteBase extends QueryTest
         assert(smallFiles.size == 1)
 
         // Save the data before optimize for comparing it later with optimize
-        val data = spark.read.format("delta").load(path)
+        val data = spark.read.format("delta").load(path).collect().toSeq
 
         // Set a low value for minFileSize so that the criteria for file selection is based on DVs
         // and not based on the file size.
         val targetSmallSize = smallFiles(0).size +  10 // A number just higher than the `smallFile`
-        withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_MIN_FILE_SIZE.key -> targetSmallSize.toString) {
+        // The files fit in one bin only when the deleted rows are discounted.
+        val maxBinSize = file0.size + file1.size + smallFiles.head.size - 1
+        withSQLConf(
+          DeltaSQLConf.DELTA_OPTIMIZE_MIN_FILE_SIZE.key -> targetSmallSize.toString,
+          DeltaSQLConf.DELTA_OPTIMIZE_MAX_FILE_SIZE.key -> maxBinSize.toString) {
           executeOptimizePath(path) // v5
         }
         val changes = deltaLog.getChanges(startVersion = 5, catalogTableOpt = None).next()._2
@@ -216,6 +220,16 @@ trait OptimizeCompactionSuiteBase extends QueryTest
 
         // Verify the final data after optimization hasn't changed.
         checkAnswer(spark.read.format("delta").load(path), data)
+
+        // A file above the deleted row threshold is skipped when it is alone in its bin.
+        val file3 = filesV0(9)
+        deleteRows(deltaLog, file3, approxPhyRows = 1000, ratioOfRowsToDelete = 0.06d) // v6
+
+        withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_MIN_FILE_SIZE.key -> targetSmallSize.toString) {
+          executeOptimizePath(path)
+        }
+
+        assert(deltaLog.update().version === 6)
       }
     }
   }

@@ -426,14 +426,15 @@ class OptimizeExecutor(
           //    numFiles = totalFileSize / maxFileSize will be produced.
           // 3. Clustering: Files in a bin belongs to one ZCUBE, the data will be
           //    range-partitioned and numFiles = totalFileSize / maxFileSize.
-          if (file.size + currentBinSize > maxBinSize) {
+          val fileSize = optimizeStrategy.fileSizeForBin(file)
+          if (fileSize + currentBinSize > maxBinSize) {
             bins += currentBin.toVector
             currentBin.clear()
             currentBin += file
-            currentBinSize = file.size
+            currentBinSize = fileSize
           } else {
             currentBin += file
-            currentBinSize += file.size
+            currentBinSize += fileSize
           }
         }
 
