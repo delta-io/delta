@@ -26,7 +26,7 @@ import scala.concurrent.duration._
 import scala.language.implicitConversions
 
 import org.apache.spark.sql.delta.DataFrameUtils
-import org.apache.spark.sql.delta.DeltaTestUtils.modifyCommitTimestamp
+import org.apache.spark.sql.delta.DeltaTestUtils.{modifyCommitTimestamp, modifyCommitTimestamps}
 import org.apache.spark.sql.delta.actions.{AddFile, Protocol}
 import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaSQLConf, DeltaSource, DeltaSourceOffset}
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
@@ -1576,9 +1576,21 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
     duration.toMillis
   }
 
+  private def sparkTimestampString(timestamp: Long): String = {
+    Seq(new Timestamp(timestamp)).toDF("ts")
+      .select($"ts".cast("string")).as[String].head()
+  }
+
+  /**
+   * Executes a DML SQL statement (DELETE, INSERT, etc.).
+   * Overridable so that V2 suites can route DML through the V1 connector,
+   * since SparkTable (V2) is read-only and does not support writes.
+   */
+  protected def executeDml(sqlText: String): Unit = sql(sqlText)
+
   /** Disable log cleanup to avoid deleting logs we are testing. */
   private def disableLogCleanup(tablePath: String): Unit = {
-    sql(s"alter table delta.`$tablePath` " +
+    executeDml(s"alter table delta.`$tablePath` " +
       s"set tblproperties (${DeltaConfigs.ENABLE_EXPIRED_LOG_CLEANUP.key} = false)")
   }
 
@@ -1810,6 +1822,80 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           checkAnswer(
             spark.table("startingTimestamp_test"),
             (10 until 20).map(_.toLong).toDF())
+        }
+      }
+    }
+  }
+
+  testWithDefaultCommitCoordinatorUnset("startingTimestamp with mid-history ICT") {
+    withSQLConf(DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.defaultTablePropertyKey -> "false") {
+      withTempDir { tableDir =>
+        withTempView("startingTimestamp_test") {
+          val tablePath = tableDir.getCanonicalPath
+          val baseTimestamp = 1594795800000L // 2020-07-14 23:50:00 PDT
+          val preIctCommit0Mtime = baseTimestamp
+          val preIctCommit1Mtime = baseTimestamp + 20.minutes
+          val preIctCommit2Mtime = baseTimestamp + 40.minutes
+          generateCommits(
+            tablePath,
+            preIctCommit0Mtime,
+            preIctCommit1Mtime,
+            preIctCommit2Mtime)
+
+          val deltaLog = DeltaLog.forTable(spark, tablePath)
+          executeDml(s"ALTER TABLE delta.`$tablePath` " +
+            s"SET TBLPROPERTIES ('${DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key}' = 'true')")
+
+          val ictEnablementVersion = 3L
+          val ictEnablementMtime = baseTimestamp + 60.minutes
+          val ictEnablementTimestamp = baseTimestamp + 2.hours
+          modifyCommitTimestamps(
+            deltaLog,
+            ictEnablementVersion,
+            ictEnablementMtime,
+            ictEnablementTimestamp)
+
+          val firstPostIctVersion = 4L
+          val firstPostIctRows = 40L until 50L
+          val firstPostIctMtime = baseTimestamp + 80.minutes
+          val firstPostIctTimestamp = baseTimestamp + 3.hours
+          spark.range(firstPostIctRows.start, firstPostIctRows.end)
+            .write.format("delta").mode("append").save(tablePath)
+          modifyCommitTimestamps(
+            deltaLog,
+            firstPostIctVersion,
+            firstPostIctMtime,
+            firstPostIctTimestamp)
+
+          val secondPostIctVersion = 5L
+          val secondPostIctRows = 50L until 60L
+          val secondPostIctMtime = baseTimestamp + 100.minutes
+          val secondPostIctTimestamp = baseTimestamp + 4.hours
+          spark.range(secondPostIctRows.start, secondPostIctRows.end)
+            .write.format("delta").mode("append").save(tablePath)
+          modifyCommitTimestamps(
+            deltaLog,
+            secondPostIctVersion,
+            secondPostIctMtime,
+            secondPostIctTimestamp)
+
+          // Trap zone: after the first post-ICT file mtime, but before ICT enablement's ICT.
+          val startingTimestamp = sparkTimestampString(baseTimestamp + 81.minutes)
+          val q = loadStreamWithOptions(
+            tablePath,
+            Map("startingTimestamp" -> startingTimestamp))
+            .writeStream
+            .format("memory")
+            .queryName("startingTimestamp_test")
+            .start()
+          try {
+            q.processAllAvailable()
+            // The timestamp resolves to v2; v3 only enables ICT, so rows start at v4.
+            val expectedRows = (firstPostIctRows ++ secondPostIctRows).map(Row(_))
+            checkAnswer(spark.table("startingTimestamp_test"), expectedRows)
+          } finally {
+            q.stop()
+          }
         }
       }
     }
