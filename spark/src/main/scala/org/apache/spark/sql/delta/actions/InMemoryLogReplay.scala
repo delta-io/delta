@@ -31,6 +31,10 @@ import org.apache.spark.SparkException
  *    A [[RemoveFile]] "corresponds" to the [[AddFile]] that matches both the parquet file URI
  *    *and* the deletion vector id (if any).
  *  - The most recent version for any `appId` in a [[SetTransaction]] wins.
+ *  - The most recent [[DomainMetadata]] for any `domain` wins. A `removed = true` action is a
+ *    tombstone: it is excluded from the output by default (snapshot/checkpoint semantics), but
+ *    retained when `retainDomainMetadataTombstones` is set, so that an incremental log compaction
+ *    can suppress an earlier `add` that precedes the compacted window.
  *  - The most recent [[Metadata]] wins.
  *  - The most recent [[Protocol]] version wins.
  *  - For each `(path, dv id)` tuple, this class should always output only one [[FileAction]]
@@ -47,14 +51,16 @@ class InMemoryLogReplay(
     minSetTransactionRetentionTimestamp: Option[Long],
     tableRoot: Path,
     useDeletionVectorObjectIdentity: Boolean,
-    retainFirstBackreference: Boolean = false) extends LogReplay {
+    retainFirstBackreference: Boolean = false,
+    retainDomainMetadataTombstones: Boolean = false) extends LogReplay {
 
   private val replay = new InMemoryLogReplayState(
     minFileRetentionTimestamp,
     minSetTransactionRetentionTimestamp,
     tableRoot,
     useDeletionVectorObjectIdentity,
-    retainFirstBackreference = retainFirstBackreference)
+    retainFirstBackreference = retainFirstBackreference,
+    retainDomainMetadataTombstones = retainDomainMetadataTombstones)
 
 
   override def append(version: Long, actions: Iterator[Action]): Unit =
@@ -126,7 +132,8 @@ private[delta] class InMemoryLogReplayState(
     tableRoot: Path,
     useDeletionVectorObjectIdentity: Boolean,
     retainFirstBackreference: Boolean = false,
-    initialFiles: Iterator[AddFileLike] = Iterator.empty) {
+    initialFiles: Iterator[AddFileLike] = Iterator.empty,
+    retainDomainMetadataTombstones: Boolean = false) {
 
   private var currentProtocolVersion: Protocol = null
   private var currentVersion: Long = -1
@@ -166,9 +173,9 @@ private[delta] class InMemoryLogReplayState(
     actions.foreach {
       case a: SetTransaction =>
         transactions(a.appId) = a
-      case a: DomainMetadata if a.removed =>
+      case a: DomainMetadata if a.removed && !retainDomainMetadataTombstones =>
         domainMetadatas.remove(a.domain)
-      case a: DomainMetadata if !a.removed =>
+      case a: DomainMetadata =>
         domainMetadatas(a.domain) = a
       case _: CheckpointOnlyAction => // Ignore this while doing LogReplay
       case a: Metadata =>
