@@ -44,7 +44,7 @@ import org.apache.spark.sql.catalyst.analysis.{Analyzer, NoSuchTableException}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType, SessionCatalog}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog, V1Table}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
-import org.apache.spark.sql.execution.datasources.FileFormat.{FILE_PATH, METADATA_NAME}
+import org.apache.spark.sql.execution.datasources.FileFormat.FILE_PATH
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.StructType
 
@@ -497,9 +497,9 @@ object ConvertToDeltaCommand extends DeltaLogging {
       deltaLog: DeltaLog,
       snapshot: Snapshot,
       addFiles: Seq[AddFile]): Iterator[AddFile] = {
-    import org.apache.spark.sql.functions._
-    val filesWithStats = deltaLog.createDataFrame(snapshot, addFiles)
-      .groupBy(col(s"${METADATA_NAME}.${FILE_PATH}"))
+    val filesDF = deltaLog.createDataFrame(snapshot, addFiles)
+    val filesWithStats = filesDF
+      .groupBy(DeltaTableUtils.getFileMetadataColumn(filesDF).getField(FILE_PATH))
       .agg(to_json_for_delta_stats(snapshot.statsCollector, snapshot.statsSchema))
 
     val pathToAddFileMap = generateCandidateFileMap(deltaLog.dataPath, addFiles)
