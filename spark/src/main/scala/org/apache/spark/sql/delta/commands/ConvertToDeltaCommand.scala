@@ -498,6 +498,9 @@ object ConvertToDeltaCommand extends DeltaLogging {
       snapshot: Snapshot,
       addFiles: Seq[AddFile]): Iterator[AddFile] = {
     val filesDF = deltaLog.createDataFrame(snapshot, addFiles)
+    // Unlike UPDATE/DELETE/MERGE, which run against the resolved target and therefore have to add
+    // the metadata column to the plan, this DataFrame is built directly from the transaction log.
+    // It can never be a view, so the metadata column is always resolvable by name here.
     val filesWithStats = filesDF
       .groupBy(DeltaTableUtils.getFileMetadataColumn(filesDF).getField(FILE_PATH))
       .agg(to_json_for_delta_stats(snapshot.statsCollector, snapshot.statsSchema))
