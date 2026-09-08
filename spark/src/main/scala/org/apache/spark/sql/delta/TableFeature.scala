@@ -939,8 +939,7 @@ object DeletionVectorsTableFeature
    */
   override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = {
     val dvsWritable = DeletionVectorUtils.deletionVectorsWritable(snapshot)
-    // Log replay counts DVs only while DVs are writable. After DROP FEATURE turns DVs off, the DV
-    // count is known only from a checksum, and a RESTORE commit can have none.
+    // An unknown count (e.g. when DV metrics are disabled) does not mean the table is DV-free.
     val dvsExist = snapshot.numDeletionVectorsOpt.map(_ > 0)
       .getOrElse(!DeletionVectorUtils.isTableDVFree(snapshot))
 
