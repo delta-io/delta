@@ -172,13 +172,16 @@ class CommitRangeFactory {
         getPublishedDeltasInVersionRange(engine, startVersion, endVersionOpt);
 
     // Get ratified deltas between startVersion and endVersionOpt
+    // Rely on the filesystem listing for leading published commits: metadata cleanup may have
+    // deleted their files even though the catalog still reports them.
     List<ParsedDeltaData> ratifiedDeltas =
-        ratifiedCommits.stream()
-            .filter(
-                x ->
-                    x.getVersion() >= startVersion
-                        && x.getVersion() <= endVersionOpt.orElse(Long.MAX_VALUE))
-            .collect(Collectors.toList());
+        dropLeadingPublishedCommits(
+            ratifiedCommits.stream()
+                .filter(
+                    commit ->
+                        commit.getVersion() >= startVersion
+                            && commit.getVersion() <= endVersionOpt.orElse(Long.MAX_VALUE))
+                .collect(Collectors.toList()));
 
     // Validate they are contiguous and valid (i.e. backfill is ordered)
     validatePublishedPlusRatifiedDeltas(publishedDeltas, ratifiedDeltas);
@@ -187,6 +190,22 @@ class CommitRangeFactory {
             publishedDeltas, ratifiedDeltas);
     validateDeltasMatchVersionRange(combinedDeltas, startVersion, endVersionOpt);
     return combinedDeltas;
+  }
+
+  /**
+   * Drops the leading catalog commits that are already published. Metadata cleanup may have removed
+   * those files, so the listing is authoritative for them. Published catalog commits after the
+   * first staged one are kept, since ordered backfill guarantees they still exist.
+   */
+  private static List<ParsedDeltaData> dropLeadingPublishedCommits(
+      List<ParsedDeltaData> catalogCommits) {
+    int firstStaged = 0;
+    while (firstStaged < catalogCommits.size()
+        && FileNames.isPublishedDeltaFile(
+            catalogCommits.get(firstStaged).getFileStatus().getPath())) {
+      firstStaged++;
+    }
+    return catalogCommits.subList(firstStaged, catalogCommits.size());
   }
 
   /**

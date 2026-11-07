@@ -103,7 +103,7 @@ public class CommitRangeBuilderImpl implements CommitRangeBuilder {
     }
 
     // Validate logData input
-    LogDataUtils.validateLogDataContainsOnlyRatifiedStagedCommits(ctx.logDatas);
+    LogDataUtils.validateLogDataContainsOnlyRatifiedCatalogCommits(ctx.logDatas);
     LogDataUtils.validateLogDataIsSortedContiguous(ctx.logDatas);
   }
 }
