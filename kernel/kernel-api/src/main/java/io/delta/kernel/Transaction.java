@@ -23,6 +23,7 @@ import static io.delta.kernel.internal.util.ColumnMapping.blockIfColumnMappingEn
 import static io.delta.kernel.internal.util.PartitionUtils.getTargetDirectory;
 import static io.delta.kernel.internal.util.PartitionUtils.validateAndSanitizePartitionValues;
 import static io.delta.kernel.internal.util.Preconditions.checkArgument;
+import static io.delta.kernel.internal.util.SchemaUtils.blockDataWriteIfVoidTypeInSchema;
 import static io.delta.kernel.internal.util.SchemaUtils.findColIndex;
 
 import io.delta.kernel.annotation.Evolving;
@@ -169,6 +170,9 @@ public interface Transaction {
    * @param partitionValues The partition values for the data. If the table is un-partitioned, the
    *     map should be empty
    * @return Iterator of physical data to write to the data files.
+   * @throws io.delta.kernel.exceptions.KernelException if the table schema contains a VOID type
+   *     (see {@link io.delta.kernel.types.VoidType}); writing data files to such tables is not
+   *     supported yet.
    */
   static CloseableIterator<FilteredColumnarBatch> transformLogicalData(
       Engine engine,
@@ -195,6 +199,7 @@ public interface Transaction {
         protocol.supportsFeature(TableFeatures.MATERIALIZE_PARTITION_COLUMNS_W_FEATURE);
     blockIfColumnMappingEnabled(transactionState);
     blockIfVariantDataTypeIsDefined(tableSchema);
+    blockDataWriteIfVoidTypeInSchema(tableSchema);
     // We recognize the AllowColumnDefaults feature for Iceberg v3
     // but do not support writing with it yet
     ColumnDefaults.blockWriteIfEnabled(transactionState);
@@ -285,6 +290,9 @@ public interface Transaction {
    * @return {@link DataWriteContext} containing metadata about where and how the data for partition
    *     should be written. The target directory and the returned partition-value keys use the
    *     physical partition column names.
+   * @throws io.delta.kernel.exceptions.KernelException if the table schema contains a VOID type
+   *     (see {@link io.delta.kernel.types.VoidType}); writing data files to such tables is not
+   *     supported yet.
    */
   static DataWriteContext getWriteContext(
       Engine engine,
@@ -297,6 +305,7 @@ public interface Transaction {
     // mapping block remains in transformLogicalData() for Kernel's own Parquet path.
     StructType tableSchema = getLogicalSchema(transactionState);
     List<String> partitionColNames = getPartitionColumnsList(transactionState);
+    blockDataWriteIfVoidTypeInSchema(tableSchema);
 
     ColumnMapping.ColumnMappingMode mode = getColumnMappingMode(transactionState);
     // The on-disk partition directory and AddFile partition-value keys use physical names.

@@ -196,7 +196,11 @@ public class ParquetFileReader {
         Map<String, String> keyValueMetaData,
         MessageType fileSchema,
         ReadContext readContext) {
-      rowRecordCollector = new RowRecordCollector(maxBatchSize, readSchema, fileSchema);
+      // Use the requested schema, not the full file schema: when none of the read fields of a
+      // struct are stored in the file, it holds the single column retained to read the struct's
+      // null state, which the struct's converter must consume.
+      rowRecordCollector =
+          new RowRecordCollector(maxBatchSize, readSchema, readContext.getRequestedSchema());
       return rowRecordCollector;
     }
 
@@ -221,8 +225,9 @@ public class ParquetFileReader {
     private static final Object FAKE_ROW_RECORD = new Object();
     private final RowColumnReader rowRecordGroupConverter;
 
-    public RowRecordCollector(int maxBatchSize, StructType readSchema, MessageType fileSchema) {
-      this.rowRecordGroupConverter = new RowColumnReader(maxBatchSize, readSchema, fileSchema);
+    public RowRecordCollector(
+        int maxBatchSize, StructType readSchema, MessageType requestedSchema) {
+      this.rowRecordGroupConverter = new RowColumnReader(maxBatchSize, readSchema, requestedSchema);
     }
 
     @Override
