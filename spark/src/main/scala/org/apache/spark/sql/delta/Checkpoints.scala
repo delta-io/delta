@@ -30,7 +30,7 @@ import scala.util.control.NonFatal
 import org.apache.spark.sql.delta.AMTCheckpoint.AMTCheckpointProviderUpdateMetrics
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.actions.{Action, Checkpoint, CheckpointMetadata, CommitInfo, LastManifestCommit, Metadata, SidecarFile, SingleAction}
-import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCheckpointProviderBase, AMTTriggerMode, AMTUsageLogs, AMTUtils, AMTWriteResult, AMTWriterManager, DataManifestEntry, UninitializedAMTCheckpointProvider}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCheckpointProviderBase, AMTDowngrade, AMTTriggerMode, AMTUsageLogs, AMTUtils, AMTWriteResult, AMTWriterManager, DataManifestEntry, UninitializedAMTCheckpointProvider}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -1207,6 +1207,7 @@ object Checkpoints
     }.getOrElse(1L).toInt
     val legacyMultiPartCheckpoint = !v2CheckpointEnabled && numParts > 1
 
+    val checkpointConversion = AMTDowngrade.checkpointConversion(snapshot)
     val base = {
       val repartitioned = snapshot.stateDS
         .repartition(numParts, coalesce(col("add.path"), col("remove.path")))
@@ -1214,7 +1215,7 @@ object Checkpoints
           if (action.add != null) {
             numOfFiles.add(1)
           }
-          action
+          checkpointConversion.map(_(action)).getOrElse(action)
         }
       // commitInfo, cdc and remove.tags are not included in both classic and V2 checkpoints.
       if (v2CheckpointEnabled) {
