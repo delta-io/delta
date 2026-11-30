@@ -19,6 +19,7 @@ import java.io.{ByteArrayInputStream, FileNotFoundException, IOException, Unchec
 import java.nio.charset.StandardCharsets
 import java.nio.file.NoSuchFileException
 import java.util.Optional
+import java.util.concurrent.TimeUnit
 
 import scala.util.control.NonFatal
 
@@ -90,10 +91,13 @@ class CheckpointerSuite extends AnyFunSuite with MockFileSystemClientUtils {
 
   test("retry last checkpoint metadata loading - succeeds at third attempt") {
     val (engine, jsonHandler) = mockLastCheckpointEngine(maxFailures = 2)
+    val start = System.nanoTime()
     val lastCheckpoint = new Checkpointer(VALID_LAST_CHECKPOINT_FILE_TABLE)
       .readLastCheckpointFile(engine)
     assertValidCheckpointMetadata(lastCheckpoint)
     assert(jsonHandler.currentFailCount == 2)
+    // Allow a concurrently overwritten hint to settle instead of exhausting retries immediately.
+    assert(System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(1))
   }
 
   test("retry last checkpoint metadata loading - exceeds max failures") {
@@ -155,6 +159,39 @@ class CheckpointerSuite extends AnyFunSuite with MockFileSystemClientUtils {
       assert(attempts == 3)
       assert(closed == (if (failurePoint == "open") 0 else 3))
       assert(fsClient.getListFromCalls.isEmpty)
+    }
+  }
+
+  for (wrapping <- Seq("direct", "engine", "unchecked", "runtime")) {
+    test(s"interrupting a hint I/O retry fails without listing: $wrapping") {
+      val ioError = new IOException("Cannot read checkpoint hint")
+      val failure = wrapIoError(ioError, wrapping)
+      var attempts = 0
+      val jsonHandler = new BaseMockJsonHandler {
+        override def readJsonFiles(
+            files: CloseableIterator[FileStatus],
+            schema: StructType,
+            predicate: Optional[Predicate]): CloseableIterator[ColumnarBatch] = {
+          attempts += 1
+          Thread.currentThread().interrupt()
+          throw failure
+        }
+      }
+      val fsClient = new MockListFromFileSystemClient(_ => Seq.empty)
+      val engine = mockEngine(fileSystemClient = fsClient, jsonHandler = jsonHandler)
+
+      try {
+        val error = intercept[KernelEngineException] {
+          TableManager.loadSnapshot(dataPath.toString).build(engine)
+        }
+        assert(Thread.currentThread().isInterrupted)
+        assert(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
+          .exists(_ eq ioError))
+        assert(attempts == 1)
+        assert(fsClient.getListFromCalls.isEmpty)
+      } finally {
+        Thread.interrupted()
+      }
     }
   }
 

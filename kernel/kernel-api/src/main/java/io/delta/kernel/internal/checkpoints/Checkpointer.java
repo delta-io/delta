@@ -378,15 +378,26 @@ public class Checkpointer {
         // JsonProcessingException extends IOException, but malformed hints may be ignored.
         // After the final read attempt, propagate storage I/O failures: treating them as a
         // missing hint could trigger an unbounded listing of the transaction log.
-        if (cause instanceof IOException
-            && !(cause instanceof JsonProcessingException)
-            && tries + 1 == READ_LAST_CHECKPOINT_FILE_MAX_RETRIES) {
-          // Avoid double-wrapping engine errors and retain the original exception chain.
-          if (e instanceof KernelEngineException) {
-            throw (KernelEngineException) e;
+        if (cause instanceof IOException && !(cause instanceof JsonProcessingException)) {
+          boolean shouldFail = tries + 1 == READ_LAST_CHECKPOINT_FILE_MAX_RETRIES;
+          if (!shouldFail) {
+            // Overwriting the hint may expose partial data or a stale filesystem checksum.
+            // Give the writer time to finish before the next read attempt.
+            try {
+              Thread.sleep(1000);
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              shouldFail = true;
+            }
           }
-          throw new KernelEngineException(
-              String.format("read checkpoint hint at %s", lastCheckpointFilePath), e);
+          if (shouldFail) {
+            // Avoid double-wrapping engine errors and retain the original exception chain.
+            if (e instanceof KernelEngineException) {
+              throw (KernelEngineException) e;
+            }
+            throw new KernelEngineException(
+                String.format("read checkpoint hint at %s", lastCheckpointFilePath), e);
+          }
         }
         logger.warn(
             "Failed to load checkpoint metadata from file {} (attempt {} of {}).",
