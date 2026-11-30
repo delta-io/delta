@@ -21,6 +21,7 @@ import static org.apache.parquet.filter2.predicate.FilterApi.*;
 
 import io.delta.kernel.expressions.*;
 import io.delta.kernel.expressions.Column;
+import io.delta.kernel.internal.util.SchemaUtils;
 import io.delta.kernel.types.*;
 import java.util.*;
 import org.apache.parquet.column.ColumnDescriptor;
@@ -47,14 +48,63 @@ public class ParquetFilterUtils {
    *     the Parquet file in order to remove predicates on columns that do not exist in the file.
    *     There is no clear way to handle the predicate on columns that don't exist in the Parquet
    *     file.
+   * @param readSchema Schema the file is read with. Nothing is converted if it contains a VOID type
+   *     at any depth, or if a column of {@code kernelPredicate} is not a non-VOID leaf field of it:
+   *     a VOID column is read as all nulls whatever the file stores, and the type of a column that
+   *     is not read is unknown (e.g. it can be VOID in the table).
    * @param kernelPredicate Kernel predicate to convert.
    * @return instance of {@link Filter} (`parquet-mr` filter)
    */
   public static Optional<FilterPredicate> toParquetFilter(
-      MessageType parquetFileSchema, Predicate kernelPredicate) {
+      MessageType parquetFileSchema, StructType readSchema, Predicate kernelPredicate) {
+    if (SchemaUtils.containsVoidType(readSchema)
+        || !allColumnsAreNonVoidReadLeaves(kernelPredicate, readSchema)) {
+      return Optional.empty();
+    }
     // Construct a map of field names to field metadata objects
     Map<Column, ParquetField> parquetFieldMap = extractParquetFields(parquetFileSchema);
     return convertToParquetFilter(parquetFieldMap, kernelPredicate);
+  }
+
+  /**
+   * Returns whether every column referenced by {@code expression} resolves, through struct fields,
+   * to a single non-VOID leaf field of {@code readSchema}. Names are compared case-insensitively.
+   */
+  private static boolean allColumnsAreNonVoidReadLeaves(
+      Expression expression, StructType readSchema) {
+    if (expression instanceof Column
+        && !isNonVoidReadLeaf(readSchema, ((Column) expression).getNames())) {
+      return false;
+    }
+    for (Expression child : expression.getChildren()) {
+      if (!allColumnsAreNonVoidReadLeaves(child, readSchema)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean isNonVoidReadLeaf(StructType readSchema, String[] names) {
+    DataType currentType = readSchema;
+    for (String name : names) {
+      if (!(currentType instanceof StructType)) {
+        return false;
+      }
+      List<StructField> matches = new ArrayList<>();
+      for (StructField field : ((StructType) currentType).fields()) {
+        if (field.getName().equalsIgnoreCase(name)) {
+          matches.add(field);
+        }
+      }
+      if (matches.size() != 1) {
+        return false;
+      }
+      currentType = matches.get(0).getDataType();
+    }
+    return !(currentType instanceof VoidType
+        || currentType instanceof StructType
+        || currentType instanceof ArrayType
+        || currentType instanceof MapType);
   }
 
   private static class ParquetField {
@@ -134,6 +184,10 @@ public class ParquetFilterUtils {
     }
   }
 
+  /**
+   * Converts {@code deltaPredicate} exactly, or not at all: AND, OR and NOT are converted only if
+   * all their children are, so a converted filter can safely be negated.
+   */
   private static Optional<FilterPredicate> convertToParquetFilter(
       Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
     String name = deltaPredicate.getName().toLowerCase(Locale.ROOT);
@@ -322,10 +376,7 @@ public class ParquetFilterUtils {
     if (leftFilter.isPresent() && rightFilter.isPresent()) {
       return Optional.of(FilterApi.and(leftFilter.get(), rightFilter.get()));
     }
-    if (leftFilter.isPresent()) {
-      return leftFilter;
-    }
-    return rightFilter;
+    return Optional.empty();
   }
 
   private static Optional<FilterPredicate> convertIsNullIsNotNull(

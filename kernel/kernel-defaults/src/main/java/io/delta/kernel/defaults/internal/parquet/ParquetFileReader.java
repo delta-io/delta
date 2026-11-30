@@ -137,7 +137,7 @@ public class ParquetFileReader {
 
             MessageType parquetSchema = footer.getFileMetaData().getSchema();
             Optional<FilterPredicate> parquetPredicate =
-                predicate.flatMap(predicate -> toParquetFilter(parquetSchema, predicate));
+                predicate.flatMap(predicate -> toParquetFilter(parquetSchema, schema, predicate));
 
             ParquetReadOptions readOptions =
                 ParquetReadOptions.builder(parquetConf)

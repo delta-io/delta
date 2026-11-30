@@ -215,6 +215,84 @@ class DeltaTableVoidTypeSuite extends DeltaTableVoidTypeSuiteBase with WriteUtil
     }
   }
 
+  /** Writes a non-compliant file that stores values for columns read as VOID in these tests. */
+  private def writeFileWithStoredVoidValues(path: String): Unit = {
+    spark.sql("SELECT id AS a, 5 AS v, named_struct('v', 6, 'k', 7) AS s FROM range(3)")
+      .coalesce(1).write.parquet(path)
+  }
+
+  test("read: Parquet pushdown is disabled when the read schema contains VOID") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath + "/data"
+      writeFileWithStoredVoidValues(path)
+      def read(readSchema: StructType, predicate: Predicate): Seq[TestRow] =
+        readParquetFilesUsingKernel(path, readSchema, Optional.of(predicate))
+      val a = new Column("a")
+
+      // Top-level and nested VOID fields. The stored values have no nulls, so pruning by them
+      // would skip the only row group. No predicate is pushed down, even on non-VOID columns.
+      Seq(
+        new StructType()
+          .add("a", LongType.LONG)
+          .add("v", VOID)
+          .add("s", new StructType().add("k", IntegerType.INTEGER)),
+        new StructType()
+          .add("a", LongType.LONG)
+          .add("s", new StructType().add("v", VOID).add("k", IntegerType.INTEGER))).foreach {
+        readSchema =>
+          val voidColumn =
+            if (readSchema.indexOf("v") >= 0) new Column("v") else new Column(Array("s", "v"))
+          Seq(
+            new Predicate("IS_NULL", voidColumn),
+            new Predicate(
+              "NOT",
+              new Predicate(
+                "AND",
+                new Predicate("IS_NOT_NULL", voidColumn),
+                new Predicate(">=", a, Literal.ofLong(0L)))),
+            new Predicate("=", a, Literal.ofLong(100L)),
+            new Predicate("=", new Column(Array("s", "k")), Literal.ofInt(100))).foreach {
+            predicate =>
+              assert(read(readSchema, predicate).size === 3, s"$readSchema, $predicate")
+          }
+      }
+
+      // Without VOID in the read schema, the same file is still pruned by non-VOID predicates.
+      val noVoid = new StructType()
+        .add("a", LongType.LONG)
+        .add("s", new StructType().add("k", IntegerType.INTEGER))
+      checkAnswer(read(noVoid, new Predicate("=", a, Literal.ofLong(100L))), Seq.empty)
+      checkAnswer(
+        read(noVoid, new Predicate("=", new Column(Array("s", "k")), Literal.ofInt(100))),
+        Seq.empty)
+    }
+  }
+
+  test("read: Parquet pushdown is disabled for predicate columns that are not read") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath + "/data"
+      writeFileWithStoredVoidValues(path)
+      // v and s.v are not read, so their table type, which can be VOID, is unknown.
+      val readSchema = new StructType()
+        .add("a", LongType.LONG)
+        .add("s", new StructType().add("k", IntegerType.INTEGER))
+      val allRows = Seq(0L, 1L, 2L).map(a => TestRow(a, TestRow.fromSeq(Seq(7))))
+      Seq(new Column("v"), new Column(Array("s", "v"))).foreach { column =>
+        Seq(
+          new Predicate("IS_NULL", column),
+          // a = 100 alone would prune the row group.
+          new Predicate(
+            "AND",
+            new Predicate("IS_NULL", column),
+            new Predicate("=", new Column("a"), Literal.ofLong(100L)))).foreach { predicate =>
+          checkAnswer(
+            readParquetFilesUsingKernel(path, readSchema, Optional.of(predicate)),
+            allRows)
+        }
+      }
+    }
+  }
+
   test("read: column mapping id mode table with VOID columns") {
     withTempDirAndEngine { (tablePath, engine) =>
       spark.sql(
