@@ -443,7 +443,7 @@ class TransactionSuite extends AnyFunSuite with VectorTestUtils with MockEngineU
     // Built directly: the transaction builders check metadata-enabled table features, which
     // parses the schema.
     val txn = new TransactionImpl(
-      false /* isCreateOrReplace */,
+      false, /* isCreateOrReplace */
       new Path(tablePath),
       Optional.of(snapshot.asInstanceOf[SnapshotImpl]),
       "test-engine",

@@ -48,7 +48,7 @@ class DeltaTableVoidTypeSuite extends AnyFunSuite with WriteUtils with ParquetSu
       new Path(tablePath).toUri,
       generateDataFileStatus(tablePath, "file1.parquet"),
       Collections.emptyMap[String, Literal](),
-      true /* dataChange */,
+      true, /* dataChange */
       Collections.emptyMap[String, String](),
       Optional.empty(),
       Optional.empty(),
@@ -276,7 +276,9 @@ class DeltaTableVoidTypeSuite extends AnyFunSuite with WriteUtils with ParquetSu
         .map { row =>
           val add = new AddFile(row.getStruct(InternalScanFileUtils.ADD_FILE_ORDINAL))
           SingleAction.createRemoveFileSingleAction(
-            add.toRemoveFileRow(true /* dataChange */, Optional.of(System.currentTimeMillis())))
+            add.toRemoveFileRow(
+              true, /* dataChange */
+              Optional.of(System.currentTimeMillis())))
         }
       assert(removeActions.size === 1)
       commitTransaction(
