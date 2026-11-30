@@ -333,6 +333,92 @@ class DeltaTableVoidTypeSuite extends DeltaTableVoidTypeSuiteBase with WriteUtil
     }
   }
 
+  test("read: structs inside maps are read by field, with VOID fields as nulls") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath + "/data"
+      spark.sql(
+        """SELECT 1 AS id, map('a', named_struct('v', 6, 'k', 7)) AS m
+          |UNION ALL SELECT 2, CAST(NULL AS MAP<STRING, STRUCT<v: INT, k: INT>>)
+          |UNION ALL SELECT 3, map('b', CAST(NULL AS STRUCT<v: INT, k: INT>))""".stripMargin)
+        .coalesce(1).write.parquet(path)
+
+      def read(valueType: StructType): Seq[TestRow] = readParquetFilesUsingKernel(
+        path,
+        new StructType()
+          .add("id", IntegerType.INTEGER)
+          .add("m", new MapType(StringType.STRING, valueType, true)))
+      def expected(presentValue: TestRow): Seq[TestRow] = Seq(
+        TestRow(1, Map("a" -> presentValue)),
+        TestRow(2, null),
+        TestRow(3, Map("b" -> null)))
+
+      // The stored field v is read as VOID.
+      checkAnswer(
+        read(new StructType().add("v", VOID).add("k", IntegerType.INTEGER)),
+        expected(TestRow(null, 7)))
+      // Read fields in another order than stored, a subset of them, and none of them.
+      checkAnswer(
+        read(new StructType().add("k", IntegerType.INTEGER).add("v", VOID)),
+        expected(TestRow(7, null)))
+      checkAnswer(
+        read(new StructType().add("k", IntegerType.INTEGER)),
+        expected(TestRow.fromSeq(Seq(7))))
+      checkAnswer(
+        read(new StructType().add("v", VOID).add("added", IntegerType.INTEGER)),
+        expected(TestRow(null, null)))
+    }
+  }
+
+  test("read: VOID array elements and map values are read as nulls") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath + "/data"
+      // A non-compliant file that stores values for array elements and map values read as VOID.
+      spark.sql(
+        """SELECT 1 AS id, array(1, NULL, 3) AS a, array(named_struct('x', 1), NULL) AS sa,
+          |  map('x', 1, 'y', CAST(NULL AS INT)) AS m, named_struct('a', array(5)) AS s
+          |UNION ALL SELECT 2, CAST(NULL AS ARRAY<INT>),
+          |  CAST(NULL AS ARRAY<STRUCT<x: INT>>), CAST(NULL AS MAP<STRING, INT>),
+          |  CAST(NULL AS STRUCT<a: ARRAY<INT>>)
+          |UNION ALL SELECT 3, CAST(array() AS ARRAY<INT>),
+          |  CAST(array() AS ARRAY<STRUCT<x: INT>>), CAST(map() AS MAP<STRING, INT>),
+          |  named_struct('a', CAST(NULL AS ARRAY<INT>))""".stripMargin)
+        .coalesce(1).write.parquet(path)
+      val readSchema = new StructType()
+        .add("id", IntegerType.INTEGER)
+        .add("a", new ArrayType(VOID, true))
+        .add("sa", new ArrayType(VOID, true))
+        .add("m", new MapType(StringType.STRING, VOID, true))
+        .add("s", new StructType().add("a", new ArrayType(VOID, true)))
+      checkAnswer(
+        readParquetFilesUsingKernel(path, readSchema),
+        Seq(
+          TestRow(
+            1,
+            Seq(null, null, null),
+            Seq(null, null),
+            Map("x" -> null, "y" -> null),
+            TestRow(Seq(null))),
+          TestRow(2, null, null, null, null),
+          TestRow(3, Seq.empty, Seq.empty, Map.empty, TestRow.fromSeq(Seq(null)))))
+    }
+  }
+
+  test("read: maps with VOID keys are not supported") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath + "/data"
+      spark.sql("SELECT map(1, 10, 2, 20) AS m").coalesce(1).write.parquet(path)
+      // Map keys cannot be null, so reading the keys as VOID would lose the stored entries.
+      val e = intercept[Throwable] {
+        readParquetFilesUsingKernel(
+          path,
+          new StructType().add("m", new MapType(VOID, IntegerType.INTEGER, true)))
+      }
+      val messages = Iterator.iterate(e)(_.getCause).takeWhile(_ != null).map(_.getMessage)
+      assert(messages.exists(m =>
+        m != null && m.contains("Reading a map with VOID keys is not supported")))
+    }
+  }
+
   test("write: data writes to an existing table with VOID columns are not supported") {
     withTempDirAndEngine { (tablePath, engine) =>
       spark.sql(s"CREATE TABLE delta.`$tablePath`(a INT, v VOID) USING DELTA")

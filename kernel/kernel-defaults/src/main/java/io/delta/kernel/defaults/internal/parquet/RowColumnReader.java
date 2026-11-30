@@ -26,10 +26,8 @@ import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
 import io.delta.kernel.defaults.internal.data.vector.DefaultStructVector;
 import io.delta.kernel.types.*;
 import java.util.*;
-import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.io.api.Converter;
 import org.apache.parquet.io.api.GroupConverter;
-import org.apache.parquet.io.api.PrimitiveConverter;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.Type;
 
@@ -39,15 +37,14 @@ import org.apache.parquet.schema.Type;
  */
 class RowColumnReader extends GroupConverter implements ParquetColumnReaders.BaseColumnReader {
   private final StructType readSchema;
+  // Converter for each field of readSchema. A field that is not in the file gets a converter
+  // that generates an all-null vector.
   private final Converter[] converters;
-  // The delta may request columns that don't exists in Parquet
-  // This map is to track the ordinal known to Parquet reader to the converter array ordinal.
-  // If a column is missing, a dummy converter added to the `converters` array and which
-  // generates all null vector at the end.
-  private final Map<Integer, Integer> parquetOrdinalToConverterOrdinal;
-  // Converter for the single file column retained only to read the null state of this struct
-  // when none of the read fields are in the file; null otherwise.
-  private final Converter validityOnlyConverter;
+  // Converter for each field of the requested Parquet group, by Parquet field index. Stored
+  // fields that are not read (e.g. the column retained to read the null state of a struct none
+  // of whose read fields are stored, or fields of a struct inside a map, which is not pruned)
+  // get a converter that discards their values.
+  private final Converter[] parquetConverters;
 
   // Working state
   private boolean isCurrentValueNull = true;
@@ -59,24 +56,19 @@ class RowColumnReader extends GroupConverter implements ParquetColumnReaders.Bas
    *
    * @param initialBatchSize Estimate of initial row batch size. Used in memory allocations.
    * @param readSchema Schema of the columns to read from the file.
-   * @param requestedSchema Parquet group requested from the file for this struct. We have some
-   *     necessary requirements here: (1) the fields in requestedSchema are a subset of readSchema
-   *     (parquet schema has been pruned). (2) the fields in requestedSchema are in the same order
-   *     as the corresponding fields in readSchema. The only exception is a struct none of whose
-   *     read fields are stored in the file: then requestedSchema holds the single column retained
-   *     to read the null state of this struct (see {@code ParquetSchemaUtils.prunedType}).
+   * @param requestedSchema Parquet group requested from the file for this struct. It can contain
+   *     fields that are not in readSchema, in any order: the values of those fields are discarded.
    */
   RowColumnReader(int initialBatchSize, StructType readSchema, GroupType requestedSchema) {
     checkArgument(initialBatchSize > 0, "invalid initialBatchSize: %s", initialBatchSize);
     this.readSchema = requireNonNull(readSchema, "readSchema is not null");
     List<StructField> fields = readSchema.fields();
     this.converters = new Converter[fields.size()];
-    this.parquetOrdinalToConverterOrdinal = new HashMap<>();
+    this.parquetConverters = new Converter[requestedSchema.getFieldCount()];
 
     // Initialize the working state
     this.nullability = ParquetColumnReaders.initNullabilityVector(initialBatchSize);
 
-    int parquetOrdinal = 0;
     for (int i = 0; i < converters.length; i++) {
       final StructField field = fields.get(i);
       final DataType typeFromClient = field.getDataType();
@@ -97,64 +89,24 @@ class RowColumnReader extends GroupConverter implements ParquetColumnReaders.Bas
       } else {
         converters[i] =
             ParquetColumnReaders.createConverter(initialBatchSize, typeFromClient, typeFromFile);
-        parquetOrdinalToConverterOrdinal.put(parquetOrdinal, i);
-        parquetOrdinal++;
+        int parquetIndex = requestedSchema.getFieldIndex(typeFromFile.getName());
+        // If several read fields match the same stored field, only the first one is read.
+        if (parquetConverters[parquetIndex] == null) {
+          parquetConverters[parquetIndex] = converters[i];
+        }
       }
     }
-    this.validityOnlyConverter =
-        parquetOrdinalToConverterOrdinal.isEmpty() && requestedSchema.getFieldCount() == 1
-            ? ignoringConverter(requestedSchema.getType(0))
-            : null;
-  }
-
-  /** Creates a converter for the given Parquet type that discards all values. */
-  private static Converter ignoringConverter(Type type) {
-    if (type.isPrimitive()) {
-      return new PrimitiveConverter() {
-        @Override
-        public void addBinary(Binary value) {}
-
-        @Override
-        public void addBoolean(boolean value) {}
-
-        @Override
-        public void addDouble(double value) {}
-
-        @Override
-        public void addFloat(float value) {}
-
-        @Override
-        public void addInt(int value) {}
-
-        @Override
-        public void addLong(long value) {}
-      };
-    }
-    GroupType groupType = type.asGroupType();
-    Converter[] children = new Converter[groupType.getFieldCount()];
-    for (int i = 0; i < children.length; i++) {
-      children[i] = ignoringConverter(groupType.getType(i));
-    }
-    return new GroupConverter() {
-      @Override
-      public Converter getConverter(int fieldIndex) {
-        return children[fieldIndex];
+    for (int i = 0; i < parquetConverters.length; i++) {
+      if (parquetConverters[i] == null) {
+        parquetConverters[i] =
+            ParquetColumnReaders.ignoringConverter(requestedSchema.getType(i), VoidType.VOID);
       }
-
-      @Override
-      public void start() {}
-
-      @Override
-      public void end() {}
-    };
+    }
   }
 
   @Override
   public Converter getConverter(int fieldIndex) {
-    if (validityOnlyConverter != null) {
-      return validityOnlyConverter;
-    }
-    return converters[parquetOrdinalToConverterOrdinal.get(fieldIndex)];
+    return parquetConverters[fieldIndex];
   }
 
   @Override

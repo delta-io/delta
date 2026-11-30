@@ -56,11 +56,8 @@ public interface ParquetHandler {
    * the Parquet file, it must be returned as null. For a nested field, this applies within its
    * parent: the missing field is null in every row where the parent struct is non-null, and a null
    * parent struct remains null, even when none of its requested fields are in the file. A field of
-   * type {@link io.delta.kernel.types.VoidType} is always returned as null.
-   *
-   * <p>The default implementation does not yet prune structs inside a map key or value: reading
-   * such a struct requires all of its stored fields, in file order. Other read schemas for it can
-   * fail or return incorrect values.
+   * type {@link io.delta.kernel.types.VoidType} is always returned as null. The default
+   * implementation does not support reading maps whose key type is VOID.
    *
    * @param fileIter Iterator of files to read data from.
    * @param physicalSchema Select list of columns to read from the Parquet file.

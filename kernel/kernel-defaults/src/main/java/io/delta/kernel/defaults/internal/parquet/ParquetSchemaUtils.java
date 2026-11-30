@@ -220,7 +220,7 @@ class ParquetSchemaUtils {
       return arrayGroupType.withNewFields(Collections.singletonList(newListGroup));
     } else {
       // TODO: prune map key and value types. Until then, a struct inside a map is read with its
-      // full file group, so its read schema must contain all of its stored fields in file order.
+      // full file group, and the reader discards the values of the stored fields that are not read.
       return type;
     }
   }
