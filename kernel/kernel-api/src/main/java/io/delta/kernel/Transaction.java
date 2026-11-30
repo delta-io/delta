@@ -114,6 +114,9 @@ public interface Transaction {
    * @throws ConcurrentWriteException when the transaction has encountered a non-retryable conflicts
    *     or exceeded the maximum number of retries reached. The connector needs to rerun the query
    *     on top of the latest table state and retry the transaction.
+   * @throws io.delta.kernel.exceptions.KernelException if the table schema set by this transaction
+   *     contains a VOID type (see {@link io.delta.kernel.types.VoidType}) and {@code dataActions}
+   *     contains any {@code add} action, including one with {@code dataChange = false}.
    */
   TransactionCommitResult commit(Engine engine, CloseableIterable<Row> dataActions)
       throws ConcurrentWriteException;
@@ -269,6 +272,8 @@ public interface Transaction {
    * @return {@link DataWriteContext} containing metadata about where and how the data for partition
    *     should be written. The target directory and the returned partition-value keys use the
    *     physical partition column names.
+   * @throws io.delta.kernel.exceptions.KernelException if the table schema contains a VOID type
+   *     (see {@link io.delta.kernel.types.VoidType}).
    */
   static DataWriteContext getWriteContext(
       Engine engine, Row transactionState, Map<String, Literal> partitionValues) {
@@ -291,8 +296,7 @@ public interface Transaction {
    *     should be written. The target directory and the returned partition-value keys use the
    *     physical partition column names.
    * @throws io.delta.kernel.exceptions.KernelException if the table schema contains a VOID type
-   *     (see {@link io.delta.kernel.types.VoidType}); writing data files to such tables is not
-   *     supported yet.
+   *     (see {@link io.delta.kernel.types.VoidType}).
    */
   static DataWriteContext getWriteContext(
       Engine engine,

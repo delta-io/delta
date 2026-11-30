@@ -23,7 +23,7 @@ import scala.collection.immutable.Seq
 import io.delta.kernel.Transaction
 import io.delta.kernel.data.FilteredColumnarBatch
 import io.delta.kernel.defaults.internal.parquet.ParquetSuiteBase
-import io.delta.kernel.defaults.utils.{TestRow, WriteUtils}
+import io.delta.kernel.defaults.utils.{AbstractWriteUtils, TestRow, WriteUtils, WriteUtilsWithV2Builders}
 import io.delta.kernel.engine.Engine
 import io.delta.kernel.exceptions.KernelException
 import io.delta.kernel.expressions.{Column, Literal, Predicate}
@@ -31,31 +31,15 @@ import io.delta.kernel.internal.InternalScanFileUtils
 import io.delta.kernel.internal.actions.{AddFile, SingleAction}
 import io.delta.kernel.internal.data.TransactionStateRow
 import io.delta.kernel.internal.fs.Path
+import io.delta.kernel.internal.util.ColumnMapping
 import io.delta.kernel.internal.util.Utils.toCloseableIterator
 import io.delta.kernel.types._
 import io.delta.kernel.utils.CloseableIterable.{emptyIterable, inMemoryIterable}
 
 import org.scalatest.funsuite.AnyFunSuite
 
-class DeltaTableVoidTypeSuite extends AnyFunSuite with WriteUtils with ParquetSuiteBase {
-
-  private val VOID = VoidType.VOID
-
-  private def addFileAction(engine: Engine, txn: Transaction, tablePath: String) = {
-    val txnState = txn.getTransactionState(engine)
-    val addFile = AddFile.convertDataFileStatus(
-      TransactionStateRow.getPhysicalSchema(txnState),
-      new Path(tablePath).toUri,
-      generateDataFileStatus(tablePath, "file1.parquet"),
-      Collections.emptyMap[String, Literal](),
-      true, /* dataChange */
-      Collections.emptyMap[String, String](),
-      Optional.empty(),
-      Optional.empty(),
-      Optional.empty())
-    inMemoryIterable(toCloseableIterator(
-      Seq(SingleAction.createAddFileSingleAction(addFile.toRow)).iterator.asJava))
-  }
+class DeltaTableVoidTypeSuite extends DeltaTableVoidTypeSuiteBase with WriteUtils
+    with ParquetSuiteBase {
 
   private val nestedSchema = new StructType()
     .add("v1", VOID)
@@ -290,3 +274,153 @@ class DeltaTableVoidTypeSuite extends AnyFunSuite with WriteUtils with ParquetSu
     }
   }
 }
+
+/**
+ * Public transaction builder tests for the commits allowed on tables with VOID columns, run with
+ * the V1 and the V2 transaction builders.
+ */
+trait DeltaTableVoidTypeSuiteBase extends AnyFunSuite with AbstractWriteUtils {
+
+  protected val VOID = VoidType.VOID
+
+  protected def addFileAction(
+      engine: Engine,
+      txn: Transaction,
+      tablePath: String,
+      dataChange: Boolean = true) = {
+    val txnState = txn.getTransactionState(engine)
+    val addFile = AddFile.convertDataFileStatus(
+      TransactionStateRow.getPhysicalSchema(txnState),
+      new Path(tablePath).toUri,
+      generateDataFileStatus(tablePath, "file1.parquet"),
+      Collections.emptyMap[String, Literal](),
+      dataChange,
+      Collections.emptyMap[String, String](),
+      Optional.empty(),
+      Optional.empty(),
+      Optional.empty())
+    inMemoryIterable(toCloseableIterator(
+      Seq(SingleAction.createAddFileSingleAction(addFile.toRow)).iterator.asJava))
+  }
+
+  test("metadata: replacing a table with a schema without VOID types can add data files") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      spark.sql(s"CREATE TABLE delta.`$tablePath`(a INT, v VOID) USING DELTA")
+      spark.sql(s"INSERT INTO delta.`$tablePath` SELECT 1, NULL")
+
+      // The VOID column becomes INT: the replaced table has no VOID types.
+      val newSchema = new StructType().add("a", IntegerType.INTEGER).add("v", IntegerType.INTEGER)
+      val txn = getReplaceTxn(engine, tablePath, newSchema)
+      commitTransaction(txn, engine, addFileAction(engine, txn, tablePath))
+
+      val snapshot = latestSnapshot(tablePath, engine)
+      assert(snapshot.getVersion === 2)
+      assert(snapshot.getSchema === newSchema)
+    }
+  }
+
+  test("metadata: property-only commits succeed; VOID schemas and AddFiles are rejected") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      spark.sql(s"CREATE TABLE delta.`$tablePath`(a INT, v VOID) USING DELTA " +
+        "TBLPROPERTIES ('delta.columnMapping.mode' = 'name')")
+      spark.sql(s"INSERT INTO delta.`$tablePath` SELECT 1, NULL")
+      val schema = latestSnapshot(tablePath, engine).getSchema
+
+      // Property-only commit.
+      commitTransaction(
+        getUpdateTxn(engine, tablePath, tableProperties = Map("delta.appendOnly" -> "false")),
+        engine,
+        emptyIterable())
+      assert(latestSnapshot(tablePath, engine).getVersion === 2)
+      assert(latestSnapshot(tablePath, engine).getTableProperties.get("delta.appendOnly") ===
+        "false")
+
+      val unsupportedVoidSchema = "Kernel doesn't support writing data of type: void"
+      def checkFails(expectedMessage: String)(op: => Any): Unit = {
+        assert(intercept[KernelException](op).getMessage.contains(expectedMessage))
+      }
+      // Adding a column while keeping the VOID column.
+      val columnB = FieldMetadata.builder()
+        .putLong(ColumnMapping.COLUMN_MAPPING_ID_KEY, 3L)
+        .putString(ColumnMapping.COLUMN_MAPPING_PHYSICAL_NAME_KEY, "col-b")
+        .build()
+      checkFails(unsupportedVoidSchema) {
+        getUpdateTxn(engine, tablePath, schema = schema.add("b", IntegerType.INTEGER, columnB))
+      }
+      // Changing VOID to INT.
+      val voidToInt = new StructType(schema.fields().asScala.map { field =>
+        if (field.getName == "v") {
+          new StructField("v", IntegerType.INTEGER, true, field.getMetadata)
+        } else {
+          field
+        }
+      }.asJava)
+      checkFails("Cannot change the type of existing field v from void to integer") {
+        getUpdateTxn(engine, tablePath, schema = voidToInt)
+      }
+      // Replacing the table with a schema containing VOID, and creating such a table.
+      val voidSchema = new StructType().add("a", IntegerType.INTEGER).add("v", VOID)
+      checkFails(unsupportedVoidSchema) {
+        getReplaceTxn(
+          engine,
+          tablePath,
+          voidSchema,
+          tableProperties = Map("delta.columnMapping.mode" -> "name"))
+      }
+      checkFails(unsupportedVoidSchema) {
+        getCreateTxn(engine, tablePath + "-new", voidSchema)
+      }
+      // Committing an AddFile with dataChange = false.
+      val txn = getUpdateTxn(engine, tablePath)
+      checkFails("Writing data files to a table whose schema contains a VOID type") {
+        commitTransaction(
+          txn,
+          engine,
+          addFileAction(engine, txn, tablePath, dataChange = false))
+      }
+
+      assert(latestSnapshot(tablePath, engine).getVersion === 2)
+      checkTable(tablePath, Seq(TestRow(1, null)))
+    }
+  }
+
+  test("metadata: a property-only commit enabling column mapping keeps the VOID columns") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      spark.sql(s"CREATE TABLE delta.`$tablePath`(a INT, v VOID) USING DELTA")
+      spark.sql(s"INSERT INTO delta.`$tablePath` SELECT 1, NULL")
+
+      // The new metadata has a schema with VOID columns, but no schema is passed to the builder.
+      commitTransaction(
+        getUpdateTxn(
+          engine,
+          tablePath,
+          tableProperties = Map("delta.columnMapping.mode" -> "name")),
+        engine,
+        emptyIterable())
+      val snapshot = latestSnapshot(tablePath, engine)
+      assert(snapshot.getVersion === 2)
+      assert(snapshot.getMetadata.getConfiguration.get("delta.columnMapping.mode") === "name")
+      assert(snapshot.getSchema.get("v").getDataType === VOID)
+      checkTable(tablePath, Seq(TestRow(1, null)))
+    }
+  }
+
+  test("metadata: dropping the VOID columns of a table lets the commit add data files") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      spark.sql(s"CREATE TABLE delta.`$tablePath`(a INT, v VOID, b INT) USING DELTA " +
+        "TBLPROPERTIES ('delta.columnMapping.mode' = 'name')")
+      spark.sql(s"INSERT INTO delta.`$tablePath` SELECT 1, NULL, 2")
+      val schema = latestSnapshot(tablePath, engine).getSchema
+      val withoutVoid = new StructType(schema.fields().asScala.filter(_.getName != "v").asJava)
+
+      val txn = getUpdateTxn(engine, tablePath, schema = withoutVoid)
+      commitTransaction(txn, engine, addFileAction(engine, txn, tablePath))
+      val snapshot = latestSnapshot(tablePath, engine)
+      assert(snapshot.getVersion === 2)
+      assert(snapshot.getSchema === withoutVoid)
+    }
+  }
+}
+
+class DeltaTableVoidTypeTransactionBuilderV2Suite extends DeltaTableVoidTypeSuiteBase
+    with WriteUtilsWithV2Builders
