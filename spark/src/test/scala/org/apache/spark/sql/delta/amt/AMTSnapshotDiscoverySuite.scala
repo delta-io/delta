@@ -802,7 +802,8 @@ class AMTSnapshotDiscoverySuite
     }
   }
 
-  test("warm update after a full rewrite of an inline tree's version uses the full rewrite") {
+  test("[warm update] uses the new full-rewrite tree after a full rewrite of an " +
+    "inline tree's version") {
     val name = "amt_warm_update_same_content_version"
     withTable(name) {
       createAMTTable(name, checkpointInterval = 1000)
