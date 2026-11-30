@@ -15,6 +15,8 @@
  */
 package io.delta.kernel.defaults
 
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Paths}
 import java.util.{Collections, Optional}
 
 import scala.collection.JavaConverters._
@@ -36,6 +38,7 @@ import io.delta.kernel.internal.util.Utils.toCloseableIterator
 import io.delta.kernel.types._
 import io.delta.kernel.utils.CloseableIterable.{emptyIterable, inMemoryIterable}
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.scalatest.funsuite.AnyFunSuite
 
 class DeltaTableVoidTypeSuite extends DeltaTableVoidTypeSuiteBase with WriteUtils
@@ -141,6 +144,33 @@ class DeltaTableVoidTypeSuite extends DeltaTableVoidTypeSuiteBase with WriteUtil
       spark.sql(s"ALTER TABLE delta.`$tablePath` DROP COLUMN s.k")
 
       checkTable(tablePath, Seq(TestRow(1, TestRow.fromSeq(Seq(null))), TestRow(2, null)))
+    }
+  }
+
+  test("read: null states of arrays of structs are preserved when no read field is stored") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath + "/data"
+      spark.sql(
+        """SELECT 1 AS id, array(named_struct('k', 7), NULL) AS a
+          |UNION ALL SELECT 2, CAST(NULL AS ARRAY<STRUCT<k: INT>>)
+          |UNION ALL SELECT 3, CAST(array() AS ARRAY<STRUCT<k: INT>>)""".stripMargin)
+        .coalesce(1).write.parquet(path)
+
+      // Present element, null element, null array and empty array.
+      Seq(
+        (new StructType().add("v", VOID), TestRow.fromSeq(Seq(null))),
+        (new StructType().add("v", VOID).add("added", IntegerType.INTEGER), TestRow(null, null)))
+        .foreach { case (elementType, presentElement) =>
+          val readSchema = new StructType()
+            .add("id", IntegerType.INTEGER)
+            .add("a", new ArrayType(elementType, true))
+          checkAnswer(
+            readParquetFilesUsingKernel(path, readSchema),
+            Seq(
+              TestRow(1, Seq(presentElement, null)),
+              TestRow(2, null),
+              TestRow(3, Seq.empty)))
+        }
     }
   }
 
@@ -438,6 +468,43 @@ class DeltaTableVoidTypeSuite extends DeltaTableVoidTypeSuiteBase with WriteUtil
       assert(latestSnapshot(tablePath, engine).getVersion === 1)
       checkTable(tablePath, Seq(TestRow(1, null)))
     }
+  }
+
+  Seq(
+    "struct field" -> new StructType().add("v", VOID),
+    "array element" -> new ArrayType(VOID, true),
+    "map key" -> new MapType(VOID, IntegerType.INTEGER, true),
+    "map value" -> new MapType(IntegerType.INTEGER, VOID, true)).foreach {
+    case (location, nestedType) =>
+      test(s"write: data writes are not supported with a VOID $location") {
+        withTempDirAndEngine { (tablePath, engine) =>
+          val schema = new StructType().add("a", IntegerType.INTEGER).add("x", nestedType)
+          val logDir = Files.createDirectories(Paths.get(tablePath, "_delta_log"))
+          val commit0 = Seq(
+            """{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}""",
+            """{"metaData":{"id":"test-id","format":{"provider":"parquet","options":{}},""" +
+              s""""schemaString":${new ObjectMapper().writeValueAsString(schema.toJson)},""" +
+              """"partitionColumns":[],"configuration":{},"createdTime":0}}""")
+          Files.write(
+            logDir.resolve("00000000000000000000.json"),
+            commit0.mkString("\n").getBytes(StandardCharsets.UTF_8))
+          assert(latestSnapshot(tablePath, engine).getSchema === schema)
+
+          val txn = getUpdateTxn(engine, tablePath)
+          val txnState = txn.getTransactionState(engine)
+          val emptyData = toCloseableIterator(Seq.empty[FilteredColumnarBatch].iterator.asJava)
+          Seq[() => Any](
+            () =>
+              Transaction.transformLogicalData(engine, txnState, emptyData, Collections.emptyMap()),
+            () => Transaction.getWriteContext(engine, txnState, Collections.emptyMap()),
+            () => commitTransaction(txn, engine, addFileAction(engine, txn, tablePath))).foreach {
+            op =>
+              assert(intercept[KernelException](op()).getMessage.contains(
+                "Writing data files to a table whose schema contains a VOID type is not supported"))
+          }
+          assert(latestSnapshot(tablePath, engine).getVersion === 0)
+        }
+      }
   }
 
   test("commit: commits without data files are allowed for a table with VOID columns") {
