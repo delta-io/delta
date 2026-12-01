@@ -34,7 +34,7 @@ import org.apache.spark.sql.delta.stats.FileSizeHistogram
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
-import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
+import org.apache.spark.sql.delta.util.{FileActionPathIndex, FileNames, JsonUtils, SamePathFileActionMetrics}
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 import io.delta.storage.commit.{CommitCoordinatorClient, TableDescriptor}
@@ -282,6 +282,66 @@ class DeltaLogSuite extends QueryTest
           }
         }
       }
+    }
+  }
+
+  test("large mixed commit excludes same-path pairs from file metrics") {
+    withSQLConf(
+        DeltaSQLConf.DELTA_DV_AWARE_FILE_METRICS_ENABLED.key -> "true",
+        DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "true") {
+      withTempDir { dir =>
+        spark.range(0).write.format("delta").save(dir.getCanonicalPath)
+        val log = DeltaLog.forTable(spark, new Path(dir.getCanonicalPath))
+        val count = FileActionPathIndex.MaxInMemoryEntries + 1
+        val files = (0 until count).map { i =>
+          createTestAddFile(s"paired-$i.parquet", size = i + 1L, stats = """{"numRecords":2}""")
+        }
+        val removed = createTestAddFile("removed.parquet", size = 31L)
+        val added = createTestAddFile("added.parquet", size = 47L)
+        val version = log.startTransaction().commit(files :+ removed, DeltaOperations.ManualUpdate)
+        val bitmap = RoaringBitmapArray(0L)
+        val dv = DeletionVectorDescriptor.inlineInLog(
+          bitmap.serializeAsByteArray(RoaringBitmapArrayFormat.Portable), bitmap.cardinality)
+        val (adds, removes) = files.map(_.removeRows(dv, updateStats = true)).unzip
+        val actions = removes.reverse ++ Seq(removed.remove, added) ++ adds
+        val events = Log4jUsageLogger.track {
+          val committed = log.startTransaction().commit(actions, DeltaOperations.ManualUpdate)
+          assert(committed === version + 1)
+        }
+        assert(log.update().version === version + 1)
+        val event = events.filter(_.tags.get("opType").contains("delta.commit.stats")).last
+        val stats = JsonUtils.fromJson[CommitStats](event.blob)
+        assert(stats.numAdd === 1 && stats.numRemove === 1)
+        assert(stats.bytesNew === 47L && stats.bytesRemoved.contains(31L))
+        assert(stats.numDeletionVectorsAdded.contains(count.toLong))
+      }
+    }
+  }
+
+  test("file metrics restart in bounded batches after a disk index failure") {
+    val count = FileActionPathIndex.MaxInMemoryEntries + 1
+    val files = (0 until count).map { i =>
+      createTestAddFile(s"path-$i", size = i + 1L, dataChange = i % 2 == 0)
+    }
+    var scans = 0
+    def removes: Iterator[RemoveFile] = {
+      scans += 1
+      files.iterator.zipWithIndex.map { case (file, i) =>
+        // Fail after one disk lookup. Each memory batch must then probe a fresh iterator.
+        if (scans == 1 && i == 1) throw new IOException("injected local storage failure")
+        file.remove
+      }
+    }
+    val result = SamePathFileActionMetrics.fromFileActions(
+      count, files.iterator, count, removes, collectFileSizeHistograms = true)
+    assert(scans === 3)
+    assert(result.numAddRemovePathPairs === count.toLong)
+    assert(result.addedBytes === files.map(_.size).sum)
+    assert(result.dataChangeAddedBytes === files.filter(_.dataChange).map(_.size).sum)
+    assert(result.removedBytes === result.addedBytes)
+    for (histogram <- Seq(result.addedFileSizeHistogram, result.removedFileSizeHistogram)) {
+      assert(histogram.get.fileCounts.sum === count.toLong)
+      assert(histogram.get.totalBytes.sum === result.addedBytes)
     }
   }
 
