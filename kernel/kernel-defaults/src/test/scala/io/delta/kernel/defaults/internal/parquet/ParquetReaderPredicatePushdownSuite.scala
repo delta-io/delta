@@ -177,7 +177,7 @@ class ParquetReaderPredicatePushdownSuite extends AnyFunSuite
   }
 
   private def readUsingKernel(tablePath: String, predicate: Predicate): Seq[TestRow] = {
-    val readSchema: StructType = tableSchema(testParquetTable)
+    val readSchema: StructType = tableSchema(tablePath)
     readParquetFilesUsingKernel(tablePath, readSchema, Optional.of(predicate))
   }
 
@@ -188,7 +188,7 @@ class ParquetReaderPredicatePushdownSuite extends AnyFunSuite
     assert(
       !ParquetFilterUtils.toParquetFilter(
         parquetFileSchema,
-        tableSchema(testParquetTable),
+        tableSchema(tablePath),
         predicate).isPresent,
       "Predicate should not be converted to Parquet filter")
   }
