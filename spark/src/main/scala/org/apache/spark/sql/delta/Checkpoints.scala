@@ -630,7 +630,7 @@ trait Checkpoints extends DeltaLogging {
       .map { lastManifestCommit =>
         val LastManifestCommit(manifestCommitVersion, contentRootVersion) = lastManifestCommit
         val checkpoint = readCheckpointActionFromCommit(
-          deltaCommitFileProvider, lastManifestCommit)
+          deltaCommitFileProvider.deltaFile(manifestCommitVersion), lastManifestCommit)
         val amtCheckpointProvider = AMTCheckpointProvider.fromCheckpoint(
           spark, this, checkpoint, manifestCommitVersion)
         val lastCheckpointInfo = Checkpoints.buildLastCheckpointInfoForAMT(
@@ -659,7 +659,8 @@ trait Checkpoints extends DeltaLogging {
       val startTimeNs = System.nanoTime()
       val (checkpoint, manifestCommitReadDurationMs) = Utils.timeTakenMs {
         val commitFileProvider = DeltaCommitFileProvider(logPath, logSegment)
-        readCheckpointActionFromCommit(commitFileProvider, lastManifestCommit)
+        readCheckpointActionFromCommit(
+          commitFileProvider.deltaFile(manifestCommitVersion), lastManifestCommit)
       }
       val newCheckpointProvider =
         new UninitializedAMTCheckpointProvider(this, checkpoint, manifestCommitVersion)
@@ -733,12 +734,15 @@ trait Checkpoints extends DeltaLogging {
       checkpointProvider = newCheckpointProvider)
   }
 
-  /** Reads the [[actions.Checkpoint]] action from the manifest commit. */
-  private def readCheckpointActionFromCommit(
-      deltaCommitFileProvider: DeltaCommitFileProvider,
+  /**
+   * Reads the [[actions.Checkpoint]] action from `commitFile`, the manifest commit. The caller
+   * must pass the correct path of the manifest commit: the backfilled file, or the unbackfilled
+   * file if the commit is not backfilled yet.
+   */
+  protected def readCheckpointActionFromCommit(
+      commitFile: Path,
       lastManifestCommit: LastManifestCommit): Checkpoint = {
     val LastManifestCommit(manifestCommitVersion, contentRootVersion) = lastManifestCommit
-    val commitFile = deltaCommitFileProvider.deltaFile(manifestCommitVersion)
     val actions = store.readAsIterator(commitFile, newDeltaHadoopConf())
     val checkpoint = try {
       actions
@@ -752,7 +756,6 @@ trait Checkpoints extends DeltaLogging {
               s"$contentRootVersion, but that commit carries no Checkpoint action.",
             deltaLog = this,
             data = Map(
-              "maxVersionInclusive" -> deltaCommitFileProvider.maxVersionInclusive,
               "commitFilePath" -> commitFile.toString,
               "manifestCommitVersion" -> manifestCommitVersion,
               "contentRootVersion" -> contentRootVersion)

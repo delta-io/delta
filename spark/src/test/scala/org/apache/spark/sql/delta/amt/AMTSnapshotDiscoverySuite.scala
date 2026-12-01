@@ -18,7 +18,7 @@ package org.apache.spark.sql.delta.amt
 
 import scala.concurrent.duration.Duration
 
-import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, Snapshot}
+import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, Snapshot}
 import org.apache.spark.sql.delta.DeltaTestUtils.countSparkJobs
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, ContentRoot, LastManifestCommit}
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
@@ -656,6 +656,55 @@ class AMTSnapshotDiscoverySuite
         trailingDeltas = Seq(3L),
         lastManifestCommit = Some(lmcAtV3))
     }
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "[cold init] builds the correct provider when _last_checkpoint is absent and the log is " +
+        "truncated",
+      "amt_truncated_log")(
+      setup = name => sql(s"INSERT INTO $name VALUES (1)"),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (2)"))) { context =>
+    val name = context.tableName
+    val contentRootVersion = context.provider.version
+    val version = context.postCheckpointSnapshot.version
+    assert(contentRootVersion > 0)
+    // As metadata cleanup would, delete the commits and checksums before the content root.
+    deleteLastCheckpoint(name)
+    deleteCommitsAndChecksumsBefore(name, contentRootVersion)
+    assertColdSnapshotStates(
+      tableName = name,
+      version = version,
+      amtCheckpointVersion = Some(contentRootVersion),
+      trailingDeltas = (contentRootVersion + 1 to version).toSeq,
+      lastManifestCommit = Some(
+        LastManifestCommit(context.manifestCommitVersion, contentRootVersion)))
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "[cold init] rejects a truncated log without the commit at the content root version",
+      "amt_truncated_past_content_root")(
+      setup = name => sql(s"INSERT INTO $name VALUES (1)"),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (2)"))) { context =>
+    val name = context.tableName
+    // Keep a commit after the content root version, so the log is truncated but not empty.
+    sql(s"INSERT INTO $name VALUES (3)")
+    deleteLastCheckpoint(name)
+    deleteCommitsAndChecksumsBefore(name, context.provider.version + 1)
+    val e = intercept[DeltaFileNotFoundException](coldLoad(name))
+    assert(e.getErrorClass == "DELTA_TRUNCATED_TRANSACTION_LOG", e.getMessage)
+  }
+
+  /** Backfills all commits, then deletes the commit and checksum files before `version`. */
+  private def deleteCommitsAndChecksumsBefore(tableName: String, version: Long): Unit = {
+    val log = deltaLogForName(tableName)
+    log.update().ensureCommitFilesBackfilled(Some(catalogTableFor(tableName)))
+    val fs = log.logPath.getFileSystem(log.newDeltaHadoopConf())
+    fs.listStatus(log.logPath)
+      .filter(f => FileNames.isDeltaFile(f) || FileNames.isChecksumFile(f))
+      .filter(f => FileNames.getFileVersion(f) < version)
+      .foreach(f => assert(fs.delete(f.getPath, false), s"failed to delete ${f.getPath}"))
   }
 
   ///////////////////////////
