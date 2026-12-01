@@ -54,7 +54,7 @@ public class ParquetFilterUtils {
       MessageType parquetFileSchema, Predicate kernelPredicate) {
     // Construct a map of field names to field metadata objects
     Map<Column, ParquetField> parquetFieldMap = extractParquetFields(parquetFileSchema);
-    return convertToParquetFilter(parquetFieldMap, kernelPredicate);
+    return convertToParquetFilter(parquetFieldMap, kernelPredicate, true /* canPartialPushDown */);
   }
 
   private static class ParquetField {
@@ -134,8 +134,15 @@ public class ParquetFilterUtils {
     }
   }
 
+  /**
+   * @param canPartialPushDown whether the result may be a superset of the rows matching {@code
+   *     deltaPredicate}. This is false under a NOT, where a superset would negate into a subset and
+   *     wrongly skip row groups.
+   */
   private static Optional<FilterPredicate> convertToParquetFilter(
-      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
+      Map<Column, ParquetField> parquetFieldMap,
+      Predicate deltaPredicate,
+      boolean canPartialPushDown) {
     String name = deltaPredicate.getName().toLowerCase(Locale.ROOT);
     switch (name) {
       case "=":
@@ -147,9 +154,9 @@ public class ParquetFilterUtils {
       case "not":
         return convertNotToParquetFilter(parquetFieldMap, deltaPredicate);
       case "and":
-        return convertAndToParquetFilter(parquetFieldMap, deltaPredicate);
+        return convertAndToParquetFilter(parquetFieldMap, deltaPredicate, canPartialPushDown);
       case "or":
-        return convertOrToParquetFilter(parquetFieldMap, deltaPredicate);
+        return convertOrToParquetFilter(parquetFieldMap, deltaPredicate, canPartialPushDown);
       case "is_null":
         return convertIsNullIsNotNull(parquetFieldMap, deltaPredicate, false /* isNotNull */);
       case "is_not_null":
@@ -293,18 +300,27 @@ public class ParquetFilterUtils {
 
   private static Optional<FilterPredicate> convertNotToParquetFilter(
       Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
+    // Negating is only correct for an exact conversion, so the child must not be partially
+    // converted.
     Optional<FilterPredicate> childFilter =
-        convertToParquetFilter(parquetFieldMap, (Predicate) getUnaryChild(deltaPredicate));
+        convertToParquetFilter(
+            parquetFieldMap,
+            (Predicate) getUnaryChild(deltaPredicate),
+            false /* canPartialPushDown */);
 
     return childFilter.map(FilterApi::not);
   }
 
   private static Optional<FilterPredicate> convertOrToParquetFilter(
-      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
+      Map<Column, ParquetField> parquetFieldMap,
+      Predicate deltaPredicate,
+      boolean canPartialPushDown) {
     Optional<FilterPredicate> leftFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getLeft(deltaPredicate)));
+        convertToParquetFilter(
+            parquetFieldMap, asPredicate(getLeft(deltaPredicate)), canPartialPushDown);
     Optional<FilterPredicate> rightFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getRight(deltaPredicate)));
+        convertToParquetFilter(
+            parquetFieldMap, asPredicate(getRight(deltaPredicate)), canPartialPushDown);
 
     if (leftFilter.isPresent() && rightFilter.isPresent()) {
       return Optional.of(FilterApi.or(leftFilter.get(), rightFilter.get()));
@@ -313,14 +329,21 @@ public class ParquetFilterUtils {
   }
 
   private static Optional<FilterPredicate> convertAndToParquetFilter(
-      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
+      Map<Column, ParquetField> parquetFieldMap,
+      Predicate deltaPredicate,
+      boolean canPartialPushDown) {
     Optional<FilterPredicate> leftFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getLeft(deltaPredicate)));
+        convertToParquetFilter(
+            parquetFieldMap, asPredicate(getLeft(deltaPredicate)), canPartialPushDown);
     Optional<FilterPredicate> rightFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getRight(deltaPredicate)));
+        convertToParquetFilter(
+            parquetFieldMap, asPredicate(getRight(deltaPredicate)), canPartialPushDown);
 
     if (leftFilter.isPresent() && rightFilter.isPresent()) {
       return Optional.of(FilterApi.and(leftFilter.get(), rightFilter.get()));
+    }
+    if (!canPartialPushDown) {
+      return Optional.empty();
     }
     if (leftFilter.isPresent()) {
       return leftFilter;
