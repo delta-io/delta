@@ -1353,11 +1353,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
    * given log
    */
   def getDeltaScanGenerator(index: TahoeLogFileIndex): DeltaScanGenerator = {
-    if (index.deltaLog.isSameLogAs(deltaLog)) return this
-
-    val compositeId = index.deltaLog.compositeId
-    // Will be called only when the log is accessed the first time
-    readSnapshots.computeIfAbsent(compositeId, _ => index.getSnapshot)
+    if (index.deltaLog.isSameLogAs(deltaLog)) {
+      index.validateSnapshotForRead(snapshot)
+      this
+    } else {
+      index.getPinnedSnapshot(readSnapshots)
+    }
   }
 
   /** Returns a[[DeltaScan]] based on the given filters. */

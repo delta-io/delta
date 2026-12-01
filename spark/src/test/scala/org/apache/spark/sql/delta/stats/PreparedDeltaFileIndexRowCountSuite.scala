@@ -21,7 +21,7 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.util.JsonUtils
 
-import org.apache.spark.sql.{DataFrame, QueryTest}
+import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{Expression, GreaterThanOrEqual}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.test.SharedSparkSession
@@ -183,6 +183,29 @@ class PreparedDeltaFileIndexRowCountSuite
         assert(reusesPreparedFiles(scanDataFilters))
         // Leaving out `a >= 2`, which skipping used, selects the files again.
         assert(!reusesPreparedFiles(scanDataFilters.filterNot(_.isInstanceOf[GreaterThanOrEqual])))
+      }
+    }
+  }
+
+  test("equivalent scalar subqueries share file selection when data skipping is disabled") {
+    withSQLConf(
+        DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false",
+        DeltaSQLConf.V2_ENABLE_MODE.key -> "NONE") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 6, 1, numPartitions = 3).selectExpr("id", "id DIV 4 AS p")
+          .write.format("delta").option("delta.enableDeletionVectors", "true")
+          .partitionBy("p").save(path)
+        val subquery = s"(SELECT SUM(id) FROM delta.`$path` WHERE p = 0 AND id > 0)"
+        def query(n: Int): DataFrame = sql("SELECT " + Seq.fill(n)(subquery).mkString(", "))
+        checkAnswer(query(1), Seq(Row(6L)))
+
+        def planningJobs(n: Int): Int = DeltaTestUtils.countSparkJobs(spark.sparkContext, {
+          val _ = query(n).queryExecution.optimizedPlan
+        })
+        val single = planningJobs(1)
+        assert(planningJobs(3) == single)
+        checkAnswer(query(3), Seq(Row(6L, 6L, 6L)))
       }
     }
   }

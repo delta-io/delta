@@ -19,9 +19,10 @@ package org.apache.spark.sql.delta
 import java.util.concurrent.CountDownLatch
 
 import org.apache.spark.sql.delta.ClassicColumnConversions._
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 
-import org.apache.spark.sql.{AnalysisException, QueryTest, Row, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.functions._
@@ -70,6 +71,35 @@ class SchemaValidationSuite
   }
 
   def cloneSession(spark: SparkSession): SparkSession = spark.cloneSession()
+
+  test("validate each relation when reusing a snapshot after a mapped column is replaced") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      val table = s"delta.`$path`"
+      sql(s"""CREATE TABLE $table(id INT, payload INT) USING DELTA
+             |TBLPROPERTIES ('delta.columnMapping.mode' = 'name',
+             |               'delta.enableDeletionVectors' = 'true')""".stripMargin)
+      sql(s"INSERT INTO $table VALUES (1, 7)")
+      def readColumn: DataFrame = spark.read.format("delta").load(path).select("payload")
+      val stale = readColumn
+      val _ = stale.queryExecution.analyzed
+      sql(s"ALTER TABLE $table DROP COLUMN payload")
+      sql(s"ALTER TABLE $table ADD COLUMNS (payload INT)")
+      val fresh = readColumn
+      checkAnswer(fresh, Seq(Row(null)))
+
+      def assertStaleRejected(): Unit = {
+        val e = intercept[DeltaAnalysisException] { fresh.union(stale).collect() }
+        assert(e.getCondition == "DELTA_SCHEMA_CHANGE_SINCE_ANALYSIS")
+      }
+      for (skipping <- Seq(false, true)) {
+        withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skipping.toString) {
+          assertStaleRejected()
+          DeltaLog.forTable(spark, path).withNewTransaction { _ => assertStaleRejected() }
+        }
+      }
+    }
+  }
 
   /**
    * Common base method for both the path based and table name based tests.

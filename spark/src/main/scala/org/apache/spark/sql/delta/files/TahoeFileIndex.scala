@@ -19,6 +19,7 @@ package org.apache.spark.sql.delta.files
 // scalastyle:off import.ordering.noEmptyLine
 import java.net.URI
 import java.util.Objects
+import java.util.concurrent.ConcurrentMap
 
 import scala.collection.mutable
 import org.apache.spark.sql.delta.RowIndexFilterType
@@ -320,8 +321,16 @@ case class TahoeLogFileIndex(
 
   override def isTimeTravel: Boolean = isTimeTravelQuery
 
-  def getSnapshot: Snapshot = {
-    val snapshotToScan = getSnapshotToScan
+  def getSnapshot: Snapshot = validateSnapshotForRead(getSnapshotToScan)
+
+  /** Share the first snapshot for this log, but check it against each index's analyzed schema. */
+  private[delta] def getPinnedSnapshot(
+      snapshots: ConcurrentMap[(String, Path), Snapshot]): Snapshot = {
+    val snapshot = snapshots.computeIfAbsent(deltaLog.compositeId, _ => getSnapshotToScan)
+    validateSnapshotForRead(snapshot)
+  }
+
+  private[delta] def validateSnapshotForRead(snapshotToScan: Snapshot): Snapshot = {
     // Always check read compatibility with column mapping tables
     if (checkSchemaOnRead) {
       // Ensure that the schema hasn't changed in an incompatible manner since analysis time:
