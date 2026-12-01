@@ -3774,6 +3774,57 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   }
 
   /**
+   * Restart after a committed batch, with schema tracking off. The batch ended just before a
+   * metadata-only column rename, and nothing was committed after the rename. The next-offset
+   * computation checks only the offset's version, which already has the new name. Only the restart
+   * check in {@code initMetadataTrackingAndCheckSchemaOnRestart} sees the old name that the batch
+   * read, and it must raise the error that V1 raises in its recovery getBatch.
+   */
+  @Test
+  public void testSchemaEvolution_restartCheckSeesSchemaOfCommittedBatch(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_restart_check_committed_batch_" + System.nanoTime();
+    createSchemaEvolutionTestTable(testTablePath, testTableName);
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
+    long lastReadVersion = deltaLog.unsafeVolatileSnapshot().version();
+    // The committed batch read all files up to lastReadVersion, so it ended at the next version.
+    DeltaSourceOffset committedEndOffset =
+        new DeltaSourceOffset(
+            deltaLog.tableId(),
+            lastReadVersion + 1,
+            DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ false);
+    // A metadata-only rename at lastReadVersion + 1; then the query restarts.
+    spark.sql(String.format("ALTER table %s RENAME COLUMN id TO userId", testTableName));
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    // Without the restart check, the next-offset computation finds no file change and throws
+    // nothing.
+    DeltaStreamingNonAdditiveSchemaIncompatibleException e =
+        assertThrows(
+            DeltaStreamingNonAdditiveSchemaIncompatibleException.class,
+            () -> stream.latestOffset(committedEndOffset, ReadLimitConfig.noLimit().toReadLimit()));
+    // The error class depends on the schema-tracking config; both variants have this SQLSTATE.
+    assertTrue(
+        Arrays.asList(
+                "DELTA_STREAMING_INCOMPATIBLE_SCHEMA_CHANGE",
+                "DELTA_STREAMING_INCOMPATIBLE_SCHEMA_CHANGE_USE_SCHEMA_LOG")
+            .contains(e.getErrorClass()),
+        "Unexpected error class: " + e.getErrorClass());
+    assertEquals("42KD4", e.getSqlState());
+    // The error carries the schema of the committed batch (old name) and the schema at restart
+    // (new name).
+    List<String> committedBatchColumns = Arrays.asList(e.readSchema().fieldNames());
+    assertTrue(committedBatchColumns.contains("id") && !committedBatchColumns.contains("userId"));
+    assertTrue(Arrays.asList(e.incompatibleSchema().fieldNames()).contains("userId"));
+  }
+
+  /**
    * Forward counterpart: schema change is applied AFTER stream construction, so the source's
    * snapshot-at-init is pre-change. Only one restart is needed:
    *
@@ -3857,6 +3908,20 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       assertEquals(
           preChangeRowCount, countRowsBetweenOffsets(streamPreChange, startOffset, barrierOffset));
 
+      // Insert the post-change row now: a source that reads past POST_METADATA_CHANGE_INDEX while
+      // it still has the pre-change schema would then return an offset that includes the row.
+      insertPostChangeRow.setup(testTableName, tempDir);
+      Offset preChangePostBarrierOffset =
+          streamPreChange.latestOffset(barrierOffset, ReadLimit.allAvailable());
+      DeltaSourceOffset preChangePostBarrierDelta = (DeltaSourceOffset) preChangePostBarrierOffset;
+      assertEquals(schemaChangeVersion, preChangePostBarrierDelta.reservoirVersion());
+      assertEquals(
+          DeltaSourceOffset.POST_METADATA_CHANGE_INDEX(), preChangePostBarrierDelta.index());
+      assertEquals(
+          preChangePostBarrierOffset,
+          streamPreChange.latestOffset(preChangePostBarrierOffset, ReadLimit.allAvailable()),
+          "The pre-change source must stay at POST_METADATA_CHANGE_INDEX");
+
       DeltaRuntimeException barrierEx =
           assertThrows(DeltaRuntimeException.class, () -> streamPreChange.commit(barrierOffset));
       assertMetadataEvolutionException(barrierEx, "on barrier commit (forward)");
@@ -3890,10 +3955,9 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       assertEquals(schemaChangeVersion, afterPostBarrierCommit.deltaCommitVersion());
       assertPostChangeSchema.accept(afterPostBarrierCommit.dataSchema());
 
-      // Insert a row shaped to the post-change schema and read it through the evolved stream.
+      // Read the row inserted above (shaped to the post-change schema) through the evolved stream.
       // Asserting a column value (not just the row count) verifies the projection actually honors
       // the evolved schema — a stale-schema read would also produce 1 row.
-      insertPostChangeRow.setup(testTableName, tempDir);
       Offset postInsertOffset =
           streamPostChange.latestOffset(postBarrierOffset, ReadLimit.allAvailable());
       List<InternalRow> postInsertRows =

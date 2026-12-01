@@ -329,45 +329,6 @@ trait DeltaSourceBase extends Source
   }
 
   /**
-   * Return the next offset when previous offset exists.
-   */
-  protected def getNextOffsetFromPreviousOffset(
-      previousOffset: DeltaSourceOffset,
-      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
-    if (trackingMetadataChange) {
-      getNextOffsetFromPreviousOffsetIfPendingSchemaChange(previousOffset) match {
-        case None =>
-        case updatedPreviousOffsetOpt =>
-          // Stop generating new offset if there were pending schema changes
-          return updatedPreviousOffsetOpt
-      }
-    }
-
-    val changes = getFileChangesWithRateLimit(
-      previousOffset.reservoirVersion,
-      previousOffset.index,
-      previousOffset.isInitialSnapshot,
-      limits)
-
-    val lastFileChange = DeltaSource.iteratorLast(changes)
-
-    if (lastFileChange.isEmpty) {
-      Some(previousOffset)
-    } else {
-      // Similarly, block latestOffset() from generating an invalid offset by proactively
-      // verifying incompatible schema changes under column mapping. See more details in the
-      // method scala doc.
-      checkReadIncompatibleSchemaChangeOnStreamStartOnce(previousOffset.reservoirVersion)
-      Some(DeltaSource.buildOffsetFromIndexedFile(
-        tableId,
-        lastFileChange.get.version,
-        lastFileChange.get.index,
-        previousOffset.reservoirVersion,
-        previousOffset.isInitialSnapshot))
-    }
-  }
-
-  /**
    * Return the DataFrame between start and end offset.
    */
   protected def createDataFrameBetweenOffsets(

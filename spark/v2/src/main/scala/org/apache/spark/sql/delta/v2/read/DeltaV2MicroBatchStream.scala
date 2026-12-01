@@ -256,6 +256,12 @@ private[read] class DeltaV2MicroBatchStream(
         batchStartVersion, batchEndVersionOpt.map(Long.box).orNull, alwaysFailUponLogInitialized)
   }
 
+  override protected def getNextOffsetFromPreviousOffsetIfPendingSchemaChange(
+      previousOffset: DeltaSourceOffset): Option[DeltaSourceOffset] =
+      ScalaUtils.toScalaOption(
+          metadataEvolutionHandler.getNextOffsetFromPreviousOffsetIfPendingSchemaChange(
+              previousOffset))
+
   override protected def getMetadataOrProtocolChangeIndexedFileIterator(
       metadataChangeOpt: Option[Metadata],
       protocolChangeOpt: Option[Protocol],
@@ -378,7 +384,11 @@ private[read] class DeltaV2MicroBatchStream(
               deltaStartOffset.isInitialSnapshot,
               limits)
         } else {
-          getNextOffsetFromPreviousOffset(deltaStartOffset, limits)
+          initMetadataTrackingAndCheckSchemaOnRestart(deltaStartOffset)
+          getNextOffsetFromPreviousOffset(
+              deltaStartOffset,
+              limits
+          )
         }
 
     if (shouldValidateOffsets && endOffset.isDefined) {
@@ -397,12 +407,15 @@ private[read] class DeltaV2MicroBatchStream(
   }
 
   /**
-   * Return the next offset when previous offset exists. Mimics
-   * DeltaSource.getNextOffsetFromPreviousOffset.
+   * Initializes the metadata tracking log and checks the read schema from `previousOffset`, for a
+   * restart after a committed batch. V1 does this in the recovery getBatch of that batch; Spark
+   * does not call planInputPartitions for it. V1 initializes the log and checks the schema over the
+   * committed batch range; V2 does both from the end version only. Runs before every next-offset
+   * computation (not before the starting offset of the first batch), but does nothing once the log
+   * is initialized and the schema is checked.
    */
-  private def getNextOffsetFromPreviousOffset(
-      previousOffset: DeltaSourceOffset,
-      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
+  private def initMetadataTrackingAndCheckSchemaOnRestart(
+      previousOffset: DeltaSourceOffset): Unit = {
     var startVersionForMetadataLogInit: Long = 0L
     if (previousOffset.index == DeltaSourceOffset.BASE_INDEX) {
       startVersionForMetadataLogInit = previousOffset.reservoirVersion - 1
@@ -417,43 +430,6 @@ private[read] class DeltaV2MicroBatchStream(
     }
     checkReadIncompatibleSchemaChangeOnStreamStartOnce(
         startVersionForMetadataLogInit, batchEndVersionOpt = None)
-
-    // Handle pending schema change offsets (two-barrier protocol).
-    if (trackingMetadataChange) {
-      val pendingOffset: Option[DeltaSourceOffset] =
-          ScalaUtils.toScalaOption(
-              metadataEvolutionHandler.getNextOffsetFromPreviousOffsetIfPendingSchemaChange(
-                  previousOffset))
-      if (pendingOffset.isDefined) {
-        return pendingOffset
-      }
-    }
-
-    val changes: ClosableIterator[IndexedFile] =
-        getFileChangesWithRateLimit(
-            previousOffset.reservoirVersion,
-            previousOffset.index,
-            previousOffset.isInitialSnapshot,
-            ScalaUtils.toJavaOptional(limits))
-
-    val lastFileChange: Option[IndexedFile] = DeltaSource.iteratorLast(changes)
-
-    if (lastFileChange.isEmpty) {
-      return Some(previousOffset)
-    }
-    // Block latestOffset() from generating an invalid offset by proactively
-    // verifying incompatible schema changes under column mapping. See more details in the
-    // method java doc.
-    checkReadIncompatibleSchemaChangeOnStreamStartOnce(
-        previousOffset.reservoirVersion, batchEndVersionOpt = None)
-    val lastFile: IndexedFile = lastFileChange.get
-    Some(
-        DeltaSource.buildOffsetFromIndexedFile(
-            tableId,
-            lastFile.version,
-            lastFile.index,
-            previousOffset.reservoirVersion,
-            previousOffset.isInitialSnapshot))
   }
 
   //////////
