@@ -317,7 +317,9 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
       spark: SparkSession, deltaLog: DeltaLog): Seq[AddFile]
 
   /** The live leaves, each with the row-index filter of its manifest DV, if it has one. */
-  protected def liveLeavesWithManifestFilters
+  // Every read of every snapshot on this checkpoint reuses these filters. A manifest bitmap's
+  // RowIndexFilterProvider holds only its bytes, no session or conf.
+  protected lazy val liveLeavesWithManifestFilters
       : Seq[(DataManifestEntry, Option[RowIndexFilterProvider])] =
     liveLeaves.map { leaf =>
       leaf -> leaf.manifestDV.map { case (dvBytes, _) =>
