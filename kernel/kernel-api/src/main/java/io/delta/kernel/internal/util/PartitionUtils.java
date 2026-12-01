@@ -309,6 +309,44 @@ public class PartitionUtils {
    */
   public static Predicate rewritePartitionPredicateOnCheckpointFileSchema(
       Predicate predicate, Map<String, StructField> partitionColNameToField) {
+    Predicate rewritten = rewriteCheckpointPredicate(predicate, partitionColNameToField);
+    Map<String, Literal> emptyPartitionValues = new LinkedHashMap<>();
+    collectEmptyCheckpointValues(predicate, partitionColNameToField, emptyPartitionValues);
+    // Checkpoint writers may retain empty string or binary values in partitionValues_parsed.
+    // Keep those rows for the later scan-file filter, which treats them as null.
+    for (Map.Entry<String, Literal> entry : emptyPartitionValues.entrySet()) {
+      rewritten =
+          new Or(
+              rewritten,
+              new Predicate(
+                  "=",
+                  InternalScanFileUtils.getPartitionValuesParsedRefInAddFile(entry.getKey()),
+                  entry.getValue()));
+    }
+    return rewritten;
+  }
+
+  private static void collectEmptyCheckpointValues(
+      Expression expression,
+      Map<String, StructField> partitionColMetadata,
+      Map<String, Literal> values) {
+    if (expression instanceof Column) {
+      String name = ((Column) expression).getNames()[0].toLowerCase(Locale.ROOT);
+      StructField field = partitionColMetadata.get(name);
+      if (field != null && field.getDataType() instanceof StringType) {
+        values.put(ColumnMapping.getPhysicalName(field), Literal.ofString(""));
+      } else if (field != null && field.getDataType() instanceof BinaryType) {
+        values.put(ColumnMapping.getPhysicalName(field), Literal.ofBinary(new byte[0]));
+      }
+    } else {
+      expression
+          .getChildren()
+          .forEach(child -> collectEmptyCheckpointValues(child, partitionColMetadata, values));
+    }
+  }
+
+  private static Predicate rewriteCheckpointPredicate(
+      Predicate predicate, Map<String, StructField> partitionColNameToField) {
     return createPredicate(
         predicate.getName(),
         predicate.getChildren().stream()
@@ -331,8 +369,7 @@ public class PartitionUtils {
 
       return InternalScanFileUtils.getPartitionValuesParsedRefInAddFile(partColPhysicalName);
     } else if (expression instanceof Predicate) {
-      return rewritePartitionPredicateOnCheckpointFileSchema(
-          (Predicate) expression, partitionColMetadata);
+      return rewriteCheckpointPredicate((Predicate) expression, partitionColMetadata);
     }
 
     return expression;
@@ -345,13 +382,13 @@ public class PartitionUtils {
    *
    * <p>E.g. given predicate on partition columns: {@code p1 = 'new york' && p2 >= 26} where p1 is
    * of type string and p2 is of int Rewritten expression looks like: {@code
-   * element_at(Column('add', 'partitionValues'), 'p1') = 'new york' &&
+   * partition_value(element_at(Column('add', 'partitionValues'), 'p1'), 'string') = 'new york' &&
    * partition_value(element_at(Column('add', 'partitionValues'), 'p2'), 'integer') >= 26}
    *
    * <p>The column `add.partitionValues` is a {@literal map(string -> string)} type. Each partition
    * values is in string serialization format according to the Delta protocol. Expression
    * `partition_value` deserializes the string value into the given partition column type value.
-   * String type partition values don't need any deserialization.
+   * Empty serialized values represent null, including for string partitions.
    *
    * @param predicate Predicate containing filters only on partition columns.
    * @param partitionColMetadata Map of partition column name (in lower case) to its type.
@@ -385,11 +422,7 @@ public class PartitionUtils {
               "element_at",
               asList(scanFilePartitionValuesRef, Literal.ofString(partColPhysicalName)));
 
-      if (partColType instanceof StringType) {
-        return elementAt;
-      }
-
-      // Add expression to decode the partition value based on the partition column type.
+      // Empty serialized values represent null even when the partition column is a string.
       return new PartitionValueExpression(elementAt, partColType);
     } else if (expression instanceof Predicate) {
       return rewritePartitionPredicateOnScanFileSchema(
@@ -572,7 +605,7 @@ public class PartitionUtils {
    * @return The Literal object for the given partition value and data type.
    */
   public static Literal literalForPartitionValue(DataType dataType, String partitionValue) {
-    if (partitionValue == null) {
+    if (partitionValue == null || partitionValue.isEmpty()) {
       return Literal.ofNull(dataType);
     }
 

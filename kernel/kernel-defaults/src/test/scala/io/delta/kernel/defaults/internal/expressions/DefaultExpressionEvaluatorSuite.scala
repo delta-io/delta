@@ -2046,6 +2046,54 @@ class DefaultExpressionEvaluatorSuite extends AnyFunSuite with ExpressionSuiteBa
     }
   }
 
+  Seq(
+    (StringType.STRING, Literal.ofString("x")),
+    (IntegerType.INTEGER, Literal.ofInt(1)),
+    (DateType.DATE, Literal.ofDate(1))).foreach { case (dataType, value) =>
+    Seq("IS_NULL", "IS_NOT_NULL", "=").foreach { op =>
+      test(s"empty serialized $dataType partition value: $op") {
+        val batch = zeroColumnBatch(rowCount = 1)
+        val partition = new PartitionValueExpression(Literal.ofString(""), dataType)
+        val predicate = if (op == "=") {
+          new Predicate(op, partition, value)
+        } else {
+          new Predicate(op, partition)
+        }
+        val result = evaluator(batch.getSchema, predicate, BooleanType.BOOLEAN).eval(batch)
+        if (op == "=") {
+          assert(result.isNullAt(0))
+        } else {
+          assert(!result.isNullAt(0))
+          assert(result.getBoolean(0) === (op == "IS_NULL"))
+        }
+      }
+    }
+  }
+
+  test("empty partition values are safe in every primitive getter") {
+    val batch = zeroColumnBatch(rowCount = 1)
+    val cases: Seq[(DataType, ColumnVector => Any, Any)] = Seq(
+      (BooleanType.BOOLEAN, _.getBoolean(0), false),
+      (ByteType.BYTE, _.getByte(0), 0.toByte),
+      (ShortType.SHORT, _.getShort(0), 0.toShort),
+      (IntegerType.INTEGER, _.getInt(0), 0),
+      (DateType.DATE, _.getInt(0), 0),
+      (LongType.LONG, _.getLong(0), 0L),
+      (TimestampType.TIMESTAMP, _.getLong(0), 0L),
+      (TimestampNTZType.TIMESTAMP_NTZ, _.getLong(0), 0L),
+      (FloatType.FLOAT, _.getFloat(0), 0.0f),
+      (DoubleType.DOUBLE, _.getDouble(0), 0.0d),
+      (StringType.STRING, _.getString(0), null),
+      (BinaryType.BINARY, _.getBinary(0), null),
+      (new DecimalType(10, 2), _.getDecimal(0), null))
+    cases.foreach { case (dataType, getValue, expected) =>
+      val expr = new PartitionValueExpression(Literal.ofString(""), dataType)
+      val result = evaluator(batch.getSchema, expr, dataType).eval(batch)
+      assert(result.isNullAt(0), s"$dataType")
+      assert(getValue(result) === expected, s"$dataType")
+    }
+  }
+
   test("evaluate expression: partition_value - invalid serialize value") {
     val inputBatch = zeroColumnBatch(rowCount = 1)
     val (serializedPartVal, partType) = ("23423sdfsdf", IntegerType.INTEGER)

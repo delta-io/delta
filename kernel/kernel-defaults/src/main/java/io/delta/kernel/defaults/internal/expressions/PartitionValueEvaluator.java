@@ -48,26 +48,29 @@ class PartitionValueEvaluator {
 
       @Override
       public boolean isNullAt(int rowId) {
-        return input.isNullAt(rowId);
+        return input.isNullAt(rowId) || input.getString(rowId).isEmpty();
       }
 
       @Override
       public boolean getBoolean(int rowId) {
-        return Boolean.parseBoolean(input.getString(rowId));
+        return !isNullAt(rowId) && Boolean.parseBoolean(input.getString(rowId));
       }
 
       @Override
       public byte getByte(int rowId) {
-        return Byte.parseByte(input.getString(rowId));
+        return isNullAt(rowId) ? 0 : Byte.parseByte(input.getString(rowId));
       }
 
       @Override
       public short getShort(int rowId) {
-        return Short.parseShort(input.getString(rowId));
+        return isNullAt(rowId) ? 0 : Short.parseShort(input.getString(rowId));
       }
 
       @Override
       public int getInt(int rowId) {
+        if (isNullAt(rowId)) {
+          return 0;
+        }
         if (partitionType.equivalent(IntegerType.INTEGER)) {
           return Integer.parseInt(input.getString(rowId));
         } else if (partitionType.equivalent(DateType.DATE)) {
@@ -78,6 +81,9 @@ class PartitionValueEvaluator {
 
       @Override
       public long getLong(int rowId) {
+        if (isNullAt(rowId)) {
+          return 0L;
+        }
         if (partitionType.equivalent(LongType.LONG)) {
           return Long.parseLong(input.getString(rowId));
         } else if (partitionType.equivalent(TimestampType.TIMESTAMP)) {
@@ -92,27 +98,27 @@ class PartitionValueEvaluator {
 
       @Override
       public float getFloat(int rowId) {
-        return Float.parseFloat(input.getString(rowId));
+        return isNullAt(rowId) ? 0 : Float.parseFloat(input.getString(rowId));
       }
 
       @Override
       public double getDouble(int rowId) {
-        return Double.parseDouble(input.getString(rowId));
+        return isNullAt(rowId) ? 0 : Double.parseDouble(input.getString(rowId));
       }
 
       @Override
       public byte[] getBinary(int rowId) {
-        return input.isNullAt(rowId) ? null : input.getString(rowId).getBytes();
+        return isNullAt(rowId) ? null : input.getString(rowId).getBytes();
       }
 
       @Override
       public String getString(int rowId) {
-        return input.getString(rowId);
+        return isNullAt(rowId) ? null : input.getString(rowId);
       }
 
       @Override
       public BigDecimal getDecimal(int rowId) {
-        return input.isNullAt(rowId) ? null : new BigDecimal(input.getString(rowId));
+        return isNullAt(rowId) ? null : new BigDecimal(input.getString(rowId));
       }
     };
   }

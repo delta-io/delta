@@ -16,6 +16,8 @@
 package io.delta.kernel.defaults
 
 import java.math.{BigDecimal => BigDecimalJ}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 
 import io.delta.golden.GoldenTableUtils.goldenTablePath
 import io.delta.kernel.defaults.utils.{ExpressionTestUtils, TestRow, TestUtils}
@@ -30,6 +32,36 @@ class PartitionPruningSuite extends AnyFunSuite with TestUtils with ExpressionTe
 
   // scalastyle:off sparkimplicits
   // scalastyle:on sparkimplicits
+
+  test("empty string partition is retained for IS NULL and projected as null") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      spark.sql(s"CREATE TABLE delta.`$path` (v INT, p STRING) USING delta PARTITIONED BY (p)")
+      spark.sql(s"INSERT INTO delta.`$path` VALUES (42, 'nonempty')")
+      val log = dir.toPath.resolve("_delta_log/00000000000000000001.json")
+      val original = new String(Files.readAllBytes(log), UTF_8)
+      val edited = original.replace("\"p\":\"nonempty\"", "\"p\":\"\"")
+      assert(edited != original)
+      Files.write(log, edited.getBytes(UTF_8))
+      Files.deleteIfExists(log.resolveSibling(s".${log.getFileName}.crc"))
+
+      val snapshot = latestSnapshot(path)
+      val scan = snapshot.getScanBuilder().withFilter(predicate("IS_NULL", col("p"))).build()
+      assert(collectScanFileRows(scan).size == 1)
+      Seq(
+        predicate("IS_NOT_NULL", col("p")),
+        predicate("=", col("p"), ofString(""))).foreach { filter =>
+        val filteredScan = snapshot.getScanBuilder().withFilter(filter).build()
+        assert(collectScanFileRows(filteredScan).isEmpty, s"$filter")
+      }
+      checkTable(
+        path = path,
+        expectedAnswer = Seq(TestRow(42, null)),
+        readCols = Seq("v", "p"),
+        filter = predicate("IS_NULL", col("p")),
+        expectedRemainingFilter = null)
+    }
+  }
 
   // Test golden table containing partition columns of all simple types
   val allTypesPartitionTable = goldenTablePath("data-reader-partition-values")

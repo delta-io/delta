@@ -27,8 +27,51 @@ import io.delta.kernel.types._
 import org.scalatest.funsuite.AnyFunSuite
 
 class PartitionUtilsSuite extends AnyFunSuite {
+  test("empty partition values materialize as null for every primitive type") {
+    Seq(
+      BooleanType.BOOLEAN,
+      ByteType.BYTE,
+      ShortType.SHORT,
+      IntegerType.INTEGER,
+      LongType.LONG,
+      FloatType.FLOAT,
+      DoubleType.DOUBLE,
+      StringType.STRING,
+      BinaryType.BINARY,
+      DateType.DATE,
+      TimestampType.TIMESTAMP,
+      TimestampNTZType.TIMESTAMP_NTZ,
+      new DecimalType(10, 2)).foreach { dataType =>
+      assert(literalForPartitionValue(dataType, "").getValue == null, s"$dataType")
+    }
+  }
+
   private val utf8Lcase = CollationIdentifier.fromString("SPARK.UTF8_LCASE")
   private val unicode = CollationIdentifier.fromString("ICU.UNICODE")
+
+  test("checkpoint pruning keeps empty string candidates for IS NULL") {
+    val rewritten = rewritePartitionPredicateOnCheckpointFileSchema(
+      predicate("IS_NULL", col("part3")),
+      partitionColsMetadata)
+    assert(rewritten.toString ===
+      "(IS_NULL(column(`add`.`partitionValues_parsed`.`part3`)) OR " +
+      "(column(`add`.`partitionValues_parsed`.`part3`) = ))")
+  }
+
+  test("checkpoint pruning keeps empty binary candidates for IS NULL") {
+    val field = new StructType().add("p", BinaryType.BINARY).get("p")
+    val rewritten = rewritePartitionPredicateOnCheckpointFileSchema(
+      predicate("IS_NULL", col("p")),
+      Map("p" -> field).asJava)
+    assert(rewritten.getName === "OR")
+    val emptyCandidate = rewritten.getChildren.get(1).asInstanceOf[Predicate]
+    assert(emptyCandidate.getName === "=")
+    assert(emptyCandidate.getChildren.get(0).toString ===
+      "column(`add`.`partitionValues_parsed`.`p`)")
+    val value = emptyCandidate.getChildren.get(1).asInstanceOf[Literal]
+    assert(value.getDataType === BinaryType.BINARY)
+    assert(value.getValue.asInstanceOf[Array[Byte]].isEmpty)
+  }
 
   // Table schema
   // Data columns: data1: int, data2: string, date3: struct(data31: boolean, data32: long)
@@ -267,7 +310,7 @@ class PartitionUtilsSuite extends AnyFunSuite {
     predicate("=", col("part3"), ofString("sss"), utf8Lcase) ->
       (
         // exp predicate for partition pruning
-        "(ELEMENT_AT(column(`add`.`partitionValues`), part3) = sss COLLATE SPARK.UTF8_LCASE)",
+        "(partition_value(ELEMENT_AT(column(`add`.`partitionValues`), part3), string) = sss COLLATE SPARK.UTF8_LCASE)",
 
         // exp predicate for checkpoint reader pushdown
         "(column(`add`.`partitionValues_parsed`.`part3`) = sss COLLATE SPARK.UTF8_LCASE)"),
@@ -279,7 +322,7 @@ class PartitionUtilsSuite extends AnyFunSuite {
       (
         // exp predicate for partition pruning
         """((partition_value(ELEMENT_AT(column(`add`.`partitionValues`), part1), integer) = 12) AND
-          |(ELEMENT_AT(column(`add`.`partitionValues`), part3) >= sss))"""
+          |(partition_value(ELEMENT_AT(column(`add`.`partitionValues`), part3), string) >= sss))"""
           .stripMargin.replaceAll("\n", " "),
 
         // exp predicate for checkpoint reader pushdown
@@ -293,8 +336,8 @@ class PartitionUtilsSuite extends AnyFunSuite {
       predicate(">=", col("part3"), ofString("sss"), CollationIdentifier.SPARK_UTF8_BINARY)) ->
       (
         // exp predicate for partition pruning
-        """((ELEMENT_AT(column(`add`.`partitionValues`), part3) = sss COLLATE SPARK.UTF8_LCASE) AND
-          |(ELEMENT_AT(column(`add`.`partitionValues`), part3) >= sss COLLATE SPARK.UTF8_BINARY))"""
+        """((partition_value(ELEMENT_AT(column(`add`.`partitionValues`), part3), string) = sss COLLATE SPARK.UTF8_LCASE) AND
+          |(partition_value(ELEMENT_AT(column(`add`.`partitionValues`), part3), string) >= sss COLLATE SPARK.UTF8_BINARY))"""
           .stripMargin.replaceAll("\n", " "),
 
         // exp predicate for checkpoint reader pushdown
@@ -308,7 +351,7 @@ class PartitionUtilsSuite extends AnyFunSuite {
       predicate("=", col("part1"), ofInt(2781))) ->
       (
         // exp predicate for partition pruning
-        """((ELEMENT_AT(column(`add`.`partitionValues`), part3) <= sss) OR
+        """((partition_value(ELEMENT_AT(column(`add`.`partitionValues`), part3), string) <= sss) OR
           |(partition_value(ELEMENT_AT(column(`add`.`partitionValues`), part1), integer) = 2781))"""
           .stripMargin.replaceAll("\n", " "),
 
@@ -325,8 +368,13 @@ class PartitionUtilsSuite extends AnyFunSuite {
 
         val actCheckpointReaderPushdownPredicate =
           rewritePartitionPredicateOnCheckpointFileSchema(predicate, partitionColsMetadata)
-        assert(actCheckpointReaderPushdownPredicate.toString ===
-          expCheckpointReaderPushdownPredicate)
+        val expectedCheckpointPredicate = if (predicate.toString.contains("`part3`")) {
+          s"($expCheckpointReaderPushdownPredicate OR " +
+            "(column(`add`.`partitionValues_parsed`.`part3`) = ))"
+        } else {
+          expCheckpointReaderPushdownPredicate
+        }
+        assert(actCheckpointReaderPushdownPredicate.toString === expectedCheckpointPredicate)
       }
   }
 
