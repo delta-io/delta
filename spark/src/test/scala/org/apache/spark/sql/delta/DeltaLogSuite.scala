@@ -192,7 +192,8 @@ class DeltaLogSuite extends QueryTest
         withTempDir { dir =>
           val log = DeltaLog.forTable(spark, dir)
           spark.range(0).write.format("delta").save(dir.getCanonicalPath)
-          val paired = createTestAddFile("paired", size = 400L, stats = """{"numRecords":2}""")
+          val paired: AddFile = createTestAddFile("paired", size = 400L,
+            stats = """{"numRecords":2}""")
           val smallRemove = createTestAddFile("small-remove", size = 100L)
           val largeRemove = createTestAddFile("large-remove", size = 14000L)
           log.startTransaction().commit(Seq(paired, smallRemove, largeRemove),
@@ -245,7 +246,7 @@ class DeltaLogSuite extends QueryTest
           def dv(format: RoaringBitmapArrayFormat.Value): DeletionVectorDescriptor =
             DeletionVectorDescriptor.inlineInLog(
               bitmap.serializeAsByteArray(format), bitmap.cardinality)
-          val paired = createTestAddFile("paired", size = 400L,
+          val paired: AddFile = createTestAddFile("paired", size = 400L,
             stats = """{"numRecords":2,"tightBounds":false}""")
             .copy(deletionVector = dv(RoaringBitmapArrayFormat.Native))
           val emptyFile = createTestAddFile("empty", size = 100L, stats = """{"numRecords":0}""")
