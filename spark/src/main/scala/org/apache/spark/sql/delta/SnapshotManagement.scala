@@ -30,7 +30,7 @@ import scala.util.control.NonFatal
 // scalastyle:off import.ordering.noEmptyLine
 import com.databricks.spark.util.TagDefinitions.TAG_ASYNC
 import org.apache.spark.sql.delta.actions.{Checkpoint, Metadata}
-import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTUsageLogs, AMTUtils}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTUsageLogs, AMTUtils, UninitializedAMTCheckpointProvider}
 import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CoordinatedCommitsUsageLogs, CoordinatedCommitsUtils, TableCommitCoordinatorClient}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
@@ -554,6 +554,34 @@ trait SnapshotManagement { self: DeltaLog =>
           throw DeltaErrors.missingPartFilesException(
             lastCheckpointVersion, new FileNotFoundException(
               s"Checkpoint file to load version: $lastCheckpointVersion is missing."))
+        }
+        // For AMT tables, the AMT checkpoint has no file in the listing, so without a hint it is
+        // not found here.
+        // If the log no longer starts at version 0, find the AMT checkpoint from the last commit.
+        if (deltas.headOption.exists(deltaVersion(_) > 0)) {
+          val firstDeltaVersion = deltaVersion(deltas.head)
+          DeltaHistoryManager
+            .getCommitInfoOpt(store, deltas.last.getPath, newDeltaHadoopConf())
+            .flatMap(_.lastManifestCommit)
+            .foreach { lastManifestCommit =>
+              if (lastManifestCommit.contentRootVersion >= firstDeltaVersion) {
+                deltas.find(deltaVersion(_) == lastManifestCommit.version)
+                  .foreach { manifestCommitFile =>
+                    val checkpoint = readCheckpointActionFromCommit(
+                      manifestCommitFile.getPath, lastManifestCommit)
+                    val amtCheckpointProvider = new UninitializedAMTCheckpointProvider(
+                      this, checkpoint, lastManifestCommit.version)
+                    return getLogSegmentForVersion(
+                      versionToLoad,
+                      files,
+                      validateLogSegmentWithoutCompactedDeltas,
+                      tableCommitCoordinatorClientOpt,
+                      catalogTableOpt,
+                      oldCheckpointProviderOpt = Some(amtCheckpointProvider),
+                      lastCheckpointInfo = None)
+                  }
+              }
+            }
         }
         -1L
       }
