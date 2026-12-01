@@ -380,7 +380,7 @@ The root manifest contains entries of the following types:
 | 1 | `snapshot_id` | Long | Optional | Snapshot ID where entry was added or deleted. Inherited when null. |
 | 3 | `sequence_number` | Long | Optional | Data sequence number. Inherited when null and status=ADDED. |
 | 4 | `file_sequence_number` | Long | Optional | File sequence number (when file was physically added). Inherited when null and status=ADDED. |
-| 5 | `dv_snapshot_id` | Long | Optional | Snapshot ID where DV was added or updated. Null when no DV. |
+| 5 | `modified_snapshot_id` | Long | Optional | Snapshot ID where the entry was last modified (its DV changed). Preserved when the entry is carried forward. |
 | 142 | `first_row_id` | Long | Optional | Starting row ID for this file (DATA) or manifest (DATA_MANIFEST) |
 | 6 | `deleted_positions` | Binary | Optional | Bitmap of positions deleted in this commit (DATA_MANIFEST only, for CDF) |
 | 7 | `replaced_positions` | Binary | Optional | Bitmap of positions replaced in this commit (DATA_MANIFEST only, for CDF) |
@@ -413,7 +413,7 @@ The fields that support inheritance:
 - **`sequence_number`**: Inherited when null and status is `ADDED`.
 - **`file_sequence_number`**: Inherited when null and status is `ADDED`.
 - **`first_row_id`**: Inherited when null.
-- **`dv_snapshot_id`**: Not inherited. Null means no DV is present.
+- **`modified_snapshot_id`**: Not inherited. Null means the entry was never modified.
 
 Root manifest entries must always have explicit (non-null) tracking values since there is nothing above them to inherit from.
 
