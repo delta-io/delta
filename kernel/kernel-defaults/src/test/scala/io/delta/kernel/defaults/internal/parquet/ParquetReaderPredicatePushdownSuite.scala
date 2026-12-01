@@ -425,6 +425,46 @@ class ParquetReaderPredicatePushdownSuite extends AnyFunSuite
     checkAnswer(actData, generateExpData(Seq.range(0, 20)))
   }
 
+  test("not over an AND with an unconvertible side does not prune matching row groups") {
+    // The double literal cannot be converted for an INT32 column, so only the `intCol > 950`
+    // side is convertible. Partially converting the AND under the NOT would prune row groups 10-19,
+    // but their rows with `intCol <= 1550` match the NOT predicate.
+    val convertible = gt(col("intCol"), ofInt(950))
+    val unconvertible = gt(col("intCol"), ofDouble(1550.0))
+    Seq(
+      not(and(convertible, unconvertible)),
+      not(and(unconvertible, convertible))).foreach { predicate =>
+      val actData = readUsingKernel(testParquetTable, predicate)
+      checkAnswer(actData, generateExpData(Seq.range(0, 20)))
+    }
+  }
+
+  test("not over an OR containing an AND with an unconvertible side does not prune row groups") {
+    // The AND is nested under an OR, which is itself under a NOT. The filter must not be
+    // partially converted at any depth below the NOT, so no row group can be pruned.
+    val predicate = not(or(
+      eq(col("intCol"), ofInt(20)),
+      and(gt(col("intCol"), ofInt(950)), gt(col("intCol"), ofDouble(1550.0)))))
+    val actData = readUsingKernel(testParquetTable, predicate)
+    checkAnswer(actData, generateExpData(Seq.range(0, 20)))
+  }
+
+  test("not over an AND of convertible predicates still prunes row groups") {
+    // NOT(intCol > 950 AND intCol < 1200) keeps the row groups with a value <= 950 or >= 1200.
+    // Row group 2 has only nulls and is skipped, as in the "not support on gt" test.
+    val predicate = not(and(gt(col("intCol"), ofInt(950)), lt(col("intCol"), ofInt(1200))))
+    val actData = readUsingKernel(testParquetTable, predicate)
+    val expRowGroups = Seq(0, 1, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19)
+    assert(actData.size === expRowGroups.length * 100, s"predicate: $predicate")
+    checkAnswer(actData, generateExpData(expRowGroups))
+  }
+
+  test("AND with an unconvertible side still prunes on the convertible side") {
+    val predicate = and(eq(col("intCol"), ofInt(1599)), gt(col("intCol"), ofDouble(0.5)))
+    val actData = readUsingKernel(testParquetTable, predicate)
+    checkAnswer(actData, generateExpData(Seq(15)))
+  }
+
   test("doesn't work on the repeated columns") {
     val testTable = goldenTablePath("parquet-all-types")
     val readSchema = tableSchema(testTable)
