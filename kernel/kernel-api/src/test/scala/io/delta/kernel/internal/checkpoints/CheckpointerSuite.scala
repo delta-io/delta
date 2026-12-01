@@ -97,7 +97,7 @@ class CheckpointerSuite extends AnyFunSuite with MockFileSystemClientUtils {
     assertValidCheckpointMetadata(lastCheckpoint)
     assert(jsonHandler.currentFailCount == 2)
     // Allow a concurrently overwritten hint to settle instead of exhausting retries immediately.
-    assert(System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(1))
+    assert(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(200))
   }
 
   test("retry last checkpoint metadata loading - exceeds max failures") {

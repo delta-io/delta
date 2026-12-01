@@ -362,7 +362,7 @@ public class Checkpointer {
           Thread.currentThread().interrupt();
           return Optional.empty();
         }
-      } catch (Exception e) {
+      } catch (IOException | RuntimeException e) {
         // KernelEngineException carries the original engine failure as its cause.
         Throwable cause = e instanceof KernelEngineException ? e.getCause() : e;
         // Lazy readers may use UncheckedIOException; the default reader's close helper uses
@@ -384,7 +384,7 @@ public class Checkpointer {
             // Overwriting the hint may expose partial data or a stale filesystem checksum.
             // Give the writer time to finish before the next read attempt.
             try {
-              Thread.sleep(1000);
+              Thread.sleep(100);
             } catch (InterruptedException interrupted) {
               Thread.currentThread().interrupt();
               shouldFail = true;
