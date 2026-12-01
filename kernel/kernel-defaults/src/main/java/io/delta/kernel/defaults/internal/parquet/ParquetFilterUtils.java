@@ -21,7 +21,6 @@ import static org.apache.parquet.filter2.predicate.FilterApi.*;
 
 import io.delta.kernel.expressions.*;
 import io.delta.kernel.expressions.Column;
-import io.delta.kernel.internal.util.SchemaUtils;
 import io.delta.kernel.types.*;
 import java.util.*;
 import org.apache.parquet.column.ColumnDescriptor;
@@ -48,17 +47,16 @@ public class ParquetFilterUtils {
    *     the Parquet file in order to remove predicates on columns that do not exist in the file.
    *     There is no clear way to handle the predicate on columns that don't exist in the Parquet
    *     file.
-   * @param readSchema Schema the file is read with. Nothing is converted if it contains a VOID type
-   *     at any depth, or if a column of {@code kernelPredicate} is not a non-VOID leaf field of it:
-   *     a VOID column is read as all nulls whatever the file stores, and the type of a column that
-   *     is not read is unknown (e.g. it can be VOID in the table).
+   * @param readSchema Schema the file is read with. Nothing is converted if a column of {@code
+   *     kernelPredicate} is not a non-VOID leaf field of it: a VOID column is read as all nulls
+   *     whatever the file stores, and the type of a column that is not read is unknown (e.g. it can
+   *     be VOID in the table).
    * @param kernelPredicate Kernel predicate to convert.
    * @return instance of {@link Filter} (`parquet-mr` filter)
    */
   public static Optional<FilterPredicate> toParquetFilter(
       MessageType parquetFileSchema, StructType readSchema, Predicate kernelPredicate) {
-    if (SchemaUtils.containsVoidType(readSchema)
-        || !allColumnsAreNonVoidReadLeaves(kernelPredicate, readSchema)) {
+    if (!allColumnsAreNonVoidReadLeaves(kernelPredicate, readSchema)) {
       return Optional.empty();
     }
     // Construct a map of field names to field metadata objects

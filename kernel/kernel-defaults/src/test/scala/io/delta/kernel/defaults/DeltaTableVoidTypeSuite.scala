@@ -251,7 +251,7 @@ class DeltaTableVoidTypeSuite extends DeltaTableVoidTypeSuiteBase with WriteUtil
       .coalesce(1).write.parquet(path)
   }
 
-  test("read: Parquet pushdown is disabled when the read schema contains VOID") {
+  test("read: Parquet pushdown is disabled only for predicates on VOID columns") {
     withTempDir { dir =>
       val path = dir.getCanonicalPath + "/data"
       writeFileWithStoredVoidValues(path)
@@ -260,7 +260,8 @@ class DeltaTableVoidTypeSuite extends DeltaTableVoidTypeSuiteBase with WriteUtil
       val a = new Column("a")
 
       // Top-level and nested VOID fields. The stored values have no nulls, so pruning by them
-      // would skip the only row group. No predicate is pushed down, even on non-VOID columns.
+      // would skip the only row group. Predicates on VOID columns are not pushed down, while
+      // predicates on non-VOID columns still prune the row group.
       Seq(
         new StructType()
           .add("a", LongType.LONG)
@@ -279,11 +280,14 @@ class DeltaTableVoidTypeSuite extends DeltaTableVoidTypeSuiteBase with WriteUtil
               new Predicate(
                 "AND",
                 new Predicate("IS_NOT_NULL", voidColumn),
-                new Predicate(">=", a, Literal.ofLong(0L)))),
+                new Predicate(">=", a, Literal.ofLong(0L))))).foreach { predicate =>
+            assert(read(readSchema, predicate).size === 3, s"$readSchema, $predicate")
+          }
+          Seq(
             new Predicate("=", a, Literal.ofLong(100L)),
             new Predicate("=", new Column(Array("s", "k")), Literal.ofInt(100))).foreach {
             predicate =>
-              assert(read(readSchema, predicate).size === 3, s"$readSchema, $predicate")
+              assert(read(readSchema, predicate).isEmpty, s"$readSchema, $predicate")
           }
       }
 
