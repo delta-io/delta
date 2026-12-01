@@ -553,45 +553,51 @@ private[delta] object SamePathFileActionMetrics {
       adds: => Iterator[AddFile],
       numRemoves: Long,
       removes: => Iterator[RemoveFile],
-      collectFileSizeHistograms: Boolean): SamePathPairMetrics = {
+      collectFileSizeHistograms: Boolean,
+      forceDisk: Boolean = false): SamePathPairMetrics = {
     if (numAdds == 0L || numRemoves == 0L) return empty
 
-    val (addedFileSizeHistogram, removedFileSizeHistogram) =
-      emptyHistograms(collectFileSizeHistograms)
-    var numAddRemovePathPairs = 0L
-    var addedBytes = 0L
-    var dataChangeAddedBytes = 0L
-    var removedBytes = 0L
+    val indexAdds = numAdds <= numRemoves
+    FileActionPathIndex.calculate(math.min(numAdds, numRemoves), forceDisk) { onDisk =>
+      val (addedFileSizeHistogram, removedFileSizeHistogram) =
+        emptyHistograms(collectFileSizeHistograms)
+      var numAddRemovePathPairs = 0L
+      var addedBytes = 0L
+      var dataChangeAddedBytes = 0L
+      var removedBytes = 0L
 
-    def exclude(addSize: Long, addDataChange: Boolean, removeSize: Long): Unit = {
-      numAddRemovePathPairs += 1
-      addedBytes += addSize
-      if (addDataChange) dataChangeAddedBytes += addSize
-      removedBytes += removeSize
-      addedFileSizeHistogram.foreach(_.insert(addSize))
-      removedFileSizeHistogram.foreach(_.insert(removeSize))
-    }
+      def exclude(addSize: Long, addDataChange: Boolean, removeSize: Long): Unit = {
+        numAddRemovePathPairs += 1
+        addedBytes += addSize
+        if (addDataChange) dataChangeAddedBytes += addSize
+        removedBytes += removeSize
+        addedFileSizeHistogram.foreach(_.insert(addSize))
+        removedFileSizeHistogram.foreach(_.insert(removeSize))
+      }
 
-    if (numAdds <= numRemoves) {
-      val addsByPath = adds.map(add => add.path -> (add.size, add.dataChange)).toMap
-      removes.foreach { remove =>
-        addsByPath.get(remove.path).foreach { case (addSize, addDataChange) =>
-          exclude(addSize, addDataChange, remove.size.getOrElse(0L))
+      val indexed: Iterator[FileAction] = if (indexAdds) adds else removes
+      val entries = indexed.map { file =>
+        file.path -> FileActionPathIndex.Entry(file.getFileSize, file.dataChange)
+      }
+      FileActionPathIndex.withLookup(entries, onDisk) { lookup =>
+        if (indexAdds) {
+          removes.foreach { r =>
+            lookup(r.path).foreach(a => exclude(a.size, a.dataChange, r.size.getOrElse(0L)))
+          }
+        } else {
+          adds.foreach { a =>
+            lookup(a.path).foreach(r => exclude(a.size, a.dataChange, r.size))
+          }
         }
       }
-    } else {
-      val removesByPath = removes.map(remove => remove.path -> remove.size.getOrElse(0L)).toMap
-      adds.foreach { add =>
-        removesByPath.get(add.path).foreach(exclude(add.size, add.dataChange, _))
-      }
-    }
 
-    SamePathPairMetrics(
-      numAddRemovePathPairs,
-      addedBytes,
-      dataChangeAddedBytes,
-      removedBytes,
-      addedFileSizeHistogram,
-      removedFileSizeHistogram)
+      SamePathPairMetrics(
+        numAddRemovePathPairs,
+        addedBytes,
+        dataChangeAddedBytes,
+        removedBytes,
+        addedFileSizeHistogram,
+        removedFileSizeHistogram)
+    }
   }
 }
