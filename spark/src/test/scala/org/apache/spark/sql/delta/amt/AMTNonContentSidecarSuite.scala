@@ -28,14 +28,16 @@ import org.apache.spark.sql.delta.util.FileNames
 
 
 /**
- * Tests of the read path of the AMT non-content (txn and domain metadata) sidecars: snapshot
- * state reconstruction, the incremental AMT writer base, and the read-time checks. Also tests the
- * set transaction retention of incremental AMT writes, which must hold the same txns as the
- * snapshot and a full rewrite.
- *
- * No writer produces such sidecars yet, so every test hand-builds them: it writes the sidecar
- * parquet files itself and rebuilds a writer-produced checkpoint with some of its inline entries
- * moved into those sidecars, as another writer may lay them out.
+ * Tests of the AMT non-content (txn and domain metadata) sidecars:
+ *  - the write policy of [[AMTNonContentSidecarWriter]] (thresholds, chunking, always-inline
+ *    domains, the write switch), on full and incremental manifest commits; these tests lower both
+ *    thresholds to 3 and the per-sidecar cap to 2, so a handful of entries exercises spilling and
+ *    chunking, and separate tests cover the real default boundaries;
+ *  - the read path: snapshot state reconstruction, the incremental AMT writer base, and the
+ *    read-time checks, on hand-built sidecars that lay a writer-produced checkpoint out as
+ *    another writer may (default confs, so the writer itself keeps everything inline);
+ *  - the set transaction retention of incremental AMT writes, which must hold the same txns as
+ *    the snapshot and a full rewrite.
  */
 class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
 
@@ -234,6 +236,84 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       }
     }
   }
+
+  // ---- Real default boundaries. ----
+
+  test("at the default cap 50000 entries fit one sidecar and 50001 need two") {
+    val defaultCap = 50000
+    withTestTable("amt_sidecar_default_cap") {
+      val deltaLog = deltaLogForName("amt_sidecar_default_cap")
+      def write(numTxns: Int): AMTNonContentWriteResult =
+        AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
+          spark = spark,
+          deltaLog = deltaLog,
+          writeVersion = 1L,
+          txns = (1 to numTxns).map(i => SetTransaction(f"app-$i%06d", 1L, None)),
+          domainMetadata = Nil)
+      val atCap = write(defaultCap)
+      assert(atCap.inlineTxns.isEmpty)
+      assert(atCap.sidecars.flatMap(AMTNonContentSidecars.numEntries) == Seq(defaultCap.toLong))
+      assert(atCap.numSetTransactions == defaultCap)
+      val aboveCap = write(defaultCap + 1)
+      assert(aboveCap.sidecars.flatMap(AMTNonContentSidecars.numEntries) ==
+        Seq(defaultCap.toLong, 1L))
+      assert(aboveCap.numSetTransactions == defaultCap + 1)
+      // The first sidecar holds the smallest keys.
+      val firstKeys = AMTNonContentSidecarReader
+        .readTxnSidecars(deltaLog, aboveCap.sidecars.take(1)).map(_.appId)
+      assert(firstKeys.max < "app-050001")
+    }
+  }
+
+  test("always-inline domains count towards the default domain metadata threshold 100") {
+    val defaultThreshold = 100
+    withTestTable("amt_sidecar_default_dm_threshold") {
+      val deltaLog = deltaLogForName("amt_sidecar_default_dm_threshold")
+      // `delta.` domains are system domains, which always stay inline.
+      def alwaysInlineDomain(i: Int): DomainMetadata =
+        DomainMetadata(domain = f"delta.system$i%03d", configuration = "{}", removed = false)
+      def write(numAlwaysInline: Int, numSpillable: Int): AMTNonContentWriteResult =
+        AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
+          spark = spark,
+          deltaLog = deltaLog,
+          writeVersion = 1L,
+          txns = Nil,
+          domainMetadata = (1 to numAlwaysInline).map(alwaysInlineDomain) ++
+            (1 to numSpillable).map(userDomain(_)))
+      // Checks the write result for `numAlwaysInline` always-inline and `numSpillable` spillable
+      // domains: either every domain stays inline, or only the always-inline ones do and one
+      // sidecar carries every spillable domain.
+      def check(numAlwaysInline: Int, numSpillable: Int, expectSpill: Boolean): Unit = {
+        val clue = s"$numAlwaysInline always-inline, $numSpillable spillable"
+        val result = write(numAlwaysInline, numSpillable)
+        val spillable = (1 to numSpillable).map(userDomain(_))
+        assert(result.numDomainMetadata == numAlwaysInline + numSpillable, clue)
+        if (expectSpill) {
+          assert(result.inlineDomainMetadata.map(_.domain).toSet ==
+            (1 to numAlwaysInline).map(alwaysInlineDomain(_).domain).toSet, clue)
+          assert(result.sidecars.flatMap(AMTNonContentSidecars.numEntries) ==
+            Seq(numSpillable.toLong), clue)
+          assert(AMTNonContentSidecarReader.readDomainMetadataSidecars(deltaLog, result.sidecars)
+            .toSet == spillable.toSet, clue)
+        } else {
+          assert(result.sidecars.isEmpty, clue)
+          assert(result.inlineDomainMetadata.size == numAlwaysInline + numSpillable, clue)
+        }
+      }
+      // No always-inline domain: the plain threshold on the spillable domains.
+      check(numAlwaysInline = 0, numSpillable = defaultThreshold, expectSpill = false)
+      check(numAlwaysInline = 0, numSpillable = defaultThreshold + 1, expectSpill = true)
+      // 90 always-inline domains leave room for 10 spillable domains inline.
+      check(numAlwaysInline = 90, numSpillable = 10, expectSpill = false)
+      check(numAlwaysInline = 90, numSpillable = 11, expectSpill = true)
+      // 110 always-inline domains leave room for none, and never spill themselves.
+      check(numAlwaysInline = 110, numSpillable = 0, expectSpill = false)
+      check(numAlwaysInline = 110, numSpillable = 1, expectSpill = true)
+    }
+  }
+
+
+  // ---- Read path, on hand-built sidecars. ----
 
   test("snapshot state unions inline entries and sidecar entries") {
     withTestTable("amt_sidecar_union") {

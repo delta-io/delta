@@ -785,6 +785,45 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValues(Set(1))
       .createWithDefault(1)
 
+  val AMT_NON_CONTENT_SIDECAR_ENABLED =
+    buildConf("amt.nonContentSidecar.enableWrites")
+      .internal()
+      .doc("When enabled, an AMT manifest commit writes the set transactions and the user " +
+        "domain metadata of the checkpoint into typed parquet sidecars under " +
+        "_delta_log/_sidecars/ once a kind exceeds its inline threshold. Readers always read " +
+        "such sidecars, whatever the value of this flag.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD =
+    buildConf("amt.nonContentSidecar.txnThreshold")
+      .internal()
+      .doc("An AMT checkpoint keeps its set transactions inline while their number is at most " +
+        "this value; above it, every set transaction moves into sidecars.")
+      .intConf
+      .checkValue(_ >= 0, "txnThreshold must be non-negative.")
+      .createWithDefault(100)
+
+  val AMT_NON_CONTENT_SIDECAR_DOMAIN_METADATA_THRESHOLD =
+    buildConf("amt.nonContentSidecar.domainMetadataThreshold")
+      .internal()
+      .doc("An AMT checkpoint keeps its spillable (user) domain metadata inline while the " +
+        "number of all its domains, always-inline plus spillable, is at most this value; above " +
+        "it, every spillable domain moves into sidecars. System domains and the other " +
+        "always-inline domains always stay inline but count towards this value.")
+      .intConf
+      .checkValue(_ >= 0, "domainMetadataThreshold must be non-negative.")
+      .createWithDefault(100)
+
+  val AMT_NON_CONTENT_SIDECAR_MAX_ENTRIES_PER_SIDECAR =
+    buildConf("amt.nonContentSidecar.maxEntriesPerSidecar")
+      .internal()
+      .doc("Maximum number of set transactions or domain metadata entries written into a " +
+        "single AMT non-content sidecar file.")
+      .intConf
+      .checkValue(_ > 0, "maxEntriesPerSidecar must be positive.")
+      .createWithDefault(50000)
+
   val UNSUPPORTED_TESTING_FEATURES_ENABLED =
     buildConf("tableFeatures.dev.unsupportedTableFeatures.enabled")
       .internal()
