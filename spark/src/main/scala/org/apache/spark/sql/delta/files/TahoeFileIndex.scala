@@ -26,6 +26,7 @@ import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaErrors, DeltaLog, De
 import org.apache.spark.sql.delta.DefaultRowCommitVersion
 import org.apache.spark.sql.delta.RowId
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
+import org.apache.spark.sql.delta.commands.DeletionVectorUtils.deletionVectorsReadable
 import org.apache.spark.sql.delta.implicits._
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -349,7 +350,16 @@ case class TahoeLogFileIndex(
   override def matchingFiles(
       partitionFilters: Seq[Expression],
       dataFilters: Seq[Expression]): Seq[AddFile] = {
-    getSnapshot.filesForScan(this.partitionFilters ++ partitionFilters ++ dataFilters).files
+    val snapshot = getSnapshot
+    val filters = this.partitionFilters ++ partitionFilters ++ dataFilters
+    val files = snapshot.filesForScan(filters).files
+    // A live scan planned before a DV upgrade has no deleted-row filter. If the upgrade
+    // raced with physical file listing, do not hand masked files to that reader.
+    if (deletionVectorsReadable(snapshot) && !deletionVectorsReadable(this) &&
+        files.exists(_.deletionVector != null)) {
+      throw DeltaErrors.protocolChangedException(None)
+    }
+    files
   }
 
   override def inputFiles: Array[String] = {
