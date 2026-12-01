@@ -148,6 +148,10 @@ object ScanWithDeletionVectors {
     // other values mean the row needs be skipped.
     val skipRowField = IS_ROW_DELETED_STRUCT_FIELD
 
+    val newFileFormat = fileFormat.copyWithDVInfo(
+      tablePath = tahoeFileIndex.path.toString,
+      optimizationsEnabled = useMetadataRowIndex)
+
     val scanOutputWithMetadata = if (useMetadataRowIndex) {
       // When predicate pushdown is enabled, make sure the output contains metadata.row_index.
       if (inputScan.output.map(_.name).contains(METADATA_NAME)) {
@@ -157,7 +161,7 @@ object ScanWithDeletionVectors {
           case o => o
         }
       } else {
-        inputScan.output :+ fileFormat.createFileMetadataCol()
+        inputScan.output :+ newFileFormat.createFileMetadataCol()
       }
     } else {
       inputScan.output
@@ -170,10 +174,6 @@ object ScanWithDeletionVectors {
     // columns such as `_metadata.file_path` (metadata columns) which are populated in Spark scan
     // operator after the data is read from the underlying file reader.
     val newDataSchema = hadoopFsRelation.dataSchema.add(skipRowField)
-
-    val newFileFormat = fileFormat.copyWithDVInfo(
-      tablePath = tahoeFileIndex.path.toString,
-      optimizationsEnabled = useMetadataRowIndex)
 
     val newRelation = hadoopFsRelation.copy(
       fileFormat = newFileFormat,

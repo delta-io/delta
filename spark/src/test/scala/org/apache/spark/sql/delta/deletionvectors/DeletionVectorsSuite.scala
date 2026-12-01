@@ -21,7 +21,7 @@ import java.net.URISyntaxException
 import java.util.UUID
 
 import org.apache.spark.sql.delta.{DeletionVectorsTableFeature, DeletionVectorsTestUtils, DeltaChecksumException, DeltaConfigs, DeltaLog, DeltaMetricsUtils, DeltaTestUtilsForTempViews}
-import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
+import org.apache.spark.sql.delta.DeltaTestUtils.{collectUsageLogs, createTestAddFile}
 import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, RemoveFile}
 import org.apache.spark.sql.delta.actions.DeletionVectorDescriptor._
 import org.apache.spark.sql.delta.deletionvectors.DeletionVectorsSuite._
@@ -121,6 +121,36 @@ class DeletionVectorsSuite extends QueryTest
     }
   }
 
+  test("enable deletion vectors after analysis when data skipping is disabled") {
+    val table = "dv_upgrade"
+    withTable(table) {
+      withSQLConf(
+          DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "false",
+          DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true",
+          DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
+        spark.range(0, 2, 1, numPartitions = 1).write.format("delta").saveAsTable(table)
+        val log = DeltaLog.forTable(spark, TableIdentifier(table))
+        def readTable: DataFrame = spark.read.format("delta").load(log.dataPath.toString)
+        val analyzed = readTable
+        val optimized = readTable
+        val _ = analyzed.queryExecution.analyzed
+        val _ = optimized.queryExecution.optimizedPlan
+
+        enableDeletionVectorsInTable(log)
+        sql(s"DELETE FROM $table WHERE id = 0")
+        sql(s"INSERT INTO $table VALUES (2)")
+        verifyDVsExist(log, 1)
+
+        checkAnswer(analyzed, Seq(Row(1L), Row(2L)))
+        checkAnswer(analyzed.union(readTable), Seq(Row(1L), Row(1L), Row(2L), Row(2L)))
+        // This live scan was already planned without a deleted-row filter.
+        intercept[io.delta.exceptions.ProtocolChangedException] {
+          optimized.collect()
+        }
+      }
+    }
+  }
+
   test("prune only partitions after a DV delete when data skipping is disabled") {
     val table = "dv_no_skipping"
     withTable(table) {
@@ -137,9 +167,18 @@ class DeletionVectorsSuite extends QueryTest
           sql(s"DELETE FROM $table WHERE part = 0 AND id = 0")
           verifyDVsExist(DeltaLog.forTable(spark, TableIdentifier(table)), 1)
 
-          checkAnswer(beforeDelete, Seq(Row(0L), Row(1L)))
+          def checkRead(df: DataFrame, expected: Seq[Row]): Unit = {
+            val events = collectUsageLogs("delta.preparedDeltaFileIndex.reuseSkippingResult") {
+              checkAnswer(df, expected)
+            }
+            val reused = events.exists { e =>
+              JsonUtils.mapper.readTree(e.blob).get("reused").asBoolean()
+            }
+            assert(reused, s"Expected to reuse the selected partition: ${events.map(_.blob)}")
+          }
+          checkRead(beforeDelete, Seq(Row(0L), Row(1L)))
           val afterDelete = readPartition
-          checkAnswer(afterDelete, Seq(Row(1L)))
+          checkRead(afterDelete, Seq(Row(1L)))
           val filesRead = afterDelete.queryExecution.executedPlan.collectFirst {
             case scan: FileSourceScanLike => scan.metrics("numFiles").value
           }

@@ -257,15 +257,16 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
 
     // DV detection and file listing must use the same snapshot even without data skipping.
     transformWithSubqueries(plan) {
-      case scan @ PhysicalOperation(_, filters, DeltaTable(index: TahoeLogFileIndex))
-          if deletionVectorsReadable(index) =>
+      case scan @ PhysicalOperation(_, filters, DeltaTable(index: TahoeLogFileIndex)) =>
         val generator = getDeltaScanGenerator(index)
-        val partitionColumns = generator.snapshotToScan.metadata.partitionColumns
-        val partitionFilters = filters.filter { f =>
-          f.deterministic && DeltaTableUtils.isPredicateMetadataOnly(f, partitionColumns, spark)
+        // Only leave a live index in place if both versions agree that no DV reader is needed.
+        if (deletionVectorsReadable(generator.snapshotToScan) || deletionVectorsReadable(index)) {
+          // With skipping off, filesForScan prunes partitions and records data filters as unused.
+          val preparedIndex = getPreparedIndex(generator.filesForScan(filters), index)
+          DeltaTableUtils.replaceFileIndex(scan, preparedIndex)
+        } else {
+          scan
         }
-        val preparedIndex = getPreparedIndex(generator.filesForScan(partitionFilters), index)
-        DeltaTableUtils.replaceFileIndex(scan, preparedIndex)
     }
   }
 
@@ -403,13 +404,18 @@ case class PreparedDeltaFileIndex(
   extends TahoeFileIndexWithSnapshotDescriptor(spark, deltaLog, path, preparedScan.scannedSnapshot)
   with DeltaLogging {
 
+  private val useDataFilters = spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_STATS_SKIPPING)
+
   /**
    * Returns all matching/valid files by the given `partitionFilters` and `dataFilters`
    */
   override def matchingFiles(
       partitionFilters: Seq[Expression],
       dataFilters: Seq[Expression]): Seq[AddFile] = {
-    val currentFilters = ExpressionSet(partitionFilters ++ dataFilters)
+    // Data filters (including the deleted-row filter added after preparation) cannot change
+    // the file list when statistics skipping is disabled.
+    val filters = if (useDataFilters) partitionFilters ++ dataFilters else partitionFilters
+    val currentFilters = ExpressionSet(filters)
     val (addFiles, eventData) = if (currentFilters == preparedScan.allFilters ||
         currentFilters == preparedScan.filtersUsedForSkipping ||
         (preparedScan.filtersUsedForSkipping.subsetOf(currentFilters) &&
@@ -441,7 +447,7 @@ case class PreparedDeltaFileIndex(
         "preparedFiltersUsedForSkipping" -> preparedScan.filtersUsedForSkipping.mkString(","),
         "currentFilters" -> currentFilters.mkString(",")
       )
-      val files = preparedScan.scannedSnapshot.filesForScan(partitionFilters ++ dataFilters).files
+      val files = preparedScan.scannedSnapshot.filesForScan(filters).files
       (files, eventData)
     }
     recordDeltaEvent(deltaLog,
