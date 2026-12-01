@@ -749,7 +749,12 @@ class AMTWriterManager(
         attemptVersion = commitVersion,
         actionsToCommit = currentTransactionInfo.actions,
         snapshotId = snapshotId,
-        trigger = trigger)
+        trigger = trigger,
+        // Drop the txns that expired under the retention of the metadata this commit writes, as
+        // the snapshot at commitVersion and a full rewrite of it do.
+        minSetTransactionRetentionTimestamp =
+          DeltaLog.minSetTransactionRetentionInterval(currentTransactionInfo.metadata)
+            .map(deltaLog.clock.getTimeMillis() - _))
     } else {
       assert(currentTransactionInfo.actions.isEmpty,
         "A full AMT rewrite must carry no actions, got " +

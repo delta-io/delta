@@ -26,7 +26,7 @@ import org.apache.spark.sql.delta.{CheckpointPolicy, CheckpointProvider, DataFra
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.DeltaLogFileIndex.COMMIT_VERSION_COLUMN
 import org.apache.spark.sql.delta.SnapshotManagement.checkpointThreadPool
-import org.apache.spark.sql.delta.actions.{Action, AddFile, BackReference, Checkpoint, ContentRoot, FileAction, Metadata, Protocol, RemoveFile, SingleAction}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, BackReference, Checkpoint, ContentRoot, FileAction, Metadata, Protocol, RemoveFile, SidecarType, SingleAction}
 import org.apache.spark.sql.delta.actions.FileAction.UniqueFileActionTuple
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -255,8 +255,20 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
   private[amt] lazy val manifestReader: AMTManifestReader =
     new AMTManifestReader(tableRoot, checkpointAction.metaData, checkpointAction.protocol)
 
+  /**
+   * The root manifest, the live leaf manifests and the non-content (txn and domain metadata)
+   * sidecars that snapshot state reconstruction reads, as a V2 checkpoint counts its sidecars.
+   */
   override def effectiveCheckpointSizeInBytes(): Long =
-    contentRoot.sizeInBytes + liveLeaves.map(_.file_size_in_bytes).sum
+    contentRoot.sizeInBytes + liveLeaves.map(_.file_size_in_bytes).sum +
+      nonContentSidecarSizeInBytes
+
+  /** Total size of the non-content sidecars of this checkpoint, in bytes. */
+  private def nonContentSidecarSizeInBytes: Long =
+    SidecarType.all.toSeq
+      .flatMap(AMTNonContentSidecars.sidecarsOfType(checkpointAction, _))
+      .map(_.sizeInBytes)
+      .sum
 
   override def checkpointPolicyForLogging: Option[CheckpointPolicy.Policy] = None
 
@@ -278,7 +290,7 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
     val nonFileActions = spark.createDataset(nonContentSingleActions)
     val allActionsDFExceptNonContentSidecars =
       liveAddSingleActions(spark, deltaLog).union(nonFileActions)
-    AMTNonContentSidecarReader.loadSidecarActions(spark, deltaLog, checkpointAction)
+    AMTNonContentSidecarReader.loadSidecarActions(deltaLog, checkpointAction)
       .map(allActionsDFExceptNonContentSidecars.union)
       .getOrElse(allActionsDFExceptNonContentSidecars)
   }
