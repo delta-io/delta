@@ -3787,7 +3787,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     String testTableName = "test_restart_check_committed_batch_" + System.nanoTime();
     createSchemaEvolutionTestTable(testTablePath, testTableName);
     DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
-    long lastReadVersion = deltaLog.update(false, Option.empty(), Option.empty()).version();
+    long lastReadVersion = deltaLog.unsafeVolatileSnapshot().version();
     // The committed batch read all files up to lastReadVersion, so it ended at the next version.
     DeltaSourceOffset committedEndOffset =
         new DeltaSourceOffset(
@@ -3803,15 +3803,25 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
     DeltaV2MicroBatchStream stream =
         createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
-    DeltaUnsupportedOperationException e =
+    // Without the restart check, the next-offset computation finds no file change and throws
+    // nothing.
+    DeltaStreamingNonAdditiveSchemaIncompatibleException e =
         assertThrows(
-            DeltaUnsupportedOperationException.class,
+            DeltaStreamingNonAdditiveSchemaIncompatibleException.class,
             () -> stream.latestOffset(committedEndOffset, ReadLimitConfig.noLimit().toReadLimit()));
+    // The error class depends on the schema-tracking config; both variants have this SQLSTATE.
     assertTrue(
-        Arrays.stream(e.getStackTrace())
-            .map(StackTraceElement::toString)
-            .anyMatch(frame -> frame.contains("initMetadataTrackingAndCheckSchemaOnRestart")),
-        "The restart check must raise the error, not the check inside the next-offset computation");
+        Arrays.asList(
+                "DELTA_STREAMING_INCOMPATIBLE_SCHEMA_CHANGE",
+                "DELTA_STREAMING_INCOMPATIBLE_SCHEMA_CHANGE_USE_SCHEMA_LOG")
+            .contains(e.getErrorClass()),
+        "Unexpected error class: " + e.getErrorClass());
+    assertEquals("42KD4", e.getSqlState());
+    // The error carries the schema of the committed batch (old name) and the schema at restart
+    // (new name).
+    List<String> committedBatchColumns = Arrays.asList(e.readSchema().fieldNames());
+    assertTrue(committedBatchColumns.contains("id") && !committedBatchColumns.contains("userId"));
+    assertTrue(Arrays.asList(e.incompatibleSchema().fieldNames()).contains("userId"));
   }
 
   /**
