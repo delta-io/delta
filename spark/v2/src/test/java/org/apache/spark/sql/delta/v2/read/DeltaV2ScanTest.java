@@ -12,10 +12,8 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
-import org.apache.spark.sql.delta.InvalidProtocolVersionException;
 import java.io.File;
 import java.lang.reflect.Field;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1070,17 +1068,8 @@ public class DeltaV2ScanTest extends DeltaV2PartitionedTableTestBase {
           DeltaV2Scan scan = asDeltaV2Scan(v2Table.newScanBuilder(options).build());
 
           // A stream (re)start loads the latest snapshot, whose reader version Kernel rejects.
-          Files.writeString(
-              new File(tempDir, "_delta_log/00000000000000000002.json").toPath(),
-              "{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":2}}\n");
-          InvalidProtocolVersionException error =
-              assertThrows(
-                  InvalidProtocolVersionException.class,
-                  () -> scan.toMicroBatchStream(path + "/_checkpoint"));
-          assertEquals("DELTA_INVALID_PROTOCOL_VERSION", error.getCondition());
-          assertEquals("KD004", error.getSqlState());
-          assertNotNull(error.getCause());
-          assertEquals(4, error.readerRequiredVersion());
+          assertFailsLikeV1OnUnsupportedProtocol(
+              tempDir, () -> scan.toMicroBatchStream(path + "/_checkpoint"));
         });
   }
 

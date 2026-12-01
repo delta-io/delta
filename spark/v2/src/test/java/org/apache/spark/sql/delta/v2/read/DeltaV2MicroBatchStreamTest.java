@@ -501,17 +501,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
 
     // A later commit sets a reader version that Kernel rejects. The stream must fail with V1's
     // error.
-    Files.writeString(
-        new File(tempDir, "_delta_log/00000000000000000002.json").toPath(),
-        "{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":2}}\n");
-    InvalidProtocolVersionException error =
-        assertThrows(
-            InvalidProtocolVersionException.class,
-            () -> stream.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
-    assertEquals("DELTA_INVALID_PROTOCOL_VERSION", error.getCondition());
-    assertEquals("KD004", error.getSqlState());
-    assertNotNull(error.getCause());
-    assertEquals(4, error.readerRequiredVersion());
+    assertFailsLikeV1OnUnsupportedProtocol(
+        tempDir, () -> stream.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
   }
 
   @Test

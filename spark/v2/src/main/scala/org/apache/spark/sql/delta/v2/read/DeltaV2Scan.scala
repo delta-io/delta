@@ -35,6 +35,7 @@ import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
 import org.apache.spark.sql.delta.v2.utils.{PartitionUtils, PartitionValueCaster, ScalaUtils}
 import org.apache.spark.sql.delta.v2.utils.ExpressionUtils.dsv2PredicateToCatalystExpression
 import org.apache.spark.sql.delta.v2.utils.SchemaUtils
+import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import org.apache.hadoop.conf.Configuration
 import io.delta.kernel.expressions.{Predicate => KernelPredicate}
 import io.delta.kernel.internal.{SnapshotImpl => KernelSnapshotImpl}
@@ -281,7 +282,7 @@ private[read] class DeltaV2Scan(
     try snapshotManager.loadLatestSnapshot(originalQueryContext)
     catch {
       case e: Exception =>
-        throw DeltaV2ProtocolErrors.toInvalidProtocolVersionError(e).orElse(e)
+        throw StreamingHelper.toInvalidProtocolVersionError(e).orElse(e)
     }
   }
 

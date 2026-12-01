@@ -66,6 +66,7 @@ import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
 import org.apache.spark.sql.delta.v2.utils.PartitionUtils
 import org.apache.spark.sql.delta.v2.utils.PartitionValueCaster
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils
+import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import org.apache.hadoop.conf.Configuration
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
@@ -349,7 +350,7 @@ private[read] class DeltaV2MicroBatchStream(
     } catch { case e: Exception =>
       throwIfKernelWrappedInterrupt(e)
       // Translate Kernel's protocol-version error into Delta's InvalidProtocolVersionException.
-      throw DeltaV2ProtocolErrors.toInvalidProtocolVersionError(e).orElse(e)
+      throw StreamingHelper.toInvalidProtocolVersionError(e).orElse(e)
     }
   }
 

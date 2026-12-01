@@ -56,11 +56,7 @@ import org.apache.spark.sql.delta.v2.interop.{
   DeltaV2QueryContext,
   DeltaV2SnapshotManager
 }
-import org.apache.spark.sql.delta.v2.read.{
-  DeltaV2ProtocolErrors,
-  DeltaV2ScanUtils,
-  MetadataEvolutionHandler
-}
+import org.apache.spark.sql.delta.v2.read.{DeltaV2ScanUtils, MetadataEvolutionHandler}
 import org.apache.spark.sql.delta.v2.read.cdc.CDCSchemaContext
 import org.apache.spark.sql.delta.v2.tablemanager.{
   DeltaV2TableManager,
@@ -72,6 +68,7 @@ import org.apache.spark.sql.delta.v2.utils.ScalaUtils.{
   toScalaOption
 }
 import org.apache.spark.sql.delta.v2.utils.StatsUtils.toV2Statistics
+import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import org.apache.spark.sql.delta.v2.write.{
   DeltaRowLevelOperationBuilder,
   DeltaV2WriteBuilder
@@ -181,7 +178,7 @@ class DeltaV2Table private (
     case kernelError: KernelException =>
       // A protocol version that Kernel does not support fails with V1's error, so a stream or a
       // batch read on such a table fails like V1 already when the table is loaded.
-      val protocolError = DeltaV2ProtocolErrors.toInvalidProtocolVersionError(kernelError)
+      val protocolError = StreamingHelper.toInvalidProtocolVersionError(kernelError)
       if (protocolError.isPresent) {
         throw protocolError.get()
       }
