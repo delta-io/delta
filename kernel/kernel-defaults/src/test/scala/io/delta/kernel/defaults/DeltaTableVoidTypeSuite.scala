@@ -159,6 +159,38 @@ class DeltaTableVoidTypeSuite extends DeltaTableVoidTypeSuiteBase with WriteUtil
     }
   }
 
+  test("read: IS_NULL on VOID fields returns every row even if the file stores values") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath + "/data"
+      // A non-compliant file that stores non-null values for v and s.v.
+      spark.sql("SELECT id AS a, 5 AS v, named_struct('v', 6, 'k', 7) AS s FROM range(3)")
+        .coalesce(1).write.parquet(path)
+
+      // Control: read as INT, the stored values are non-null.
+      val storedSchema = new StructType()
+        .add("a", LongType.LONG)
+        .add("v", IntegerType.INTEGER)
+        .add("s", new StructType().add("v", IntegerType.INTEGER).add("k", IntegerType.INTEGER))
+      checkAnswer(
+        readParquetFilesUsingKernel(path, storedSchema),
+        Seq(0L, 1L, 2L).map(a => TestRow(a, 5, TestRow(6, 7))))
+
+      // Read as VOID, v and s.v are null in every row, so IS_NULL holds for all three rows.
+      val voidSchema = new StructType()
+        .add("a", LongType.LONG)
+        .add("v", VOID)
+        .add("s", new StructType().add("v", VOID).add("k", IntegerType.INTEGER))
+      Seq(new Column("v"), new Column(Array("s", "v"))).foreach { column =>
+        checkAnswer(
+          readParquetFilesUsingKernel(
+            path,
+            voidSchema,
+            Optional.of(new Predicate("IS_NULL", column))),
+          Seq(0L, 1L, 2L).map(a => TestRow(a, null, TestRow(null, 7))))
+      }
+    }
+  }
+
   test("read: filters on VOID columns do not skip files and are left to the engine") {
     withTempDirAndEngine { (tablePath, engine) =>
       createNestedSchemaTableWithSpark(tablePath)
