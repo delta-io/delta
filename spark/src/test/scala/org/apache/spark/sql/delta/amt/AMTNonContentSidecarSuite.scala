@@ -21,14 +21,17 @@ import java.nio.file.Files
 import java.util.UUID
 
 import com.databricks.spark.util.{Log4jUsageLogger, UsageRecord}
-import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, DeltaTestUtils, Snapshot}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, DeltaOperations, DeltaTestUtils, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, Checkpoint, DomainMetadata, SetTransaction, SidecarFile, SidecarType, SingleAction}
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.FileNames
 
 
 /**
  * Tests of the read path of the AMT non-content (txn and domain metadata) sidecars: snapshot
- * state reconstruction, the incremental AMT writer base, and the read-time checks.
+ * state reconstruction, the incremental AMT writer base, and the read-time checks. Also tests the
+ * set transaction retention of incremental AMT writes, which must hold the same txns as the
+ * snapshot and a full rewrite.
  *
  * No writer produces such sidecars yet, so every test hand-builds them: it writes the sidecar
  * parquet files itself and rebuilds a writer-produced checkpoint with some of its inline entries
@@ -46,8 +49,8 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     }
   }
 
-  private def txn(i: Int, version: Long = 1L): SetTransaction =
-    SetTransaction(appId = f"app-$i%03d", version = version, lastUpdated = None)
+  private def txn(i: Int, version: Long = 1L, lastUpdated: Option[Long] = None): SetTransaction =
+    SetTransaction(appId = f"app-$i%03d", version = version, lastUpdated = lastUpdated)
 
   private def userDomain(i: Int, removed: Boolean = false): DomainMetadata =
     DomainMetadata(domain = f"user.domain$i%03d", configuration = s"""{"i":$i}""", removed)
@@ -175,7 +178,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   }
 
   private def loadTxns(deltaLog: DeltaLog, checkpoint: Checkpoint): Seq[SetTransaction] =
-    AMTNonContentSidecarReader.loadSidecarActions(spark, deltaLog, checkpoint)
+    AMTNonContentSidecarReader.loadSidecarActions(deltaLog, checkpoint)
       .getOrElse(fail("expected sidecar actions"))
       .collect()
       .map(_.txn)
@@ -195,7 +198,8 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
    */
   private def writeIncrementalOnEditedBase(
       name: String,
-      actionsToCommit: Seq[Action] = Nil)(
+      actionsToCommit: Seq[Action] = Nil,
+      minSetTransactionRetentionTimestamp: Option[Long] = None)(
       edit: BaseAMTActionsResult => BaseAMTActionsResult): Checkpoint = {
     val deltaLog = deltaLogForName(name)
     val snapshot = deltaLog.update()
@@ -212,7 +216,8 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       attemptVersion = snapshot.version + 1,
       actionsToCommit = actionsToCommit,
       snapshotId = 1L,
-      trigger = AMTTriggerMode.CheckpointIntervalIncremental.name).checkpoint
+      trigger = AMTTriggerMode.CheckpointIntervalIncremental.name,
+      minSetTransactionRetentionTimestamp = minSetTransactionRetentionTimestamp).checkpoint
   }
 
   test("no AMT checkpoint writes non-content sidecars") {
@@ -329,6 +334,31 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     }
   }
 
+  test("the effective checkpoint size counts the non-content sidecars") {
+    withTestTable("amt_sidecar_checkpoint_size") {
+      val name = "amt_sidecar_checkpoint_size"
+      commit(name, (1 to 5).map(txn(_)), (1 to 4).map(userDomain(_)))
+      checkpoint(name, incremental = false)
+      val deltaLog = deltaLogForName(name)
+      val original = deltaLog.update()
+      val originalProvider = amtProvider(original).getOrElse(fail("expected an AMT provider"))
+      assert(originalProvider.checkpointAction.sidecars.isEmpty)
+      val edited = withEditedCheckpoint(original)(spilled(deltaLog, _))
+      val editedProvider = amtProvider(edited).getOrElse(fail("expected an AMT provider"))
+      val sidecars = editedProvider.checkpointAction.sidecars
+      // Three txn sidecars of at most two entries and one domain metadata sidecar.
+      assert(sidecars.size == 4)
+      val sidecarSize = sidecars.map(_.sizeInBytes).sum
+      assert(sidecars.forall(_.sizeInBytes > 0L))
+
+      // The edited checkpoint has the same root and leaves, plus the sidecars.
+      assert(editedProvider.effectiveCheckpointSizeInBytes() ==
+        originalProvider.effectiveCheckpointSizeInBytes() + sidecarSize)
+      assert(edited.checkpointSizeInBytes() == original.checkpointSizeInBytes() + sidecarSize)
+    }
+  }
+
+
   test("the incremental writer reads the old sidecars and writes their entries inline") {
     withTestTable("amt_sidecar_incremental_base") {
       val name = "amt_sidecar_incremental_base"
@@ -415,6 +445,100 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       }
       assert(written.txns.toSet == (1 to 5).map(txn(_)).toSet)
       assert(userDomains(written.domainMetadata) == (1 to 3).map(userDomain(_)).toSet)
+    }
+  }
+
+  // ---- Set transaction retention of incremental AMT writes. ----
+
+  private val txnRetentionDuration = "interval 1 days"
+
+  /**
+   * Txns committed under a 1-day retention: `live` (updated now), `noLastUpdated` and `expired`
+   * (updated at the epoch). Only `live` survives the retention.
+   */
+  private case class RetentionTxns(
+      live: Seq[SetTransaction],
+      noLastUpdated: Seq[SetTransaction],
+      expired: Seq[SetTransaction]) {
+    def all: Seq[SetTransaction] = live ++ noLastUpdated ++ expired
+  }
+
+  private def retentionTxns(): RetentionTxns = {
+    val now = System.currentTimeMillis()
+    RetentionTxns(
+      live = (1 to 3).map(txn(_, lastUpdated = Some(now))),
+      noLastUpdated = (4 to 5).map(txn(_)),
+      expired = (6 to 7).map(txn(_, lastUpdated = Some(0L))))
+  }
+
+  private def setTxnRetention(name: String): Unit =
+    sql(s"ALTER TABLE $name SET TBLPROPERTIES " +
+      s"('delta.setTransactionRetentionDuration' = '$txnRetentionDuration')")
+
+  /** Txns of `name`'s latest snapshot, from a snapshot rebuilt from storage. */
+  private def latestSnapshotTxns(name: String): (Set[SetTransaction], Set[SetTransaction]) = {
+    DeltaLog.clearCache()
+    val snapshot = deltaLogForName(name).update()
+    (snapshot.setTransactions.toSet, reconstructed(snapshot)._1)
+  }
+
+  {
+    // Built per scenario, so the live txns are fresh when the scenario commits them.
+    var txns: RetentionTxns = null
+    testAcrossAMTCheckpointScenarios(
+      "a checkpoint under a txn retention holds the same txns as the snapshot and a full rewrite",
+      "amt_txn_retention")(
+      setup = setTxnRetention,
+      inlineCheckpointTriggerActionsOrSQL = Some { _ =>
+        txns = retentionTxns()
+        Left((txns.all, DeltaOperations.ManualUpdate))
+      }) { context =>
+      val name = context.tableName
+      assert(context.checkpoint.sidecars.isEmpty)
+      // Expired txns and txns with no lastUpdated are dropped, as snapshot state reconstruction
+      // (InMemoryLogReplay) drops them.
+      assert(context.checkpoint.txns.toSet == txns.live.toSet)
+      assert(latestSnapshotTxns(name) == ((txns.live.toSet, txns.live.toSet)))
+      val fullRewrite = checkpoint(name, incremental = false)
+      assert(fullRewrite.txns.toSet == txns.live.toSet)
+    }
+  }
+
+  {
+    var txns: RetentionTxns = null
+    testAcrossAMTCheckpointScenarios(
+      "a commit that sets the txn retention applies it to its own incremental checkpoint",
+      "amt_txn_retention_same_commit",
+      deferredScenarios = Nil)(
+      inlineCheckpointTriggerActionsOrSQL = Some { name =>
+        txns = retentionTxns()
+        val metadata = deltaLogForName(name).update().metadata
+        val withRetention = metadata.copy(configuration = metadata.configuration +
+          (DeltaConfigs.TRANSACTION_ID_RETENTION_DURATION.key -> txnRetentionDuration))
+        Left((Seq[Action](withRetention) ++ txns.all, DeltaOperations.ManualUpdate))
+      }) { context =>
+      // The read snapshot has no retention; the retention comes from the committed metadata.
+      assert(context.checkpoint.txns.toSet == txns.live.toSet)
+      assert(latestSnapshotTxns(context.tableName) == ((txns.live.toSet, txns.live.toSet)))
+    }
+  }
+
+  test("an incremental write drops the expired txns of the old checkpoint's sidecars") {
+    withTestTable("amt_txn_retention_sidecar_base") {
+      val name = "amt_txn_retention_sidecar_base"
+      val txns = retentionTxns()
+      commit(name, txns.all)
+      val cp = checkpoint(name, incremental = false)
+      val deltaLog = deltaLogForName(name)
+      val sidecars = spilled(deltaLog, cp).sidecars
+      val retentionTimestamp = Some(System.currentTimeMillis() - 24L * 60 * 60 * 1000)
+
+      def writeWithSpilledTxns(retention: Option[Long]): Checkpoint =
+        writeIncrementalOnEditedBase(name, minSetTransactionRetentionTimestamp = retention) {
+          base => base.copy(inlineSetTransactions = Nil, nonContentSidecars = sidecars)
+        }
+      assert(writeWithSpilledTxns(retentionTimestamp).txns.toSet == txns.live.toSet)
+      assert(writeWithSpilledTxns(None).txns.toSet == txns.all.toSet)
     }
   }
 }
