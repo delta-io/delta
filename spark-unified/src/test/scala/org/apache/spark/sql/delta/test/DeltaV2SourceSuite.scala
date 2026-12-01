@@ -129,6 +129,7 @@ object DeltaV2SourceSuite {
     "maxFilesPerTrigger",
     "maxBytesPerTrigger: process at least one file",
     "maxFilesPerTrigger: change and restart",
+    "restart reruns a planned but uncommitted first batch, then reads the rest",
     "maxFilesPerTrigger: invalid parameter",
     "maxFilesPerTrigger: ignored when using Trigger.Once",
     "maxFilesPerTrigger: Trigger.AvailableNow respects read limits",
