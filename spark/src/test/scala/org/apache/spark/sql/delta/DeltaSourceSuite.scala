@@ -20,7 +20,7 @@ import java.io.{File, FileInputStream, FileNotFoundException, OutputStream, Prin
 import java.net.URI
 import java.sql.Timestamp
 import java.util.UUID
-import java.util.concurrent.TimeoutException
+import java.util.concurrent.{ConcurrentLinkedQueue, TimeoutException}
 
 import scala.concurrent.duration._
 import scala.language.implicitConversions
@@ -504,6 +504,78 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           (0 until 20).map(_.toString).toDF())
       } finally {
         q2.stop()
+      }
+    }
+  }
+
+  test("restart reruns a planned but uncommitted first batch, then reads the rest") {
+    Seq(false, true).foreach { availableNow =>
+      withTempDirs { (inputDir, _, checkpointDir) =>
+        val inputPath = inputDir.getCanonicalPath
+        (0 until 3).foreach { i =>
+          Seq(i.toString).toDF().write.mode("append").format("delta").save(inputPath)
+        }
+        val rows = new ConcurrentLinkedQueue[String]()
+        val firstBatch0 = new ConcurrentLinkedQueue[String]()
+        val replayBatch0 = new ConcurrentLinkedQueue[String]()
+        def collectRows(batch0Sink: ConcurrentLinkedQueue[String]): (DataFrame, Long) => Unit =
+          (batch, batchId) => {
+            val values = batch.collect().map(_.getString(0))
+            values.foreach(rows.add)
+            if (batchId == 0) values.foreach(batch0Sink.add)
+          }
+        def startQuery(
+            trigger: Trigger,
+            maxFiles: String,
+            batch0Sink: ConcurrentLinkedQueue[String]): StreamingQuery =
+          loadStreamWithOptions(
+            inputPath, Map(DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> maxFiles))
+            .writeStream
+            .trigger(trigger)
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .foreachBatch(collectRows(batch0Sink))
+            .start()
+        def seqOf(q: ConcurrentLinkedQueue[String]): Seq[String] =
+          q.toArray(new Array[String](0)).toSeq
+        def collectedRows(): Seq[String] = rows.toArray(new Array[String](0)).toSeq.sorted
+
+        // The initial snapshot has three files and maxFilesPerTrigger=1, so the first run plans
+        // three batches of one file each. Capture the one row that batch 0 reads.
+        val q = startQuery(Trigger.ProcessingTime(0), maxFiles = "1", batch0Sink = firstBatch0)
+        try q.processAllAvailable() finally q.stop()
+        assert(collectedRows() === Seq("0", "1", "2"))
+        assert(seqOf(firstBatch0).size === 1, "the first run's batch 0 should read one file")
+
+        // Keep only the offsets of batch 0 and drop every commit: batch 0 is planned but not
+        // committed. On restart, the source must rerun batch 0 and then read rows 1 and 2.
+        def deleteBatch(dir: String, batchId: Int): Unit = {
+          assert(new File(checkpointDir, s"$dir/$batchId").delete())
+          new File(checkpointDir, s"$dir/.$batchId.crc").delete()
+        }
+        (0 until 3).foreach(deleteBatch("commits", _))
+        (1 until 3).foreach(deleteBatch("offsets", _))
+        rows.clear()
+
+        // Restart with a higher limit. Batch 0 must replay its saved offset range (one file), not
+        // re-plan from the initial offset; a re-plan would let the higher limit pull all three
+        // files into batch 0.
+        val q2 = startQuery(
+          if (availableNow) Trigger.AvailableNow() else Trigger.ProcessingTime(0),
+          maxFiles = "10",
+          batch0Sink = replayBatch0)
+        try {
+          if (availableNow) {
+            assert(q2.awaitTermination(streamingTimeout.toMillis))
+          } else {
+            q2.processAllAvailable()
+          }
+        } finally {
+          q2.stop()
+        }
+        assert(collectedRows() === Seq("0", "1", "2"), s"availableNow=$availableNow")
+        assert(
+          seqOf(replayBatch0) === seqOf(firstBatch0),
+          s"availableNow=$availableNow: replayed batch 0 must read the same row as the first run")
       }
     }
   }

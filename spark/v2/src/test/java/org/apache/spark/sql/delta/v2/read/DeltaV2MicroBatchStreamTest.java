@@ -363,6 +363,123 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   }
 
   @Test
+  public void testLatestOffset_afterRerunOfUncommittedFirstBatch_noNewData(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_rerun_first_batch_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+    DeltaV2MicroBatchStream firstRun =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    Offset firstEndOffset;
+    try {
+      firstEndOffset = firstRun.latestOffset(firstRun.initialOffset(), ReadLimit.allAvailable());
+    } finally {
+      firstRun.stop();
+    }
+    assertNotNull(firstEndOffset);
+
+    // On restart, Spark reruns the uncommitted first batch: it calls initialOffset() on the new
+    // source, then asks for the next batch from the first batch's end offset.
+    DeltaV2MicroBatchStream restarted =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    try {
+      restarted.initialOffset();
+      // With no new data, the source returns the start offset, as V1 does, and not null.
+      assertEquals(
+          firstEndOffset, restarted.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+    } finally {
+      restarted.stop();
+    }
+
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
+    DeltaSource deltaSource = createDeltaSource(deltaLog, testTablePath);
+    assertEquals(
+        firstEndOffset, deltaSource.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+  }
+
+  @Test
+  public void testLatestOffset_afterRerunOfUncommittedFirstBatch_availableNowBoundHolds(
+      @TempDir File tempDir) throws Exception {
+    // Pin the async-update staleness limit to 0 so each lookup reads a fresh snapshot; with a
+    // positive limit the bounded lookup after the append could reuse the pre-append snapshot and
+    // pass even without the bound.
+    withSQLConf(
+        DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT().key(),
+        "0",
+        () -> {
+          String testTablePath = tempDir.getAbsolutePath();
+          String testTableName = "test_rerun_first_batch_an_" + System.nanoTime();
+          createEmptyTestTable(testTablePath, testTableName);
+          insertVersions(
+              testTableName,
+              /* numVersions= */ 1,
+              /* rowsPerVersion= */ 1,
+              /* includeEmptyVersion= */ false);
+
+          Configuration hadoopConf = new Configuration();
+          PathBasedSnapshotManager snapshotManager =
+              new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+          DeltaV2MicroBatchStream firstRun =
+              createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+          Offset firstEndOffset;
+          try {
+            firstEndOffset =
+                firstRun.latestOffset(firstRun.initialOffset(), ReadLimit.allAvailable());
+          } finally {
+            firstRun.stop();
+          }
+          assertNotNull(firstEndOffset);
+
+          // Restart under Trigger.AvailableNow and capture the bound while there is no new data.
+          DeltaV2MicroBatchStream restarted =
+              createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+          try {
+            restarted.initialOffset();
+            restarted.prepareForTriggerAvailableNow();
+            // The first call captures the bound: with no new data, the next batch after the rerun
+            // of batch 0 returns its start offset, batch 0's saved end offset.
+            assertEquals(
+                firstEndOffset, restarted.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+
+            // A commit that lands after the bound was captured must not extend this run.
+            insertVersions(
+                testTableName,
+                /* numVersions= */ 1,
+                /* rowsPerVersion= */ 1,
+                /* includeEmptyVersion= */ false);
+            assertEquals(
+                firstEndOffset, restarted.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+          } finally {
+            restarted.stop();
+          }
+
+          // Control: without the AvailableNow bound the stream sees the new commit and advances
+          // past batch 0's end, so the assertions above guard the bound, not just missing data.
+          PathBasedSnapshotManager freshManager =
+              new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+          DeltaV2MicroBatchStream unbounded =
+              createTestStreamWithDefaults(freshManager, hadoopConf, emptyDeltaOptions());
+          try {
+            Offset advanced = unbounded.latestOffset(firstEndOffset, ReadLimit.allAvailable());
+            assertNotNull(advanced, "the unbounded stream should see the new commit");
+            assertNotEquals(
+                firstEndOffset, advanced, "the unbounded stream should advance past batch 0's end");
+          } finally {
+            unbounded.stop();
+          }
+        });
+  }
+
+  @Test
   public void testInitialOffset_noDataRemainsFirstBatch(@TempDir File tempDir) throws Exception {
     String testTablePath = tempDir.getAbsolutePath();
     String testTableName = "test_initial_offset_no_data_" + System.nanoTime();
