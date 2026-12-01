@@ -112,18 +112,40 @@ class DeletionVectorsSuite extends QueryTest
       .select("_metadata.file_path").distinct().count() == 22)
   }
 
-  test("throw error when non-pinned TahoeFileIndex snapshot is used") {
-    // Corner case where we still have non-pinned TahoeFileIndex when data skipping is disabled
+  test("read current and historical deletion vectors when data skipping is disabled") {
     withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
-      def assertError(dataFrame: DataFrame): Unit = {
-        val ex = intercept[IllegalArgumentException] {
-          dataFrame.collect()
+      checkAnswer(spark.read.format("delta").load(table1Path), expectedTable1DataV4.toDF())
+      checkAnswer(
+        spark.read.format("delta").option("versionAsOf", "2").load(table1Path),
+        expectedTable1DataV2.toDF())
+    }
+  }
+
+  test("prune only partitions after a DV delete when data skipping is disabled") {
+    val table = "dv_no_skipping"
+    withTable(table) {
+      withDeletionVectorsEnabled() {
+        withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
+          // Partition 0 has two files ([0, 1] and [2, 3]); partition 1 has one ([4, 5]).
+          spark.range(0, 6, 1, numPartitions = 3).selectExpr("id", "id DIV 4 AS part")
+            .write.format("delta").partitionBy("part").saveAsTable(table)
+
+          def readPartition: DataFrame = sql(s"SELECT id FROM $table WHERE part = 0 AND id < 2")
+          val beforeDelete = readPartition
+          // Pin the read before the commit, but don't list its files at physical planning yet.
+          val _ = beforeDelete.queryExecution.optimizedPlan
+          sql(s"DELETE FROM $table WHERE part = 0 AND id = 0")
+          verifyDVsExist(DeltaLog.forTable(spark, TableIdentifier(table)), 1)
+
+          checkAnswer(beforeDelete, Seq(Row(0L), Row(1L)))
+          val afterDelete = readPartition
+          checkAnswer(afterDelete, Seq(Row(1L)))
+          val filesRead = afterDelete.queryExecution.executedPlan.collectFirst {
+            case scan: FileSourceScanLike => scan.metrics("numFiles").value
+          }
+          assert(filesRead === Some(2L))
         }
-        assert(ex.getMessage contains
-          "Cannot work with a non-pinned table snapshot of the TahoeFileIndex")
       }
-      assertError(spark.read.format("delta").load(table1Path))
-      assertError(spark.read.format("delta").option("versionAsOf", "2").load(table1Path))
     }
   }
 

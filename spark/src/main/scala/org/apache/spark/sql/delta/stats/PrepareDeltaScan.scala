@@ -22,6 +22,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions.{AddFile, Protocol}
+import org.apache.spark.sql.delta.commands.DeletionVectorUtils.deletionVectorsReadable
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeFileIndexWithSnapshotDescriptor, TahoeLogFileIndex}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
@@ -199,13 +200,7 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
       spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_STATS_SKIPPING)
     )
     val updatedPlan = if (shouldPrepareDeltaScan) {
-      // Should not be applied to subqueries to avoid duplicate delta jobs.
-      val isSubquery = isSubqueryRoot(plan)
-      // Should not be applied to DataSourceV2 write plans, because they'll be planned later
-      // through a V1 fallback and only that later planning takes place within the transaction.
-      val targetHasV1Fallback = writeWillFallBackToV1(plan)
-
-      if (isSubquery || targetHasV1Fallback) {
+      if (shouldDeferScanPreparation(plan)) {
         return plan
       }
 
@@ -218,6 +213,10 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
     }
     updatedPlan
   }
+
+  // Subqueries are prepared by the outer query, and V1 fallback writes inside the transaction.
+  private def shouldDeferScanPreparation(plan: LogicalPlan): Boolean =
+    isSubqueryRoot(plan) || writeWillFallBackToV1(plan)
 
   /**
    * Returns true iff `plan` is a [[V2WriteCommand]] that will be re-planned through Spark's
@@ -254,9 +253,20 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
       }
     }
 
-    // Just return the plan if statistics based skipping is off.
-    // It will fall back to just partition pruning at planning time.
-    plan
+    if (shouldDeferScanPreparation(plan)) return plan
+
+    // DV detection and file listing must use the same snapshot even without data skipping.
+    transformWithSubqueries(plan) {
+      case scan @ PhysicalOperation(_, filters, DeltaTable(index: TahoeLogFileIndex))
+          if deletionVectorsReadable(index) =>
+        val generator = getDeltaScanGenerator(index)
+        val partitionColumns = generator.snapshotToScan.metadata.partitionColumns
+        val partitionFilters = filters.filter { f =>
+          f.deterministic && DeltaTableUtils.isPredicateMetadataOnly(f, partitionColumns, spark)
+        }
+        val preparedIndex = getPreparedIndex(generator.filesForScan(partitionFilters), index)
+        DeltaTableUtils.replaceFileIndex(scan, preparedIndex)
+    }
   }
 
   /**
