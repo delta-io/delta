@@ -36,10 +36,13 @@ import io.delta.kernel.types.*;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.Date;
-import java.sql.Timestamp;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.time.format.SignStyle;
+import java.time.temporal.ChronoField;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -48,6 +51,27 @@ public class PartitionUtils {
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS");
   private static final DateTimeFormatter PARTITION_TIMESTAMP_UTC_FORMATTER =
       DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'").withZone(ZoneOffset.UTC);
+  private static final DateTimeFormatter STANDARD_PARTITION_TIMESTAMP_PARSER =
+      new DateTimeFormatterBuilder()
+          .appendValue(ChronoField.YEAR, 4)
+          .appendLiteral('-')
+          .appendValue(ChronoField.MONTH_OF_YEAR, 1, 2, SignStyle.NOT_NEGATIVE)
+          .appendLiteral('-')
+          .appendValue(ChronoField.DAY_OF_MONTH, 1, 2, SignStyle.NOT_NEGATIVE)
+          .appendLiteral(' ')
+          .appendValue(ChronoField.HOUR_OF_DAY, 1, 2, SignStyle.NOT_NEGATIVE)
+          .appendLiteral(':')
+          .appendValue(ChronoField.MINUTE_OF_HOUR, 1, 2, SignStyle.NOT_NEGATIVE)
+          .appendLiteral(':')
+          .appendValue(ChronoField.SECOND_OF_MINUTE, 1, 2, SignStyle.NOT_NEGATIVE)
+          .optionalStart()
+          .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+          .optionalEnd()
+          .toFormatter(Locale.ROOT)
+          .withResolverStyle(ResolverStyle.STRICT);
+  private static final LocalDateTime GREGORIAN_CUTOVER = LocalDateTime.of(1582, 10, 15, 0, 0);
+  private static final String INVALID_STANDARD_TIMESTAMP_FORMAT =
+      "Timestamp format must be yyyy-mm-dd hh:mm:ss[.fffffffff]";
 
   private PartitionUtils() {}
 
@@ -522,11 +546,87 @@ public class PartitionUtils {
    */
   private static Optional<Long> tryParseStandardTimestamp(String value) {
     try {
-      Timestamp ts = Timestamp.valueOf(value);
-      return Optional.of(InternalUtils.microsSinceEpoch(ts));
+      return Optional.of(parseStandardTimestamp(value));
     } catch (IllegalArgumentException e) {
       return Optional.empty();
     }
+  }
+
+  /** Parse a standard timestamp as UTC without consulting the JVM default time zone. */
+  public static long parseStandardTimestamp(String value) {
+    if (value == null) {
+      throw new IllegalArgumentException("null string");
+    }
+    String trimmed = value.trim();
+    try {
+      LocalDateTime parsed = LocalDateTime.parse(trimmed, STANDARD_PARTITION_TIMESTAMP_PARSER);
+      if (!parsed.isBefore(GREGORIAN_CUTOVER)) {
+        return TimestampUtils.toEpochMicros(parsed);
+      }
+    } catch (DateTimeParseException ignored) {
+      // The legacy parser also accepts signed and out-of-range time fields.
+    }
+    return TimestampUtils.toEpochMicros(parseLegacyStandardTimestamp(trimmed));
+  }
+
+  private static LocalDateTime parseLegacyStandardTimestamp(String value) {
+    int separator = value.indexOf(' ');
+    if (separator < 0) {
+      throw new IllegalArgumentException(INVALID_STANDARD_TIMESTAMP_FORMAT);
+    }
+    int firstDash = value.indexOf('-');
+    int secondDash = value.indexOf('-', firstDash + 1);
+    if (firstDash != 4
+        || secondDash <= firstDash + 1
+        || secondDash > firstDash + 3
+        || separator <= secondDash + 1
+        || separator > secondDash + 3) {
+      throw new IllegalArgumentException(INVALID_STANDARD_TIMESTAMP_FORMAT);
+    }
+    int year = Integer.parseInt(value, 0, firstDash, 10);
+    int month = Integer.parseInt(value, firstDash + 1, secondDash, 10);
+    int day = Integer.parseInt(value, secondDash + 1, separator, 10);
+    if (month < 1 || month > 12 || day < 1 || day > 31) {
+      throw new IllegalArgumentException(INVALID_STANDARD_TIMESTAMP_FORMAT);
+    }
+    int firstColon = value.indexOf(':', separator + 1);
+    int secondColon = value.indexOf(':', firstColon + 1);
+    if (firstColon < 0 || secondColon < 0 || secondColon >= value.length() - 1) {
+      throw new IllegalArgumentException(INVALID_STANDARD_TIMESTAMP_FORMAT);
+    }
+    int hour = Integer.parseInt(value, separator + 1, firstColon, 10);
+    int minute = Integer.parseInt(value, firstColon + 1, secondColon, 10);
+    int dot = value.indexOf('.', secondColon + 1);
+    int second;
+    int nanos = 0;
+    if (dot >= 0) {
+      if (dot == value.length() - 1) {
+        throw new IllegalArgumentException(INVALID_STANDARD_TIMESTAMP_FORMAT);
+      }
+      second = Integer.parseInt(value, secondColon + 1, dot, 10);
+      int fractionLength = value.length() - dot - 1;
+      if (fractionLength > 9 || !Character.isDigit(value.charAt(dot + 1))) {
+        throw new IllegalArgumentException(INVALID_STANDARD_TIMESTAMP_FORMAT);
+      }
+      nanos = Integer.parseInt(value, dot + 1, value.length(), 10);
+      for (int i = fractionLength; i < 9; i++) {
+        nanos *= 10;
+      }
+    } else {
+      second = Integer.parseInt(value, secondColon + 1, value.length(), 10);
+    }
+    // Match the legacy UTC calendar's lenient normalization and Gregorian cutover.
+    Calendar calendar = new GregorianCalendar(TimeZone.getTimeZone("UTC"), Locale.ROOT);
+    calendar.clear();
+    calendar.set(year, month - 1, day, hour, minute, second);
+    return LocalDateTime.of(
+        calendar.get(Calendar.YEAR),
+        calendar.get(Calendar.MONTH) + 1,
+        calendar.get(Calendar.DAY_OF_MONTH),
+        calendar.get(Calendar.HOUR_OF_DAY),
+        calendar.get(Calendar.MINUTE),
+        calendar.get(Calendar.SECOND),
+        nanos);
   }
 
   /**
@@ -615,10 +715,7 @@ public class PartitionUtils {
       return Literal.ofTimestamp(tryParseTimestamp(partitionValue));
     }
     if (dataType instanceof TimestampNTZType) {
-      // Both the timestamp and timestamp_ntz have no timezone info, so they are interpreted
-      // in local time zone.
-      return Literal.ofTimestampNtz(
-          InternalUtils.microsSinceEpoch(Timestamp.valueOf(partitionValue)));
+      return Literal.ofTimestampNtz(parseStandardTimestamp(partitionValue));
     }
 
     throw new UnsupportedOperationException("Unsupported partition column: " + dataType);

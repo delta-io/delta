@@ -15,7 +15,9 @@
  */
 package io.delta.kernel.internal.util
 
+import java.time.LocalDateTime
 import java.util
+import java.util.TimeZone
 
 import scala.collection.JavaConverters._
 
@@ -390,6 +392,141 @@ class PartitionUtilsSuite extends AnyFunSuite {
         "part3" -> ofTimestamp(234234234L),
         "part2" -> ofString("sss")).asJava)
     assert(result === "/tmp/root/part1=12/part2=sss/part3=1970-01-01T00%3A03%3A54.234234Z")
+  }
+
+  Seq(
+    "2024-03-10 02:30:00",
+    "2024-01-15 12:34:56",
+    "2024-03-10 02:30:00.123456789").foreach { value =>
+    Seq(TimestampType.TIMESTAMP, TimestampNTZType.TIMESTAMP_NTZ).foreach { dataType =>
+      test(s"partition literal $dataType is independent of JVM timezone: $value") {
+        val initialZone = TimeZone.getDefault
+        try {
+          TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+          val utc = literalForPartitionValue(dataType, value).getValue
+          TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"))
+          val losAngeles = literalForPartitionValue(dataType, value).getValue
+          val expected = TimestampUtils.toEpochMicros(LocalDateTime.parse(value.replace(' ', 'T')))
+          assert(utc === expected)
+          assert(losAngeles === utc)
+        } finally {
+          TimeZone.setDefault(initialZone)
+        }
+      }
+    }
+  }
+
+  test("standard partition timestamps preserve legacy UTC parsing") {
+    val initialZone = TimeZone.getDefault
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+      Seq(
+        "2024-1-2 3:4:5.123",
+        "2024-02-31 25:61:61.123456789",
+        "1582-10-10 00:00:00",
+        "0000-01-01 00:00:00",
+        "+001-1-1 1:2:3",
+        "2024-1-1 +1:-2:3",
+        "2024-+1-1 00001:2:3.1",
+        "1582-10-04 24:00:00",
+        "2024-01-01 00:00:00.１２").foreach { value =>
+        val expected = InternalUtils.microsSinceEpoch(java.sql.Timestamp.valueOf(value))
+        assert(tryParseTimestamp(value) === expected, value)
+        assert(
+          literalForPartitionValue(TimestampNTZType.TIMESTAMP_NTZ, value).getValue ===
+            expected,
+          value)
+      }
+    } finally {
+      TimeZone.setDefault(initialZone)
+    }
+  }
+
+  test("malformed NTZ partition timestamps retain legacy UTC exception types") {
+    val initialZone = TimeZone.getDefault
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+      Seq(
+        "abcd-01-01 broken",
+        "2024-xx-01 broken",
+        "2024-01-01 broken",
+        "2024-01-01 1:2",
+        "2024-01-01 0:0:",
+        "2024-01-01 0:0:.",
+        "2024-01-01 0:0:.1",
+        "2024-01-01 :0:1",
+        "2024-01-01 0::1",
+        "2024-01-01 0:0:1.1..2",
+        "2024-01-01 0:0:1.1:2",
+        "2024-01-01 0:0:1.1234567890").foreach { value =>
+        val expected = intercept[IllegalArgumentException] {
+          java.sql.Timestamp.valueOf(value)
+        }
+        val actual = intercept[IllegalArgumentException] {
+          literalForPartitionValue(TimestampNTZType.TIMESTAMP_NTZ, value)
+        }
+        assert(
+          (actual.getClass, actual.getMessage) ===
+            ((expected.getClass, expected.getMessage)),
+          value)
+      }
+    } finally {
+      TimeZone.setDefault(initialZone)
+    }
+  }
+
+  test("legacy UTC timestamp normalization across dates and time fields") {
+    val initialZone = TimeZone.getDefault
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+      val random = new scala.util.Random(42)
+      (1 to 1000).foreach { _ =>
+        val year = 1 + random.nextInt(9999)
+        val month = 1 + random.nextInt(12)
+        val day = 1 + random.nextInt(28)
+        val hour = random.nextInt(100)
+        val minute = random.nextInt(100)
+        val second = random.nextInt(100)
+        val value = f"$year%04d-$month%d-$day%d $hour%d:$minute%d:$second%d.123456789"
+        val expected = InternalUtils.microsSinceEpoch(java.sql.Timestamp.valueOf(value))
+        assert(tryParseTimestamp(value) === expected, value)
+        assert(
+          literalForPartitionValue(TimestampNTZType.TIMESTAMP_NTZ, value).getValue ===
+            expected,
+          value)
+      }
+    } finally {
+      TimeZone.setDefault(initialZone)
+    }
+  }
+
+  test("legacy UTC timestamp syntax compatibility") {
+    val initialZone = TimeZone.getDefault
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+      val random = new scala.util.Random(19)
+      val years = Seq("2024", "0000", "+001", "-001", "202", "abcd", "1582")
+      val months = Seq("1", "01", "+1", "0", "13", "-1", "001", "")
+      val days = Seq("1", "01", "+1", "0", "31", "32", "-1", "")
+      val times = Seq("0", "01", "+1", "-1", "100", "", "x", "0.1")
+      val fractions = Seq("", ".", ".1", ".123456789", ".1234567890", ".1x", ".１２")
+      def pick(values: Seq[String]): String = values(random.nextInt(values.size))
+      def outcome(f: => Long): Either[(Class[_], String), Long] = {
+        try Right(f)
+        catch { case e: Exception => Left((e.getClass, e.getMessage)) }
+      }
+      (1 to 2000).foreach { _ =>
+        val value = s"${pick(years)}-${pick(months)}-${pick(days)} " +
+          s"${pick(times)}:${pick(times)}:${pick(times)}${pick(fractions)}"
+        val expected = outcome(InternalUtils.microsSinceEpoch(java.sql.Timestamp.valueOf(value)))
+        val actual = outcome(
+          literalForPartitionValue(TimestampNTZType.TIMESTAMP_NTZ, value)
+            .getValue.asInstanceOf[Long])
+        assert(actual === expected, value)
+      }
+    } finally {
+      TimeZone.setDefault(initialZone)
+    }
   }
 
   // Test cases for verifying if timestamp can be parsed correctly.

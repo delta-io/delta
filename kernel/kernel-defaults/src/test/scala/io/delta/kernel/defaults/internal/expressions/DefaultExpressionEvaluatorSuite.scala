@@ -18,8 +18,9 @@ package io.delta.kernel.defaults.internal.expressions
 import java.lang.{Boolean => BooleanJ, Double => DoubleJ, Float => FloatJ, Integer => IntegerJ, Long => LongJ}
 import java.math.{BigDecimal => BigDecimalJ}
 import java.sql.{Date, Timestamp}
+import java.time.LocalDateTime
 import java.util
-import java.util.Optional
+import java.util.{Optional, TimeZone}
 
 import scala.jdk.CollectionConverters._
 
@@ -2042,6 +2043,41 @@ class DefaultExpressionEvaluatorSuite extends AnyFunSuite with ExpressionSuiteBa
       assert(outputVector.isNullAt(0) === (deserializedPartVal == null))
       if (deserializedPartVal != null) {
         assert(getValueAsObject(outputVector, 0) === deserializedPartVal)
+      }
+    }
+  }
+
+  Seq(
+    "2024-03-10 02:30:00",
+    "2024-01-15 12:34:56",
+    "2024-03-10 02:30:00.123456789").foreach { value =>
+    Seq(TimestampType.TIMESTAMP, TimestampNTZType.TIMESTAMP_NTZ).foreach { dataType =>
+      test(s"partition predicate $dataType is independent of JVM timezone: $value") {
+        val initialZone = TimeZone.getDefault
+        try {
+          val expected = io.delta.kernel.internal.util.TimestampUtils.toEpochMicros(
+            LocalDateTime.parse(value.replace(' ', 'T')))
+          val expectedLiteral = if (dataType == TimestampType.TIMESTAMP) {
+            Literal.ofTimestamp(expected)
+          } else {
+            Literal.ofTimestampNtz(expected)
+          }
+          def evaluate(zone: String): (Long, Boolean) = {
+            TimeZone.setDefault(TimeZone.getTimeZone(zone))
+            val batch = zeroColumnBatch(1)
+            val partition = new PartitionValueExpression(Literal.ofString(value), dataType)
+            val vector = evaluator(batch.getSchema, partition, dataType).eval(batch)
+            val comparison = new Predicate("=", partition, expectedLiteral)
+            val result = evaluator(batch.getSchema, comparison, BooleanType.BOOLEAN).eval(batch)
+            (vector.getLong(0), !result.isNullAt(0) && result.getBoolean(0))
+          }
+          val utc = evaluate("UTC")
+          val losAngeles = evaluate("America/Los_Angeles")
+          assert(utc === ((expected, true)))
+          assert(losAngeles === utc)
+        } finally {
+          TimeZone.setDefault(initialZone)
+        }
       }
     }
   }
