@@ -82,6 +82,17 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
   protected def metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog]
 
   /**
+   * Returns the next offset if `previousOffset` is a schema change offset, see
+   * [[DeltaSourceMetadataEvolutionSupport.getNextOffsetFromPreviousOffsetIfPendingSchemaChange]]:
+   *  - At `METADATA_CHANGE_INDEX`: the same offset at `POST_METADATA_CHANGE_INDEX`.
+   *  - At `POST_METADATA_CHANGE_INDEX`, while the stream's schema still differs from the table's
+   *    schema at that version: the same offset, so the caller does not read past the change.
+   *  - Otherwise `None`, and the caller reads the file changes after `previousOffset`.
+   */
+  protected def getNextOffsetFromPreviousOffsetIfPendingSchemaChange(
+      previousOffset: DeltaSourceOffset): Option[DeltaSourceOffset]
+
+  /**
    * Checks read-incompatible schema changes once at stream (re)start, see
    * [[DeltaSourceBase.checkReadIncompatibleSchemaChangeOnStreamStartOnce]].
    */
@@ -631,6 +642,51 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
         lastFileChange.get.index,
         fromVersion,
         isInitialSnapshot))
+    }
+  }
+
+  /**
+   * Return the next offset when previous offset exists.
+   *
+   * On a restart, each source does its own setup before it calls this: it initializes the metadata
+   * tracking log and checks the read schema when needed (V1 in the recovery `getBatch`, V2 in
+   * `initMetadataTrackingAndCheckSchemaOnRestart`). The schema check in this method covers only the
+   * version of `previousOffset`, so it does not replace that setup.
+   */
+  protected def getNextOffsetFromPreviousOffset(
+      previousOffset: DeltaSourceOffset,
+      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
+    if (trackingMetadataChange) {
+      getNextOffsetFromPreviousOffsetIfPendingSchemaChange(previousOffset) match {
+        case None =>
+        case updatedPreviousOffsetOpt =>
+          // Stop generating new offset if there were pending schema changes
+          return updatedPreviousOffsetOpt
+      }
+    }
+
+    val changes = getFileChangesWithRateLimit(
+      previousOffset.reservoirVersion,
+      previousOffset.index,
+      previousOffset.isInitialSnapshot,
+      limits)
+
+    val lastFileChange = DeltaSource.iteratorLast(changes)
+
+    if (lastFileChange.isEmpty) {
+      Some(previousOffset)
+    } else {
+      // Similarly, block latestOffset() from generating an invalid offset by proactively
+      // verifying incompatible schema changes under column mapping. See more details in the
+      // method scala doc.
+      checkReadIncompatibleSchemaChangeOnStreamStartOnce(
+        previousOffset.reservoirVersion, batchEndVersionOpt = None)
+      Some(DeltaSource.buildOffsetFromIndexedFile(
+        tableId,
+        lastFileChange.get.version,
+        lastFileChange.get.index,
+        previousOffset.reservoirVersion,
+        previousOffset.isInitialSnapshot))
     }
   }
 
