@@ -165,6 +165,10 @@ public class ParquetFileReader {
             Utils.closeCloseablesSilently(fileReader, reader);
             throw new KernelEngineException(
                 "Error reading Parquet file: " + fileStatus.getPath(), e);
+          } catch (RuntimeException e) {
+            // Converter construction can fail after the file stream is open.
+            Utils.closeCloseablesSilently(fileReader, reader);
+            throw e;
           }
         }
       }
