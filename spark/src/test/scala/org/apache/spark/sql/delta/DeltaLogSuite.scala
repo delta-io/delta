@@ -293,7 +293,7 @@ class DeltaLogSuite extends QueryTest
         spark.range(0).write.format("delta").save(dir.getCanonicalPath)
         val log = DeltaLog.forTable(spark, new Path(dir.getCanonicalPath))
         val count = FileActionPathIndex.MaxInMemoryEntries + 1
-        val files = (0 until count).map { i =>
+        val files: Seq[AddFile] = (0 until count).map { i =>
           createTestAddFile(s"paired-$i.parquet", size = i + 1L, stats = """{"numRecords":2}""")
         }
         val removed = createTestAddFile("removed.parquet", size = 31L)
@@ -302,7 +302,8 @@ class DeltaLogSuite extends QueryTest
         val bitmap = RoaringBitmapArray(0L)
         val dv = DeletionVectorDescriptor.inlineInLog(
           bitmap.serializeAsByteArray(RoaringBitmapArrayFormat.Portable), bitmap.cardinality)
-        val (adds, removes) = files.map(_.removeRows(dv, updateStats = true)).unzip
+        val (adds, removes) = files.map(_.removeRows(
+          dv, updateStats = true)).unzip
         val actions = removes.reverse ++ Seq(removed.remove, added) ++ adds
         val events = Log4jUsageLogger.track {
           val committed = log.startTransaction().commit(actions, DeltaOperations.ManualUpdate)
