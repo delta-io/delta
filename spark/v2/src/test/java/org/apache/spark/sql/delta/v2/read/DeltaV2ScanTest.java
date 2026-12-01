@@ -12,8 +12,10 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
+import org.apache.spark.sql.delta.InvalidProtocolVersionException;
 import java.io.File;
 import java.lang.reflect.Field;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1050,6 +1052,36 @@ public class DeltaV2ScanTest extends DeltaV2PartitionedTableTestBase {
 
     assertNotEquals(scan1, scan2);
     assertNotEquals(scan1.hashCode(), scan2.hashCode());
+  }
+
+  @Test
+  public void testToMicroBatchStreamFailsLikeV1OnUnsupportedProtocol(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String tblName = "stream_unsupported_protocol";
+    withTable(
+        new String[] {tblName},
+        () -> {
+          spark.sql(
+              String.format("CREATE TABLE %s (id INT) USING delta LOCATION '%s'", tblName, path));
+          spark.sql(String.format("INSERT INTO %s VALUES (1)", tblName));
+          DeltaV2Table v2Table =
+              new DeltaV2Table(Identifier.of(new String[] {"default"}, tblName), path);
+          DeltaV2Scan scan = asDeltaV2Scan(v2Table.newScanBuilder(options).build());
+
+          // A stream (re)start loads the latest snapshot, whose reader version Kernel rejects.
+          Files.writeString(
+              new File(tempDir, "_delta_log/00000000000000000002.json").toPath(),
+              "{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":2}}\n");
+          InvalidProtocolVersionException error =
+              assertThrows(
+                  InvalidProtocolVersionException.class,
+                  () -> scan.toMicroBatchStream(path + "/_checkpoint"));
+          assertEquals("DELTA_INVALID_PROTOCOL_VERSION", error.getCondition());
+          assertEquals("KD004", error.getSqlState());
+          assertNotNull(error.getCause());
+          assertEquals(4, error.readerRequiredVersion());
+        });
   }
 
   @Test

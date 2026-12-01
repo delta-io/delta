@@ -480,6 +480,41 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   }
 
   @Test
+  public void testLatestOffset_unsupportedProtocolFailsLikeV1(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            emptyDeltaOptions());
+    Offset firstEndOffset = stream.latestOffset(stream.initialOffset(), ReadLimit.allAvailable());
+
+    // A later commit sets a reader version that Kernel rejects. The stream must fail with V1's
+    // error.
+    Files.writeString(
+        new File(tempDir, "_delta_log/00000000000000000002.json").toPath(),
+        "{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":2}}\n");
+    InvalidProtocolVersionException error =
+        assertThrows(
+            InvalidProtocolVersionException.class,
+            () -> stream.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+    assertEquals("DELTA_INVALID_PROTOCOL_VERSION", error.getCondition());
+    assertEquals("KD004", error.getSqlState());
+    assertNotNull(error.getCause());
+    assertEquals(4, error.readerRequiredVersion());
+  }
+
+  @Test
   public void testInitialOffset_noDataRemainsFirstBatch(@TempDir File tempDir) throws Exception {
     String testTablePath = tempDir.getAbsolutePath();
     String testTableName = "test_initial_offset_no_data_" + System.nanoTime();

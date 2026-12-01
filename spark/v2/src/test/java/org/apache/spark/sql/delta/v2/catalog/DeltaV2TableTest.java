@@ -36,6 +36,7 @@ import static org.mockito.Mockito.when;
 import java.io.File;
 import java.lang.reflect.Method;
 import java.net.URI;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -62,6 +63,7 @@ import org.apache.spark.sql.connector.catalog.SupportsWrite;
 import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.connector.write.LogicalWriteInfo;
 import org.apache.spark.sql.delta.DeltaOptions;
+import org.apache.spark.sql.delta.InvalidProtocolVersionException;
 import org.apache.spark.sql.delta.Snapshot;
 import org.apache.spark.sql.delta.catalog.DeltaTableV2;
 import org.apache.spark.sql.delta.sources.DeltaSQLConf;
@@ -1198,6 +1200,36 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
           assertEquals(
               "Schema tracking location is not supported for Delta streaming source",
               ex.getMessage());
+        });
+  }
+
+  /**
+   * A table whose reader version Kernel does not support fails at construction with V1's error,
+   * so a new query on it fails like V1 before a stream starts.
+   */
+  @Test
+  public void testConstructorFailsLikeV1OnUnsupportedProtocol(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String tableName = "unsupported_protocol_table";
+    withTable(
+        new String[] {tableName},
+        () -> {
+          spark.sql(
+              String.format(
+                  "CREATE TABLE %s (id INT) USING delta LOCATION '%s'", tableName, path));
+          spark.sql(String.format("INSERT INTO %s VALUES (1)", tableName));
+          Files.writeString(
+              new File(tempDir, "_delta_log/00000000000000000002.json").toPath(),
+              "{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":2}}\n");
+          Identifier identifier = Identifier.of(new String[] {"default"}, tableName);
+          InvalidProtocolVersionException error =
+              assertThrows(
+                  InvalidProtocolVersionException.class, () -> new DeltaV2Table(identifier, path));
+          assertEquals("DELTA_INVALID_PROTOCOL_VERSION", error.getCondition());
+          assertEquals("KD004", error.getSqlState());
+          assertEquals(4, error.readerRequiredVersion());
+          assertNotNull(error.getCause());
         });
   }
 

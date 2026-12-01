@@ -48,6 +48,13 @@ class DeltaV2SourceSuite extends DeltaSourceSuite with V2ForceTest {
     )
   }
 
+  /**
+   * V1 cannot parse a reader version of 3 or more without reader features, so V2 writes its own
+   * protocol, which Kernel rejects by version.
+   */
+  override protected def unsupportedReaderProtocolJson: String =
+    """{"protocol":{"minReaderVersion":4,"minWriterVersion":2}}"""
+
   override protected def shouldPassTests: Set[String] = DeltaV2SourceSuite.PassingTests
 
   override protected def shouldFailTests: Set[String] = DeltaV2SourceSuite.FailingTests
