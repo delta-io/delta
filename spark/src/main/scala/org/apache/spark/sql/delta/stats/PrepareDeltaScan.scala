@@ -254,17 +254,20 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
       }
     }
 
-    // Like `prepareDeltaScan`, skip plans that will be planned again through a V1 write fallback
-    // within the transaction.
-    if (writeWillFallBackToV1(plan)) return plan
+    // Like `prepareDeltaScan`, skip subqueries, which are prepared together with the plan that
+    // contains them, and plans that will be planned again through a V1 write fallback within the
+    // transaction.
+    if (isSubqueryRoot(plan) || writeWillFallBackToV1(plan)) return plan
 
     // Statistics based skipping is off, so don't list files here: scans fall back to just
-    // partition pruning at planning time. Still pin each scan to the snapshot that it would read
-    // now, like a time travel scan, so that all file listings of the scan return the same files.
+    // partition pruning at planning time. Still pin each scan, like a time travel scan, to the
+    // snapshot that `prepareDeltaScan` would read, so that the scans of a table in a query or
+    // transaction read the same snapshot, and all file listings of a scan return the same files.
     // E.g. a scan reads deletion vectors only if the files listed when planning it have any.
-    plan transform {
+    transformWithSubqueries(plan) {
       case scan @ DeltaTable(index: TahoeLogFileIndex) if !index.isTimeTravelQuery =>
-        DeltaTableUtils.replaceFileIndex(scan, index.pinSnapshot())
+        val snapshot = getDeltaScanGenerator(index).snapshotToScan
+        DeltaTableUtils.replaceFileIndex(scan, index.pinSnapshot(snapshot))
     }
   }
 

@@ -347,15 +347,11 @@ case class TahoeLogFileIndex(
   }
 
   /**
-   * Returns an index pinned to the snapshot that this index would scan now. Like a time travel
-   * index, the returned index lists files from that same snapshot every time.
+   * Returns a copy of this index pinned to the given snapshot of its table, e.g. one returned by
+   * [[getSnapshot]]. Like a time travel index, the copy lists files from that snapshot every time.
    */
-  def pinSnapshot(): TahoeLogFileIndex = {
-    if (isTimeTravelQuery) {
-      this
-    } else {
-      copy(snapshotAtAnalysis = getSnapshot, isTimeTravelQuery = true)
-    }
+  def pinSnapshot(snapshot: Snapshot): TahoeLogFileIndex = {
+    copy(snapshotAtAnalysis = snapshot, isTimeTravelQuery = true)
   }
 
   override def matchingFiles(
