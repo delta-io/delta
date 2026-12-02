@@ -72,6 +72,73 @@ class SchemaValidationSuite
 
   def cloneSession(spark: SparkSession): SparkSession = spark.cloneSession()
 
+  test("reject a reordered partition layout after analysis") {
+    withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        sql("SELECT 1 AS id, 10 AS p, 20 AS q").write.format("delta")
+          .option(DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.key, "true")
+          .option(DeltaConfigs.COLUMN_MAPPING_MODE.key, "none")
+          .partitionBy("p", "q").save(path)
+        def readPartition: DataFrame = spark.read.format("delta").load(path)
+          .where("p = 11 AND q = 22").select("p", "q")
+        val stale = readPartition
+        val _ = stale.queryExecution.analyzed
+
+        sql("SELECT 2 AS id, 11 AS p, 22 AS q").write.format("delta").mode("overwrite")
+          .option("overwriteSchema", "true").partitionBy("q", "p").save(path)
+        checkAnswer(readPartition, Seq(Row(11, 22)))
+        val e = intercept[DeltaAnalysisException] { stale.collect() }
+        checkError(e, "DELTA_SCHEMA_CHANGE_SINCE_ANALYSIS", "KD007", Map(
+          "schemaDiff" -> "Partition columns at analysis: [`p`, `q`]; at read: [`q`, `p`].",
+          "legacyFlagMessage" -> ""))
+      }
+    }
+  }
+
+  test("read a transaction snapshot from before a name-mapping upgrade") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      val table = s"delta.`$path`"
+      sql(s"CREATE TABLE $table(id INT, payload INT) USING delta " +
+        "TBLPROPERTIES ('delta.columnMapping.mode' = 'none')")
+      sql(s"INSERT INTO $table VALUES (1, 7)")
+      val log = DeltaLog.forTable(spark, path)
+      val unmappedTxn = log.startTransaction()
+      sql(s"""ALTER TABLE $table SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name',
+             | 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')""".stripMargin)
+      val mappedTxn = log.startTransaction()
+      sql(s"INSERT INTO $table VALUES (2, 8)")
+
+      def readTable: DataFrame = spark.read.format("delta").load(path).select("id", "payload")
+      checkAnswer(readTable, Seq(Row(1, 7), Row(2, 8)))
+      for (skipping <- Seq(false, true)) {
+        withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skipping.toString) {
+          val latest = readTable
+          val _ = latest.queryExecution.analyzed
+          OptimisticTransaction.withActive(unmappedTxn) { checkAnswer(latest, Seq(Row(1, 7))) }
+        }
+      }
+
+      sql(s"ALTER TABLE $table DROP COLUMN payload")
+      val ids = spark.read.format("delta").load(path).select("id")
+      OptimisticTransaction.withActive(mappedTxn) { checkAnswer(ids, Seq(Row(1))) }
+      sql(s"ALTER TABLE $table ADD COLUMNS (payload INT)")
+      def assertIncompatible(txn: OptimisticTransaction): Unit = {
+        val latest = readTable
+        val e = intercept[DeltaAnalysisException] {
+          OptimisticTransaction.withActive(txn) { latest.collect() }
+        }
+        assert(e.getCondition == "DELTA_SCHEMA_CHANGE_SINCE_ANALYSIS")
+      }
+      assertIncompatible(unmappedTxn)
+      assertIncompatible(mappedTxn)
+
+      sql(s"ALTER TABLE $table SET TBLPROPERTIES ('delta.columnMapping.mode' = 'none')")
+      assertIncompatible(mappedTxn)
+    }
+  }
+
   test("validate each relation when reusing a snapshot after a mapped column is replaced") {
     withTempDir { dir =>
       val path = dir.getCanonicalPath
