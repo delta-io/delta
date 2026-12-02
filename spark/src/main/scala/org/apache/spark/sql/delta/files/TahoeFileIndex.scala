@@ -331,18 +331,16 @@ case class TahoeLogFileIndex(
   }
 
   private[delta] def validateSnapshotForRead(snapshotToScan: Snapshot): Snapshot = {
-    // Always check read compatibility with column mapping tables
     if (checkSchemaOnRead) {
-      // Ensure that the schema hasn't changed in an incompatible manner since analysis time:
-      // 1. Check logical schema incompatibility
-      // 2. Check column mapping read compatibility. The above check is not sufficient
-      //    when the schema's logical names are not changing but the underlying physical name has
-      //    changed. In this case, the data files cannot be read using the old schema any more.
-      val snapshotSchema = snapshotToScan.metadata.schema
-      if (!SchemaUtils.isReadCompatible(snapshotAtAnalysis.schema, snapshotSchema) ||
-          !DeltaColumnMapping.hasNoColumnMappingSchemaChanges(
-            snapshotToScan.metadata, snapshotAtAnalysis.metadata)) {
-        throw DeltaErrors.schemaChangedSinceAnalysis(snapshotAtAnalysis.schema, snapshotSchema)
+      val reader = snapshotAtAnalysis.metadata
+      val data = snapshotToScan.metadata
+      if (!SchemaUtils.isReadCompatible(
+          existingSchema = reader.schema,
+          readSchema = data.schema,
+          newPartitionColumns = data.partitionColumns,
+          oldPartitionColumns = reader.partitionColumns) ||
+          !DeltaColumnMapping.isColumnMappingReadCompatible(snapshotAtAnalysis, snapshotToScan)) {
+        throw DeltaErrors.schemaChangedSinceAnalysis(snapshotAtAnalysis, snapshotToScan)
       }
     }
 

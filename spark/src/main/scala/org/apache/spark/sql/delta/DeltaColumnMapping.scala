@@ -683,6 +683,39 @@ trait DeltaColumnMappingBase extends DeltaLogging {
     getLogicalNameToPhysicalNameMap(schema).map(_.swap)
   }
 
+  /** Can the analyzed reader resolve its fields in the snapshot selected for a batch scan? */
+  private[delta] def isColumnMappingReadCompatible(
+      atAnalysis: SnapshotDescriptor,
+      toScan: SnapshotDescriptor): Boolean = {
+    val reader = atAnalysis.metadata
+    val data = toScan.metadata
+    if (toScan.version >= atAnalysis.version) {
+      return hasNoColumnMappingSchemaChanges(newMetadata = data, oldMetadata = reader)
+    }
+
+    // The transaction can predate analysis. A name-mapped reader can read pre-upgrade files
+    // by their original names; an ID-mapped reader cannot assume those files have field IDs.
+    val readerMode = reader.columnMappingMode
+    val dataMode = data.columnMappingMode
+    if (dataMode != readerMode && !(dataMode == NoMapping && readerMode == NameMapping)) {
+      return false
+    }
+    if (readerMode == NoMapping) return true
+
+    // Older files may contain extra fields. Only the identities requested by the reader matter.
+    val dataFields = if (dataMode == NoMapping) {
+      SchemaMergingUtils.explode(data.schema).toMap
+    } else {
+      getPhysicalNameFieldMap(data.schema)
+    }
+    getPhysicalNameFieldMap(reader.schema).forall { case (path, field) =>
+      dataFields.get(path).exists { dataField =>
+        field.name == dataField.name &&
+          (readerMode != IdMapping || getColumnId(field) == getColumnId(dataField))
+      }
+    }
+  }
+
   /**
    * Returns true if Column Mapping mode is enabled and the newMetadata's schema, when compared to
    * the currentMetadata's schema, is indicative of a DROP COLUMN operation.
