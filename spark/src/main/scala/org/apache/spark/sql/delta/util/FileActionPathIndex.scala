@@ -36,7 +36,10 @@ private[delta] object FileActionPathIndex extends FileActionPathIndex {
     val batch = new HashMap[String, FileAction]()
     while (indexed.hasNext) {
       batch.clear()
-      indexed.take(MaxInMemoryEntries).foreach(file => batch.put(file.path, file))
+      while (batch.size() < MaxInMemoryEntries && indexed.hasNext) {
+        val file = indexed.next()
+        batch.put(file.path, file)
+      }
       probes.foreach { file =>
         val entry = batch.get(file.path)
         if (entry != null) matched(entry.getFileSize, entry.dataChange, file)
