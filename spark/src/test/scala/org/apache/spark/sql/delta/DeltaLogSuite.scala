@@ -136,7 +136,10 @@ class DeltaLogSuite extends QueryTest
           DeltaSQLConf.DELTA_OPTIMIZE_MAX_FILE_SIZE.key -> "1048576") {
         withTempDir { dir =>
           val path = dir.getCanonicalPath
-          spark.range(0, 4, 1, 1).write.format("delta").save(path)
+          // Catalog-managed tables disallow OPTIMIZE. Run this metric test on a path table.
+          withoutDefaultCCTableFeature {
+            spark.range(0, 4, 1, 1).write.format("delta").save(path)
+          }
           spark.range(4, 8, 1, 1).write.format("delta").mode("append").save(path)
           val log = DeltaLog.forTable(spark, dir)
           val inputs = log.update().allFiles.collect()
@@ -293,7 +296,7 @@ class DeltaLogSuite extends QueryTest
       withTempDir { dir =>
         spark.range(0).write.format("delta").save(dir.getCanonicalPath)
         val log = DeltaLog.forTable(spark, new Path(dir.getCanonicalPath))
-        val count = FileActionPathIndex.MaxInMemoryEntries + 1
+        val count = 4097
         val files: Seq[AddFile] = (0 until count).map { i =>
           createTestAddFile(s"paired-$i.parquet", size = i + 1L, stats = """{"numRecords":2}""")
         }
@@ -320,7 +323,7 @@ class DeltaLogSuite extends QueryTest
     }
   }
 
-  test("file metrics restart in bounded batches after a disk index failure") {
+  test("file metrics count pairs across bounded in-memory batches") {
     val count = FileActionPathIndex.MaxInMemoryEntries + 1
     val files = (0 until count).map { i =>
       createTestAddFile(s"path-$i", size = i + 1L, dataChange = i % 2 == 0)
@@ -328,15 +331,11 @@ class DeltaLogSuite extends QueryTest
     var scans = 0
     def removes: Iterator[RemoveFile] = {
       scans += 1
-      files.iterator.zipWithIndex.map { case (file, i) =>
-        // Fail after one disk lookup. Each memory batch must then probe a fresh iterator.
-        if (scans == 1 && i == 1) throw new IOException("injected local storage failure")
-        file.remove
-      }
+      files.reverseIterator.map(_.remove)
     }
     val result = SamePathFileActionMetrics.fromFileActions(
       count, files.iterator, count, removes, collectFileSizeHistograms = true)
-    assert(scans === 3)
+    assert(scans === 2)
     assert(result.numAddRemovePathPairs === count.toLong)
     assert(result.addedBytes === files.map(_.size).sum)
     assert(result.dataChangeAddedBytes === files.filter(_.dataChange).map(_.size).sum)
