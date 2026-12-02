@@ -80,8 +80,8 @@ class PrepareDeltaSharingScan(override val spark: SparkSession) extends PrepareD
           SqlDeltaTableUtils.isPredicatePartitionColumnsOnly(e, partitionCols, spark)
         }
         logInfo(s"Classified filters: partition: $partitionFilters, data: $dataFilters")
-        val fileIndex = sharingIndex.asTahoeFileIndex(partitionFilters, dataFilters).pinSnapshot()
-        SqlDeltaTableUtils.replaceFileIndex(scan, fileIndex)
+        val fileIndex = sharingIndex.asTahoeFileIndex(partitionFilters, dataFilters)
+        SqlDeltaTableUtils.replaceFileIndex(scan, fileIndex.pinSnapshot(fileIndex.getSnapshot))
     }
   }
 
