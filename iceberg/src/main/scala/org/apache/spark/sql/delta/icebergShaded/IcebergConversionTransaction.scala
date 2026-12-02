@@ -330,6 +330,13 @@ class IcebergConversionTransaction(
       this
     }
 
+
+    // deltaCommitVersion is not used because ExpireSnapshot does not produce new snapshot
+    override def commit(deltaCommitVersion: Long): Unit = {
+      assert(!committed, "Already committed.")
+      impl.commit()
+      committed = true
+    }
     override def opType: String = "expireSnapshot"
   }
 
