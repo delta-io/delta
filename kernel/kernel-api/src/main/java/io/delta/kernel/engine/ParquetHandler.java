@@ -52,6 +52,13 @@ public interface ParquetHandler {
    * name. When trying to find the column in Parquet by name, first case-sensitive match is used. If
    * not found then a case-insensitive match is attempted.
    *
+   * <p>If a requested data column (not a metadata column) in {@code physicalSchema} is not found in
+   * the Parquet file, it must be returned as null. For a nested field, this applies within its
+   * parent: the missing field is null in every row where the parent struct is non-null, and a null
+   * parent struct remains null, even when none of its requested fields are in the file. A field of
+   * type {@link io.delta.kernel.types.VoidType} is always returned as null. The default
+   * implementation does not support reading maps whose key type is VOID.
+   *
    * @param fileIter Iterator of files to read data from.
    * @param physicalSchema Select list of columns to read from the Parquet file.
    * @param predicate Optional predicate which the Parquet reader can optionally use to prune rows
