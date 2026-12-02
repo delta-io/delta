@@ -125,15 +125,17 @@ public class TransactionMetrics {
    *   <li>Resets addFilesCounter, removeFilesCounter, totalActionsCounter,
    *       addFilesSizeInBytesCounter, removeFilesSizeInBytesCounter,
    *       numDeletionVectorsDeltaCounter, and numDeletedRecordsDeltaCounter to 0
-   *   <li>Sets tableFileSizeHistogram to be empty since we don't know the updated distribution
-   *       after the conflicting txn committed
+   *   <li>Sets tableFileSizeHistogram to a copy of {@code rebasedTableFileSizeHistogram}, the
+   *       table's histogram as of the winning commit this transaction rebased onto. When that is
+   *       empty we don't know the distribution to retry against, so the histogram is dropped.
    * </ul>
    *
    * Action counters / tableFileSizeHistogram may be partially incremented if an action iterator is
    * not read to completion (i.e. if an exception interrupts a file write). This allows us to reset
    * the counters so that we can increment them correctly from 0 on a retry.
    */
-  public void resetActionMetricsForRetry() {
+  public void resetActionMetricsForRetry(
+      Optional<FileSizeHistogram> rebasedTableFileSizeHistogram) {
     addFilesCounter.reset();
     addFilesSizeInBytesCounter.reset();
     removeFilesCounter.reset();
@@ -141,9 +143,12 @@ public class TransactionMetrics {
     removeFilesSizeInBytesCounter.reset();
     numDeletionVectorsDeltaCounter.reset();
     numDeletedRecordsDeltaCounter.reset();
-    // For now, on retry we set tableFileSizeHistogram = Optional.empty() because we don't know the
-    // correct state of tableFileSizeHistogram after conflicting transaction has committed
-    tableFileSizeHistogram = Optional.empty();
+    // Copy so that a later failed attempt cannot modify the histogram we would retry from again.
+    tableFileSizeHistogram =
+        rebasedTableFileSizeHistogram.map(
+            histogram ->
+                FileSizeHistogram.fromFileSizeHistogramResult(
+                    histogram.captureFileSizeHistogramResult()));
   }
 
   public TransactionMetricsResult captureTransactionMetricsResult() {
