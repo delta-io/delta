@@ -546,7 +546,51 @@ class ChecksumSimpleStatsSuite extends ChecksumStatsSuiteBase with LogReplayBase
         commitSimple(losingTxn, retryEngine, addFileToRow(addFile("loser.parquet", Some(7L))))
       assert(result.getVersion === 2)
       assert(attempts === 2)
-      checkCrcCorrect(engine, path, 2, 3, 300, None, Some(3L), Some(15L))
+      // The winning commit's histogram is carried over to the retry, so it is not dropped.
+      checkCrcCorrect(
+        engine,
+        path,
+        2,
+        3,
+        300,
+        Some(histogramForSize100Files(3)),
+        Some(3L),
+        Some(15L))
+    }
+  }
+
+  test("SIMPLE CRC does not double count a failed attempt that follows a conflict") {
+    withTempDirAndEngine { (path, engine) =>
+      commitSimple(getCreateTxn(engine, path, testSchema), engine, addFileToRow(addFile("initial")))
+
+      val fileIO = new HadoopFileIO(new Configuration())
+      var attempts = 0
+      val retryEngine = new DefaultEngine(fileIO) {
+        private val handler = new DefaultJsonHandler(fileIO) {
+          override def writeJsonFileAtomically(
+              filePath: String,
+              data: CloseableIterator[Row],
+              overwrite: Boolean): Unit = {
+            if (filePath.endsWith(".json")) {
+              attempts += 1
+              if (attempts <= 2) {
+                // Both failed attempts consume the actions, which updates the histogram.
+                while (data.hasNext) data.next()
+                if (attempts == 1) throw new FileAlreadyExistsException(filePath)
+                throw new java.io.IOException("Transient network error")
+              }
+            }
+            super.writeJsonFileAtomically(filePath, data, overwrite)
+          }
+        }
+        override def getJsonHandler: DefaultJsonHandler = handler
+      }
+      val losingTxn = getUpdateTxn(retryEngine, path)
+      commitSimple(getUpdateTxn(engine, path), engine, addFileToRow(addFile("winner")))
+      val result = commitSimple(losingTxn, retryEngine, addFileToRow(addFile("loser")))
+      assert(result.getVersion === 2)
+      assert(attempts === 3)
+      checkCrcCorrect(engine, path, 2, 3, 300, Some(histogramForSize100Files(3)))
     }
   }
 
