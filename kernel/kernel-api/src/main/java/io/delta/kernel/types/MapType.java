@@ -45,14 +45,23 @@ public class MapType extends DataType {
   }
 
   /**
-   * The Delta protocol does not support collated string types as map keys. Only StringType with the
-   * default UTF8_BINARY collation is allowed.
+   * The Delta protocol does not support collated string types or the file type as map keys. Only
+   * StringType with the default UTF8_BINARY collation is allowed.
    *
    * @see <a
    *     href="https://github.com/delta-io/delta/blob/master/protocol_rfcs/collated-string-type.md">
    *     Collated String Type RFC</a>
    */
   private static void validateKeyType(DataType keyType) {
+    // A `file` is not comparable, so it cannot be (part of) a map key at any depth. It is allowed
+    // as a map value and as an array element.
+    if (FileType.containsFileType(keyType)) {
+      throw new IllegalArgumentException(
+          String.format(
+              "MapType does not support keys that contain the file type, because file is not "
+                  + "comparable. Found key type '%s'.",
+              keyType));
+    }
     if (keyType instanceof StringType && !((StringType) keyType).isUTF8BinaryCollated()) {
       throw new IllegalArgumentException(
           String.format(

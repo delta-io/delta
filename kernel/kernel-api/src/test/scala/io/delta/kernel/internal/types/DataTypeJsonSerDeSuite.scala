@@ -79,7 +79,8 @@ class DataTypeJsonSerDeSuite extends AnyFunSuite {
     ("\"geography\"", GeographyType.ofDefault()),
     ("\"geography(EPSG:4326)\"", new GeographyType("EPSG:4326", "spherical")),
     ("\"geography(vincenty)\"", new GeographyType("OGC:CRS84", "vincenty")),
-    ("\"geography(EPSG:3857, vincenty)\"", new GeographyType("EPSG:3857", "vincenty"))).foreach {
+    ("\"geography(EPSG:3857, vincenty)\"", new GeographyType("EPSG:3857", "vincenty")),
+    ("\"file\"", FileType.FILE)).foreach {
     case (json, dataType) =>
       test("serialize/deserialize: " + dataType) {
         testRoundTrip(json, dataType)
@@ -519,6 +520,52 @@ class DataTypeJsonSerDeSuite extends AnyFunSuite {
       new StructType()
         .add("geoms", new ArrayType(GeometryType.ofDefault(), false), true)
         .add("geogs", new ArrayType(new GeographyType("OGC:CRS84", "vincenty"), true), false))
+  }
+
+  test("serialize/deserialize: file as nested types") {
+    // The JSON encoding of `file` is the bare type name wherever it appears, like `variant`.
+    assert(serialize(FileType.FILE) === "\"file\"")
+
+    // Array element
+    testRoundTrip(arrayTypeJson("\"file\"", false), new ArrayType(FileType.FILE, false))
+
+    // Map value
+    testRoundTrip(
+      mapTypeJson("\"string\"", "\"file\"", true),
+      new MapType(StringType.STRING, FileType.FILE, true))
+
+    // Struct fields, including a `file` nested in a struct and an array of `file` in a struct
+    testRoundTrip(
+      structTypeJson(Seq(
+        structFieldJson("f", "\"file\"", true),
+        structFieldJson(
+          "nested",
+          structTypeJson(Seq(
+            structFieldJson("inner", "\"file\"", false),
+            structFieldJson("files", arrayTypeJson("\"file\"", true), true))),
+          true))),
+      new StructType()
+        .add("f", FileType.FILE, true)
+        .add(
+          "nested",
+          new StructType()
+            .add("inner", FileType.FILE, false)
+            .add("files", new ArrayType(FileType.FILE, true), true),
+          true))
+  }
+
+  test("parseDataType: file type name is case-sensitive") {
+    Seq("FILE", "File").foreach { name =>
+      checkError[IllegalArgumentException](
+        s"\"$name\"",
+        s"$name is not a supported delta data type")
+    }
+  }
+
+  test("parseDataType: file in a map key is rejected") {
+    checkError[IllegalArgumentException](
+      mapTypeJson("\"file\"", "\"string\"", true),
+      "MapType does not support keys that contain the file type")
   }
 
   test("serialize/deserialize: special characters for column name") {

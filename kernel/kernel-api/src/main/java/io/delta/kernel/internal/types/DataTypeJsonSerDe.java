@@ -473,6 +473,8 @@ public class DataTypeJsonSerDe {
       return GeometryType.ofDefault();
     } else if (name.equals("geography")) {
       return GeographyType.ofDefault();
+    } else if (name.equals(FileType.TYPE_NAME)) {
+      return FileType.FILE;
     } else if ("void".equalsIgnoreCase(name)) {
       // Earlier versions of Delta had VOID type which is not specified in Delta Protocol.
       // It is not readable or writable. Throw a user-friendly error message.
@@ -583,6 +585,8 @@ public class DataTypeJsonSerDe {
     } else if (dataType instanceof GeographyType) {
       GeographyType geographyType = (GeographyType) dataType;
       gen.writeString(geographyType.simpleString());
+    } else if (dataType instanceof FileType) {
+      gen.writeString(FileType.TYPE_NAME);
     } else {
       gen.writeString(dataType.toString());
     }
