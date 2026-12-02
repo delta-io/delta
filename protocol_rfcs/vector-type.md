@@ -1,5 +1,5 @@
 # Vector Data Type
-**Associated Github issue for discussions: https://github.com/delta-io/delta/issues/XXXX**
+**Associated Github issue for discussions: https://github.com/delta-io/delta/issues/8392**
 
 ## Motivation
 
