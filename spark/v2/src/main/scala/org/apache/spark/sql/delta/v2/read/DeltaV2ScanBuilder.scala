@@ -24,7 +24,8 @@ import scala.util.control.NonFatal
 import io.delta.kernel.engine.Engine
 import org.apache.spark.sql.delta.v2.read.cdc.CDCSchemaContext
 
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.{DeltaErrors, Snapshot}
+import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.DeltaScan
 import org.apache.spark.sql.delta.v2.DeltaV2Logging
@@ -34,14 +35,16 @@ import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils
 import org.apache.hadoop.fs.Path
 
+import org.apache.spark.internal.MDC
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, ExprId}
+import org.apache.spark.sql.catalyst.expressions.MetadataAttribute
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, Statistics, SupportsPushDownLimit, SupportsPushDownRequiredColumns}
-import org.apache.spark.sql.execution.datasources.DataSourceUtils
+import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FileFormat}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SupportsPushDownCatalystFilters
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{MetadataBuilder, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 /**
@@ -104,6 +107,9 @@ private[read] class DeltaV2ScanBuilder(
 
   private var requiredDataSchema: StructType = dataSchema
   private lazy val tablePathForLogging: Path = initialSnapshot.dataPath
+  private val loggingSqlConf: SQLConf = SQLConf.get
+  private lazy val redactedTablePathForLogging: String =
+    redactPath(tablePathForLogging, loggingSqlConf)
 
   // Pushed partition + data catalyst filters (their union drives V1 filesForScan skipping).
   private var partitionCatalystFilters: Array[Expression] = Array.empty
@@ -124,6 +130,18 @@ private[read] class DeltaV2ScanBuilder(
       // filters are exact and need no re-evaluation. ScanBuilder mutations can be cumulative, so a
       // later pushFilters call must not make an earlier residual safe to ignore.
       hasPostScanResidualFilters |= dataFilters.nonEmpty
+      logDebug {
+        val residualMessage = if (hasPostScanResidualFilters) {
+          log"Classified Delta V2 scan filters with post-scan residuals for "
+        } else {
+          log"Classified Delta V2 scan filters without post-scan residuals for "
+        }
+        residualMessage +
+          log"${MDC(DeltaLogKeys.PATH, redactedTablePathForLogging)}: partition filters " +
+          log"${MDC(DeltaLogKeys.PARTITION_FILTER, renderFiltersForLogging(partitionFilters))}, " +
+          log"data-skipping filters " +
+          log"${MDC(DeltaLogKeys.DATA_FILTER, renderFiltersForLogging(dataFilters))}"
+      }
       dataFilters
     }
 
@@ -133,13 +151,39 @@ private[read] class DeltaV2ScanBuilder(
   override def pruneColumns(requiredSchema: StructType): Unit =
     recordFrameProfile("scanBuilder.pruneColumns") {
       Objects.requireNonNull(requiredSchema, "requiredSchema is null")
+      val schemaWithMetadata = restoreMetadataStructMarker(requiredSchema)
       // Keep metadata `_metadata` distinct from partition `_Metadata` in case-sensitive queries.
       // CDC filtering must match CDCSchemaContext's case-insensitive schema validation.
       requiredDataSchema = new StructType(
-        requiredSchema.fields.filter { f =>
+        schemaWithMetadata.fields.filter { f =>
           !partitionColumnNames.contains(f.name) && !CDCSchemaContext.isCDCColumn(f.name)
         })
+      logDebug(log"Pruned Delta V2 scan schema request for " +
+        log"${MDC(DeltaLogKeys.PATH, redactedTablePathForLogging)}: requested output schema " +
+        log"${MDC(DeltaLogKeys.SCHEMA, requiredSchema)}")
+      logDebug(log"Pruned Delta V2 scan schema result for " +
+        log"${MDC(DeltaLogKeys.PATH, redactedTablePathForLogging)}: pruned data schema " +
+        log"${MDC(DeltaLogKeys.SCHEMA, requiredDataSchema)}")
     }
+
+  /** Restores the generated metadata marker lost by nested schema pruning in Spark 4.1. */
+  private def restoreMetadataStructMarker(requiredSchema: StructType): StructType = {
+    val resolver = SQLConf.get.resolver
+    def uniqueMetadataName(name: String): String = {
+      if (tableSchema.fieldNames.exists(resolver(name, _))) uniqueMetadataName(s"_$name") else name
+    }
+
+    val metadataName = uniqueMetadataName(FileFormat.METADATA_NAME)
+    StructType(requiredSchema.fields.map {
+      case field @ StructField(name, _: StructType, _, metadata)
+          if name == metadataName && !MetadataAttribute.isValid(metadata) =>
+        field.copy(metadata = new MetadataBuilder()
+          .withMetadata(metadata)
+          .withMetadata(MetadataAttribute.metadata(FileFormat.METADATA_NAME))
+          .build())
+      case field => field
+    })
+  }
 
   /**
    * Accepts a LIMIT hint from Spark's optimizer.
@@ -161,7 +205,9 @@ private[read] class DeltaV2ScanBuilder(
         tablePath = tablePathForLogging,
         opType = "scan.pushLimit.failure",
         data = Map("limit" -> limit))
-      throw new IllegalArgumentException("Pushed limit must be non-negative, but got: " + limit)
+      throw DeltaErrors.deltaV2InvalidReadPlan(
+        "PushedLimit",
+        "Pushed limit must be non-negative, but got: " + limit)
     }
     if (SQLConf.get.getConf(DeltaSQLConf.DELTA_LIMIT_PUSHDOWN_ENABLED)) {
       pushedLimit = OptionalInt.of(limit)
@@ -174,7 +220,7 @@ private[read] class DeltaV2ScanBuilder(
   // isPartiallyPushed() intentionally uses the interface default (true). Because pruning happens at
   // file granularity, the scan may produce more rows than requested, so Spark must reapply LIMIT.
 
-  override def build(): Scan = withScanFailureEvent("scan.build.failure") {
+  override def build(): Scan = withScanPlanningLogging("scan.build.failure") {
     recordFrameProfile("scanBuilder.build") {
       // Capture the planning inputs here, but defer constructing the Kernel-backed V1 snapshot and
       // running filesForScan until DeltaV2Scan actually plans a batch. A MicroBatchStream performs
@@ -194,6 +240,19 @@ private[read] class DeltaV2ScanBuilder(
       // partition filters are present. Retain this residual check for direct callers that may
       // invoke the ScanBuilder methods in a different order.
       val effectiveLimit = if (hasPostScanResidualFilters) OptionalInt.empty() else pushedLimit
+      if (pushedLimit.isPresent) {
+        val limit = pushedLimit.getAsInt.toLong
+        if (effectiveLimit.isPresent) {
+          logDebug(log"Accepted Delta V2 scan limit " +
+            log"${MDC(DeltaLogKeys.NUM_RECORDS, limit)} for file selection on " +
+            log"${MDC(DeltaLogKeys.PATH, redactedTablePathForLogging)}")
+        } else {
+          logDebug(log"Rejected Delta V2 scan limit " +
+            log"${MDC(DeltaLogKeys.NUM_RECORDS, limit)} for file selection on " +
+            log"${MDC(DeltaLogKeys.PATH, redactedTablePathForLogging)} because of " +
+            log"${MDC(DeltaLogKeys.STATUS, "post-scan-residual-filters")}")
+        }
+      }
 
       createDeltaV2Scan(
         partitionCatalystFilters,
@@ -201,6 +260,11 @@ private[read] class DeltaV2ScanBuilder(
         keepNumRecords,
         effectiveLimit)
     }
+  } { (scan, elapsedMs) =>
+    logDebug(log"Built Delta V2 scan for " +
+      log"${MDC(DeltaLogKeys.PATH, redactedTablePathForLogging)} with output schema " +
+      log"${MDC(DeltaLogKeys.SCHEMA, scan.readSchema())} in " +
+      log"${MDC(DeltaLogKeys.TIME_MS, elapsedMs)} ms")
   }
 
   private def createDeltaV2Scan(
@@ -211,7 +275,7 @@ private[read] class DeltaV2ScanBuilder(
     val originalQueryContext = DeltaV2QueryContext(catalogTable)
     val partitionFiltersForScan = partitionFilters.toIndexedSeq
     val catalystFilters = partitionFiltersForScan ++ dataFilters
-    val deltaScanSupplier = () => withScanFailureEvent("scan.selectFiles.failure") {
+    val deltaScanSupplier = () => withScanPlanningLogging("scan.selectFiles.failure") {
       val snapshot = initialSnapshot.asInstanceOf[DeltaV2Snapshot]
 
       // When a limit is pushed, route selection through V1's limit-aware filesForScan. It
@@ -233,6 +297,12 @@ private[read] class DeltaV2ScanBuilder(
 
       // Select files inline on this path.
       selectFiles()
+    } { (deltaScan, elapsedMs) =>
+      logDebug(log"Selected Delta V2 scan files for " +
+        log"${MDC(DeltaLogKeys.PATH, redactedTablePathForLogging)} at version " +
+        log"${MDC(DeltaLogKeys.VERSION, deltaScan.version)}: selected " +
+        log"${MDC(DeltaLogKeys.NUM_FILES, deltaScan.files.size.toLong)} files in " +
+        log"${MDC(DeltaLogKeys.TIME_MS, elapsedMs)} ms")
     }
 
     new DeltaV2Scan(
@@ -260,20 +330,45 @@ private[read] class DeltaV2ScanBuilder(
 
   private[read] def getPushedLimit: OptionalInt = pushedLimit
 
-  private def withScanFailureEvent[T](opType: String)(body: => T): T = {
+  private def renderFiltersForLogging(filters: Seq[Expression]): String = {
+    filters.map { filter =>
+      try {
+        filter.sql
+      } catch {
+        case NonFatal(error) =>
+          logDebug(log"Unable to render Delta V2 scan filter for " +
+            log"${MDC(DeltaLogKeys.PATH, redactedTablePathForLogging)}: " +
+            log"${MDC(DeltaLogKeys.EXPR, filter.getClass.getName)}, " +
+            log"${MDC(DeltaLogKeys.EXCEPTION, error.getClass.getName)}")
+          s"<unavailable: ${filter.getClass.getSimpleName}>"
+      }
+    }.mkString(", ")
+  }
+
+  private def withScanPlanningLogging[T](opType: String)(body: => T)(
+      logSuccess: (T, Long) => Unit): T = {
     val startedAtNs = System.nanoTime()
     try {
-      body
+      val result = body
+      if (log.isDebugEnabled) {
+        logSuccess(result, elapsedTimeMs(startedAtNs))
+      }
+      result
     } catch {
       case NonFatal(error) =>
+        val elapsedMs = elapsedTimeMs(startedAtNs)
         recordDeltaEventForTablePath(
           tablePath = tablePathForLogging,
           opType = opType,
-          data = Map("elapsedMs" -> elapsedTimeMs(startedAtNs)))
+          data = Map("elapsedMs" -> elapsedMs))
+        logWarning(log"Delta V2 scan planning failed for " +
+          log"${MDC(DeltaLogKeys.PATH, redactedTablePathForLogging)} during " +
+          log"${MDC(DeltaLogKeys.OPERATION, opType)} after " +
+          log"${MDC(DeltaLogKeys.TIME_MS, elapsedMs)} ms: " +
+          log"${MDC(DeltaLogKeys.EXCEPTION, error.getClass.getName)}")
         throw error
     }
   }
-
 }
 
 private[read] object DeltaV2ScanBuilder {

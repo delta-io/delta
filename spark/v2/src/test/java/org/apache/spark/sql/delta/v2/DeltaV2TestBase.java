@@ -15,7 +15,14 @@
  */
 package org.apache.spark.sql.delta.v2;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
 import io.delta.kernel.engine.Engine;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collections;
@@ -28,6 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.AttributeReference;
 import org.apache.spark.sql.catalyst.expressions.Expression;
 import org.apache.spark.sql.catalyst.expressions.Literal;
 import org.apache.spark.sql.connector.read.Scan;
+import org.apache.spark.sql.delta.InvalidProtocolVersionException;
 import org.apache.spark.sql.delta.actions.Action;
 import org.apache.spark.sql.delta.actions.AddCDCFile;
 import org.apache.spark.sql.delta.actions.AddFile;
@@ -37,6 +45,7 @@ import org.apache.spark.sql.delta.storage.LogStore;
 import org.apache.spark.sql.delta.v2.kernel.KernelContext;
 import org.apache.spark.sql.delta.v2.read.DeltaV2Scan;
 import org.apache.spark.sql.delta.v2.read.DeltaV2ScanBuilder;
+import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManagerCache$;
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils;
 import org.apache.spark.sql.sources.And;
 import org.apache.spark.sql.sources.EqualTo;
@@ -49,6 +58,7 @@ import org.apache.spark.sql.sources.StringStartsWith;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 
 public abstract class DeltaV2TestBase {
@@ -89,6 +99,21 @@ public abstract class DeltaV2TestBase {
     if (spark != null) {
       spark.stop();
       spark = null;
+    }
+  }
+
+  /**
+   * Opt-in hook: suites that return {@code true} get the shared {@code DeltaV2TableManagerCache}
+   * cleared after each test. Defaults to {@code false}, which leaves the cache untouched.
+   */
+  protected boolean clearTableManagerCacheAfterEach() {
+    return false;
+  }
+
+  @AfterEach
+  public void afterEach() {
+    if (clearTableManagerCacheAfterEach()) {
+      DeltaV2TableManagerCache$.MODULE$.clearCache();
     }
   }
 
@@ -251,6 +276,24 @@ public abstract class DeltaV2TestBase {
         // Test cleanup best-effort.
       }
     }
+  }
+
+  /**
+   * Commits version 2 with a reader version (4) that Kernel does not support, then checks that
+   * {@code read} fails with V1's {@link InvalidProtocolVersionException}, with the Kernel exception
+   * as its cause.
+   */
+  protected static void assertFailsLikeV1OnUnsupportedProtocol(File tableDir, ThrowingRunnable read)
+      throws IOException {
+    Files.writeString(
+        new File(tableDir, "_delta_log/00000000000000000002.json").toPath(),
+        "{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":2}}\n");
+    InvalidProtocolVersionException error =
+        assertThrows(InvalidProtocolVersionException.class, read::run);
+    assertEquals("DELTA_INVALID_PROTOCOL_VERSION", error.getCondition());
+    assertEquals("KD004", error.getSqlState());
+    assertEquals(4, error.readerRequiredVersion());
+    assertNotNull(error.getCause());
   }
 
   protected static void createPartitionedTable(String tableName, String path) {

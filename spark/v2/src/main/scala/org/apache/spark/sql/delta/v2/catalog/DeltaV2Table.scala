@@ -68,6 +68,7 @@ import org.apache.spark.sql.delta.v2.utils.ScalaUtils.{
   toScalaOption
 }
 import org.apache.spark.sql.delta.v2.utils.StatsUtils.toV2Statistics
+import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import org.apache.spark.sql.delta.v2.write.{
   DeltaRowLevelOperationBuilder,
   DeltaV2WriteBuilder
@@ -175,6 +176,12 @@ class DeltaV2Table private (
       // Rethrow as the Delta-module wrapper so catalog/interop layer never names a Kernel type.
       throw new TableNotFoundException(tablePath)
     case kernelError: KernelException =>
+      // A protocol version that Kernel does not support fails with V1's error, so a stream or a
+      // batch read on such a table fails like V1 already when the table is loaded.
+      val protocolError = StreamingHelper.toInvalidProtocolVersionError(kernelError)
+      if (protocolError.isPresent) {
+        throw protocolError.get()
+      }
       // Missing earliest commit file surfaces as a base KernelException, so match on its message.
       val reason = kernelError.getMessage
       if (reason != null && reason.contains("Missing delta file")) {
@@ -193,8 +200,7 @@ class DeltaV2Table private (
         SparkSession.active,
         initialSnapshotValue,
         options,
-        tableManager.snapshotManager(queryContext.catalogTableOpt),
-        kernelEngine(),
+        tableManager,
         queryContext)
 
     val (rawSchema, partitionColumnNames) = if (persistedMetadata.isPresent) {
@@ -295,6 +301,14 @@ class DeltaV2Table private (
    */
   override def getTablePath(): Path = new Path(tablePath)
 
+  // The path is qualified from `tablePath` with Hadoop, as `DeltaLog.dataPath` is, and not taken
+  // from the Kernel snapshot: the FFI Kernel engine resolves symbolic links in it, which Hadoop
+  // does not, so the two would differ for a local table reached through a link.
+  override def compositeId: (String, Path) = {
+    val path = getTablePath()
+    initialSnapshotValue.metadata.getId -> path.getFileSystem(hadoopConf).makeQualified(path)
+  }
+
   /**
    * Returns the V2 identifier this table was constructed with.
    *
@@ -388,6 +402,8 @@ class DeltaV2Table private (
     // back to the v1 path.
     if (isTimeTravel) READ_ONLY_CAPABILITIES else CAPABILITIES
   }
+
+  override def canRenameConflictingMetadataColumns(): Boolean = true
 
   /**
    * Returns the version of the snapshot loaded when this table was constructed, as a String.

@@ -695,22 +695,12 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValue(_ > 0, "entriesPerLeaf must be positive.")
       .createWithDefault(50000)
 
-  val AMT_COLUMNAR_STATE_RECONSTRUCTION_ENABLED =
-    buildConf("amt.columnarStateReconstruction.enabled")
-      .internal()
-      .doc("When enabled, AMT state reconstruction builds the AddFiles as column expressions " +
-        "over the persisted manifest rows instead of decoding and converting every manifest " +
-        "entry on the executors. Read when the AMT checkpoint provider is created.")
-      .booleanConf
-      .createWithDefault(false)
-
   val AMT_ROOT_CACHE_MAX_NUM_ENTRIES =
     buildConf("amt.rootCache.maxNumEntries")
       .internal()
-      .doc("Cache persisted AMT root rows only when columnar state reconstruction is enabled " +
-        "and the root has fewer entries than this threshold. Discovery reads the entry count " +
-        "from the Parquet footer. Writers use the number of rows written. Set to 0 to disable " +
-        "root row caching and skip the footer count check.")
+      .doc("Cache persisted AMT root rows when the root has fewer entries than this threshold. " +
+        "Discovery reads the entry count from the Parquet footer. Writers use the number of rows " +
+        "written. Set to 0 to disable root row caching and skip the footer count check.")
       .intConf
       .checkValue(_ >= 0, "amt.rootCache.maxNumEntries must be non-negative.")
       .createWithDefault(50000)
@@ -794,6 +784,45 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .intConf
       .checkValues(Set(1))
       .createWithDefault(1)
+
+  val AMT_NON_CONTENT_SIDECAR_ENABLED =
+    buildConf("amt.nonContentSidecar.enableWrites")
+      .internal()
+      .doc("When enabled, an AMT manifest commit writes the set transactions and the user " +
+        "domain metadata of the checkpoint into typed parquet sidecars under " +
+        "_delta_log/_sidecars/ once a kind exceeds its inline threshold. Readers always read " +
+        "such sidecars, whatever the value of this flag.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD =
+    buildConf("amt.nonContentSidecar.txnThreshold")
+      .internal()
+      .doc("An AMT checkpoint keeps its set transactions inline while their number is at most " +
+        "this value; above it, every set transaction moves into sidecars.")
+      .intConf
+      .checkValue(_ >= 0, "txnThreshold must be non-negative.")
+      .createWithDefault(100)
+
+  val AMT_NON_CONTENT_SIDECAR_DOMAIN_METADATA_THRESHOLD =
+    buildConf("amt.nonContentSidecar.domainMetadataThreshold")
+      .internal()
+      .doc("An AMT checkpoint keeps its spillable (user) domain metadata inline while the " +
+        "number of all its domains, always-inline plus spillable, is at most this value; above " +
+        "it, every spillable domain moves into sidecars. System domains and the other " +
+        "always-inline domains always stay inline but count towards this value.")
+      .intConf
+      .checkValue(_ >= 0, "domainMetadataThreshold must be non-negative.")
+      .createWithDefault(100)
+
+  val AMT_NON_CONTENT_SIDECAR_MAX_ENTRIES_PER_SIDECAR =
+    buildConf("amt.nonContentSidecar.maxEntriesPerSidecar")
+      .internal()
+      .doc("Maximum number of set transactions or domain metadata entries written into a " +
+        "single AMT non-content sidecar file.")
+      .intConf
+      .checkValue(_ > 0, "maxEntriesPerSidecar must be positive.")
+      .createWithDefault(50000)
 
   val UNSUPPORTED_TESTING_FEATURES_ENABLED =
     buildConf("tableFeatures.dev.unsupportedTableFeatures.enabled")
@@ -2517,7 +2546,7 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .stringConf
       .transform(_.toUpperCase(Locale.ROOT))
       .checkValues(ValidateCheckConstraintsMode.values.map(_.toString))
-      .createWithDefault(ValidateCheckConstraintsMode.LOG_ONLY.toString)
+      .createWithDefault(ValidateCheckConstraintsMode.ASSERT.toString)
 
   val DELTA_CONVERT_ICEBERG_ENABLED =
     buildConf("convert.iceberg.enabled")
@@ -3523,6 +3552,14 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         """
           |If enabled, allow the column mapping to be removed from a table.
           |""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
+
+  val DELTA_FIND_LAST_CHECKPOINT_STOP_AT_NON_DELTA_FILES_ENABLED =
+    buildConf("findLastCompleteCheckpoint.stopAtNonDeltaFiles.enabled")
+      .internal()
+      .doc("If true, each window of the backward checkpoint search also stops its listing at " +
+        "the first .crc or compacted .json file after the window.")
       .booleanConf
       .createWithDefault(true)
 

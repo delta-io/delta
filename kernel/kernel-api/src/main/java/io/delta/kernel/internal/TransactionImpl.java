@@ -551,6 +551,10 @@ public class TransactionImpl implements Transaction {
       final AtomicBoolean hasAddWithDataChange = new AtomicBoolean(false);
       final AtomicBoolean hasRemoveWithDataChange = new AtomicBoolean(false);
 
+      // Data files cannot be written to tables with VOID columns yet. The schema is checked when
+      // the first AddFile of this attempt arrives, so commits without AddFiles do not parse it.
+      AtomicBoolean checkVoidTypesOnAddFile = new AtomicBoolean(true);
+
       // Create a new CloseableIterator that will return the metadata actions followed by the
       // data actions.
       CloseableIterator<Row> dataAndMetadataActions =
@@ -559,6 +563,14 @@ public class TransactionImpl implements Transaction {
               .map(
                   action -> {
                     incrementMetricsForFileActionRow(transactionMetrics, action);
+                    // Connectors can commit AddFiles for data files written without
+                    // transformLogicalData or getWriteContext, so the VOID check is repeated here.
+                    // Conservative: every AddFile is treated as a new data file. A future DV-update
+                    // or re-add API must bypass this check (delta-kernel-rs exempts DV updates).
+                    if (!action.isNullAt(ADD_FILE_ORDINAL)
+                        && checkVoidTypesOnAddFile.getAndSet(false)) {
+                      SchemaUtils.blockDataWriteIfVoidTypeInSchema(metadata.getSchema());
+                    }
                     if (!action.isNullAt(REMOVE_FILE_ORDINAL)) {
                       RemoveFile removeFile = new RemoveFile(action.getStruct(REMOVE_FILE_ORDINAL));
                       if (isAppendOnlyTable && removeFile.getDataChange()) {

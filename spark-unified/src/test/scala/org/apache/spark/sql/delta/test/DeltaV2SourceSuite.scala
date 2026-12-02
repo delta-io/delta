@@ -48,6 +48,13 @@ class DeltaV2SourceSuite extends DeltaSourceSuite with V2ForceTest {
     )
   }
 
+  /**
+   * V1 cannot parse a reader version of 3 or more without reader features, so V2 writes its own
+   * protocol, which Kernel rejects by version.
+   */
+  override protected def unsupportedReaderProtocolJson: String =
+    """{"protocol":{"minReaderVersion":4,"minWriterVersion":2}}"""
+
   override protected def shouldPassTests: Set[String] = DeltaV2SourceSuite.PassingTests
 
   override protected def shouldFailTests: Set[String] = DeltaV2SourceSuite.FailingTests
@@ -129,6 +136,7 @@ object DeltaV2SourceSuite {
     "maxFilesPerTrigger",
     "maxBytesPerTrigger: process at least one file",
     "maxFilesPerTrigger: change and restart",
+    "restart reruns a planned but uncommitted first batch, then reads the rest",
     "maxFilesPerTrigger: invalid parameter",
     "maxFilesPerTrigger: ignored when using Trigger.Once",
     "maxFilesPerTrigger: Trigger.AvailableNow respects read limits",
