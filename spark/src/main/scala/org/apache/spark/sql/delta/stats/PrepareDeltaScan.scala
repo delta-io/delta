@@ -22,8 +22,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions.{AddFile, Protocol}
-import org.apache.spark.sql.delta.commands.DeletionVectorUtils.deletionVectorsReadable
-import org.apache.spark.sql.delta.files.{TahoeFileIndexWithSnapshotDescriptor, TahoeLogFileIndex}
+import org.apache.spark.sql.delta.files.{TahoeFileIndexWithSnapshotDescriptor, TahoeLogFileIndex, TahoeSnapshotFileIndex}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.perf.OptimizeMetadataOnlyDeltaQuery
@@ -67,11 +66,6 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
    */
   private val scannedSnapshots =
     new java.util.concurrent.ConcurrentHashMap[(String, Path), Snapshot]
-
-  private def dataSkippingEnabled: Boolean = spark.conf.get(DeltaSQLConf.DELTA_STATS_SKIPPING)
-
-  private def generatedPartitionFiltersEnabled: Boolean =
-    dataSkippingEnabled && GeneratedColumn.partitionFilterOptimizationEnabled(spark)
 
   /**
    * Gets the [[DeltaScanGenerator]] for the given log, which will be used to generate
@@ -132,7 +126,7 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
         }
       }
       val filtersForScan =
-        if (!generatedPartitionFiltersEnabled) {
+        if (!GeneratedColumn.partitionFilterOptimizationEnabled(spark)) {
           filters
         } else {
           val generatedPartitionFilters = GeneratedColumn.generatePartitionFilters(
@@ -148,32 +142,21 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
   /**
    * Prepares delta scans sequentially.
    */
-  protected def prepareDeltaScan(plan: LogicalPlan): LogicalPlan =
-    prepareScans(plan, pinAllScans = true)
-
-  private def prepareScans(plan: LogicalPlan, pinAllScans: Boolean): LogicalPlan = {
-    val deltaScans = mutable.HashMap.empty[LogicalPlan, DeltaScan]
-    // After a DV downgrade, only some references may have been analyzed with DVs. Pin the
-    // table as a whole rather than mixing a prepared snapshot with a live scan of the same log.
-    lazy val dvPathsAtAnalysis = plan.collectWithSubqueries {
-      case DeltaTable(index: TahoeLogFileIndex)
-          if !index.isTimeTravelQuery && deletionVectorsReadable(index) => index.dataPath
-    }.toSet
+  protected def prepareDeltaScan(plan: LogicalPlan): LogicalPlan = {
+    // A map from the canonicalized form of a DeltaTableScan operator to its corresponding delta
+    // scan. This map is used to avoid fetching duplicate delta indexes for structurally-equal
+    // delta scans.
+    val deltaScans = new mutable.HashMap[LogicalPlan, DeltaScan]()
 
     transformWithSubqueries(plan) {
-      case scan @ DeltaTableScan(scanPlan, filters, index, limit, relation) =>
-        // Resolve and validate this relation even if its file list can be reused.
-        val generator = getDeltaScanGenerator(index)
-        if (pinAllScans || deletionVectorsReadable(generator.snapshotToScan) ||
-            dvPathsAtAnalysis.contains(index.dataPath)) {
-          val preparedScan = deltaScans.getOrElseUpdate(scanPlan.canonicalized,
-            filesForScan(generator, limit, filters, relation))
-          val preparedIndex = getPreparedIndex(preparedScan, index)
-          optimizeGeneratedColumns(scan, preparedIndex, filters, limit, relation)
-        } else {
-          scan
-        }
-    }
+        case scan @ DeltaTableScan(planWithRemovedProjections, filters, fileIndex,
+          limit, delta) =>
+          val scanGenerator = getDeltaScanGenerator(fileIndex)
+          val preparedScan = deltaScans.getOrElseUpdate(planWithRemovedProjections.canonicalized,
+              filesForScan(scanGenerator, limit, filters, delta))
+          val preparedIndex = getPreparedIndex(preparedScan, fileIndex)
+          optimizeGeneratedColumns(scan, preparedIndex, filters, limit, delta)
+      }
   }
 
   protected def optimizeGeneratedColumns(
@@ -182,8 +165,13 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
       filters: Seq[Expression],
       limit: Option[Int],
       delta: LogicalRelation): LogicalPlan = {
-    // Limit pushdown only admits partition filters, so there is nothing to infer.
-    if (limit.nonEmpty || !generatedPartitionFiltersEnabled) {
+    if (limit.nonEmpty) {
+      // If we trigger limit push down, the filters must be partition filters. Since
+      // there are no data filters, we don't need to apply Generated Columns
+      // optimization. See `DeltaTableScan` for more details.
+      return DeltaTableUtils.replaceFileIndex(scan, preparedIndex)
+    }
+    if (!GeneratedColumn.partitionFilterOptimizationEnabled(spark)) {
       DeltaTableUtils.replaceFileIndex(scan, preparedIndex)
     } else {
       val generatedPartitionFilters =
@@ -202,7 +190,9 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!dataSkippingEnabled) return prepareDeltaScanWithoutFileSkipping(plan)
+    if (!spark.conf.get(DeltaSQLConf.DELTA_STATS_SKIPPING)) {
+      return prepareDeltaScanWithoutFileSkipping(plan)
+    }
     if (shouldDeferScanPreparation(plan)) return plan
 
     val scanPlan = if (spark.conf.get(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED)) {
@@ -223,7 +213,7 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
    * the V1 fallback planning (which runs inside the OptimisticTransaction) prepares the
    * scan instead. For V2 write plans that do NOT fall back to V1 (e.g. noop, Iceberg) we
    * must run [[PrepareDeltaScan]] now, otherwise the TahoeLogFileIndex will never be
-   * replaced with a PreparedDeltaFileIndex and PreprocessTableWithDVs will fail with
+   * pinned and PreprocessTableWithDVs will fail with
    * "Cannot work with a non-pinned table snapshot".
    *
    * V1 fallback is detected via the V1_BATCH_WRITE table capability, which is the same gate
@@ -241,9 +231,8 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
   }
 
   protected def prepareDeltaScanWithoutFileSkipping(plan: LogicalPlan): LogicalPlan = {
-    val activeTxn = OptimisticTransaction.getActive()
     // Keep conflict detection conservative even if partition pruning reads fewer files.
-    activeTxn.foreach { txn =>
+    OptimisticTransaction.getActive().foreach { txn =>
       val logsInPlan = plan.collectWithSubqueries { case DeltaTable(index) => index.deltaLog }
       if (logsInPlan.exists(_.isSameLogAs(txn.deltaLog))) {
         txn.readWholeTable()
@@ -251,7 +240,15 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
     }
 
     if (shouldDeferScanPreparation(plan)) return plan
-    prepareScans(plan, pinAllScans = activeTxn.nonEmpty)
+
+    // Choose the same snapshot as the skipping path, but leave file listing to physical planning.
+    transformWithSubqueries(plan) {
+      case scan @ DeltaTable(index: TahoeLogFileIndex) =>
+        val snapshot = getDeltaScanGenerator(index).snapshotToScan
+        val pinned = TahoeSnapshotFileIndex(
+          spark, index.path, snapshot, index.partitionFilters, index.isTimeTravelQuery)
+        DeltaTableUtils.replaceFileIndex(scan, pinned)
+    }
   }
 
   /**
@@ -260,7 +257,7 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
   object DeltaTableScan extends DeltaTableScan[TahoeLogFileIndex] {
 
     override def limitPushdownEnabled(plan: LogicalPlan): Boolean =
-      dataSkippingEnabled && spark.conf.get(DeltaSQLConf.DELTA_LIMIT_PUSHDOWN_ENABLED)
+      spark.conf.get(DeltaSQLConf.DELTA_LIMIT_PUSHDOWN_ENABLED)
 
     override def getPartitionColumns(fileIndex: TahoeLogFileIndex): Seq[String] =
       fileIndex.snapshotAtAnalysis.metadata.partitionColumns
@@ -388,18 +385,13 @@ case class PreparedDeltaFileIndex(
   extends TahoeFileIndexWithSnapshotDescriptor(spark, deltaLog, path, preparedScan.scannedSnapshot)
   with DeltaLogging {
 
-  private val useDataFilters = spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_STATS_SKIPPING)
-
   /**
    * Returns all matching/valid files by the given `partitionFilters` and `dataFilters`
    */
   override def matchingFiles(
       partitionFilters: Seq[Expression],
       dataFilters: Seq[Expression]): Seq[AddFile] = {
-    // Data filters (including the deleted-row filter added after preparation) cannot change
-    // the file list when statistics skipping is disabled.
-    val filters = if (useDataFilters) partitionFilters ++ dataFilters else partitionFilters
-    val currentFilters = ExpressionSet(filters)
+    val currentFilters = ExpressionSet(partitionFilters ++ dataFilters)
     val (addFiles, eventData) = if (currentFilters == preparedScan.allFilters ||
         currentFilters == preparedScan.filtersUsedForSkipping ||
         (preparedScan.filtersUsedForSkipping.subsetOf(currentFilters) &&
@@ -431,7 +423,7 @@ case class PreparedDeltaFileIndex(
         "preparedFiltersUsedForSkipping" -> preparedScan.filtersUsedForSkipping.mkString(","),
         "currentFilters" -> currentFilters.mkString(",")
       )
-      val files = preparedScan.scannedSnapshot.filesForScan(filters).files
+      val files = preparedScan.scannedSnapshot.filesForScan(partitionFilters ++ dataFilters).files
       (files, eventData)
     }
     recordDeltaEvent(deltaLog,

@@ -724,7 +724,7 @@ You can load a Delta table as a DataFrame by specifying a table name or a path:
   </TabItem>
 </Tabs>
 
-The DataFrame returned automatically reads the most recent snapshot of the table for any query; you never need to run `REFRESH TABLE`. Delta Lake automatically uses partitioning and statistics to read the minimum amount of data when there are applicable predicates in the query.
+A batch query keeps the table snapshot chosen during planning, even if a writer commits before Spark reads the files. A new query can read the latest snapshot without `REFRESH TABLE`. Delta Lake uses partition predicates and file statistics to skip files within the chosen snapshot. Disabling statistics-based skipping leaves snapshot selection and partition pruning unchanged.
 
 ## Query an older snapshot of a table (time travel)
 
