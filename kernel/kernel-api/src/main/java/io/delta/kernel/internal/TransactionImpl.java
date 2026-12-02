@@ -430,6 +430,8 @@ public class TransactionImpl implements Transaction {
 
       int attempt = 1;
       boolean seenRetryableNonConflictException = false;
+      // The table's fileSizeHistogram as of the latest winning commit we rebased onto, if known.
+      Optional<FileSizeHistogram> rebasedTableFileSizeHistogram = Optional.empty();
       while (true) {
         // This loop exits upon either (a) commit success (return statement) or (b) commit failure.
         logger.info(
@@ -489,14 +491,15 @@ public class TransactionImpl implements Transaction {
             dataActions = rebaseState.getUpdatedDataActions();
             domainMetadataState.setComputedDomainMetadatas(rebaseState.getUpdatedDomainMetadatas());
             currentCrcInfo = rebaseState.getUpdatedCrcInfo();
+            rebasedTableFileSizeHistogram = currentCrcInfo.flatMap(CRCInfo::getFileSizeHistogram);
           }
         }
         // We will be retrying the commit (either from case 3 or 5 above).
         //
-        // Action counters may be partially incremented from previous tries, reset the counters
-        // to 0 and drop fileSizeHistogram
-        // TODO: [delta-io/delta#5047] reconcile fileSizeHistogram
-        transactionMetrics.resetActionMetricsForRetry();
+        // Action counters and the fileSizeHistogram may be partially incremented from previous
+        // tries. Reset the counters to 0, and restart the fileSizeHistogram from the latest winning
+        // commit's CRC. If we have not rebased, or that CRC is missing, drop the fileSizeHistogram.
+        transactionMetrics.resetActionMetricsForRetry(rebasedTableFileSizeHistogram);
         attempt++;
       }
     } finally {
