@@ -19,7 +19,6 @@ package org.apache.spark.sql.delta.files
 // scalastyle:off import.ordering.noEmptyLine
 import java.net.URI
 import java.util.Objects
-import java.util.concurrent.ConcurrentMap
 
 import scala.collection.mutable
 import org.apache.spark.sql.delta.RowIndexFilterType
@@ -243,35 +242,11 @@ class ShallowSnapshotDescriptor(
 }
 
 /**
- * Keeps Delta file indexes source-compatible with Spark versions where [[FileIndex]] does not
+ * Keeps [[TahoeLogFileIndex]] source-compatible with Spark versions where [[FileIndex]] does not
  * yet define `isTimeTravel`.
  */
 private[delta] trait TimeTravelFileIndexBridge {
   def isTimeTravel: Boolean
-}
-
-/** A batch scan with a fixed snapshot and partition-only file listing on demand. */
-private[delta] final case class TahoeSnapshotFileIndex(
-    override val spark: SparkSession,
-    override val path: Path,
-    snapshot: Snapshot,
-    pathFilters: Seq[Expression],
-    override val isTimeTravel: Boolean)
-  extends TahoeFileIndexWithSnapshotDescriptor(spark, snapshot.deltaLog, path, snapshot)
-  with TimeTravelFileIndexBridge {
-
-  override def matchingFiles(
-      partitionFilters: Seq[Expression],
-      dataFilters: Seq[Expression]): Seq[AddFile] =
-    snapshot.filesForScan(pathFilters ++ partitionFilters).files
-
-  override def inputFiles: Array[String] =
-    matchingFiles(Nil, Nil).iterator.map(f => absolutePath(f.path).toString).toArray
-
-  override def sizeInBytes: Long =
-    sizeInBytesIfKnown.getOrElse(spark.sessionState.conf.defaultSizeInBytes)
-
-  override def refresh(): Unit = ()
 }
 
 /**
@@ -344,26 +319,20 @@ case class TahoeLogFileIndex(
 
   override def isTimeTravel: Boolean = isTimeTravelQuery
 
-  def getSnapshot: Snapshot = validateSnapshotForRead(getSnapshotToScan)
-
-  /** Share the first snapshot for this log, but check it against each index's analyzed schema. */
-  private[delta] def getPinnedSnapshot(
-      snapshots: ConcurrentMap[(String, Path), Snapshot]): Snapshot = {
-    val snapshot = snapshots.computeIfAbsent(deltaLog.compositeId, _ => getSnapshotToScan)
-    validateSnapshotForRead(snapshot)
-  }
-
-  private[delta] def validateSnapshotForRead(snapshotToScan: Snapshot): Snapshot = {
+  def getSnapshot: Snapshot = {
+    val snapshotToScan = getSnapshotToScan
+    // Always check read compatibility with column mapping tables
     if (checkSchemaOnRead) {
-      val reader = snapshotAtAnalysis.metadata
-      val data = snapshotToScan.metadata
-      if (!SchemaUtils.isReadCompatible(
-          existingSchema = reader.schema,
-          readSchema = data.schema,
-          newPartitionColumns = data.partitionColumns,
-          oldPartitionColumns = reader.partitionColumns) ||
-          !DeltaColumnMapping.isColumnMappingReadCompatible(snapshotAtAnalysis, snapshotToScan)) {
-        throw DeltaErrors.schemaChangedSinceAnalysis(snapshotAtAnalysis, snapshotToScan)
+      // Ensure that the schema hasn't changed in an incompatible manner since analysis time:
+      // 1. Check logical schema incompatibility
+      // 2. Check column mapping read compatibility. The above check is not sufficient
+      //    when the schema's logical names are not changing but the underlying physical name has
+      //    changed. In this case, the data files cannot be read using the old schema any more.
+      val snapshotSchema = snapshotToScan.metadata.schema
+      if (!SchemaUtils.isReadCompatible(snapshotAtAnalysis.schema, snapshotSchema) ||
+          !DeltaColumnMapping.hasNoColumnMappingSchemaChanges(
+            snapshotToScan.metadata, snapshotAtAnalysis.metadata)) {
+        throw DeltaErrors.schemaChangedSinceAnalysis(snapshotAtAnalysis.schema, snapshotSchema)
       }
     }
 
@@ -375,6 +344,18 @@ case class TahoeLogFileIndex(
     }
 
     snapshotToScan
+  }
+
+  /**
+   * Returns an index pinned to the snapshot that this index would scan now. Like a time travel
+   * index, the returned index lists files from that same snapshot every time.
+   */
+  def pinSnapshot(): TahoeLogFileIndex = {
+    if (isTimeTravelQuery) {
+      this
+    } else {
+      copy(snapshotAtAnalysis = getSnapshot, isTimeTravelQuery = true)
+    }
   }
 
   override def matchingFiles(

@@ -78,17 +78,28 @@ object ScanWithDeletionVectors {
     // a previous invocation of this rule on this table
     if (fileFormat.hasTablePath) return None
 
-    // Supporting DVs does not mean any file uses one. Do not add a per-row filter in that case.
-    val hasDVs = index
+    // See if any files actually have a DV.
+
+    // IMPORTANT: Check this BEFORE requiring pinned snapshot:
+    // 1. Tables can have DV feature enabled without any DV files (e.g., no DELETEs performed yet)
+    // 2. Reading such tables doesn't require DV processing -> doesn't need pinned snapshots
+    // 3. Unnecessary pinned snapshot requirements break legitimate use cases like transaction
+    //    read tracking with TahoeLogFileIndex (e.g., OptimisticTransaction.withNewTransaction)
+    // 4. Performance: Avoids forcing expensive pinned snapshots when not needed
+    val filesWithDVs = index
       .matchingFiles(partitionFilters = Seq(TrueLiteral), dataFilters = Seq(TrueLiteral))
-      .exists(_.deletionVector != null)
-    if (!hasDVs) return None
+      .filter(_.deletionVector != null)
+    if (filesWithDVs.isEmpty) return None
 
     // At this point, we know there are actual files with DVs, so we need a pinned snapshot.
-    // TahoeLogFileIndex (non-pinned) cannot be used with deletion vectors as it may not
-    // have a consistent view of the table state required for correct DV filtering.
-    require(!index.isInstanceOf[TahoeLogFileIndex],
-      "Cannot work with a non-pinned table snapshot of the TahoeFileIndex")
+    // TahoeLogFileIndex cannot be used with deletion vectors unless it is pinned to a snapshot
+    // like a time travel index, as it may not have a consistent view of the table state required
+    // for correct DV filtering.
+    val isPinned = index match {
+      case logIndex: TahoeLogFileIndex => logIndex.isTimeTravelQuery
+      case _ => true
+    }
+    require(isPinned, "Cannot work with a non-pinned table snapshot of the TahoeFileIndex")
 
     // Get the list of columns in the output of the `LogicalRelation` we are
     // trying to modify. At the end of the plan, we need to return a
@@ -141,10 +152,6 @@ object ScanWithDeletionVectors {
     // other values mean the row needs be skipped.
     val skipRowField = IS_ROW_DELETED_STRUCT_FIELD
 
-    val newFileFormat = fileFormat.copyWithDVInfo(
-      tablePath = tahoeFileIndex.path.toString,
-      optimizationsEnabled = useMetadataRowIndex)
-
     val scanOutputWithMetadata = if (useMetadataRowIndex) {
       // When predicate pushdown is enabled, make sure the output contains metadata.row_index.
       if (inputScan.output.map(_.name).contains(METADATA_NAME)) {
@@ -154,7 +161,7 @@ object ScanWithDeletionVectors {
           case o => o
         }
       } else {
-        inputScan.output :+ newFileFormat.createFileMetadataCol()
+        inputScan.output :+ fileFormat.createFileMetadataCol()
       }
     } else {
       inputScan.output
@@ -167,6 +174,10 @@ object ScanWithDeletionVectors {
     // columns such as `_metadata.file_path` (metadata columns) which are populated in Spark scan
     // operator after the data is read from the underlying file reader.
     val newDataSchema = hadoopFsRelation.dataSchema.add(skipRowField)
+
+    val newFileFormat = fileFormat.copyWithDVInfo(
+      tablePath = tahoeFileIndex.path.toString,
+      optimizationsEnabled = useMetadataRowIndex)
 
     val newRelation = hadoopFsRelation.copy(
       fileFormat = newFileFormat,

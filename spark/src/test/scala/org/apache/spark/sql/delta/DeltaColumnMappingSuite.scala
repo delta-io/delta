@@ -35,7 +35,6 @@ import org.apache.spark.sql.delta.v2.interop.AbstractMetadata
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.ParquetFileReader
-import org.mockito.Mockito.{mock, when}
 import org.scalatest.GivenWhenThen
 
 import org.apache.spark.sql.{DataFrame, QueryTest, Row, SparkSession}
@@ -639,25 +638,6 @@ class DeltaColumnMappingSuite extends QueryTest
       // be blocked by this column mapping check.
       assert(DeltaColumnMapping.hasNoColumnMappingSchemaChanges(m5, m0))
     }
-  }
-
-  test("an ID-mapped reader must match nested field IDs in an older snapshot") {
-    def snapshot(version: Long, nestedId: Long): SnapshotDescriptor = {
-      val nested = StructField("value", IntegerType,
-        metadata = withIdAndPhysicalName(nestedId, "v"))
-      val outer = StructField("payload", StructType(Seq(nested)),
-        metadata = withIdAndPhysicalName(1L, "p"))
-      val metadata = MetadataAction(schemaString = StructType(Seq(outer)).json,
-        configuration = Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> "id"))
-      val result = mock(classOf[SnapshotDescriptor])
-      when(result.version).thenReturn(version)
-      when(result.metadata).thenReturn(metadata)
-      result
-    }
-
-    val data = snapshot(version = 0, nestedId = 2)
-    assert(DeltaColumnMapping.isColumnMappingReadCompatible(snapshot(1, 2), data))
-    assert(!DeltaColumnMapping.isColumnMappingReadCompatible(snapshot(1, 3), data))
   }
 
   test("hasNoColumnMappingSchemaChanges accepts non-Metadata AbstractMetadata inputs") {

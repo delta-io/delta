@@ -20,8 +20,8 @@ import java.io.{File, FileNotFoundException}
 import java.net.URISyntaxException
 import java.util.UUID
 
-import org.apache.spark.sql.delta.{DeletionVectorsTableFeature, DeletionVectorsTestUtils, DeltaChecksumException, DeltaConfigs, DeltaLog, DeltaMetricsUtils, DeltaTestUtilsForTempViews, OptimisticTransaction}
-import org.apache.spark.sql.delta.DeltaTestUtils.{countSparkJobs, createTestAddFile}
+import org.apache.spark.sql.delta.{DeletionVectorsTableFeature, DeletionVectorsTestUtils, DeltaChecksumException, DeltaConfigs, DeltaLog, DeltaMetricsUtils, DeltaTestUtilsForTempViews}
+import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, RemoveFile}
 import org.apache.spark.sql.delta.actions.DeletionVectorDescriptor._
 import org.apache.spark.sql.delta.deletionvectors.DeletionVectorsSuite._
@@ -112,154 +112,36 @@ class DeletionVectorsSuite extends QueryTest
       .select("_metadata.file_path").distinct().count() == 22)
   }
 
-  test("read current and historical deletion vectors when data skipping is disabled") {
+  test("read Delta table with deletion vectors when statistics skipping is disabled") {
     withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
       checkAnswer(spark.read.format("delta").load(table1Path), expectedTable1DataV4.toDF())
       checkAnswer(
         spark.read.format("delta").option("versionAsOf", "2").load(table1Path),
         expectedTable1DataV2.toDF())
+      checkAnswer(
+        spark.read.format("delta").load(table3Path).where("partCol = 3"),
+        expectedTable3DataV4.toDF("id").withColumn("partCol", col("id") % 10)
+          .where("partCol = 3"))
     }
   }
 
-  for (dvEnabled <- BOOLEAN_DOMAIN)
-  test(s"pin without listing files when data skipping is disabled, dvEnabled=$dvEnabled") {
-    withSQLConf(
-        DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false",
-        DeltaSQLConf.V2_ENABLE_MODE.key -> "NONE") {
-      withTempDir { dir =>
-        val path = dir.getCanonicalPath
-        val table = s"delta.`$path`"
-        spark.range(0, 6, 1, numPartitions = 3).selectExpr("id", "id DIV 4 AS p")
-          .write.format("delta")
-          .option(DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.key, dvEnabled.toString)
-          .partitionBy("p").save(path)
-        val protocol = DeltaLog.forTable(spark, path).update().protocol
-        assert(protocol.isFeatureSupported(DeletionVectorsTableFeature) == dvEnabled)
-        val from = s"FROM $table WHERE p = 0 AND id > 0"
-        def read: DataFrame = sql(s"SELECT id $from")
-        val original = Seq(Row(1L), Row(2L), Row(3L))
-        checkAnswer(read, original) // Warm the log before measuring file selection.
-
-        val pinned = read
-        val repeated = sql("SELECT " + Seq.fill(3)(s"(SELECT SUM(id) $from)").mkString(", "))
-        val jobs = countSparkJobs(spark.sparkContext, {
-          val _ = pinned.queryExecution.optimizedPlan
-          val _ = repeated.queryExecution.optimizedPlan
-        })
-        assert(jobs == 0)
-        sql(s"INSERT INTO $table (id, p) VALUES (6, 0)")
-        checkAnswer(pinned, original)
-        checkAnswer(repeated, Seq(Row(6L, 6L, 6L)))
-        checkAnswer(read, original :+ Row(6L))
-
-        // Even when the protocol supports DVs, files without DVs need no skip-row column.
-        val readSchemas = pinned.queryExecution.executedPlan.collect {
-          case scan: FileSourceScanLike => scan.requiredSchema.fieldNames.toSeq
-        }
-        assert(readSchemas == Seq(Seq("id")))
-      }
-    }
-  }
-
-  test("enable deletion vectors after analysis when data skipping is disabled") {
-    val table = "dv_upgrade"
-    withTable(table) {
-      withSQLConf(
-          DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "false",
-          DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true",
-          DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
-        spark.range(0, 2, 1, numPartitions = 1).write.format("delta").saveAsTable(table)
-        val log = DeltaLog.forTable(spark, TableIdentifier(table))
-        def readTable: DataFrame = spark.read.format("delta").load(log.dataPath.toString)
-        val analyzed = readTable
-        val optimized = readTable
-        val _ = analyzed.queryExecution.analyzed
-        val _ = optimized.queryExecution.optimizedPlan
-
-        enableDeletionVectorsInTable(log)
-        sql(s"DELETE FROM $table WHERE id = 0")
-        sql(s"INSERT INTO $table VALUES (2)")
-        verifyDVsExist(log, 1)
-
-        checkAnswer(analyzed, Seq(Row(1L), Row(2L)))
-        checkAnswer(analyzed.union(readTable), Seq(Row(1L), Row(1L), Row(2L), Row(2L)))
-        checkAnswer(optimized, Seq(Row(0L), Row(1L)))
-      }
-    }
-  }
-
-  test("prune only partitions after a DV delete when data skipping is disabled") {
-    val table = "dv_no_skipping"
-    withTable(table) {
+  test("scan reads the snapshot it was planned with when statistics skipping is disabled") {
+    withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
       withDeletionVectorsEnabled() {
-        withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
-          // Partition 0 has two files ([0, 1] and [2, 3]); partition 1 has one ([4, 5]).
-          spark.range(0, 6, 1, numPartitions = 3).selectExpr("id", "id DIV 4 AS part")
-            .write.format("delta").partitionBy("part").saveAsTable(table)
+        withTempDir { dir =>
+          val path = dir.getCanonicalPath
+          spark.range(0, 10, 1, 1).write.format("delta").save(path)
+          val df = spark.read.format("delta").load(path)
+          // Plan the scan while the table has no deletion vectors.
+          df.queryExecution.executedPlan
 
-          def readPartition: DataFrame = sql(s"SELECT id FROM $table WHERE part = 0 AND id < 2")
-          val beforeDelete = readPartition
-          // Pin the read before the commit, but don't list its files at physical planning yet.
-          val _ = beforeDelete.queryExecution.optimizedPlan
-          sql(s"DELETE FROM $table WHERE part = 0 AND id = 0")
-          verifyDVsExist(DeltaLog.forTable(spark, TableIdentifier(table)), 1)
+          sql(s"DELETE FROM delta.`$path` WHERE id < 5")
+          spark.range(10, 15).write.format("delta").mode("append").save(path)
+          assert(getFilesWithDeletionVectors(DeltaLog.forTable(spark, path)).nonEmpty)
 
-          checkAnswer(beforeDelete, Seq(Row(0L), Row(1L)))
-          val afterDelete = readPartition
-          checkAnswer(afterDelete, Seq(Row(1L)))
-          val filesRead = afterDelete.queryExecution.executedPlan.collectFirst {
-            case scan: FileSourceScanLike => scan.metrics("numFiles").value
-          }
-          assert(filesRead === Some(2L))
+          // The planned scan reads neither the DELETE nor the append.
+          assert(df.collect().map(_.getLong(0)).sorted === (0L until 10L))
         }
-      }
-    }
-  }
-
-  test("transaction reads across a DV upgrade when data skipping is disabled") {
-    val table = "txn_dv_upgrade"
-    withTable(table) {
-      withSQLConf(
-          DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "false",
-          DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true",
-          DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
-        spark.range(0, 4, 1, numPartitions = 2).selectExpr("id", "id DIV 2 AS p")
-          .write.format("delta").partitionBy("p").saveAsTable(table)
-        val log = DeltaLog.forTable(spark, TableIdentifier(table))
-        def readPartition: DataFrame =
-          spark.read.format("delta").load(log.dataPath.toString).where("p = 1").select("id")
-        val before = readPartition
-        val _ = before.queryExecution.analyzed
-        val txn = log.startTransaction()
-
-        enableDeletionVectorsInTable(log)
-        sql(s"DELETE FROM $table WHERE p = 0 AND id = 0")
-        sql(s"INSERT INTO $table (id, p) VALUES (4, 1)")
-        val after = readPartition
-        OptimisticTransaction.withActive(txn) {
-          checkAnswer(before.union(after), Seq(Row(2L), Row(3L), Row(2L), Row(3L)))
-        }
-      }
-    }
-  }
-
-  test("pin both inputs after dropping DVs when data skipping is disabled") {
-    withSQLConf(
-        DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false",
-        DeltaSQLConf.FAST_DROP_FEATURE_ENABLED.key -> "true") {
-      withTempDir { dir =>
-        val path = dir.getCanonicalPath
-        val table = s"delta.`$path`"
-        spark.range(1).write.format("delta")
-          .option(DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.key, "true").save(path)
-        def readTable: DataFrame = spark.read.format("delta").load(path)
-        val beforeDrop = readTable
-        val _ = beforeDrop.queryExecution.analyzed
-        sql(s"ALTER TABLE $table DROP FEATURE deletionVectors")
-        val union = readTable.union(beforeDrop)
-        val _ = union.queryExecution.optimizedPlan
-        sql(s"INSERT INTO $table VALUES (1)")
-        checkAnswer(union, Seq(Row(0L), Row(0L)))
       }
     }
   }

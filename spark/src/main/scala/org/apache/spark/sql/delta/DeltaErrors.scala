@@ -904,26 +904,6 @@ trait DeltaErrorsBase
       mentionLegacyFlag: Boolean = false): Throwable = {
     val schemaDiff = SchemaUtils.reportDifferences(atAnalysis, latestSchema)
       .map(_.replace("Specified", "Latest"))
-    schemaChangedSinceAnalysis(schemaDiff, mentionLegacyFlag)
-  }
-
-  private[delta] def schemaChangedSinceAnalysis(
-      atAnalysis: SnapshotDescriptor, atRead: SnapshotDescriptor): Throwable = {
-    val readLabel = if (atRead.version < atAnalysis.version) "Selected" else "Latest"
-    val schemaDiff = SchemaUtils.reportDifferences(atAnalysis.schema, atRead.schema)
-      .map(_.replace("Specified", readLabel))
-    val analyzedPartitions = atAnalysis.metadata.partitionColumns
-    val readPartitions = atRead.metadata.partitionColumns
-    val partitionDiff = Option.when(analyzedPartitions != readPartitions) {
-      s"Partition columns at analysis: ${formatColumnList(analyzedPartitions)}; " +
-        s"at read: ${formatColumnList(readPartitions)}."
-    }
-    schemaChangedSinceAnalysis(schemaDiff ++ partitionDiff, mentionLegacyFlag = false)
-  }
-
-  private def schemaChangedSinceAnalysis(
-      schemaDiff: Seq[String],
-      mentionLegacyFlag: Boolean): Throwable = {
     val legacyFlagMessage = if (mentionLegacyFlag) {
       s"""
          |This check can be turned off by setting the session configuration key
