@@ -108,9 +108,11 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
       .flatMap {
         row =>
           val path = row.getString(0)
-          if(!DeltaTableUtils.isHiddenDirectory(
-              partitionColumns, path, shouldIcebergMetadataDirBeHidden)
-          ) {
+          // Check every segment of the path, as the filesystem listing does, so that a file in
+          // a hidden directory at any depth (for example `p=1/_hidden/file` or a file under
+          // `metadata/`) is hidden too, not only a path whose first segment is hidden.
+          if (!DeltaTableUtils.isPathHidden(
+              path, partitionColumns, shouldIcebergMetadataDirBeHidden)) {
             Seq(SerializableFileStatus(path,
               row.getLong(1), row.getBoolean(2), row.getLong(3)))
           } else {
