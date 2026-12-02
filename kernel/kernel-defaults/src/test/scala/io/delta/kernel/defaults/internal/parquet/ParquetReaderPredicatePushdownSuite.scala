@@ -396,11 +396,13 @@ class ParquetReaderPredicatePushdownSuite extends AnyFunSuite
   }
 
   test("one end of the AND is not convertible") {
+    // An AND is pushed down only if both sides are, so that it can be negated safely.
     val predicate = and(
       eq(col("intCol"), ofInt(1599)),
-      eq(col("nonExistentCol"), ofInt(1600)))
+      eq(col("intCol"), ofNull(IntegerType.INTEGER)))
+    assertConvertedFilterIsEmpty(predicate, testParquetTable)
     val actData = readUsingKernel(testParquetTable, predicate)
-    checkAnswer(actData, generateExpData(Seq(15)))
+    checkAnswer(actData, generateExpData(Seq.range(0, 20)))
   }
 
   test("not support on gt") {

@@ -134,6 +134,10 @@ public class ParquetFilterUtils {
     }
   }
 
+  /**
+   * Converts {@code deltaPredicate} exactly, or not at all: AND, OR and NOT are converted only if
+   * all their children are, so a converted filter can safely be negated.
+   */
   private static Optional<FilterPredicate> convertToParquetFilter(
       Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
     String name = deltaPredicate.getName().toLowerCase(Locale.ROOT);
@@ -322,10 +326,7 @@ public class ParquetFilterUtils {
     if (leftFilter.isPresent() && rightFilter.isPresent()) {
       return Optional.of(FilterApi.and(leftFilter.get(), rightFilter.get()));
     }
-    if (leftFilter.isPresent()) {
-      return leftFilter;
-    }
-    return rightFilter;
+    return Optional.empty();
   }
 
   private static Optional<FilterPredicate> convertIsNullIsNotNull(
