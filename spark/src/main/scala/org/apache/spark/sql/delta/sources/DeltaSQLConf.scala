@@ -705,6 +705,13 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValue(_ >= 0, "amt.rootCache.maxNumEntries must be non-negative.")
       .createWithDefault(50000)
 
+  val AMT_WRITE_MANIFESTS_ON_DRIVER =
+    buildConf("amt.writeManifestsOnDriver.enabled")
+      .internal()
+      .doc("Write an AMT root or spilled leaf manifest on the driver instead of in a Spark job.")
+      .booleanConf
+      .createWithDefault(true)
+
   val AMT_LARGE_COMMIT_ACTIONS_COUNT_THRESHOLD_FOR_INLINE_MANIFEST_COMMIT =
     buildConf("amt.largeCommitActionsCountThresholdForInlineManifestCommit")
       .internal()
