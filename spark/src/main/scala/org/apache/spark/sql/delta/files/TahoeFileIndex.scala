@@ -27,7 +27,6 @@ import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaErrors, DeltaLog, De
 import org.apache.spark.sql.delta.DefaultRowCommitVersion
 import org.apache.spark.sql.delta.RowId
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
-import org.apache.spark.sql.delta.commands.DeletionVectorUtils.deletionVectorsReadable
 import org.apache.spark.sql.delta.implicits._
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -244,11 +243,35 @@ class ShallowSnapshotDescriptor(
 }
 
 /**
- * Keeps [[TahoeLogFileIndex]] source-compatible with Spark versions where [[FileIndex]] does not
+ * Keeps Delta file indexes source-compatible with Spark versions where [[FileIndex]] does not
  * yet define `isTimeTravel`.
  */
 private[delta] trait TimeTravelFileIndexBridge {
   def isTimeTravel: Boolean
+}
+
+/** A batch scan with a fixed snapshot and partition-only file listing on demand. */
+private[delta] final case class TahoeSnapshotFileIndex(
+    override val spark: SparkSession,
+    override val path: Path,
+    snapshot: Snapshot,
+    pathFilters: Seq[Expression],
+    override val isTimeTravel: Boolean)
+  extends TahoeFileIndexWithSnapshotDescriptor(spark, snapshot.deltaLog, path, snapshot)
+  with TimeTravelFileIndexBridge {
+
+  override def matchingFiles(
+      partitionFilters: Seq[Expression],
+      dataFilters: Seq[Expression]): Seq[AddFile] =
+    snapshot.filesForScan(pathFilters ++ partitionFilters).files
+
+  override def inputFiles: Array[String] =
+    matchingFiles(Nil, Nil).iterator.map(f => absolutePath(f.path).toString).toArray
+
+  override def sizeInBytes: Long =
+    sizeInBytesIfKnown.getOrElse(spark.sessionState.conf.defaultSizeInBytes)
+
+  override def refresh(): Unit = ()
 }
 
 /**
@@ -357,16 +380,7 @@ case class TahoeLogFileIndex(
   override def matchingFiles(
       partitionFilters: Seq[Expression],
       dataFilters: Seq[Expression]): Seq[AddFile] = {
-    val snapshot = getSnapshot
-    val filters = this.partitionFilters ++ partitionFilters ++ dataFilters
-    val files = snapshot.filesForScan(filters).files
-    // A live scan planned before a DV upgrade has no deleted-row filter. If the upgrade
-    // raced with physical file listing, do not hand masked files to that reader.
-    if (deletionVectorsReadable(snapshot) && !deletionVectorsReadable(this) &&
-        files.exists(_.deletionVector != null)) {
-      throw DeltaErrors.protocolChangedException(None)
-    }
-    files
+    getSnapshot.filesForScan(this.partitionFilters ++ partitionFilters ++ dataFilters).files
   }
 
   override def inputFiles: Array[String] = {

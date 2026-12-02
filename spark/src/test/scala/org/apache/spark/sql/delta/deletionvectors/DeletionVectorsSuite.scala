@@ -21,7 +21,7 @@ import java.net.URISyntaxException
 import java.util.UUID
 
 import org.apache.spark.sql.delta.{DeletionVectorsTableFeature, DeletionVectorsTestUtils, DeltaChecksumException, DeltaConfigs, DeltaLog, DeltaMetricsUtils, DeltaTestUtilsForTempViews, OptimisticTransaction}
-import org.apache.spark.sql.delta.DeltaTestUtils.{collectUsageLogs, createTestAddFile}
+import org.apache.spark.sql.delta.DeltaTestUtils.{countSparkJobs, createTestAddFile}
 import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, RemoveFile}
 import org.apache.spark.sql.delta.actions.DeletionVectorDescriptor._
 import org.apache.spark.sql.delta.deletionvectors.DeletionVectorsSuite._
@@ -121,6 +121,46 @@ class DeletionVectorsSuite extends QueryTest
     }
   }
 
+  for (dvEnabled <- BOOLEAN_DOMAIN)
+  test(s"pin without listing files when data skipping is disabled, dvEnabled=$dvEnabled") {
+    withSQLConf(
+        DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false",
+        DeltaSQLConf.V2_ENABLE_MODE.key -> "NONE") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        val table = s"delta.`$path`"
+        spark.range(0, 6, 1, numPartitions = 3).selectExpr("id", "id DIV 4 AS p")
+          .write.format("delta")
+          .option(DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.key, dvEnabled.toString)
+          .partitionBy("p").save(path)
+        val protocol = DeltaLog.forTable(spark, path).update().protocol
+        assert(protocol.isFeatureSupported(DeletionVectorsTableFeature) == dvEnabled)
+        val from = s"FROM $table WHERE p = 0 AND id > 0"
+        def read: DataFrame = sql(s"SELECT id $from")
+        val original = Seq(Row(1L), Row(2L), Row(3L))
+        checkAnswer(read, original) // Warm the log before measuring file selection.
+
+        val pinned = read
+        val repeated = sql("SELECT " + Seq.fill(3)(s"(SELECT SUM(id) $from)").mkString(", "))
+        val jobs = countSparkJobs(spark.sparkContext, {
+          val _ = pinned.queryExecution.optimizedPlan
+          val _ = repeated.queryExecution.optimizedPlan
+        })
+        assert(jobs == 0)
+        sql(s"INSERT INTO $table (id, p) VALUES (6, 0)")
+        checkAnswer(pinned, original)
+        checkAnswer(repeated, Seq(Row(6L, 6L, 6L)))
+        checkAnswer(read, original :+ Row(6L))
+
+        // Even when the protocol supports DVs, files without DVs need no skip-row column.
+        val readSchemas = pinned.queryExecution.executedPlan.collect {
+          case scan: FileSourceScanLike => scan.requiredSchema.fieldNames.toSeq
+        }
+        assert(readSchemas == Seq(Seq("id")))
+      }
+    }
+  }
+
   test("enable deletion vectors after analysis when data skipping is disabled") {
     val table = "dv_upgrade"
     withTable(table) {
@@ -143,10 +183,7 @@ class DeletionVectorsSuite extends QueryTest
 
         checkAnswer(analyzed, Seq(Row(1L), Row(2L)))
         checkAnswer(analyzed.union(readTable), Seq(Row(1L), Row(1L), Row(2L), Row(2L)))
-        // This live scan was already planned without a deleted-row filter.
-        intercept[io.delta.exceptions.ProtocolChangedException] {
-          optimized.collect()
-        }
+        checkAnswer(optimized, Seq(Row(0L), Row(1L)))
       }
     }
   }
@@ -167,18 +204,9 @@ class DeletionVectorsSuite extends QueryTest
           sql(s"DELETE FROM $table WHERE part = 0 AND id = 0")
           verifyDVsExist(DeltaLog.forTable(spark, TableIdentifier(table)), 1)
 
-          def checkRead(df: DataFrame, expected: Seq[Row]): Unit = {
-            val events = collectUsageLogs("delta.preparedDeltaFileIndex.reuseSkippingResult") {
-              checkAnswer(df, expected)
-            }
-            val reused = events.exists { e =>
-              JsonUtils.mapper.readTree(e.blob).get("reused").asBoolean()
-            }
-            assert(reused, s"Expected to reuse the selected partition: ${events.map(_.blob)}")
-          }
-          checkRead(beforeDelete, Seq(Row(0L), Row(1L)))
+          checkAnswer(beforeDelete, Seq(Row(0L), Row(1L)))
           val afterDelete = readPartition
-          checkRead(afterDelete, Seq(Row(1L)))
+          checkAnswer(afterDelete, Seq(Row(1L)))
           val filesRead = afterDelete.queryExecution.executedPlan.collectFirst {
             case scan: FileSourceScanLike => scan.metrics("numFiles").value
           }

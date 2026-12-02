@@ -527,7 +527,8 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
   val DELTA_STATS_SKIPPING =
     buildConf("stats.skipping")
       .internal()
-      .doc("When true, statistics are used for skipping")
+      .doc("Use file statistics to skip files. Delta batch queries pin their snapshot in either " +
+        "mode; when false, files are listed from that snapshot using only partition filters.")
       .booleanConf
       .createWithDefault(true)
 

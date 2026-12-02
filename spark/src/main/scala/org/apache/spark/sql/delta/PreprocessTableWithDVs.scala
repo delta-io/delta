@@ -78,18 +78,11 @@ object ScanWithDeletionVectors {
     // a previous invocation of this rule on this table
     if (fileFormat.hasTablePath) return None
 
-    // See if any files actually have a DV.
-
-    // IMPORTANT: Check this BEFORE requiring pinned snapshot:
-    // 1. Tables can have DV feature enabled without any DV files (e.g., no DELETEs performed yet)
-    // 2. Reading such tables doesn't require DV processing -> doesn't need pinned snapshots
-    // 3. Unnecessary pinned snapshot requirements break legitimate use cases like transaction
-    //    read tracking with TahoeLogFileIndex (e.g., OptimisticTransaction.withNewTransaction)
-    // 4. Performance: Avoids forcing expensive pinned snapshots when not needed
-    val filesWithDVs = index
+    // Supporting DVs does not mean any file uses one. Do not add a per-row filter in that case.
+    val hasDVs = index
       .matchingFiles(partitionFilters = Seq(TrueLiteral), dataFilters = Seq(TrueLiteral))
-      .filter(_.deletionVector != null)
-    if (filesWithDVs.isEmpty) return None
+      .exists(_.deletionVector != null)
+    if (!hasDVs) return None
 
     // At this point, we know there are actual files with DVs, so we need a pinned snapshot.
     // TahoeLogFileIndex (non-pinned) cannot be used with deletion vectors as it may not
