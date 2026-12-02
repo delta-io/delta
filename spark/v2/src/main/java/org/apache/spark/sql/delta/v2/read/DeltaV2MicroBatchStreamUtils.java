@@ -15,7 +15,6 @@
  */
 package org.apache.spark.sql.delta.v2.read;
 
-import io.delta.kernel.exceptions.UnsupportedProtocolVersionException;
 import java.io.IOException;
 import java.nio.channels.ClosedByInterruptException;
 import java.util.*;
@@ -46,22 +45,6 @@ final class DeltaV2MicroBatchStreamUtils {
     Throwable cause = t.getCause();
     if (cause instanceof ClosedByInterruptException) {
       return Optional.of((ClosedByInterruptException) cause);
-    }
-    return Optional.empty();
-  }
-
-  /**
-   * Walks the cause chain of the given throwable looking for a Kernel {@link
-   * UnsupportedProtocolVersionException}.
-   */
-  static Optional<UnsupportedProtocolVersionException> findUnsupportedProtocolCause(Throwable t) {
-    for (Throwable current = t; current != null; current = current.getCause()) {
-      if (current instanceof UnsupportedProtocolVersionException) {
-        return Optional.of((UnsupportedProtocolVersionException) current);
-      }
-      if (current.getCause() == current) {
-        break;
-      }
     }
     return Optional.empty();
   }
