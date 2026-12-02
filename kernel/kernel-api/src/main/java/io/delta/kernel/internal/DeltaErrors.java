@@ -250,6 +250,14 @@ public final class DeltaErrors {
     return new KernelException("Kernel doesn't support writing stats data of type: " + dataType);
   }
 
+  public static KernelException fileTypeFeatureMissing(String tablePath) {
+    return new KernelException(
+        format(
+            "Table at %s contains columns of the file type, but its protocol supports neither "
+                + "the 'fileType' nor the 'fileType-preview' table feature.",
+            tablePath));
+  }
+
   public static KernelException unsupportedPartitionDataType(String colName, DataType dataType) {
     String msgT = "Kernel doesn't support writing data with partition column (%s) of type: %s";
     return new KernelException(format(msgT, colName, dataType));

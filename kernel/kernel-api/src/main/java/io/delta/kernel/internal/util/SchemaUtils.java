@@ -830,6 +830,10 @@ public class SchemaUtils {
       if (field.getDataType() instanceof StructType) {
         collectLeafColumnsInternal(
             (StructType) field.getDataType(), currentColumn, excludedColumns, result, maxColumns);
+      } else if (field.getDataType() instanceof FileType) {
+        // Statistics for the sub-fields of a `file` column are not supported yet. A `file` column
+        // is skipped, and does not take a slot against the indexed column limit.
+        continue;
       } else {
         result.add(currentColumn);
       }
@@ -867,7 +871,8 @@ public class SchemaUtils {
         || dataType instanceof TimestampNTZType
         || dataType instanceof VariantType
         || dataType instanceof GeometryType
-        || dataType instanceof GeographyType) {
+        || dataType instanceof GeographyType
+        || dataType instanceof FileType) {
       // supported types
       return;
     } else if (dataType instanceof StructType) {

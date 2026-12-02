@@ -82,6 +82,8 @@ public class ProtocolMetadataLogReplay {
             () -> loadProtocolAndMetadataInternal(engine, logSegment, lazyCrcInfo));
 
     TableFeatures.validateKernelCanReadTheTable(result.protocol, dataPath.toString());
+    TableFeatures.validateFileTypeFeatureSupport(
+        result.protocol, result.metadata, dataPath.toString());
 
     logger.info(
         "[{}] Took {}ms to load Protocol and Metadata at version {}, read {} log files",

@@ -372,6 +372,11 @@ public class StatsSchemaHelper {
                 getPhysicalName(field),
                 getNullCountSchema((StructType) field.getDataType()),
                 true));
+      } else if (field.getDataType() instanceof FileType) {
+        // Statistics for the sub-fields of a `file` column are not supported yet. Other engines
+        // may write them (nested under the column's physical name), so the column must not be
+        // read as a single null count.
+        continue;
       } else {
         fields.add(new StructField(getPhysicalName(field), LongType.LONG, true));
       }

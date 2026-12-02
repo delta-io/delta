@@ -29,6 +29,7 @@ import io.delta.kernel.internal.TableConfig;
 import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
 import io.delta.kernel.internal.util.CaseInsensitiveMap;
+import io.delta.kernel.internal.util.ColumnMapping;
 import io.delta.kernel.internal.util.SchemaIterable;
 import io.delta.kernel.internal.util.Tuple2;
 import io.delta.kernel.types.*;
@@ -301,6 +302,44 @@ public class TableFeatures {
   public static final TableFeature VARIANT_SHREDDING_PREVIEW_RW_FEATURE =
       new VariantShreddingPreviewTableFeature();
   /* ---- End: variantShredding ---- */
+
+  /* ---- Start: fileType ---- */
+  // The `file` data type (protocol_rfcs/file-type.md) is gated by the `fileType` reader-writer
+  // feature. While the protocol change is still proposed, a stable feature name would be permanent
+  // once written to a table, so Kernel auto-enables only `fileType-preview` (as Delta Spark and the
+  // Rust Kernel do). The stable `fileType` is recognized so that tables carrying it can be read
+  // and written.
+  private static class FileTypeTableFeatureBase extends TableFeature.ReaderWriterFeature {
+    FileTypeTableFeatureBase(String featureName) {
+      super(featureName, /* minReaderVersion = */ 3, /* minWriterVersion = */ 7);
+    }
+
+    @Override
+    public boolean hasKernelWriteSupport(Metadata metadata) {
+      // Kernel does not yet reserve the column mapping field ids of `file` sub-fields, so it
+      // cannot write a table that has both `file` columns and column mapping enabled.
+      return !hasFileType(metadata.getSchema())
+          || ColumnMapping.getColumnMappingMode(metadata.getConfiguration()) == NONE;
+    }
+  }
+
+  private static class FileTypePreviewTableFeature extends FileTypeTableFeatureBase
+      implements FeatureAutoEnabledByMetadata {
+    FileTypePreviewTableFeature() {
+      super("fileType-preview");
+    }
+
+    @Override
+    public boolean metadataRequiresFeatureToBeEnabled(Protocol protocol, Metadata metadata) {
+      return hasFileType(metadata.getSchema())
+          // Don't enable the preview feature if the table already supports the stable one.
+          && !protocol.supportsFeature(FILE_TYPE_RW_FEATURE);
+    }
+  }
+
+  public static final TableFeature FILE_TYPE_RW_FEATURE = new FileTypeTableFeatureBase("fileType");
+  public static final TableFeature FILE_TYPE_RW_PREVIEW_FEATURE = new FileTypePreviewTableFeature();
+  /* ---- End: fileType ---- */
 
   public static final TableFeature DOMAIN_METADATA_W_FEATURE = new DomainMetadataFeature();
 
@@ -633,7 +672,9 @@ public class TableFeatures {
               ICEBERG_WRITER_COMPAT_V3,
               COLLATIONS_PREVIEW_W_FEATURE,
               COLLATIONS_W_FEATURE,
-              GEOSPATIAL_RW_FEATURE));
+              GEOSPATIAL_RW_FEATURE,
+              FILE_TYPE_RW_FEATURE,
+              FILE_TYPE_RW_PREVIEW_FEATURE));
 
   public static final Map<String, TableFeature> TABLE_FEATURE_MAP =
       Collections.unmodifiableMap(
@@ -689,8 +730,19 @@ public class TableFeatures {
       Collection<TableFeature> manuallyEnabledFeatures,
       Protocol currentProtocol) {
 
+    // Features that are enabled manually in the same transaction count as supported when deciding
+    // which features the metadata requires. Otherwise, for example, manually enabling the stable
+    // `fileType` feature would also auto-enable `fileType-preview`.
+    Protocol protocolForMetadataChecks = currentProtocol;
+    if (manuallyEnabledFeatures != null && !manuallyEnabledFeatures.isEmpty()) {
+      protocolForMetadataChecks =
+          new Protocol(TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION)
+              .withFeatures(manuallyEnabledFeatures)
+              .normalized()
+              .merge(currentProtocol);
+    }
     Set<TableFeature> allNeededTableFeatures =
-        extractAllNeededTableFeatures(newMetadata, currentProtocol);
+        extractAllNeededTableFeatures(newMetadata, protocolForMetadataChecks);
     if (manuallyEnabledFeatures != null && !manuallyEnabledFeatures.isEmpty()) {
       // Note that any dependent features are handled below in the withFeatures call.
       allNeededTableFeatures =
@@ -797,6 +849,7 @@ public class TableFeatures {
       Protocol protocol, Metadata metadata, String tablePath) {
 
     validateKernelCanReadTheTable(protocol, tablePath);
+    validateFileTypeFeatureSupport(protocol, metadata, tablePath);
 
     if (protocol.getMinWriterVersion() > TABLE_FEATURES_MIN_WRITER_VERSION) {
       throw unsupportedWriterProtocol(
@@ -940,6 +993,31 @@ public class TableFeatures {
                 element ->
                     element.getField().getDataType() instanceof GeometryType
                         || element.getField().getDataType() instanceof GeographyType);
+  }
+
+  /** Returns true if the schema has a column of the {@code file} type, at any depth. */
+  public static boolean hasFileType(StructType tableSchema) {
+    return FileType.containsFileType(tableSchema);
+  }
+
+  /** Returns true if the protocol supports either the stable or the preview file type feature. */
+  public static boolean isFileTypeSupported(Protocol protocol) {
+    return protocol.supportsFeature(FILE_TYPE_RW_FEATURE)
+        || protocol.supportsFeature(FILE_TYPE_RW_PREVIEW_FEATURE);
+  }
+
+  /**
+   * Validates that a table whose schema contains {@code file} columns supports the {@code fileType}
+   * or {@code fileType-preview} feature, as the protocol requires of such tables.
+   *
+   * @throws KernelException if the schema has a {@code file} column and the protocol supports
+   *     neither feature.
+   */
+  public static void validateFileTypeFeatureSupport(
+      Protocol protocol, Metadata metadata, String tablePath) {
+    if (hasFileType(metadata.getSchema()) && !isFileTypeSupported(protocol)) {
+      throw DeltaErrors.fileTypeFeatureMissing(tablePath);
+    }
   }
 
   /**

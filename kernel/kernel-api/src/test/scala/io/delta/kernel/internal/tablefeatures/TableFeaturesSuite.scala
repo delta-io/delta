@@ -52,7 +52,9 @@ class TableFeaturesSuite extends AnyFunSuite {
     "variantType-preview",
     "variantShredding",
     "variantShredding-preview",
-    "geospatial")
+    "geospatial",
+    "fileType",
+    "fileType-preview")
 
   val writerOnlyFeatures = Seq(
     "allowColumnDefaults",
@@ -199,7 +201,10 @@ class TableFeaturesSuite extends AnyFunSuite {
       false),
     ("geospatial", testMetadata(includeGeometryTypeCol = true), true),
     ("geospatial", testMetadata(includeGeographyTypeCol = true), true),
-    ("geospatial", testMetadata(), false)).foreach({ case (feature, metadata, expected) =>
+    ("geospatial", testMetadata(), false),
+    ("fileType-preview", testMetadata(includeFileTypeCol = true), true),
+    ("fileType-preview", testMetadata(includeNestedFileTypeCol = true), true),
+    ("fileType-preview", testMetadata(), false)).foreach({ case (feature, metadata, expected) =>
     test(s"metadataRequiresFeatureToBeEnabled - $feature - $metadata") {
       val tableFeature = TableFeatures.getTableFeature(feature)
       assert(tableFeature.isInstanceOf[FeatureAutoEnabledByMetadata])
@@ -216,7 +221,8 @@ class TableFeaturesSuite extends AnyFunSuite {
     "catalogManaged",
     "allowColumnDefaults",
     "variantShredding",
-    "collations-preview").foreach {
+    "collations-preview",
+    "fileType").foreach {
     feature =>
       test(s"doesn't support auto enable by metadata: $feature") {
         val tableFeature = TableFeatures.getTableFeature(feature)
@@ -256,6 +262,104 @@ class TableFeaturesSuite extends AnyFunSuite {
     assert(!enable, "shouldn't enable preview feature when GA feature is already supported")
   }
 
+  // Like variantShredding, only the preview fileType feature is auto-enabled. It must not be
+  // enabled when the stable feature is already in the protocol.
+  test("special handling of tables containing the stable fileType feature") {
+    val protocolWithStableFeature = new Protocol(3, 7)
+      .withFeature(TableFeatures.FILE_TYPE_RW_FEATURE)
+
+    val enable = TableFeatures.FILE_TYPE_RW_PREVIEW_FEATURE
+      .asInstanceOf[FeatureAutoEnabledByMetadata]
+      .metadataRequiresFeatureToBeEnabled(
+        protocolWithStableFeature,
+        testMetadata(includeFileTypeCol = true))
+    assert(!enable, "shouldn't enable preview feature when the stable feature is supported")
+  }
+
+  Seq(TableFeatures.FILE_TYPE_RW_FEATURE, TableFeatures.FILE_TYPE_RW_PREVIEW_FEATURE).foreach {
+    feature =>
+      test(s"${feature.featureName()}: reader-writer feature with protocol (3, 7)") {
+        assert(feature.isReaderWriterFeature)
+        assert(feature.minReaderVersion() == 3)
+        assert(feature.minWriterVersion() == 7)
+        assert(feature.requiredFeatures().isEmpty)
+      }
+
+      test(s"${feature.featureName()}: no write support for file columns with column mapping") {
+        Seq("name", "id").foreach { mode =>
+          val cmProps = Map("delta.columnMapping.mode" -> mode)
+          assert(!feature.hasKernelWriteSupport(
+            testMetadata(includeFileTypeCol = true, tblProps = cmProps)))
+          assert(!feature.hasKernelWriteSupport(
+            testMetadata(includeNestedFileTypeCol = true, tblProps = cmProps)))
+          // Column mapping without file columns is fine
+          assert(feature.hasKernelWriteSupport(testMetadata(tblProps = cmProps)))
+        }
+        assert(feature.hasKernelWriteSupport(
+          testMetadata(
+            includeFileTypeCol = true,
+            tblProps = Map("delta.columnMapping.mode" -> "none"))))
+        assert(feature.hasKernelWriteSupport(testMetadata(includeFileTypeCol = true)))
+      }
+  }
+
+  test("validateFileTypeFeatureSupport") {
+    val withoutFeature = new Protocol(3, 7)
+    Seq(
+      testMetadata(includeFileTypeCol = true),
+      testMetadata(includeNestedFileTypeCol = true)).foreach { metadata =>
+      Seq(
+        () => TableFeatures.validateFileTypeFeatureSupport(withoutFeature, metadata, "/test"),
+        () => validateKernelCanWriteToTable(withoutFeature, metadata, "/test")).foreach {
+        validate =>
+          val e = intercept[KernelException](validate())
+          assert(e.getMessage.contains(
+            "contains columns of the file type, but its protocol supports neither " +
+              "the 'fileType' nor the 'fileType-preview' table feature"))
+      }
+
+      Seq(TableFeatures.FILE_TYPE_RW_FEATURE, TableFeatures.FILE_TYPE_RW_PREVIEW_FEATURE).foreach {
+        feature =>
+          val protocol = withoutFeature.withFeature(feature)
+          TableFeatures.validateFileTypeFeatureSupport(protocol, metadata, "/test")
+          validateKernelCanWriteToTable(protocol, metadata, "/test")
+      }
+    }
+    // A schema without file columns doesn't need the feature
+    TableFeatures.validateFileTypeFeatureSupport(withoutFeature, testMetadata(), "/test")
+  }
+
+  test("autoUpgradeProtocolBasedOnMetadata enables only fileType-preview") {
+    val upgraded = TableFeatures.autoUpgradeProtocolBasedOnMetadata(
+      testMetadata(includeFileTypeCol = true),
+      Collections.emptySet(),
+      new Protocol(1, 2))
+    assert(upgraded.isPresent)
+    val features = upgraded.get()._2.asScala.map(_.featureName()).toSet
+    assert(features.contains("fileType-preview"))
+    assert(!features.contains("fileType"))
+    val protocol = upgraded.get()._1
+    assert(protocol.getMinReaderVersion == 3 && protocol.getMinWriterVersion == 7)
+    assert(protocol.getReaderFeatures.contains("fileType-preview"))
+    assert(protocol.getWriterFeatures.contains("fileType-preview"))
+
+    // Manually enabling the stable feature in the same transaction doesn't add the preview one
+    val manuallyUpgraded = TableFeatures.autoUpgradeProtocolBasedOnMetadata(
+      testMetadata(includeFileTypeCol = true),
+      Collections.singleton(TableFeatures.FILE_TYPE_RW_FEATURE),
+      new Protocol(1, 2))
+    assert(manuallyUpgraded.isPresent)
+    val manualFeatures = manuallyUpgraded.get()._2.asScala.map(_.featureName()).toSet
+    assert(manualFeatures.contains("fileType"))
+    assert(!manualFeatures.contains("fileType-preview"))
+
+    // Nothing to do when the stable feature is already supported
+    assert(!TableFeatures.autoUpgradeProtocolBasedOnMetadata(
+      testMetadata(includeFileTypeCol = true),
+      Collections.emptySet(),
+      new Protocol(3, 7).withFeature(TableFeatures.FILE_TYPE_RW_FEATURE)).isPresent)
+  }
+
   test("hasKernelReadSupport expected to be true") {
     val results = TABLE_FEATURES.stream()
       .filter(_.isReaderWriterFeature)
@@ -275,7 +379,9 @@ class TableFeaturesSuite extends AnyFunSuite {
       "deletionVectors",
       "timestampNtz",
       "vacuumProtocolCheck",
-      "geospatial")
+      "geospatial",
+      "fileType",
+      "fileType-preview")
 
     assert(results.map(_.featureName()).toSet == expected.toSet)
   }
@@ -320,7 +426,9 @@ class TableFeaturesSuite extends AnyFunSuite {
       "materializePartitionColumns",
       "collations",
       "collations-preview",
-      "geospatial")
+      "geospatial",
+      "fileType",
+      "fileType-preview")
 
     assert(results.map(_.featureName()).toSet == expected.toSet)
   }
@@ -1328,6 +1436,8 @@ class TableFeaturesSuite extends AnyFunSuite {
       includeGeometryTypeCol: Boolean = false,
       includeGeographyTypeCol: Boolean = false,
       includeCollatedStringTypeCol: Boolean = false,
+      includeFileTypeCol: Boolean = false,
+      includeNestedFileTypeCol: Boolean = false,
       tblProps: Map[String, String] = Map.empty): Metadata = {
     val testSchema = createTestSchema(
       includeInvariant,
@@ -1337,7 +1447,9 @@ class TableFeaturesSuite extends AnyFunSuite {
       includeIdentityColumn,
       includeGeometryTypeCol,
       includeGeographyTypeCol,
-      includeCollatedStringTypeCol)
+      includeCollatedStringTypeCol,
+      includeFileTypeCol,
+      includeNestedFileTypeCol)
     new Metadata(
       "id",
       Optional.of("name"),
@@ -1368,7 +1480,9 @@ class TableFeaturesSuite extends AnyFunSuite {
       includeIdentityColumn: Boolean = false,
       includeGeometryTypeCol: Boolean = false,
       includeGeographyTypeCol: Boolean = false,
-      includeCollatedStringTypeCol: Boolean = false): StructType = {
+      includeCollatedStringTypeCol: Boolean = false,
+      includeFileTypeCol: Boolean = false,
+      includeNestedFileTypeCol: Boolean = false): StructType = {
     var structType = new StructType()
       .add("c1", IntegerType.INTEGER)
       .add("c2", StringType.STRING)
@@ -1412,6 +1526,14 @@ class TableFeaturesSuite extends AnyFunSuite {
     }
     if (includeCollatedStringTypeCol) {
       structType = structType.add("c8", new StringType("ICU.UNICODE.75"))
+    }
+    if (includeFileTypeCol) {
+      structType = structType.add("c10", FileType.FILE)
+    }
+    if (includeNestedFileTypeCol) {
+      structType = structType.add(
+        "c11",
+        new ArrayType(new StructType().add("f", FileType.FILE), true))
     }
 
     structType
