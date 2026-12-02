@@ -2548,6 +2548,18 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValues(ValidateCheckConstraintsMode.values.map(_.toString))
       .createWithDefault(ValidateCheckConstraintsMode.ASSERT.toString)
 
+  val CHECK_CONSTRAINTS_RESOLVE_PARENLESS_FUNCTIONS =
+    buildConf("checkConstraints.resolveParenlessFunctions.enabled")
+      .internal()
+      .doc(
+        """When true, the write-time checker of a CHECK constraint resolves a name that matches
+          |no column as the parenless function of that name, as the analyzer does when the
+          |constraint is added, if CHECK constraints allow that function: for example
+          |current_date or current_timestamp. When false, the name is evaluated as NULL, which
+          |makes a constraint like `d <= current_date` reject every row.""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_CONVERT_ICEBERG_ENABLED =
     buildConf("convert.iceberg.enabled")
       .internal()
