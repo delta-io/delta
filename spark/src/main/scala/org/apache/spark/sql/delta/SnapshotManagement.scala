@@ -1569,7 +1569,10 @@ trait SnapshotManagement { self: DeltaLog =>
    * @param preCommitLogSegment the log segment of the table prior to commit
    * @param catalogTableOpt the current catalog table
    * @param amtCheckpointProviderForPostCommitSnapshot the authoritative AMT checkpoint provider to
-   *                                                   install on the post-commit snapshot
+   *                                                   install on the post-commit snapshot. Ignored
+   *                                                   on an idempotent retry, whose post-commit
+   *                                                   snapshot reconciles its provider with the
+   *                                                   last manifest commit.
    * @param isIdempotentRetry when true, this is an idempotent retry of a commit that already
    *                          landed
    */
@@ -1595,7 +1598,7 @@ trait SnapshotManagement { self: DeltaLog =>
         val segment = if (isIdempotentRetry) {
           // The commit already landed and the preCommitLogSegment has been advanced to a
           // segment at  >= committedVersion by conflict checking, so it is already the
-          // post-commit segment.
+          // post-commit segment. This log segment is not AMT aware and must be reconciled later.
           preCommitLogSegment
         } else {
           val commit = commitOpt.getOrElse {
@@ -1648,7 +1651,7 @@ trait SnapshotManagement { self: DeltaLog =>
         // The supplied provider is the latest checkpoint through committedVersion.
         val shouldReconcileAMTCheckpointProvider =
           AMTUtils.amtSupported(previousSnapshot.protocol, isPreviewCompatible = true) &&
-          amtCheckpointProviderForPostCommitSnapshot.isEmpty
+          (amtCheckpointProviderForPostCommitSnapshot.isEmpty || isIdempotentRetry)
         val newSnapshot = createSnapshotAfterCommit(
           segment,
           newChecksumOpt,

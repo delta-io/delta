@@ -16,15 +16,23 @@
 
 package org.apache.spark.sql.delta.amt
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
+
+import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 
 import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, Snapshot}
 import org.apache.spark.sql.delta.DeltaTestUtils.countSparkJobs
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, ContentRoot, LastManifestCommit}
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedCommitCoordinatorProvider, CatalogManagedTableUtils, PredictableUuidInMemoryCommitCoordinatorClient, TrackingCommitCoordinatorClient, TrackingInMemoryCommitCoordinatorBuilder}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames, JsonUtils}
+import io.delta.storage.LogStore
+import io.delta.storage.commit.{CommitFailedException, CommitResponse, TableDescriptor, UpdatedActions}
 import org.apache.commons.io.IOUtils
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 
 import org.apache.spark.SparkConf
@@ -1481,6 +1489,74 @@ class AMTSnapshotDiscoverySuite
         assert(provider.checkpointAction == winningCheckpoint)
         assert(provider.leaves == winningProvider.leaves)
         assert(postCommitSnapshot.logSegment.deltas.map(FileNames.deltaVersion) == Seq(3L, 4L))
+      }
+    }
+  }
+
+  test("[post-commit] idempotent retry reconciles its tree with the last manifest commit") {
+    // Time  Transaction A                                Transaction B (separate DeltaLog)
+    // ----  -------------------------------------------  ---------------------------------------
+    // T0    Initial: full AMT
+    // T1    Commits an inline manifest commit at v; the
+    //       coordinator commits v and holds the response
+    // T2                                                 Commits an inline manifest commit at v+1
+    // T3    Gets a conflict; conflict checking finds its
+    //       own commit at v and lists through v+1
+    // T4    Builds v+1 with the tree at v+1
+    val lostAckVersion = new AtomicLong(-1L)
+    val landed = new CountDownLatch(1)
+    val respond = new CountDownLatch(1)
+    val coordinator = new PredictableUuidInMemoryCommitCoordinatorClient(
+        batchSize = catalogOwnedCoordinatorBackfillBatchSize.get) {
+      override def commit(
+          logStore: LogStore,
+          hadoopConf: Configuration,
+          tableDesc: TableDescriptor,
+          commitVersion: Long,
+          actions: java.util.Iterator[String],
+          updatedActions: UpdatedActions): CommitResponse = {
+        val response =
+          super.commit(logStore, hadoopConf, tableDesc, commitVersion, actions, updatedActions)
+        if (lostAckVersion.compareAndSet(commitVersion, -1L)) {
+          landed.countDown()
+          respond.await()
+          throw new CommitFailedException(true, true, "Lost commit response")
+        }
+        response
+      }
+    }
+    CatalogManagedCommitCoordinatorProvider.clearBuilders()
+    CatalogManagedCommitCoordinatorProvider.registerBuilder(
+      CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
+      TrackingInMemoryCommitCoordinatorBuilder(
+        batchSize = catalogOwnedCoordinatorBackfillBatchSize.get,
+        defaultCommitCoordinatorClientOpt = Some(new TrackingCommitCoordinatorClient(coordinator))))
+    withConf(DeltaSQLConf.DELTA_COMMIT_IDEMPOTENCY_CHECK_ENABLED.key -> "true") {
+      val name = "amt_post_commit_idempotent_retry"
+      withTable(name) {
+        createAMTTable(name, checkpointInterval = Int.MaxValue)
+        sql(s"INSERT INTO $name VALUES (0)")
+        val deltaLog = deltaLogForName(name)
+        commitCheckpoint(deltaLog, incremental = false)
+        val version = deltaLog.update().version + 1
+        lostAckVersion.set(version)
+        withInline {
+          val commitA = Future(sql(s"INSERT INTO $name VALUES (1)"))(ExecutionContext.global)
+          try {
+            assert(landed.await(2, TimeUnit.MINUTES), "Transaction A's commit did not land.")
+            DeltaLog.clearCache()
+            sql(s"INSERT INTO $name VALUES (2)")
+          } finally {
+            respond.countDown()
+            ThreadUtils.awaitReady(commitA, Duration.Inf)
+          }
+          ThreadUtils.awaitResult(commitA, Duration.Inf)
+        }
+        assert(checkpointAt(deltaLog, version).isDefined)
+        assert(checkpointAt(deltaLog, version + 1).isDefined)
+        val postCommitSnapshot = deltaLog.unsafeVolatileSnapshot
+        assert(postCommitSnapshot.version == version + 1)
+        assert(amtProvider(postCommitSnapshot).map(_.version) == Some(version + 1))
       }
     }
   }
