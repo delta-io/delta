@@ -22,7 +22,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions.{AddFile, Protocol}
-import org.apache.spark.sql.delta.files.{TahoeFileIndexWithSnapshotDescriptor, TahoeLogFileIndex, TahoeSnapshotFileIndex}
+import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeFileIndexWithSnapshotDescriptor, TahoeLogFileIndex}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.perf.OptimizeMetadataOnlyDeltaQuery
@@ -81,7 +81,10 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
     if (index.isTimeTravelQuery) return index.getSnapshot
     val scanGenerator = OptimisticTransaction.getActive()
       .map(_.getDeltaScanGenerator(index))
-      .getOrElse(index.getPinnedSnapshot(scannedSnapshots))
+      .getOrElse {
+        // Will be called only when the log is accessed the first time
+        scannedSnapshots.computeIfAbsent(index.deltaLog.compositeId, _ => index.getSnapshot)
+      }
     import PrepareDeltaScanBase._
     if (onGetDeltaScanGeneratorCallback != null) onGetDeltaScanGeneratorCallback(scanGenerator)
     scanGenerator
@@ -189,23 +192,32 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
     }
   }
 
-  override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!spark.conf.get(DeltaSQLConf.DELTA_STATS_SKIPPING)) {
-      return prepareDeltaScanWithoutFileSkipping(plan)
-    }
-    if (shouldDeferScanPreparation(plan)) return plan
+  override def apply(_plan: LogicalPlan): LogicalPlan = {
+    var plan = _plan
 
-    val scanPlan = if (spark.conf.get(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED)) {
-      optimizeQueryWithMetadata(plan)
+    val shouldPrepareDeltaScan = (
+      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_STATS_SKIPPING)
+    )
+    val updatedPlan = if (shouldPrepareDeltaScan) {
+      // Should not be applied to subqueries to avoid duplicate delta jobs.
+      val isSubquery = isSubqueryRoot(plan)
+      // Should not be applied to DataSourceV2 write plans, because they'll be planned later
+      // through a V1 fallback and only that later planning takes place within the transaction.
+      val targetHasV1Fallback = writeWillFallBackToV1(plan)
+
+      if (isSubquery || targetHasV1Fallback) {
+        return plan
+      }
+
+      if (spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED)) {
+        plan = optimizeQueryWithMetadata(plan)
+      }
+      prepareDeltaScan(plan)
     } else {
-      plan
+      prepareDeltaScanWithoutFileSkipping(plan)
     }
-    prepareDeltaScan(scanPlan)
+    updatedPlan
   }
-
-  // Subqueries are prepared by the outer query, and V1 fallback writes inside the transaction.
-  private def shouldDeferScanPreparation(plan: LogicalPlan): Boolean =
-    isSubqueryRoot(plan) || writeWillFallBackToV1(plan)
 
   /**
    * Returns true iff `plan` is a [[V2WriteCommand]] that will be re-planned through Spark's
@@ -213,8 +225,8 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
    * the V1 fallback planning (which runs inside the OptimisticTransaction) prepares the
    * scan instead. For V2 write plans that do NOT fall back to V1 (e.g. noop, Iceberg) we
    * must run [[PrepareDeltaScan]] now, otherwise the TahoeLogFileIndex will never be
-   * pinned and PreprocessTableWithDVs will fail with
-   * "Cannot work with a non-pinned table snapshot".
+   * pinned (e.g. replaced with a PreparedDeltaFileIndex) and PreprocessTableWithDVs will fail
+   * with "Cannot work with a non-pinned table snapshot".
    *
    * V1 fallback is detected via the V1_BATCH_WRITE table capability, which is the same gate
    * Spark itself uses in DataSourceV2Strategy: a V2 table advertising this capability is
@@ -231,23 +243,28 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
   }
 
   protected def prepareDeltaScanWithoutFileSkipping(plan: LogicalPlan): LogicalPlan = {
-    // Keep conflict detection conservative even if partition pruning reads fewer files.
+    // If this query is running inside an active transaction and is touching the same table
+    // as the transaction, then mark that the entire table as tainted to be safe.
     OptimisticTransaction.getActive().foreach { txn =>
-      val logsInPlan = plan.collectWithSubqueries { case DeltaTable(index) => index.deltaLog }
+      val logsInPlan = plan.collect { case DeltaTable(fileIndex: TahoeFileIndex) =>
+        fileIndex.deltaLog
+      }
       if (logsInPlan.exists(_.isSameLogAs(txn.deltaLog))) {
         txn.readWholeTable()
       }
     }
 
-    if (shouldDeferScanPreparation(plan)) return plan
+    // Like `prepareDeltaScan`, skip plans that will be planned again through a V1 write fallback
+    // within the transaction.
+    if (writeWillFallBackToV1(plan)) return plan
 
-    // Choose the same snapshot as the skipping path, but leave file listing to physical planning.
-    transformWithSubqueries(plan) {
-      case scan @ DeltaTable(index: TahoeLogFileIndex) =>
-        val snapshot = getDeltaScanGenerator(index).snapshotToScan
-        val pinned = TahoeSnapshotFileIndex(
-          spark, index.path, snapshot, index.partitionFilters, index.isTimeTravelQuery)
-        DeltaTableUtils.replaceFileIndex(scan, pinned)
+    // Statistics based skipping is off, so don't list files here: scans fall back to just
+    // partition pruning at planning time. Still pin each scan to the snapshot that it would read
+    // now, like a time travel scan, so that all file listings of the scan return the same files.
+    // E.g. a scan reads deletion vectors only if the files listed when planning it have any.
+    plan transform {
+      case scan @ DeltaTable(index: TahoeLogFileIndex) if !index.isTimeTravelQuery =>
+        DeltaTableUtils.replaceFileIndex(scan, index.pinSnapshot())
     }
   }
 
@@ -368,7 +385,7 @@ object PrepareDeltaScanBase {
 }
 
 /**
- * A file index backed by the snapshot and selected files of a [[DeltaScan]].
+ * A [[TahoeFileIndex]] that uses a prepared scan to return the list of relevant files.
  * This is injected into a query right before query planning by [[PrepareDeltaScan]] so that
  * CBO and metering can accurately understand how much data will be read.
  *

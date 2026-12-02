@@ -249,8 +249,6 @@ abstract class DeltaParquetFileFormatBase(
     if (columnMappingMode != NoMapping) true else super.supportFieldName(name)
   }
 
-  protected def exposeRowIndexForDVs: Boolean = protocolMetadataAdapter.isDeletionVectorReadable
-
   override def metadataSchemaFields: Seq[StructField] = {
     // TODO(SPARK-47731): Parquet reader in Spark has a bug where a file containing 2b+ rows
     // in a single rowgroup causes it to run out of the `Integer` range.
@@ -263,7 +261,7 @@ abstract class DeltaParquetFileFormatBase(
       val extraFields = protocolMetadataAdapter.createRowTrackingMetadataFields(
         nullableRowTrackingConstantFields, nullableRowTrackingGeneratedFields)
       super.metadataSchemaFields ++ extraFields
-    } else if (exposeRowIndexForDVs) {
+    } else if (protocolMetadataAdapter.isDeletionVectorReadable) {
       super.metadataSchemaFields
     } else {
       super.metadataSchemaFields.filter(_ != ParquetFileFormat.ROW_INDEX_FIELD)
@@ -477,9 +475,6 @@ case class DeltaParquetFileFormat(
   }
 
   override def hashCode(): Int = getClass.getCanonicalName.hashCode()
-
-  // The V1 scan can be configured to read DVs added after the file format was analyzed.
-  override protected def exposeRowIndexForDVs: Boolean = hasTablePath || super.exposeRowIndexForDVs
 
   def copyWithDVInfo(
       tablePath: String,
