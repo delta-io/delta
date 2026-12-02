@@ -278,8 +278,7 @@ trait TransactionHelper extends DeltaLogging {
    * Computes and emits commit stats for the current transaction.
    */
   class CommitStatsComputer(
-      samePathPairMetrics: SamePathFileActionMetrics.SamePathPairMetrics =
-        SamePathFileActionMetrics.empty) {
+      samePathPairMetrics: SamePathFileActionMetrics.SamePathPairMetrics) {
     private var bytesNew: Long = 0L
     private var bytesRemoved: Long = 0L
     private var numAdd: Int = 0
@@ -554,50 +553,42 @@ private[delta] object SamePathFileActionMetrics {
       numRemoves: Long,
       removes: => Iterator[RemoveFile],
       collectFileSizeHistograms: Boolean,
-      forceDisk: Boolean = false): SamePathPairMetrics = {
+      index: FileActionPathIndex = FileActionPathIndex): SamePathPairMetrics = {
     if (numAdds == 0L || numRemoves == 0L) return empty
 
     val indexAdds = numAdds <= numRemoves
-    FileActionPathIndex.calculate(math.min(numAdds, numRemoves), forceDisk) { onDisk =>
-      val (addedFileSizeHistogram, removedFileSizeHistogram) =
-        emptyHistograms(collectFileSizeHistograms)
-      var numAddRemovePathPairs = 0L
-      var addedBytes = 0L
-      var dataChangeAddedBytes = 0L
-      var removedBytes = 0L
+    val (addedFileSizeHistogram, removedFileSizeHistogram) =
+      emptyHistograms(collectFileSizeHistograms)
+    var numAddRemovePathPairs = 0L
+    var addedBytes = 0L
+    var dataChangeAddedBytes = 0L
+    var removedBytes = 0L
 
-      def exclude(addSize: Long, addDataChange: Boolean, removeSize: Long): Unit = {
-        numAddRemovePathPairs += 1
-        addedBytes += addSize
-        if (addDataChange) dataChangeAddedBytes += addSize
-        removedBytes += removeSize
-        addedFileSizeHistogram.foreach(_.insert(addSize))
-        removedFileSizeHistogram.foreach(_.insert(removeSize))
-      }
-
-      val indexed: Iterator[FileAction] = if (indexAdds) adds else removes
-      val entries = indexed.map { file =>
-        file.path -> FileActionPathIndex.Entry(file.getFileSize, file.dataChange)
-      }
-      FileActionPathIndex.withLookup(entries, onDisk) { lookup =>
-        if (indexAdds) {
-          removes.foreach { r =>
-            lookup(r.path).foreach(a => exclude(a.size, a.dataChange, r.size.getOrElse(0L)))
-          }
-        } else {
-          adds.foreach { a =>
-            lookup(a.path).foreach(r => exclude(a.size, a.dataChange, r.size))
-          }
-        }
-      }
-
-      SamePathPairMetrics(
-        numAddRemovePathPairs,
-        addedBytes,
-        dataChangeAddedBytes,
-        removedBytes,
-        addedFileSizeHistogram,
-        removedFileSizeHistogram)
+    def exclude(addSize: Long, addDataChange: Boolean, removeSize: Long): Unit = {
+      numAddRemovePathPairs += 1
+      addedBytes += addSize
+      if (addDataChange) dataChangeAddedBytes += addSize
+      removedBytes += removeSize
+      addedFileSizeHistogram.foreach(_.insert(addSize))
+      removedFileSizeHistogram.foreach(_.insert(removeSize))
     }
+
+    if (indexAdds) {
+      index.foreachMatch(adds, removes) { (size, dataChange, remove) =>
+        exclude(size, dataChange, remove.getFileSize)
+      }
+    } else {
+      index.foreachMatch(removes, adds) { (size, _, add) =>
+        exclude(add.getFileSize, add.dataChange, size)
+      }
+    }
+
+    SamePathPairMetrics(
+      numAddRemovePathPairs,
+      addedBytes,
+      dataChangeAddedBytes,
+      removedBytes,
+      addedFileSizeHistogram,
+      removedFileSizeHistogram)
   }
 }
