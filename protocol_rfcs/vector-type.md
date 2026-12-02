@@ -22,7 +22,7 @@ This RFC adds a `vector` data type to Delta. The element type and the dimension 
 - Supported vs enabled: the feature has no table property. When the feature is supported, the schema can contain `vector` fields. A writer adds the feature in or before the commit that adds the first `vector` field.
 - Table properties: none.
 
-The element types are `byte`, `integer`, `long`, `float16`, `float` and `double`. The current Iceberg v4 draft has `float16`. The Iceberg community discusses an `int8` element type. Delta would map `int8` to `byte`. Readers fail on an unknown element type. Thus a later RFC can add an element type as an additive change.
+The element types are `integer`, `long`, `float` and `double`. Iceberg v4 has the same element types. Readers fail on an unknown element type. Thus a later RFC can add an element type, for example `float16`, as an additive change.
 
 ## Compatibility
 
@@ -54,10 +54,10 @@ The element types are `byte`, `integer`, `long`, `float16`, `float` and `double`
 | Generated columns, CHECK constraints, invariants, default columns, identity columns | A generated column expression or a CHECK constraint can use a `vector` column. A generated column can have the `vector` type. Generated values must be valid vector values. A `vector` column can only have a null default. A `vector` column cannot be an identity column. |
 | Clustering and partitioning | Not supported. Delta defines no order and no partition value serialization for vectors. Thus a `vector` column cannot be a partition column or a clustering column. A partitioned or clustered table can have `vector` data columns. |
 | Statistics and data skipping | `nullCount` counts null vectors. There are no `minValues` or `maxValues`. Writers do not derive vector statistics from the Parquet `element` column. That column has `dimension` values for each row. See [Statistics for Vector Columns](#statistics-for-vector-columns). |
-| IcebergCompatV1/V2/V3, Iceberg writer compat | Not supported. The type allow-lists of IcebergCompatV2, IcebergCompatV3 and IcebergWriterCompatV1 do not contain `vector`. IcebergCompatV1 has no type allow-list. Thus this RFC adds a writer requirement: no `vector` field when IcebergCompatV1 or IcebergCompatV2 is active. The type exists only in Iceberg v4. A later compatibility feature can add it. The Iceberg type for `{"type": "vector", "elementType": "float", "dimension": 768}` is `vector(float, 768)`. The current Iceberg v4 draft has no type for `byte`. A later compatibility feature must reject `byte` vectors, unless Iceberg adds `int8`. |
+| IcebergCompatV1/V2/V3, Iceberg writer compat | Not supported. The type allow-lists of IcebergCompatV2, IcebergCompatV3 and IcebergWriterCompatV1 do not contain `vector`. IcebergCompatV1 has no type allow-list. Thus this RFC adds a writer requirement: no `vector` field when IcebergCompatV1 or IcebergCompatV2 is active. The type exists only in Iceberg v4. A later compatibility feature can add it. The Iceberg type for `{"type": "vector", "elementType": "float", "dimension": 768}` is `vector(float, 768)`. |
 | Iceberg V4 metadata (proposed RFC) | A `vector` column is a leaf for `content_stats`. `value_count` and `null_value_count` count vectors. There are no bounds. The Iceberg v4 spec has the same rule. |
 | Catalog-managed tables | None. |
-| Collations, variant, timestamp without timezone, other types | Vector elements are numeric only. A vector cannot contain a vector, a `variant`, a `string` or another non-numeric type. A vector cannot be a map key. A vector can be a struct field, an array element or a map value. In this RFC, `float16` is only a vector element type. The [Float16 RFC](https://github.com/delta-io/delta/pull/6557) proposes a `float16` primitive type. If that RFC is accepted, the two types must have the same semantics. |
+| Collations, variant, timestamp without timezone, other types | Vector elements are numeric only. A vector cannot contain a vector, a `variant`, a `string` or another non-numeric type. A vector cannot be a map key. A vector can be a struct field, an array element or a map value. |
 
 ## Concurrency
 
@@ -67,17 +67,16 @@ No new conflicts. A change that adds a `vector` column is a schema change. It co
 
 - **An `array` with column metadata for the dimension.** Readers and writers that ignore the metadata can accept values with an incorrect length or with null elements. A safe design still needs a reader-writer table feature. Also, this design does not map to the Parquet and Iceberg vector types.
 - **A physical element type that the writer selects for each data file.** For example, a writer stores `float` elements as `FLOAT16` when the values fit. A reader then knows the element width only when it opens the file. Two conforming writers can write one column with different widths. In this RFC, the `elementType` in the schema sets the physical type. Iceberg v4 has the same rule.
-- **Element type promotion**, for example `byte` to `integer` or `float` to `double`. This RFC does not include it, to keep the first version small. A later RFC can add it through Type Widening.
-- **Only `integer`, `long`, `float` and `double`.** Embedding workloads often use `float16` and `byte`. The Iceberg v4 draft has `float16`. The Iceberg community discusses `int8`. With both types now, Delta does not need a second change to the type later.
+- **Element type promotion**, for example `integer` to `long` or `float` to `double`. This RFC does not include it, to keep the first version small. A later RFC can add it through Type Widening.
+- **Also `float16` and 8-bit integer element types.** Embedding workloads use them for compact vectors. Iceberg v4 does not have them. A draft to add `int8` and `float16` types to Iceberg v4 ([apache/iceberg#18485](https://github.com/apache/iceberg/pull/18485)) is closed and not merged. Also, `float16` is not a Delta type. The [Float16 RFC](https://github.com/delta-io/delta/pull/6557) proposes it. This RFC uses only the Iceberg v4 element types. A later RFC can add the other element types.
 - **Per-element `minValues` and `maxValues`.** They do not help data skipping on vectors. They are also large.
 
 ## Open questions
 
-1. The Iceberg v4 element type list is not final. The draft has `float16` but not `int8`. If Iceberg v4 does not add `int8`, or removes `float16`, does Delta keep `byte` and `float16`?
-2. Does a later element type need its own table feature? Or is it sufficient that readers fail on an unknown `elementType`?
-3. Iceberg v4 defines a lexicographic sort order for vectors. This RFC defines no order. If a use case occurs, for example clustering, does Delta add the Iceberg order?
-4. Must the Iceberg V4 metadata RFC also state the `content_stats` rules for vectors?
-5. The reader checks need a Parquet library that reads the `FINITE_VECTOR` annotation and `num_elements`. Older libraries see only the ConvertedType `LIST`. Thus they cannot do the reader checks. Must acceptance of this RFC wait until the Parquet reference implementations support the annotation?
+1. A later RFC can add element types, for example `float16` or an 8-bit integer, when Iceberg adds them. Does a later element type need its own table feature? Or is it sufficient that readers fail on an unknown `elementType`?
+2. Iceberg v4 defines a lexicographic sort order for vectors. This RFC defines no order. If a use case occurs, for example clustering, does Delta add the Iceberg order?
+3. Must the Iceberg V4 metadata RFC also state the `content_stats` rules for vectors?
+4. The reader checks need a Parquet library that reads the `FINITE_VECTOR` annotation and `num_elements`. Older libraries see only the ConvertedType `LIST`. Thus they cannot do the reader checks. Must acceptance of this RFC wait until the Parquet reference implementations support the annotation?
 
 --------
 
@@ -104,7 +103,7 @@ A table MUST support this feature if its schema contains a `vector` field at any
 A `vector` type has two parameters: `elementType` and `dimension`. A non-null value of a `vector` type is a valid vector value only if:
 - it has exactly `dimension` elements;
 - it has no null elements;
-- it has only finite elements, if the `elementType` is `float16`, `float` or `double`. NaN, positive infinity and negative infinity are not finite.
+- it has only finite elements, if the `elementType` is `float` or `double`. NaN, positive infinity and negative infinity are not finite.
 
 A `vector` field can be null only if its type permits null:
 - `nullable` for a struct field;
@@ -117,14 +116,10 @@ The element types are:
 
 elementType | Element values
 -|-
-`byte` | 1-byte signed integer. Range: -128 to 127
 `integer` | 4-byte signed integer. Range: -2147483648 to 2147483647
 `long` | 8-byte signed integer. Range: -9223372036854775808 to 9223372036854775807
-`float16` | 2-byte half-precision (IEEE 754 binary16) floating-point number
 `float` | 4-byte single-precision floating-point number
 `double` | 8-byte double-precision floating-point number
-
-`float16` is valid only as the `elementType` of a `vector`.
 
 The `vector` type MUST NOT be the key type of a map. The `elementType` MUST be a type from the table above. Thus a `vector` cannot contain a `vector` or a non-numeric type.
 
@@ -140,10 +135,8 @@ A `vector` field is stored as a group with the Parquet `FINITE_VECTOR` logical t
 
 elementType | Parquet physical type | Parquet logical type
 -|-|-
-`byte` | `int32` | `INT(bitwidth = 8, signed = true)`
 `integer` | `int32` | none, or `INT(bitwidth = 32, signed = true)`
 `long` | `int64` | none, or `INT(bitwidth = 64, signed = true)`
-`float16` | `fixed_len_byte_array(2)` | `FLOAT16`
 `float` | `float` | none
 `double` | `double` | none
 
@@ -181,7 +174,6 @@ When the `vector` type is supported (the `readerFeatures` field of a table's `pr
 - MUST return each value to the engine in one of these forms:
   - [Recommended] A `vector` with the `elementType` and `dimension` of the table schema.
   - [Alternate] An `array` of the `elementType`, with `containsNull` set to `false`. Use this form if the engine does not support the `vector` type.
-- MAY return `float16` elements as `float` values, if the reader does not support `float16`. This conversion does not change values.
 - MAY refuse to read a table with a `dimension` that is larger than the reader supports.
 
 ## Writer Requirements for Vector Data Type
@@ -226,7 +218,7 @@ After the removal, readers of later table versions do not need to support the `v
 
 ## Examples of Vector Data Type
 
-This schema has a nullable `vector` column `embedding` and an array of `float16` vectors, `chunks`:
+This schema has a nullable `vector` column `embedding` and an array of `double` vectors, `chunks`:
 
 ```json
 {
@@ -251,7 +243,7 @@ This schema has a nullable `vector` column `embedding` and an array of `float16`
       "type" : "array",
       "elementType" : {
         "type" : "vector",
-        "elementType" : "float16",
+        "elementType" : "double",
         "dimension" : 384
       },
       "containsNull" : false
@@ -289,7 +281,7 @@ message table {
     repeated group list {
       required group element (FINITE_VECTOR(384)) {
         repeated group list {
-          required fixed_len_byte_array(2) element (FLOAT16);
+          required double element;
         }
       }
     }
@@ -344,7 +336,7 @@ A vector contains a fixed number of numeric elements. Its JSON encoding is an ob
 Field Name | Description
 -|-
 type | Always the string "vector"
-elementType | The element type. One of the strings `byte`, `integer`, `long`, `float16`, `float` or `double`. See [Vector Data Type](#vector-data-type).
+elementType | The element type. One of the strings `integer`, `long`, `float` or `double`. See [Vector Data Type](#vector-data-type).
 dimension | The number of elements in each non-null value. An integer JSON number. Range: 1 to 2147483647
 
 To use this type, a table must support the feature `vectorType-dev`.
