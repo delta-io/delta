@@ -29,6 +29,7 @@ import org.apache.spark.sql.delta.util.DeltaTestBarrier
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.hadoop.fs.FileStatus
 
+import org.apache.spark.SparkException
 import org.apache.spark.internal.MDC
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
@@ -294,10 +295,10 @@ class LazyAMTCheckpointProvider(
     readSnapshot: Snapshot,
     manifestCommitVersion: Long) {
   lazy val providerOpt: Option[AMTCheckpointProvider] = checkpointOpt.map { checkpoint =>
+    val tree = LastManifestCommit(manifestCommitVersion, checkpoint.contentRoot.version)
     readSnapshot.checkpointProvider match {
-      case amt: AMTCheckpointProvider if amt.checkpointAction.version == checkpoint.version => amt
-      case lazyAmt: LazyCompleteAMTCheckpointProvider
-          if lazyAmt.checkpointAction.version == checkpoint.version =>
+      case amt: AMTCheckpointProvider if amt.lastManifestCommit == tree => amt
+      case lazyAmt: LazyCompleteAMTCheckpointProvider if lazyAmt.lastManifestCommit == tree =>
         lazyAmt.underlyingCheckpointProvider
       case _ =>
         AMTCheckpointProvider.fromCheckpoint(
@@ -355,7 +356,10 @@ class AMTWriterManager(
    * This is updated after every round of [[ConflictChecker]] rebase.
    */
   private var preCommitLatestAMTCheckpointProvider: LazyAMTCheckpointProvider =
-    new LazyAMTCheckpointProvider(readSnapshotAMTCheckpointOpt, readSnapshot, readSnapshot.version)
+    new LazyAMTCheckpointProvider(
+      readSnapshotAMTCheckpointOpt,
+      readSnapshot,
+      readSnapshot.lastManifestCommitOpt.map(_.version).getOrElse(readSnapshot.version))
 
   /**
    * The folded-latest AMT provider the committed actions' back references are stamped against after
@@ -699,18 +703,21 @@ class AMTWriterManager(
   /** True when there was a winning manifest commit concurrent to this transaction */
   private def winningCommitInstalledNewAMTTree(
       currentTransactionInfo: CurrentTransactionInfo): Boolean = {
-    val readSnapshotAMTVersion = readSnapshot.lastManifestCommitOpt.map(_.contentRootVersion)
-    val preCommitAMTVersion = currentTransactionInfo.preCommitLatestAMTCheckpointOpt.map(_.version)
-    (readSnapshotAMTVersion, preCommitAMTVersion) match {
+    val readTree = readSnapshot.lastManifestCommitOpt
+    val foldedTree = currentTransactionInfo.commitInfo.flatMap(_.lastManifestCommit)
+    (readTree, foldedTree) match {
       case (Some(_), None) =>
         throw new IllegalStateException(
           "The read snapshot has an AMT but the winning commits has no AMT -- this can happen " +
             "only during downgrade -- not supported yet")
-      case (Some(readVersion), Some(foldedVersion)) if readVersion > foldedVersion =>
-        throw new IllegalStateException(
-          s"The rebased AMT moved backwards: read-snapshot tree version $readVersion is newer " +
-            s"than the folded tree version $foldedVersion.")
-      case (readOpt, foldedOpt) => readOpt != foldedOpt
+      case (Some(read), Some(folded)) if read.contentRootVersion > folded.contentRootVersion =>
+        throw SparkException.internalError(
+          s"The rebased AMT moved backwards: read-snapshot tree version " +
+            s"${read.contentRootVersion} is newer than the folded tree version " +
+            s"${folded.contentRootVersion}.")
+      case (readOpt, foldedOpt) =>
+        // A winner can write a new tree with the read tree's contentRootVersion.
+        readOpt != foldedOpt
     }
   }
 
@@ -816,9 +823,16 @@ class AMTWriterManager(
    */
   def updatePreCommitLatestAMTCheckpointProvider(
       currentTransactionInfo: CurrentTransactionInfo): Unit = {
-    val manifestCommitVersion = currentTransactionInfo.commitInfo
-      .flatMap(_.lastManifestCommit).map(_.version)
-      .orElse(currentTransactionInfo.preCommitLatestAMTCheckpointOpt.map(_.version)).getOrElse(0L)
+    val manifestCommitVersion = (
+      currentTransactionInfo.preCommitLatestAMTCheckpointOpt,
+      currentTransactionInfo.commitInfo.flatMap(_.lastManifestCommit)) match {
+      case (Some(_), Some(lastManifestCommit)) => lastManifestCommit.version
+      case (Some(_), None) =>
+        throw SparkException.internalError(
+          "The folded AMT checkpoint has no lastManifestCommit in the transaction's commitInfo.")
+      // No tree, so LazyAMTCheckpointProvider never reads the version.
+      case (None, _) => -1L
+    }
     preCommitLatestAMTCheckpointProvider = new LazyAMTCheckpointProvider(
       currentTransactionInfo.preCommitLatestAMTCheckpointOpt, readSnapshot, manifestCommitVersion)
   }
