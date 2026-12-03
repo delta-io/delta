@@ -134,9 +134,15 @@ final class AMTCheckpointProvider(
 
   override protected def rootLiveAddSingleActions(
       spark: SparkSession, deltaLog: DeltaLog): Dataset[SingleAction] =
-    toAddSingleActions(
+    projectRootLiveEntries(spark, deltaLog)(toAddSingleActions)
+
+  private[amt] def projectRootLiveEntries[T](
+      spark: SparkSession,
+      deltaLog: DeltaLog)(
+      project: (DataFrame, Column) => Dataset[T]): Dataset[T] =
+    project(
       manifestReader.withStatuses(rootEntries(spark, deltaLog), Tracking.Status.liveEntryStatuses),
-      baseRowId = col("tracking.first_row_id"))
+      col("tracking.first_row_id"))
 
   /**
    * Like `AMTManifestReaderImpl.rootEntries`, but reuses the prefetched root if possible, with
@@ -156,11 +162,17 @@ final class AMTCheckpointProvider(
   override protected def leafLiveAddSingleActions(
       spark: SparkSession,
       deltaLog: DeltaLog): Dataset[SingleAction] =
-    toAddSingleActions(
+    projectLeafLiveEntries(spark, deltaLog)(toAddSingleActions)
+
+  private[amt] def projectLeafLiveEntries[T](
+      spark: SparkSession,
+      deltaLog: DeltaLog)(
+      project: (DataFrame, Column) => Dataset[T]): Dataset[T] =
+    project(
       manifestReader.withStatuses(
         manifestReader.leafEntriesWithRowIdPrefix(spark, deltaLog, liveLeavesWithManifestFilters),
         Tracking.Status.liveEntryStatuses),
-      baseRowId = manifestReader.inheritedBaseRowId)
+      manifestReader.inheritedBaseRowId)
 
   /** Reuses prefetched root for incremental writes as well as snapshot state reconstruction. */
   override private[amt] def readLiveRootDataEntries(
@@ -300,7 +312,7 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
   }
 
   /** The inline, non-content actions carried directly on the [[Checkpoint]] action. */
-  private def nonContentSingleActions: Seq[SingleAction] =
+  protected def nonContentSingleActions: Seq[SingleAction] =
     Seq(
       SingleAction(protocol = checkpointAction.protocol),
       SingleAction(metaData = checkpointAction.metaData)) ++
@@ -312,10 +324,15 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
    */
   private def liveAddSingleActions(
       spark: SparkSession,
-      deltaLog: DeltaLog): Dataset[SingleAction] = {
-    val root = rootLiveAddSingleActions(spark, deltaLog)
-    if (liveLeaves.isEmpty) root else root.union(leafLiveAddSingleActions(spark, deltaLog))
-  }
+      deltaLog: DeltaLog): Dataset[SingleAction] =
+    unionLiveAddActions(
+      rootLiveAddSingleActions(spark, deltaLog),
+      leafLiveAddSingleActions(spark, deltaLog))
+
+  protected def unionLiveAddActions[T](
+      rootActions: Dataset[T],
+      leafActions: => Dataset[T]): Dataset[T] =
+    if (liveLeaves.isEmpty) rootActions else rootActions.union(leafActions)
 
   /**
    * Reconstructs root-resident AddFiles. Root entries have no parent and therefore no inheritance.
@@ -352,10 +369,13 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
   protected def toAddSingleActions(entries: DataFrame, baseRowId: Column): Dataset[SingleAction] = {
     import org.apache.spark.sql.delta.implicits._
     val entriesWithAdd = manifestReader.addFileEntries(entries, baseRowId)
-    entriesWithAdd.select(Action.logSchema.fields.toIndexedSeq.map { field =>
-      (if (field.name == "add") col("add") else lit(null).cast(field.dataType)).as(field.name)
-    }: _*).as[SingleAction]
+    entriesWithAdd.select(addActionColumns(Action.logSchema): _*).as[SingleAction]
   }
+
+  protected def addActionColumns(schema: StructType): Seq[Column] =
+    schema.fields.toIndexedSeq.map { field =>
+      (if (field.name == "add") col("add") else lit(null).cast(field.dataType)).as(field.name)
+    }
 
   /**
    * Test-only invariant: verify the AMT back references carried by the current proposed commit's

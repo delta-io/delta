@@ -228,13 +228,16 @@ trait AMTManifestReaderImpl {
    *
    * @param baseRowId The entry's first row ID; leaf entries may inherit it from their parent.
    */
-  private[amt] def addFileEntries(entries: DataFrame, baseRowId: Column): DataFrame = {
+  private[amt] def addFileEntries(
+      entries: DataFrame,
+      baseRowId: Column,
+      statsOverride: Option[Column] = None): DataFrame = {
     val validEntry = entryChecks.foldRight(lit(true)) {
       case ((malformed, error), valid) =>
         when(coalesce(malformed, lit(false)), error).otherwise(valid)
     }
     entries.where(validEntry)
-      .withColumn("add", addFileStruct(entries.sparkSession, baseRowId))
+      .withColumn("add", addFileStruct(entries.sparkSession, baseRowId, statsOverride))
   }
 
   /** The `first_row_id` of a leaf entry row, inheriting its parent's plus the row-ID prefix. */
@@ -248,9 +251,13 @@ trait AMTManifestReaderImpl {
    *
    * @param baseRowId The entry's first row ID; leaf entries may inherit it from their parent.
    */
-  private def addFileStruct(spark: SparkSession, baseRowId: Column): Column = {
+  private def addFileStruct(
+      spark: SparkSession,
+      baseRowId: Column,
+      statsOverride: Option[Column]): Column = {
     struct(Action.addFileSchema.fields.toIndexedSeq.map { field =>
-      val value = addFileColumn(spark, field, baseRowId)
+      val value = statsOverride.filter(_ => field.name == "stats")
+        .getOrElse(addFileColumn(spark, field, baseRowId))
       // Each field sets its own nullability and metadata instead of a cast of the whole struct to
       // the AddFile schema. The metadata keeps the Parquet field ids of the manifest column out of
       // the type when the optimizer drops a no-op field cast.
