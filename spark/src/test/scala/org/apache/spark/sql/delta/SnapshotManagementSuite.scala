@@ -294,10 +294,12 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
         DeltaLog.forTable(spark, path).checkpoint()
         // Delete delta files
         deleteDeltaJsonFiles(path)
-        val e = intercept[IllegalStateException] {
+        val e = intercept[DeltaFileNotFoundException] {
           staleLog.update()
         }
-        assert(e.getMessage.contains("Could not find any delta files for version 0"))
+        checkError(e, "DELTA_LOG_FILE_NOT_FOUND", Some("42K03"),
+          Map("version" -> "LATEST", "checkpointVersion" -> "0",
+            "logPath" -> staleLog.logPath.toString))
       }
     }
   }
@@ -331,10 +333,12 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
         // Delete delta files
         deleteDeltaJsonFiles(path)
         makeCorruptCheckpointFile(path, checkpointVersion = 0, shouldBeEmpty = false)
-        val e = intercept[IllegalStateException] {
+        val e = intercept[DeltaFileNotFoundException] {
           staleLog.update()
         }
-        assert(e.getMessage.contains("Could not find any delta files for version 0"))
+        checkError(e, "DELTA_LOG_FILE_NOT_FOUND", Some("42K03"),
+          Map("version" -> "LATEST", "checkpointVersion" -> "0",
+            "logPath" -> staleLog.logPath.toString))
       }
     }
   }
