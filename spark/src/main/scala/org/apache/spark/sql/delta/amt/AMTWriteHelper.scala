@@ -94,12 +94,14 @@ object AMTWriteHelper extends DeltaLogging {
       firstRowIdForNewLeaves = firstRowIdForNewLeaves)
     val materializeDurationMs = NANOSECONDS.toMillis(System.nanoTime() - startNanos)
     buildResult(
+      spark = spark,
+      deltaLog = deltaLog,
       contentTreeVersion = contentTreeVersion,
       clusteredWrite = clusteredWrite,
       postCommitProtocol = postCommitProtocol,
       postCommitMetadata = postCommitMetadata,
-      domainMetadata = readSnapshot.domainMetadata,
-      txns = readSnapshot.setTransactions,
+      contentRootVersionDomainMetadata = readSnapshot.domainMetadata,
+      contentRootVersionSetTxns = readSnapshot.setTransactions,
       trigger = trigger,
       materializeDurationMs = materializeDurationMs)
   }
@@ -110,23 +112,34 @@ object AMTWriteHelper extends DeltaLogging {
    * checkpoint action and write result.
    */
   private def buildResult(
+      spark: SparkSession,
+      deltaLog: DeltaLog,
       contentTreeVersion: Long,
       clusteredWrite: AMTClusteredWriteResult,
       postCommitProtocol: Protocol,
       postCommitMetadata: Metadata,
-      domainMetadata: Seq[DomainMetadata],
-      txns: Seq[SetTransaction],
+      contentRootVersionDomainMetadata: Seq[DomainMetadata],
+      contentRootVersionSetTxns: Seq[SetTransaction],
       trigger: String,
       materializeDurationMs: Long): AMTWriteResult = {
     val contentRoot = clusteredWrite.contentRoot
+    // A full rewrite recomputes both non-content kinds from the snapshot, whose state already
+    // includes the entries of any old sidecars, and writes fresh sidecars for a spilled kind.
+    val nonContentWriteResult = writeNonContentSidecarsIfNeeded(
+      spark = spark,
+      deltaLog = deltaLog,
+      postCommitProtocol = postCommitProtocol,
+      contentRootVersion = contentTreeVersion,
+      contentRootVersionSetTxns = contentRootVersionSetTxns,
+      contentRootVersionDomainMetadata = contentRootVersionDomainMetadata)
     val checkpoint = Checkpoint(
       version = contentTreeVersion,
       contentRoot = contentRoot,
       protocol = postCommitProtocol,
       metaData = postCommitMetadata,
-      domainMetadata = domainMetadata,
-      txns = txns,
-      sidecars = Seq.empty)
+      domainMetadata = nonContentWriteResult.inlineDomainMetadata,
+      txns = nonContentWriteResult.inlineTxns,
+      sidecars = nonContentWriteResult.sidecars)
     val singleMetric = SingleAMTWriteMetrics(
       trigger = trigger,
       incremental = false,
@@ -135,8 +148,8 @@ object AMTWriteHelper extends DeltaLogging {
       numRootLiveDataEntries = clusteredWrite.numRootLiveDataEntries,
       numRootTombstoneDataEntries = clusteredWrite.numRootTombstoneDataEntries,
       leaves = clusteredWrite.rootInfo.leaves,
-      numSetTransactions = txns.size.toLong,
-      numDomainMetadata = domainMetadata.size.toLong,
+      numSetTransactions = nonContentWriteResult.numSetTransactions,
+      numDomainMetadata = nonContentWriteResult.numDomainMetadata,
       incrementalWriteMetrics = None)
     AMTWriteResult(
       contentRootVersion = contentTreeVersion,
@@ -144,6 +157,46 @@ object AMTWriteHelper extends DeltaLogging {
       rootInfo = clusteredWrite.rootInfo,
       includeActionsInCommitJson = true,
       amtWriteMetrics = singleMetric)
+  }
+
+  /**
+   * Splits the non-content state of a manifest commit at `contentRootVersion` into the entries that
+   * stay inline and the non-content sidecars that carry the rest (see
+   * [[AMTNonContentSidecarWriter]]), for both the full and the incremental AMT writer.
+   *
+   * Only tables with [[AdaptiveMetadataTableFeature]] write non-content sidecars. Tables with
+   * [[AdaptiveMetadataPreviewTableFeature]] keep every set transaction and domain inline, also
+   * with [[DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED]] on, so their checkpoints keep the layout
+   * they had before the non-content sidecars.
+   *
+   * @param postCommitProtocol               the protocol of the table at `contentRootVersion`.
+   * @param contentRootVersionSetTxns        every live set transaction at `contentRootVersion`.
+   * @param contentRootVersionDomainMetadata every live domain at `contentRootVersion`.
+   */
+  private[amt] def writeNonContentSidecarsIfNeeded(
+      spark: SparkSession,
+      deltaLog: DeltaLog,
+      postCommitProtocol: Protocol,
+      contentRootVersion: Long,
+      contentRootVersionSetTxns: Seq[SetTransaction],
+      contentRootVersionDomainMetadata: Seq[DomainMetadata]): AMTNonContentWriteResult = {
+    // Non-content sidecars are not written for PrPr tables (adaptiveMetadata-preview), as older
+    // releases have no read support for them.
+    if (AMTUtils.amtSupported(postCommitProtocol, isPreviewCompatible = false)) {
+      AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
+        spark = spark,
+        deltaLog = deltaLog,
+        writeVersion = contentRootVersion,
+        txns = contentRootVersionSetTxns,
+        domainMetadata = contentRootVersionDomainMetadata)
+    } else {
+      AMTNonContentWriteResult(
+        inlineTxns = contentRootVersionSetTxns,
+        inlineDomainMetadata = contentRootVersionDomainMetadata,
+        sidecars = Seq.empty,
+        numTxnsInSidecars = 0L,
+        numDomainMetadataInSidecars = 0L)
+    }
   }
 
   // The ContentRoot of the AMT tree `snapshot` is already backed by, if any. Used to carry forward

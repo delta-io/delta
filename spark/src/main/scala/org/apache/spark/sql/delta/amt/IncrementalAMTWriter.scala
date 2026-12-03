@@ -252,14 +252,24 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       lastManifestCommitWithFullRewrite = lastFullRewriteVersion,
       numLeaves = allLeafPointers.size.toLong,
       numRootEntries = rootRows.size.toLong)
+    // Split the post-commit non-content state into inline entries and sidecars. A spilled kind
+    // is written afresh from the full replayed set, which includes the old sidecars' entries. Only
+    // tables with the adaptiveMetadata-dev feature write sidecars.
+    val nonContent = AMTWriteHelper.writeNonContentSidecarsIfNeeded(
+      spark = spark,
+      deltaLog = deltaLog,
+      postCommitProtocol = processedActions.postCommitProtocol,
+      contentRootVersion = contentTreeVersion,
+      contentRootVersionSetTxns = processedActions.transactions,
+      contentRootVersionDomainMetadata = processedActions.domainMetadatas)
     val checkpoint = Checkpoint(
       version = contentTreeVersion,
       contentRoot = contentRoot,
       protocol = processedActions.postCommitProtocol,
       metaData = processedActions.postCommitMetadata,
-      domainMetadata = processedActions.domainMetadatas,
-      txns = processedActions.transactions,
-      sidecars = Seq.empty)
+      domainMetadata = nonContent.inlineDomainMetadata,
+      txns = nonContent.inlineTxns,
+      sidecars = nonContent.sidecars)
     val numOldLeavesUpdated = carriedLeafPointers.count(p =>
       leafPositions.newMDVPositionsByLeaf.getOrElse(p.location, Set.empty[Int]).nonEmpty)
     // Per-status breakdown over every leaf pointer in the new tree (carried + newly spilled).
@@ -303,8 +313,8 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       numRootLiveDataEntries = numRootLiveDataEntries,
       numRootTombstoneDataEntries = numRootTombstoneDataEntries,
       leaves = allLeafPointers,
-      numSetTransactions = checkpoint.txns.size.toLong,
-      numDomainMetadata = checkpoint.domainMetadata.size.toLong,
+      numSetTransactions = nonContent.numSetTransactions,
+      numDomainMetadata = nonContent.numDomainMetadata,
       incrementalWriteMetrics = Some(incrementalWriteMetrics))
     AMTWriteResult(
       contentRootVersion = contentTreeVersion,

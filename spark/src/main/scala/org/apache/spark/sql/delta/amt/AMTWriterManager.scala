@@ -201,9 +201,9 @@ case class SingleAMTWriteMetrics(
     numLiveDataEntries: Long,
     // Tombstoned data files: DELETED/REPLACED entries plus deletion-vector-masked ones.
     numTombstoneDataEntries: Long,
-    // Number of SetTransaction entries carried in the tree.
+    // Number of SetTransaction entries carried in the tree, inline plus non-content sidecars.
     numSetTransactions: Long,
-    // Number of DomainMetadata entries carried in the tree.
+    // Number of DomainMetadata entries carried in the tree, inline plus non-content sidecars.
     numDomainMetadata: Long,
     // Effective size of the previous AMT tree this write built on; -1 if none (the first
     // checkpoint).

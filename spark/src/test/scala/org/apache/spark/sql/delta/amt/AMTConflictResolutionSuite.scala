@@ -20,8 +20,8 @@ import scala.concurrent.Future
 import scala.concurrent.duration.Duration
 
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions}
-import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, ConcurrentAMTCheckpointLandedException, ConcurrentWriteException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, FullAMTWriteFailedWithConflict}
-import org.apache.spark.sql.delta.actions.SetTransaction
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, ConcurrentAMTCheckpointLandedException, ConcurrentWriteException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, FullAMTWriteFailedWithConflict, TableFeature}
+import org.apache.spark.sql.delta.actions.{SetTransaction, SidecarFile, SidecarType}
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.DeltaStatistics.{TIGHT_BOUNDS, TIGHT_STATS}
@@ -138,8 +138,11 @@ class AMTConflictResolutionSuite
    * Creates an AMT table with a full checkpoint base and a few seeded files, then returns its
    * [[DeltaLog]].
    */
-  private def setupAMTTable(tableName: String): DeltaLog = {
-    createAMTTable(tableName, checkpointInterval = noAutoCheckpointInterval)
+  private def setupAMTTable(
+      tableName: String,
+      amtFeature: TableFeature = amtTableFeature): DeltaLog = {
+    createAMTTable(
+      tableName, checkpointInterval = noAutoCheckpointInterval, amtFeature = amtFeature)
     val deltaLog = deltaLogForName(tableName)
     // Do a full checkpoint -- it is to make sure that incremental checkpoints can be done in tests.
     commitCheckpoint(deltaLog, incremental = false)
@@ -1340,6 +1343,88 @@ class AMTConflictResolutionSuite
         "the regenerated checkpoint must be a fresh full tree.")
       assert(amtProvider(latest).isDefined,
         "the table must remain AMT-backed after the regenerated checkpoint.")
+    }
+  }
+
+  // Small non-content sidecar confs: more than 3 txns spill, at most 2 per sidecar. Only
+  // adaptiveMetadata-dev tables write non-content sidecars, so the sidecar tests create such
+  // tables, which needs their creation conf.
+  private val smallTxnSidecarConfs: Seq[(String, String)] = Seq(
+    DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true",
+    DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD.key -> "3",
+    DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_MAX_ENTRIES_PER_SIDECAR.key -> "2")
+
+  private def spilledTxn(i: Int): SetTransaction =
+    SetTransaction(appId = f"app-$i%03d", version = 1L, lastUpdated = None)
+
+  private def txnSidecarsOf(deltaLog: DeltaLog, version: Long): Seq[SidecarFile] =
+    AMTNonContentSidecars.sidecarsOfType(
+      checkpointAt(deltaLog, version).getOrElse(fail(s"no AMT checkpoint at v$version")),
+      SidecarType.Type.Txn)
+
+  test("an inline commit rebasing past a txn winner rewrites the spilled txn kind") {
+    withConf(smallTxnSidecarConfs: _*) {
+      withTable("amt_conflict_inline_txn_sidecars") {
+        val name = "amt_conflict_inline_txn_sidecars"
+        val deltaLog = setupAMTTable(name, amtFeature = AdaptiveMetadataTableFeature)
+        deltaLog.startTransaction().commit((1 to 5).map(spilledTxn), DeltaOperations.ManualUpdate)
+        commitCheckpoint(deltaLog, incremental = false)
+        val baseTxnSidecars = txnSidecarsOf(deltaLog, deltaLog.update().version)
+        assert(baseTxnSidecars.nonEmpty)
+
+        // A's first attempt writes txn sidecars for the 5 base txns. Its rebase folds in B's new
+        // txn, so the checkpoint it commits must carry all 6 txns in freshly written sidecars.
+        withInlineThreshold(6) {
+          val (futureA, futureB) = runTxnsWithOrder__A_Start__B__A_End(
+            () => { appendRowsAsSeparateFiles(name, numFiles = 10, startId = 100); Array.empty },
+            () => {
+              deltaLog.startTransaction().commit(Seq(spilledTxn(6)), DeltaOperations.ManualUpdate)
+              Array.empty
+            })
+          ThreadUtils.awaitResult(futureB, Duration.Inf)
+          ThreadUtils.awaitResult(futureA, Duration.Inf)
+        }
+        val latest = deltaLog.update()
+        val rebasedTxnSidecars = txnSidecarsOf(deltaLog, latest.version)
+        assert(rebasedTxnSidecars.map(_.path).toSet.intersect(
+          baseTxnSidecars.map(_.path).toSet).isEmpty, "the rebase must write its own sidecars")
+        assert(rebasedTxnSidecars.forall(_.path.startsWith(s"txn-v${latest.version}-")))
+        assert(rebasedTxnSidecars.flatMap(AMTNonContentSidecars.numEntries).sum == 6L)
+        DeltaLog.clearCache()
+        assert(deltaLogForName(name).update().setTransactions.toSet ==
+          (1 to 6).map(spilledTxn).toSet)
+      }
+    }
+  }
+
+  test("a regenerated full checkpoint writes its own non-content sidecars") {
+    withConf(smallTxnSidecarConfs: _*) {
+      withTable("amt_conflict_regenerate_sidecars") {
+        val name = "amt_conflict_regenerate_sidecars"
+        val deltaLog = setupAMTTable(name, amtFeature = AdaptiveMetadataTableFeature)
+        deltaLog.startTransaction().commit((1 to 5).map(spilledTxn), DeltaOperations.ManualUpdate)
+        val staleSnapshot = deltaLog.update()
+        // An incremental winner spills the txns into its own sidecars; the full checkpoint that
+        // read the stale snapshot then regenerates against the refreshed one.
+        commitCheckpoint(deltaLog, incremental = true)
+        val winnerTxnSidecars = txnSidecarsOf(deltaLog, deltaLog.update().version)
+        assert(winnerTxnSidecars.nonEmpty)
+        deltaLog.checkpoint(
+          staleSnapshot, catalogTableOpt = None,
+          amtTriggerModeOpt = Some(AMTTriggerMode.CheckpointIntervalFull))
+        val latest = deltaLog.update()
+        val checkpoint = checkpointAt(deltaLog, latest.version).getOrElse(
+          fail("the regenerated checkpoint must carry an AMT checkpoint at its version."))
+        assert(checkpoint.contentRoot.isIncremental.contains(false))
+        val regenerated = txnSidecarsOf(deltaLog, latest.version)
+        assert(regenerated.map(_.path).toSet.intersect(winnerTxnSidecars.map(_.path).toSet)
+          .isEmpty, "a full rewrite never references another checkpoint's sidecars")
+        assert(regenerated.forall(_.path.startsWith(s"txn-v${checkpoint.version}-")))
+        assert(regenerated.flatMap(AMTNonContentSidecars.numEntries).sum == 5L)
+        DeltaLog.clearCache()
+        assert(deltaLogForName(name).update().setTransactions.toSet ==
+          (1 to 5).map(spilledTxn).toSet)
+      }
     }
   }
 

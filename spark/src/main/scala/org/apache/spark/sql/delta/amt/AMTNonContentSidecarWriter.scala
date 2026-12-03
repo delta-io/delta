@@ -129,7 +129,7 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
     // spill, so the spillable domains stay inline only while all domains together fit within the
     // threshold. Otherwise every spillable domain spills.
     val (spillable, alwaysInline) = domainMetadata.partition(isSpillable)
-    val spillDms = spillable.nonEmpty && alwaysInline.size + spillable.size > dmThreshold
+    val spillDms = spillable.nonEmpty && domainMetadata.size > dmThreshold
     val (inlineDms, dmSidecars) = if (spillDms) {
       val writtenSidecar = writeSidecars(spark, deltaLog, SidecarType.Type.DomainMetadata,
         writeVersion, spillable.sortBy(_.domain).map(_.wrap).grouped(maxEntriesPerSidecar).toSeq)
