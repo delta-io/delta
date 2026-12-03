@@ -992,11 +992,13 @@ trait VacuumCommandImpl extends DeltaCommand {
 
     // Source the "removed within retention" protection files from commit traversal
     // rather than the reconstructed checkpoint state when either the conf opts in, or the table
-    // has the Adaptive Metadata Tree (AMT / Delta on Iceberg V4) feature enabled -- V4 checkpoints
+    // supports the Adaptive Metadata Tree (AMT / Delta on Iceberg V4) feature -- V4 checkpoints
     // do not carry tombstones, so the checkpoint state cannot supply them. Evaluated per snapshot
     // so the base table and each clone independently pick the right source for their own protocol.
+    // Keyed on AMT support, not on AMT writes: a table whose AMT writes are off (a downgrading
+    // table) can still be reconstructed from an AMT tree that carries no tombstones.
     val sourceTombstonesFromCommits = config.sourceTombstonesFromCommits ||
-      AMTUtils.amtEnabled(snapshot, isPreviewCompatible = true)
+      AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)
 
     val files = snapshot.stateDS.mapPartitions { actions =>
       val reservoirBase = new Path(basePath)
