@@ -107,7 +107,7 @@ class AbstractDeltaCatalogClientRoutingSuite extends QueryTest with DeltaSQLComm
     assert(merged == Map("fs.file.impl.disable.cache" -> "false"))
   }
 
-  test("staged UC write does not persist temporary credentials with legacy options enabled") {
+  test("staged UC write uses filesystem options without persisting credentials") {
     withTempDir { dir =>
       val delegate = new io.unitycatalog.spark.TestUCDelegateCatalog(
         new Path(dir.getCanonicalPath))
@@ -118,6 +118,7 @@ class AbstractDeltaCatalogClientRoutingSuite extends QueryTest with DeltaSQLComm
 
       val df = spark.range(1).toDF()
       val credentialKey = "fs.unitycatalog.test.token"
+      val credentialValue = "temporary-credential"
       val staged = catalog.stageCreateOrReplace(
         Identifier.of(Array("default"), "staged_uc_credentials"),
         df.schema,
@@ -125,8 +126,8 @@ class AbstractDeltaCatalogClientRoutingSuite extends QueryTest with DeltaSQLComm
         stageProps(
           TableCatalog.PROP_PROVIDER -> "delta",
           TableCatalog.PROP_LOCATION -> dir.getCanonicalPath,
-          credentialKey -> "temporary-credential",
-          TableCatalog.OPTION_PREFIX + credentialKey -> "temporary-credential"))
+          credentialKey -> credentialValue,
+          TableCatalog.OPTION_PREFIX + credentialKey -> credentialValue))
       val writeInfo = LogicalWriteInfoImpl(
         "staged-uc-credentials",
         df.schema,
@@ -138,6 +139,13 @@ class AbstractDeltaCatalogClientRoutingSuite extends QueryTest with DeltaSQLComm
       withSQLConf(DeltaSQLConf.DELTA_LEGACY_STORE_WRITER_OPTIONS_AS_PROPS.key -> "true") {
         staged.commitStagedChanges()
       }
+
+      val stagedWriteLog = DeltaLog.getOrCreateCache(spark.sessionState.conf)
+        .asMap().values().asScala.find { log =>
+          log.dataPath.toUri.getPath == dir.getCanonicalPath &&
+            log.options.get(credentialKey).contains(credentialValue)
+        }
+      assert(stagedWriteLog.exists(_.newDeltaHadoopConf().get(credentialKey) == credentialValue))
 
       val metadata = DeltaLog.forTable(spark, new Path(dir.getCanonicalPath))
         .update().metadata.configuration
