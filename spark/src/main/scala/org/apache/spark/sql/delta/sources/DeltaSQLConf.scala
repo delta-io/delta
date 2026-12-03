@@ -1074,6 +1074,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val DELTA_MERGE_SCHEMA_EVOLUTION_NEW_FIELDS_NULLABLE =
+    buildConf("merge.schemaEvolution.newFieldsNullable.enabled")
+      .internal()
+      .doc("When true, MERGE with schema evolution adds new columns and new nested fields as " +
+        "nullable during analysis, as they are stored, instead of keeping the NOT NULL, " +
+        "containsNull and valueContainsNull of the source. Null values can then be assigned " +
+        "to new ARRAY, STRUCT and MAP fields. Existing target fields keep their nullability."
+      )
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_MERGE_PRESERVE_NULL_SOURCE_STRUCTS =
     buildConf("merge.preserveNullSourceStructs")
       .internal()
