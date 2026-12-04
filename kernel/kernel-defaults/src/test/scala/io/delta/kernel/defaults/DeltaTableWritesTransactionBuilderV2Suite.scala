@@ -236,7 +236,7 @@ class DeltaTableWritesTransactionBuilderV2Suite extends DeltaTableWritesSuite
           committedFile.getPartitionValues,
           committedFile.getSize,
           committedFile.getModificationTime,
-          false /* dataChange */,
+          false, /* dataChange */
           Optional.empty(),
           Optional.empty(),
           Optional.empty(),
