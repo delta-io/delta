@@ -278,7 +278,7 @@ trait TransactionHelper extends DeltaLogging {
    * Computes and emits commit stats for the current transaction.
    */
   class CommitStatsComputer(
-      samePathPairMetrics: SamePathFileActionMetrics.SamePathPairMetrics) {
+      computeSamePathPairs: => SamePathFileActionMetrics.SamePathPairMetrics) {
     private var bytesNew: Long = 0L
     private var bytesRemoved: Long = 0L
     private var numAdd: Int = 0
@@ -418,6 +418,9 @@ trait TransactionHelper extends DeltaLogging {
         case Some(ci) => ci.copy(readVersion = None, isolationLevel = None)
         case None => null
       }
+      val samePathPairMetrics = if (!dvAwareFileMetricsEnabled || numAdd == 0 || numRemove == 0) {
+        SamePathFileActionMetrics.empty
+      } else computeSamePathPairs
       samePathPairMetrics.subtractFrom(addFilesHistogram, removeFilesHistogram)
       val stats = CommitStats(
         startVersion = startVersion,
@@ -486,11 +489,26 @@ trait TransactionHelper extends DeltaLogging {
     }
   }
 
+  private var knownFileMetrics =
+    Option.empty[(Seq[Action], SamePathFileActionMetrics.SamePathPairMetrics)]
+
+  /** Reuse a writer's complete correction only while committing its original file actions. */
+  private[delta] def withKnownFileMetrics[T](
+      source: Seq[Action],
+      pairs: SamePathFileActionMetrics.SamePathPairMetrics)(commit: => T): T = {
+    if (!dvAwareFileMetricsEnabled) return commit
+    val previous = knownFileMetrics
+    knownFileMetrics = Some((source, pairs))
+    try commit finally knownFileMetrics = previous
+  }
+
   /** Computes the same-path file actions to exclude from physical data-file metrics. */
   protected def getSamePathFileActionMetrics(
       actions: Seq[Action]): SamePathFileActionMetrics.SamePathPairMetrics = {
     if (dvAwareFileMetricsEnabled) {
-      SamePathFileActionMetrics.fromActions(actions, fileSizeHistogramsEnabled)
+      knownFileMetrics.collect {
+        case (source, pairs) if FileActionPathIndex.sameMetricInputs(source, actions) => pairs
+      }.getOrElse(SamePathFileActionMetrics.fromActions(actions, fileSizeHistogramsEnabled))
     } else {
       SamePathFileActionMetrics.empty
     }
@@ -537,14 +555,9 @@ private[delta] object SamePathFileActionMetrics {
   def fromActions(
       actions: Seq[Action],
       collectFileSizeHistograms: Boolean): SamePathPairMetrics = {
-    val numAdds = actions.count(_.isInstanceOf[AddFile])
-    val numRemoves = actions.count(_.isInstanceOf[RemoveFile])
-    fromFileActions(
-      numAdds,
-      actions.iterator.collect { case add: AddFile => add },
-      numRemoves,
-      actions.iterator.collect { case remove: RemoveFile => remove },
-      collectFileSizeHistograms)
+    val pairs = new PairMetricsBuilder(collectFileSizeHistograms)
+    FileActionPathIndex.foreachMatch(actions)(pairs.exclude)
+    pairs.result
   }
 
   def fromFileActions(
@@ -556,13 +569,26 @@ private[delta] object SamePathFileActionMetrics {
       index: FileActionPathIndex = FileActionPathIndex): SamePathPairMetrics = {
     if (numAdds == 0L || numRemoves == 0L) return empty
 
-    val indexAdds = numAdds <= numRemoves
-    val (addedFileSizeHistogram, removedFileSizeHistogram) =
+    val pairs = new PairMetricsBuilder(collectFileSizeHistograms)
+    if (numAdds <= numRemoves) {
+      index.foreachMatch(adds, removes) { (size, dataChange, remove) =>
+        pairs.exclude(size, dataChange, remove.getFileSize)
+      }
+    } else {
+      index.foreachMatch(removes, adds) { (size, _, add) =>
+        pairs.exclude(add.getFileSize, add.dataChange, size)
+      }
+    }
+    pairs.result
+  }
+
+  final class PairMetricsBuilder(collectFileSizeHistograms: Boolean) {
+    private val (addedFileSizeHistogram, removedFileSizeHistogram) =
       emptyHistograms(collectFileSizeHistograms)
-    var numAddRemovePathPairs = 0L
-    var addedBytes = 0L
-    var dataChangeAddedBytes = 0L
-    var removedBytes = 0L
+    private var numAddRemovePathPairs = 0L
+    private var addedBytes = 0L
+    private var dataChangeAddedBytes = 0L
+    private var removedBytes = 0L
 
     def exclude(addSize: Long, addDataChange: Boolean, removeSize: Long): Unit = {
       numAddRemovePathPairs += 1
@@ -573,17 +599,7 @@ private[delta] object SamePathFileActionMetrics {
       removedFileSizeHistogram.foreach(_.insert(removeSize))
     }
 
-    if (indexAdds) {
-      index.foreachMatch(adds, removes) { (size, dataChange, remove) =>
-        exclude(size, dataChange, remove.getFileSize)
-      }
-    } else {
-      index.foreachMatch(removes, adds) { (size, _, add) =>
-        exclude(add.getFileSize, add.dataChange, size)
-      }
-    }
-
-    SamePathPairMetrics(
+    def result: SamePathPairMetrics = SamePathPairMetrics(
       numAddRemovePathPairs,
       addedBytes,
       dataChangeAddedBytes,

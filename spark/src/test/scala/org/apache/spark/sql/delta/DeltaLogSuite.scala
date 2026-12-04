@@ -310,7 +310,11 @@ class DeltaLogSuite extends QueryTest
           dv, updateStats = true)).unzip
         val actions = removes.reverse ++ Seq(removed.remove, added) ++ adds
         val events = Log4jUsageLogger.track {
-          val committed = log.startTransaction().commit(actions, DeltaOperations.ManualUpdate)
+          val txn = log.startTransaction()
+          // A caller knew its original inputs were one-sided. The final actions now include pairs.
+          val committed = txn.withKnownFileMetrics(Seq(added), SamePathFileActionMetrics.empty) {
+            txn.commit(actions, DeltaOperations.ManualUpdate)
+          }
           assert(committed === version + 1)
         }
         assert(log.update().version === version + 1)
@@ -319,6 +323,86 @@ class DeltaLogSuite extends QueryTest
         assert(stats.numAdd === 1 && stats.numRemove === 1)
         assert(stats.bytesNew === 47L && stats.bytesRemoved.contains(31L))
         assert(stats.numDeletionVectorsAdded.contains(count.toLong))
+      }
+    }
+  }
+
+  test("file metrics count adjacent and separated pairs exactly once") {
+    val a = createTestAddFile("a", size = 2L)
+    val b = createTestAddFile("b", size = 3L, dataChange = false)
+    val c = createTestAddFile("c", size = 5L)
+    val d = createTestAddFile("d", size = 7L)
+    val e = createTestAddFile("e", size = 11L)
+    val actions: Seq[Action] = Seq(c.remove, a.remove, a, d.remove, b, b.remove, e, c)
+    val pairs = Vector.newBuilder[(Long, Boolean, Long)]
+    FileActionPathIndex.foreachMatch(actions) { (size, change, removedSize) =>
+      pairs += ((size, change, removedSize))
+    }
+    assert(pairs.result().sortBy(_._1) === Seq((2L, true, 2L), (3L, false, 3L), (5L, true, 5L)))
+    assert(FileActionPathIndex.sameMetricInputs(actions, actions.updated(2, a.copy(stats = null))))
+    assert(!FileActionPathIndex.sameMetricInputs(actions, actions.updated(2, a.copy(size = 99))))
+    assert(!FileActionPathIndex.sameMetricInputs(actions, actions.updated(2, a.copy(path = "z"))))
+    assert(!FileActionPathIndex.sameMetricInputs(actions, actions.updated(2, a.remove)))
+    val restamped = actions.updated(2, a.copy(dataChange = false))
+    assert(!FileActionPathIndex.sameMetricInputs(actions, restamped))
+    assert(!FileActionPathIndex.sameMetricInputs(actions, actions.tail))
+  }
+
+  test("file metrics skip verified DV pairs when probing residual paths") {
+    val removed = createTestAddFile("removed").remove
+    val added = createTestAddFile("added")
+    val middle = Vector.tabulate(100) { i =>
+      val file = createTestAddFile(s"dv-$i")
+      Seq[Action](file.remove, file)
+    }.flatten
+    val input = Vector[Action](removed) ++ middle :+ added
+    val reads = Array.fill(input.size)(0)
+    val counted = new IndexedSeq[Action] {
+      override def length: Int = input.size
+      override def apply(i: Int): Action = {
+        reads(i) += 1
+        input(i)
+      }
+    }
+    var pairs = 0
+    FileActionPathIndex.foreachMatch(counted)((_, _, _) => pairs += 1)
+    assert(pairs === 100)
+    assert(reads.slice(1, reads.length - 1).forall(_ == 1))
+  }
+
+  test("file metrics preserve DV pairs and per-file stats in a multi-file DELETE") {
+    withSQLConf(
+        DeltaSQLConf.DELTA_DV_AWARE_FILE_METRICS_ENABLED.key -> "true",
+        DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "true",
+        DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true",
+        DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "false",
+        DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED.key -> "false") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 16, 1, 4).write.format("delta").save(path)
+        val log = DeltaLog.forTable(spark, dir)
+        val before = log.update()
+        val original = before.allFiles.collect().map { f =>
+          f.path -> JsonUtils.mapper.readTree(f.stats)
+        }.toMap
+        assert(original.size === 4)
+        assert(original.values.map(_.get("minValues").get("id").asLong()).toSet.size === 4)
+
+        sql(s"DELETE FROM delta.`$path` WHERE id % 4 = 0").collect()
+        val actions = log.getChanges(before.version + 1).next()._2.collect {
+          case a: AddFile => a
+          case r: RemoveFile => r
+        }
+        assert(actions.size === 2 * original.size)
+        actions.grouped(2).foreach {
+          case Seq(r: RemoveFile, a: AddFile) =>
+            assert(r.path === a.path)
+            assert(a.deletionVector != null && a.deletionVector.cardinality === 1L)
+            val stats = JsonUtils.mapper.readTree(a.stats)
+            assert(stats.get("minValues") === original(a.path).get("minValues"))
+            assert(stats.get("maxValues") === original(a.path).get("maxValues"))
+          case other => fail(s"Expected the removal and its DV replacement together: $other")
+        }
       }
     }
   }
