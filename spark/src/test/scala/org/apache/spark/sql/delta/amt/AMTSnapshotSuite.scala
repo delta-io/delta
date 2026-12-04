@@ -1017,6 +1017,44 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
     assert(filesWithDvs.length == 4)
   }
 
+  testAcrossAMTCheckpointScenarios(
+      "DESCRIBE DETAIL numFiles and sizeInBytes match the delta log on a tree",
+      "amt_describe_detail_tree",
+      sqlConfs = leafPackingConfs ++ Seq(
+        DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true",
+        // DESCRIBE DETAIL reads numFiles and sizeInBytes from the checksum only on the fast path.
+        DeltaSQLConf.FAST_QUERY_PATH_ENABLED.key -> "false"))(
+      setup = name => {
+        appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles, rowsPerFile = 2)
+        // A DV on a surviving file, then a removal of a whole file.
+        sql(s"DELETE FROM $name WHERE id = 0")
+        sql(s"DELETE FROM $name WHERE id IN (2, 3)")
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (99)"))) { context =>
+    val log = context.postCheckpointSnapshot.deltaLog
+    // The delta log alone (commit JSON, no tree) gives the table's current live files.
+    val logFiles = liveAddFilesFromLog(log)
+    // The setup deleted one row of a file (a DV) and both rows of another (a removed file), and
+    // the trigger added one: leafPackedFiles files, one of them with a DV.
+    assert(logFiles.size == leafPackedFiles,
+      s"precondition: the whole-file DELETE must remove a file; got ${logFiles.size} files.")
+    assert(logFiles.count(_.deletionVector != null) == 1,
+      "precondition: the partial DELETE must leave exactly one file with a DV.")
+    assert(liveAddFiles(log.update()).count(_.deletionVector != null) == 1,
+      "precondition: the tree must serve the file with the DV.")
+    val detail = sql(s"DESCRIBE DETAIL ${context.tableName}")
+      .select("numFiles", "sizeInBytes").head()
+    assert(detail.getLong(0) == logFiles.size,
+      s"DESCRIBE DETAIL numFiles must match the delta log: ${detail.getLong(0)} vs " +
+        s"${logFiles.size}.")
+    assert(detail.getLong(1) == logFiles.map(_.size).sum,
+      s"DESCRIBE DETAIL sizeInBytes must match the delta log: ${detail.getLong(1)} vs " +
+        s"${logFiles.map(_.size).sum}.")
+    assert(liveAddFiles(log.update()).size == logFiles.size,
+      "the tree-read snapshot must hold the same number of files as the delta log.")
+  }
+
   test("DV with shallow cloned table") {
     withSQLConf(DeltaSQLConf.DELTA_HISTORY_METRICS_ENABLED.key -> "false") {
       withTable("amt_dv_clone_src", "amt_dv_clone_tgt") {
