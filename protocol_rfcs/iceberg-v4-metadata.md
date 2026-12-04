@@ -48,7 +48,7 @@ This design enables:
 | <ins>backReference</ins> | <ins>Struct</ins> | <ins>Reference to the leaf-manifest entry this add supersedes in place, without a paired `remove` (e.g., a stats backfill). Null otherwise, including a DV update, where the backreference is on the paired `remove`. Contains `manifest` (String) and `pos` (Int). See [Backreferences](#backreferences).</ins> |
 | <ins>amtPassthrough</ins> | <ins>Struct</ins> | <ins>Content entry fields that describe the physical file and have no native `add` field. See [Passthrough Fields](#passthrough-fields).</ins> |
 
-<ins>When a file's `add` is folded into the metadata tree, its `clusteringProvider` is stored as described in [File Metadata Fields](#file-metadata-fields).</ins>
+<ins>When a file's `add` is folded into the metadata tree, its `clusteringProvider` and `tags` fields are stored as described in [File Metadata Fields](#file-metadata-fields).</ins>
 
 ### Remove File
 
@@ -528,6 +528,8 @@ If any child entry is missing a stats field, the aggregate for that field must b
 - `upper_bound`: max of non-null child values
 - `total_bytes`: must be null at the manifest level
 
+File metadata field IDs are not aggregated; see [File Metadata Fields](#file-metadata-fields).
+
 A `DATA_MANIFEST` entry's `tight_stats` may be `true` only if every constituent entry has `tight_stats = true` and the entry has no MDV.
 
 ### Stats Reconciliation
@@ -550,13 +552,25 @@ For a `DATA` entry whose `tight_stats` is `false` or absent, `null_value_count` 
 
 ### File Metadata Fields
 
-`add` action fields that have no counterpart in the content entry schema are stored as *file metadata fields*. Each file metadata field is assigned a field ID, and its value is stored in the `lower_bound` of the [Content Stats](#content-stats) struct for that field ID.
+`add` action fields that have no counterpart in the [content entry schema](#content-entry-schema) are stored as *file metadata fields*. Each file metadata field is assigned a field ID, and its value is stored in the `lower_bound` of the [Content Stats](#content-stats) struct for that field ID.
 
 The file metadata fields are:
 
 | Key | `add` field | `lower_bound` type |
 | - | - | - |
 | `clusteringProvider` | `clusteringProvider` | String |
+| `tags` | `tags` | Variant |
+
+The type of each field's `lower_bound` is given in the table. It is not the type of a table column. Only `lower_bound` is used. Readers must ignore the other fields of the stats struct.
+
+For `tags`, `lower_bound` is a variant object with one field per tag key. Each field name is the tag key. A null tag value is stored as a variant null. A non-null tag value is stored as a variant integer if it is the canonical decimal form of a signed 64-bit integer; otherwise, it is stored as a variant string. Writers may use any variant integer type that holds the value.
+
+Canonical decimal form consists of ASCII digits `0` through `9`, with a leading `-` if and only if the integer is negative. It has no leading zeros, and zero is `0`.
+
+| Tag string | Stored variant type |
+| - | - |
+| `"42"`, `"-42"`, `"0"`, `"-9223372036854775808"` | Integer |
+| `"042"`, `"+42"`, `"-0"`, `"4.0"`, `" 42"`, `"9223372036854775808"` | String |
 
 #### Field ID Mapping
 
@@ -566,9 +580,9 @@ The mapping from file metadata field to field ID is stored in the system domain 
 | - | - | - | - |
 | fileMetadataFieldIds | Map[String, Int] | Maps each file metadata field key to its assigned field ID. | required |
 
-To assign a field ID, a writer must, in a single commit:
-1. Increment the table property `delta.columnMapping.maxColumnId` in a `metaData` action.
-2. Write the `delta.adaptiveMetadata` domain with the new value of `delta.columnMapping.maxColumnId` as the field ID for the key.
+To assign field IDs to new keys, a writer must, in a single commit:
+1. Increase the table property `delta.columnMapping.maxColumnId` by the number of new keys in a `metaData` action.
+2. Write the `delta.adaptiveMetadata` domain with a different field ID for each new key. Each ID must be greater than the old value of `delta.columnMapping.maxColumnId` and not greater than its new value.
 
 A field ID must be assigned no later than the commit that first writes a manifest entry carrying a value for that field. Once assigned, a field ID must not change, and neither the entry nor the `delta.adaptiveMetadata` domain may be removed while `adaptiveMetadata` is supported.
 
@@ -576,19 +590,24 @@ A field ID must be assigned no later than the commit that first writes a manifes
 
 - Readers must obtain the field ID mapping from the `delta.adaptiveMetadata` domain at the snapshot version, from the `checkpoint` action, log replay, or the [Version Checksum File](#version-checksum-file).
 - When reconstructing an `add` action from a `DATA` entry, readers must set each file metadata field from `lower_bound` (field ID `10_000 + 200 × id + 1`) of the stats struct for its field ID `id`. A null `lower_bound` or missing stats struct means the field is absent on the `add`.
+- Readers must read variant values in manifests as defined by the [Parquet Variant encoding](https://github.com/apache/parquet-format/blob/master/VariantEncoding.md), even when the table does not support the `variantType` feature.
+- For `tags`, readers must reconstruct a `Map[String, String]` using each variant field name as the tag key. Readers must use a variant string unchanged, convert a variant integer of any width to canonical decimal form, restore a variant null as a null value, and fail on any other variant type.
+- Readers must ignore stats structs for file metadata field IDs in `DATA_MANIFEST` entries.
 - Readers must ignore keys in the mapping that they do not recognize. Such a key maps to an `add` field that the reader does not know, and the reader also ignores that field on an `add` read from the log. A new field that readers must understand is added with its own reader feature.
 
 #### Writer Requirements for File Metadata Fields
 
-- When writing a `DATA` entry for an `add`, writers must store each non-null file metadata field in `lower_bound` of the stats struct for its field ID, without truncation.
-- When copying or rewriting an existing entry (for example during [Manifest Compaction](#manifest-compaction)), writers must preserve stats structs for every field ID, including field IDs they do not recognize.
+- When writing a `DATA` entry for an `add`, writers must store each non-null file metadata field in `lower_bound` of the stats struct for its field ID, except that they must not store an empty `tags` map. Writers must not truncate the stored value, including variant field names and values.
+- Writers must not shred the `tags` value.
+- Writers must not write stats structs for file metadata field IDs in `DATA_MANIFEST` entries. This includes IDs for mapping keys they do not recognize.
+- When copying or rewriting a `DATA` entry (for example during [Manifest Compaction](#manifest-compaction)), writers must preserve stats structs for every field ID, including field IDs they do not recognize.
 
 #### Example
 
-A table with `delta.columnMapping.maxColumnId` = `99` assigns a field ID to `clusteringProvider`, raising `delta.columnMapping.maxColumnId` to `100`. The domain configuration is:
+A table with `delta.columnMapping.maxColumnId` = `99` assigns field IDs `100` to `clusteringProvider` and `101` to `tags` in one commit, raising `delta.columnMapping.maxColumnId` to `101`. The domain configuration is:
 
 ```json
-{"fileMetadataFieldIds": {"clusteringProvider": 100}}
+{"fileMetadataFieldIds": {"clusteringProvider": 100, "tags": 101}}
 ```
 
 and the `domainMetadata` action is:
@@ -597,13 +616,15 @@ and the `domainMetadata` action is:
 {
   "domainMetadata": {
     "domain": "delta.adaptiveMetadata",
-    "configuration": "{\"fileMetadataFieldIds\":{\"clusteringProvider\":100}}",
+    "configuration": "{\"fileMetadataFieldIds\":{\"clusteringProvider\":100,\"tags\":101}}",
     "removed": false
   }
 }
 ```
 
 An `add` with `"clusteringProvider": "z-order"` is stored in its `DATA` entry's `content_stats` as the string `"z-order"` in `lower_bound` (field ID 30001) of stats struct 30000.
+
+An `add` with `"tags": {"label": "042", "n": "42"}` stores the variant object `{"label": "042", "n": 42}` in `lower_bound` (field ID 30201) of stats struct 30200. The value `"042"` is a variant string, and `42` is a variant integer.
 
 ## Passthrough Fields
 
@@ -741,7 +762,7 @@ When `adaptiveMetadata` is supported and active, writers must:
 - Maintain a two-level tree (root -> leaves) and not create nested manifest references.
 - Record a `backReference` for every file read from the tree, and use the accumulated backreferences to build MDVs and re-add entries when producing a manifest commit (see [Backreferences](#backreferences) and [Manifest Deletion Vectors](#manifest-deletion-vectors-mdvs)).
 - Populate manifest entries with partition values, content stats, deletion vectors, and tracking and sequence numbers (see [Content Entry Schema](#content-entry-schema) and [Row Tracking Compatibility](#row-tracking-compatibility)).
-- Store file metadata fields in content stats, and preserve stats structs for unrecognized field IDs when rewriting entries (see [File Metadata Fields](#file-metadata-fields)).
+- Store file metadata fields in content stats, and preserve stats structs for unrecognized field IDs when rewriting `DATA` entries (see [File Metadata Fields](#file-metadata-fields)).
 - Carry `amtPassthrough` on `add` and `remove` actions, preserving its fields as described in [Passthrough Fields](#passthrough-fields).
 - Materialize row-tracking and partition columns in data files, tagged with their Iceberg `field_id`s (see [Materialized Row Tracking Columns](#materialized-row-tracking-columns) and [Partition Values](#partition-values)).
 - Assign field IDs to the nested `element` field of ArrayTypes and the nested `key` and `value` fields of MapTypes; ID allocation is the same as in [IcebergCompatV2](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#writer-requirements-for-icebergcompatv2).
