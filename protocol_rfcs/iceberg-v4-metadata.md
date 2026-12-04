@@ -576,7 +576,7 @@ For a `DATA_MANIFEST` entry whose `tight_stats` is `false` or absent, a `null_va
 
 When writing an `add` without `tightStats` into an AMT manifest, writers must omit a `minValues` or `maxValues` of a `float` or `double` column that is NaN, and must not write `nan_value_count` for that column, since the file's NaN count is unknown.
 
-The stats of such an `add` may also not distinguish `-0.0` from `+0.0` in a `float` or `double` column. If `minValues` is `0.0` or `-0.0`, writers must write `lower_bound` as `-0.0`. If `maxValues` is `0.0` or `-0.0`, writers must write `upper_bound` as `+0.0`.
+The stats of such an `add` may also not distinguish `-0.0` from `+0.0` in a `float` or `double` column. If `minValues` is `+0.0` or `-0.0`, writers must write `lower_bound` as `-0.0`. If `maxValues` is `+0.0` or `-0.0`, writers must write `upper_bound` as `+0.0`.
 
 **Legacy files.** The timestamp `maxValues` of a legacy file may be smaller than values in the file (see [Per-file Statistics](#per-file-statistics)), but `upper_bound` must be greater than or equal to every value in the file. When writing a legacy `add` into an AMT manifest, writers must therefore widen the `maxValues` of every `timestamp` and `timestamp without time zone` column before writing it as `upper_bound`, for example by adding 1 millisecond. `minValues` is written to `lower_bound` unchanged. The entry of a legacy file must have `tight_stats = false` if `tightBounds` is `false` or if any column on which statistics are collected has type `timestamp` or `timestamp without time zone`. Otherwise, the entry may have `tight_stats = true`.
 
