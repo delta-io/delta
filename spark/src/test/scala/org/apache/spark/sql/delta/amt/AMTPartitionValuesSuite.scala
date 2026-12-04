@@ -16,6 +16,7 @@
 
 package org.apache.spark.sql.delta.amt
 
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.hadoop.fs.Path
 
@@ -161,4 +162,42 @@ class AMTPartitionValuesSuite extends AMTCheckpointTestBase {
     }
     assert(error.toString.contains("CAST_INVALID_INPUT"))
   }
+
+  /** The rows `SELECT DISTINCT p, q` and `SHOW PARTITIONS` return for `name`. */
+  private def listedPartitions(
+      name: String): (Set[Seq[Option[String]]], Set[Seq[Option[String]]]) = {
+    def rows(df: DataFrame): Set[Seq[Option[String]]] =
+      df.collect().map(_.toSeq.map(v => Option(v).map(_.toString))).toSet
+    (rows(sql(s"SELECT DISTINCT p, q FROM $name")), rows(sql(s"SHOW PARTITIONS $name")))
+  }
+
+  /** The partitions left after the setup deletes every file of `p = 'y'`; `p` is NULL in some. */
+  private val expectedPartitions: Set[Seq[Option[String]]] = Set(
+    Seq(Some("x"), Some("1")), Seq(Some("x"), Some("2")),
+    Seq(None, Some("1")), Seq(None, Some("2")))
+
+  testAcrossAMTCheckpointScenarios(
+      "partition listing on a tree matches the listing before the checkpoint",
+      "amt_partition_listing",
+      sqlConfs = leafPackingConfs,
+      tableSchema = "id INT, p STRING, q INT",
+      partitionColumns = Seq("p", "q"))(
+      setup = { name =>
+        appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles,
+          columnExprs = Seq("CAST(id AS INT)",
+            "CASE id % 3 WHEN 0 THEN 'x' WHEN 1 THEN NULL ELSE 'y' END",
+            "CAST(id % 2 + 1 AS INT)"))
+        val deltaLog = deltaLogForName(name)
+        commitCheckpoint(deltaLog, incremental = false)
+        assert(amtProvider(deltaLog.update()).get.liveLeafManifestAbsolutePaths.nonEmpty)
+        sql(s"DELETE FROM $name WHERE p = 'y'")
+        assert(listedPartitions(name) == (expectedPartitions, expectedPartitions))
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (100, 'x', 1)"))) { context =>
+    assert(context.provider.liveLeafManifestAbsolutePaths.nonEmpty, "expected a tree with leaves")
+    DeltaLog.clearCache()
+    assert(listedPartitions(context.tableName) == (expectedPartitions, expectedPartitions))
+  }
+
 }
