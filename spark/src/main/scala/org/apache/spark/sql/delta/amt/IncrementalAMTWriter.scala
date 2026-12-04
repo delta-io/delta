@@ -102,6 +102,11 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
    *                                  CHECKPOINT).
    * @param snapshotId                random ID of the transaction generating this AMT tree.
    * @param trigger                   trigger name recorded in metrics.
+   * @param minSetTransactionRetentionTimestamp the txn retention cutoff of the metadata at
+   *                                  attemptVersion; set transactions last updated at or before
+   *                                  it, or with no `lastUpdated`, are dropped from the new
+   *                                  checkpoint, as a full rewrite at that version drops them.
+   *                                  None keeps every txn.
    */
   def writeIncremental(
       oldAMTActionsProvider: BaseAMTActionsProvider,
@@ -109,7 +114,8 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       attemptVersion: Long,
       actionsToCommit: Seq[Action],
       snapshotId: Long,
-      trigger: String): AMTWriteResult = {
+      trigger: String,
+      minSetTransactionRetentionTimestamp: Option[Long] = None): AMTWriteResult = {
     val startNanos = System.nanoTime()
     val oldAMT = oldAMTActionsProvider.load()
     val oldAMTVersion = oldAMT.version
@@ -159,7 +165,8 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       attemptVersion = attemptVersion,
       actionsToCommit = actionsToCommit,
       tableRoot = tableRoot,
-      useDeletionVectorObjectIdentity = useDeletionVectorObjectIdentity)
+      useDeletionVectorObjectIdentity = useDeletionVectorObjectIdentity,
+      minSetTransactionRetentionTimestamp = minSetTransactionRetentionTimestamp)
 
     // ---- Step 2: carry the old leaf pointers forward, patching MDV + CDF positions. ----
     val (carriedLeafPointers, leafPositions) =
@@ -245,14 +252,24 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       lastManifestCommitWithFullRewrite = lastFullRewriteVersion,
       numLeaves = allLeafPointers.size.toLong,
       numRootEntries = rootRows.size.toLong)
+    // Split the post-commit non-content state into inline entries and sidecars. A spilled kind
+    // is written afresh from the full replayed set, which includes the old sidecars' entries. Only
+    // tables with the adaptiveMetadata-dev feature write sidecars.
+    val nonContent = AMTWriteHelper.writeNonContentSidecarsIfNeeded(
+      spark = spark,
+      deltaLog = deltaLog,
+      postCommitProtocol = processedActions.postCommitProtocol,
+      contentRootVersion = contentTreeVersion,
+      contentRootVersionSetTxns = processedActions.transactions,
+      contentRootVersionDomainMetadata = processedActions.domainMetadatas)
     val checkpoint = Checkpoint(
       version = contentTreeVersion,
       contentRoot = contentRoot,
       protocol = processedActions.postCommitProtocol,
       metaData = processedActions.postCommitMetadata,
-      domainMetadata = processedActions.domainMetadatas,
-      txns = processedActions.transactions,
-      sidecars = Seq.empty)
+      domainMetadata = nonContent.inlineDomainMetadata,
+      txns = nonContent.inlineTxns,
+      sidecars = nonContent.sidecars)
     val numOldLeavesUpdated = carriedLeafPointers.count(p =>
       leafPositions.newMDVPositionsByLeaf.getOrElse(p.location, Set.empty[Int]).nonEmpty)
     // Per-status breakdown over every leaf pointer in the new tree (carried + newly spilled).
@@ -296,8 +313,8 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       numRootLiveDataEntries = numRootLiveDataEntries,
       numRootTombstoneDataEntries = numRootTombstoneDataEntries,
       leaves = allLeafPointers,
-      numSetTransactions = checkpoint.txns.size.toLong,
-      numDomainMetadata = checkpoint.domainMetadata.size.toLong,
+      numSetTransactions = nonContent.numSetTransactions,
+      numDomainMetadata = nonContent.numDomainMetadata,
       incrementalWriteMetrics = Some(incrementalWriteMetrics))
     AMTWriteResult(
       contentRootVersion = contentTreeVersion,
@@ -570,7 +587,8 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       sidecarType: String,
       oldAMTVersion: Long,
       keys: Seq[String]): Unit = {
-    val duplicates = AMTNonContentSidecarReader.duplicateKeys(keys)
+    val duplicates = keys.groupBy(identity).collect { case (k, vs) if vs.size > 1 => k }
+      .toSeq.sorted
     AMTUtils.invariantCheckWithLogging(
       checkInvariant = duplicates.isEmpty,
       opTypeSuffix = AMTUsageLogs.ALERT_NON_CONTENT_SIDECAR_DUPLICATE_KEY,
@@ -594,10 +612,16 @@ private class ProcessedActions(
     attemptVersion: Long,
     actionsToCommit: Seq[Action],
     tableRoot: Path,
-    useDeletionVectorObjectIdentity: Boolean) {
+    useDeletionVectorObjectIdentity: Boolean,
+    minSetTransactionRetentionTimestamp: Option[Long]) {
+  // The txn retention uses InMemoryLogReplay's predicate, which also drops a txn with no
+  // lastUpdated. That matches the default snapshot state reconstruction (Snapshot
+  // stateReconstruction), whose txns readers see and a full rewrite writes. The SQL-based state
+  // reconstruction on the stats / data-skipping path (SnapshotEdge sqlStateReconstruction) keeps
+  // such txns, but it uses only the AddFiles; that pre-existing difference is not changed here.
   private val replay = new InMemoryLogReplay(
     minFileRetentionTimestamp = None,
-    minSetTransactionRetentionTimestamp = None,
+    minSetTransactionRetentionTimestamp = minSetTransactionRetentionTimestamp,
     tableRoot = tableRoot,
     useDeletionVectorObjectIdentity = useDeletionVectorObjectIdentity)
   private val rootAndWindowAddsBuf = ArrayBuffer.empty[AddFile]

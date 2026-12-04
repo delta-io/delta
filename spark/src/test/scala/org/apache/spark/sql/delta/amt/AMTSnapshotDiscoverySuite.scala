@@ -16,19 +16,27 @@
 
 package org.apache.spark.sql.delta.amt
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
+
+import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 
-import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, Snapshot}
+import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, Snapshot}
 import org.apache.spark.sql.delta.DeltaTestUtils.countSparkJobs
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, ContentRoot, LastManifestCommit}
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedCommitCoordinatorProvider, CatalogManagedTableUtils, PredictableUuidInMemoryCommitCoordinatorClient, TrackingCommitCoordinatorClient, TrackingInMemoryCommitCoordinatorBuilder}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames, JsonUtils}
+import io.delta.storage.LogStore
+import io.delta.storage.commit.{CommitFailedException, CommitResponse, TableDescriptor, UpdatedActions}
 import org.apache.commons.io.IOUtils
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.util.ThreadUtils
@@ -174,72 +182,11 @@ class AMTSnapshotDiscoverySuite
 
   for (layout <- Seq("root-only", "leaf-backed", "empty")) {
     testAcrossAMTCheckpointScenarios(
-        s"[cold init] provider reuses the prefetched root across sessions: $layout",
-        s"amt_complete_root_prefetch_${layout.replace('-', '_')}",
+        s"[cold init] root cache respects entry thresholds and cross-session reuse: $layout",
+        s"amt_root_cache_discovery_${layout.replace('-', '_')}",
         sqlConfs = Seq(DeltaSQLConf.AMT_ROOT_CACHE_MAX_NUM_ENTRIES.key -> "12000") ++
           (if (layout == "leaf-backed") leafPackingConfs else Seq(
             DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "100")))(
-        setup = name => appendRowsAsSeparateFiles(
-          name, if (layout == "leaf-backed") leafPackedFiles + 1 else 2),
-        inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
-          if (layout == "empty") s"DELETE FROM $name"
-          else s"INSERT INTO $name VALUES (100)"))) { context =>
-      val deltaLog = context.postCheckpointSnapshot.deltaLog
-      val checkpoint = context.checkpoint
-      assert(context.provider.leaves.nonEmpty == (layout == "leaf-backed"))
-
-      // Compare against a provider with no prefetched root, including all non-file actions.
-      val uncached = AMTCheckpointProvider(context.provider.manifestCommitVersion, checkpoint,
-        context.provider.leaves, deltaLog.dataPath)
-      val expectedRootFiles = uncached.readLiveRootDataEntries(spark, deltaLog)
-      if (layout == "empty") {
-        assert(expectedRootFiles.isEmpty)
-      } else if (layout == "root-only") {
-        assert(expectedRootFiles.nonEmpty)
-      }
-      val expected = uncached.loadActionsForStateReconstruction(spark, deltaLog).get.collect()
-      val uninitialized = new UninitializedAMTCheckpointProvider(
-        deltaLog, checkpoint, context.provider.manifestCommitVersion)
-      val prefetched = CheckpointProvider(
-        spark, context.postCheckpointSnapshot, None, uninitialized)
-        .asInstanceOf[LazyCompleteAMTCheckpointProvider].underlyingCheckpointProvider
-      var synchronous: AMTCheckpointProvider = null
-      val discoveryJobs = countSparkJobs(spark.sparkContext, {
-        synchronous = AMTCheckpointProvider.fromCheckpoint(
-          spark, deltaLog, checkpoint, context.provider.manifestCommitVersion)
-      })
-
-      // Removing the root after discovery makes an accidental second scan fail reliably.
-      val rootPath = checkpoint.contentRoot.getAbsolutePath(deltaLog.dataPath)
-      val savedRoot = new Path(rootPath.toString + ".saved")
-      val fs = rootPath.getFileSystem(deltaLog.newDeltaHadoopConf())
-      assert(fs.rename(rootPath, savedRoot))
-      try {
-        context.postCheckpointSnapshot.uncache()
-        val otherSession = spark.newSession()
-        for {
-          session <- Seq(spark, otherSession, spark)
-          provider <- Seq(prefetched, synchronous)
-        } session.withActive {
-          val actions = provider.loadActionsForStateReconstruction(session, deltaLog).get
-          assert(actions.sparkSession eq session)
-          assert(!actions.inputFiles.map(new Path(_)).contains(rootPath))
-          checkAnswer(actions, expected.toSeq)
-          assert(new BaseAMTCheckpointActionsProvider(session, deltaLog, provider)
-            .load().fileActionsFromRoot == expectedRootFiles)
-        }
-      } finally {
-        assert(fs.rename(savedRoot, rootPath))
-      }
-    }
-  }
-
-  for (layout <- Seq("root-only", "leaf-backed", "empty")) {
-    testAcrossAMTCheckpointScenarios(
-        s"[cold init] prefetched root cache respects the entry threshold: $layout",
-        s"amt_root_cache_threshold_${layout.replace('-', '_')}",
-        sqlConfs = if (layout == "leaf-backed") leafPackingConfs else Seq(
-          DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "100"))(
         setup = name => appendRowsAsSeparateFiles(
           name, if (layout == "leaf-backed") leafPackedFiles + 1 else 2),
         inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
@@ -259,9 +206,20 @@ class AMTSnapshotDiscoverySuite
         context.provider.leaves, deltaLog.dataPath)
       val expected = uncached.loadActionsForStateReconstruction(spark, deltaLog).get.collect()
       val expectedRootFiles = uncached.readLiveRootDataEntries(spark, deltaLog)
+      if (layout == "empty") {
+        assert(expectedRootFiles.isEmpty)
+      } else if (layout == "root-only") {
+        assert(expectedRootFiles.nonEmpty)
+      }
       assert(context.provider.leaves.nonEmpty == (layout == "leaf-backed"))
+      assert(context.provider.manifestCommitVersion == context.manifestCommitVersion)
 
+      // Both proofs read the same immutable checkpoint. Each limit gets fresh providers, and the
+      // root's temporary removal is undone before the next limit is exercised.
+      val crossSessionCacheLimit = 12000
+      assert(numRootEntries < crossSessionCacheLimit)
       val thresholds = Seq(
+        (crossSessionCacheLimit, true),
         (numRootEntries + 1, true),
         (numRootEntries, false),
         (math.max(0, numRootEntries - 1), false),
@@ -288,17 +246,52 @@ class AMTSnapshotDiscoverySuite
               synchronous = AMTCheckpointProvider.fromCheckpoint(
                 spark, deltaLog, checkpoint, context.manifestCommitVersion)
             })
-            for (provider <- Seq(prefetched, synchronous)) {
-              assert(provider.leaves == context.provider.leaves)
-              val actions = provider.loadActionsForStateReconstruction(spark, deltaLog).get
-              assert(actions.inputFiles.map(new Path(_)).contains(rootPath) == !shouldCache)
-              checkAnswer(actions, expected.toSeq)
-              assert(provider.readLiveRootDataEntries(spark, deltaLog) == expectedRootFiles)
+            if (threshold == crossSessionCacheLimit) {
+              // Removing the root after discovery makes an accidental second scan fail reliably.
+              val savedRoot = new Path(rootPath.toString + ".saved")
+              val fs = rootPath.getFileSystem(deltaLog.newDeltaHadoopConf())
+              assert(fs.rename(rootPath, savedRoot))
+              try {
+                context.postCheckpointSnapshot.uncache()
+                val otherSession = spark.newSession()
+                for {
+                  (session, sessionIndex) <- Seq(spark, otherSession, spark).zipWithIndex
+                  provider <- Seq(prefetched, synchronous)
+                } session.withActive {
+                  val actions = provider.loadActionsForStateReconstruction(session, deltaLog).get
+                  assert(actions.sparkSession eq session)
+                  assert(!actions.inputFiles.map(new Path(_)).contains(rootPath))
+                  checkCheckpointActions(actions, expected.toSeq, checkRDD = sessionIndex == 0)
+                  assert(new BaseAMTCheckpointActionsProvider(session, deltaLog, provider)
+                    .load().fileActionsFromRoot == expectedRootFiles)
+                }
+              } finally {
+                assert(fs.rename(savedRoot, rootPath))
+              }
+            } else {
+              for (provider <- Seq(prefetched, synchronous)) {
+                assert(provider.leaves == context.provider.leaves)
+                val actions = provider.loadActionsForStateReconstruction(spark, deltaLog).get
+                assert(actions.inputFiles.map(new Path(_)).contains(rootPath) == !shouldCache)
+                val checkRDD = threshold == numRootEntries
+                checkCheckpointActions(actions, expected.toSeq, checkRDD)
+                assert(provider.readLiveRootDataEntries(spark, deltaLog) == expectedRootFiles)
+              }
             }
           }
         }
       }
     }
+  }
+
+  // Collect every boundary and session's complete actions. Also check RDD deserialization once
+  // per provider/API for cached roots (the first session) and uncached roots (the exact limit).
+  private def checkCheckpointActions(
+      actions: DataFrame,
+      expected: Seq[Row],
+      checkRDD: Boolean): Unit = {
+    assertEmptyMissingInput(actions)
+    QueryTest.checkAnswer(actions, expected, checkToRDD = checkRDD)
   }
 
   ///////////////////////////
@@ -673,6 +666,55 @@ class AMTSnapshotDiscoverySuite
     }
   }
 
+  testAcrossAMTCheckpointScenarios(
+      "[cold init] builds the correct provider when _last_checkpoint is absent and the log is " +
+        "truncated",
+      "amt_truncated_log")(
+      setup = name => sql(s"INSERT INTO $name VALUES (1)"),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (2)"))) { context =>
+    val name = context.tableName
+    val contentRootVersion = context.provider.version
+    val version = context.postCheckpointSnapshot.version
+    assert(contentRootVersion > 0)
+    // As metadata cleanup would, delete the commits and checksums before the content root.
+    deleteLastCheckpoint(name)
+    deleteCommitsAndChecksumsBefore(name, contentRootVersion)
+    assertColdSnapshotStates(
+      tableName = name,
+      version = version,
+      amtCheckpointVersion = Some(contentRootVersion),
+      trailingDeltas = (contentRootVersion + 1 to version).toSeq,
+      lastManifestCommit = Some(
+        LastManifestCommit(context.manifestCommitVersion, contentRootVersion)))
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "[cold init] rejects a truncated log without the commit at the content root version",
+      "amt_truncated_past_content_root")(
+      setup = name => sql(s"INSERT INTO $name VALUES (1)"),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (2)"))) { context =>
+    val name = context.tableName
+    // Keep a commit after the content root version, so the log is truncated but not empty.
+    sql(s"INSERT INTO $name VALUES (3)")
+    deleteLastCheckpoint(name)
+    deleteCommitsAndChecksumsBefore(name, context.provider.version + 1)
+    val e = intercept[DeltaFileNotFoundException](coldLoad(name))
+    assert(e.getErrorClass == "DELTA_TRUNCATED_TRANSACTION_LOG", e.getMessage)
+  }
+
+  /** Backfills all commits, then deletes the commit and checksum files before `version`. */
+  private def deleteCommitsAndChecksumsBefore(tableName: String, version: Long): Unit = {
+    val log = deltaLogForName(tableName)
+    log.update().ensureCommitFilesBackfilled(Some(catalogTableFor(tableName)))
+    val fs = log.logPath.getFileSystem(log.newDeltaHadoopConf())
+    fs.listStatus(log.logPath)
+      .filter(f => FileNames.isDeltaFile(f) || FileNames.isChecksumFile(f))
+      .filter(f => FileNames.getFileVersion(f) < version)
+      .foreach(f => assert(fs.delete(f.getPath, false), s"failed to delete ${f.getPath}"))
+  }
+
   ///////////////////////////
   // deltaLog.update()
   ///////////////////////////
@@ -765,6 +807,39 @@ class AMTSnapshotDiscoverySuite
       }
       assert(initializationEvents.isEmpty,
         s"Warm update re-read the AMT root: $initializationEvents")
+    }
+  }
+
+  test("[warm update] uses the new full-rewrite tree after a full rewrite of an " +
+    "inline tree's version") {
+    val name = "amt_warm_update_same_content_version"
+    withTable(name) {
+      createAMTTable(name, checkpointInterval = 1000)
+      sql(s"INSERT INTO $name VALUES (1)")
+      val deltaLog = deltaLogForName(name)
+      deltaLog.checkpoint(deltaLog.update(), Some(catalogTableFor(name)),
+        Some(AMTTriggerMode.CheckpointIntervalFull))
+      withInline {
+        sql(s"INSERT INTO $name VALUES (2)")
+      }
+      // This handle caches the inline tree at v3, like a cluster that read v3.
+      val staleLog = deltaLogForName(name)
+      assert(amtProvider(staleLog.update()).map(_.manifestCommitVersion).contains(3L),
+        "precondition: v3 carries an inline tree")
+
+      // Another cluster commits a full rewrite of v3 at v4. It has the same content version.
+      DeltaLog.clearCache()
+      val freshLog = deltaLogForName(name)
+      freshLog.checkpoint(freshLog.update(), Some(catalogTableFor(name)),
+        Some(AMTTriggerMode.CheckpointIntervalFull))
+
+      val warm = staleLog.update(catalogTableOpt = Some(catalogTableFor(name)))
+      val (_, cold) = coldLoad(name)
+      assert(amtProvider(cold).map(_.manifestCommitVersion).contains(4L),
+        "precondition: a cold read uses the full rewrite at v4")
+      assert(amtProvider(warm).map(_.manifestCommitVersion).contains(4L),
+        s"the warm update kept the tree from " +
+          s"v${amtProvider(warm).map(_.manifestCommitVersion).getOrElse(-1L)}")
     }
   }
 
@@ -1414,6 +1489,74 @@ class AMTSnapshotDiscoverySuite
         assert(provider.checkpointAction == winningCheckpoint)
         assert(provider.leaves == winningProvider.leaves)
         assert(postCommitSnapshot.logSegment.deltas.map(FileNames.deltaVersion) == Seq(3L, 4L))
+      }
+    }
+  }
+
+  test("[post-commit] idempotent retry reconciles its tree with the last manifest commit") {
+    // Time  Transaction A                                Transaction B (separate DeltaLog)
+    // ----  -------------------------------------------  ---------------------------------------
+    // T0    Initial: full AMT
+    // T1    Commits an inline manifest commit at v; the
+    //       coordinator commits v and holds the response
+    // T2                                                 Commits an inline manifest commit at v+1
+    // T3    Gets a conflict; conflict checking finds its
+    //       own commit at v and lists through v+1
+    // T4    Builds v+1 with the tree at v+1
+    val lostAckVersion = new AtomicLong(-1L)
+    val landed = new CountDownLatch(1)
+    val respond = new CountDownLatch(1)
+    val coordinator = new PredictableUuidInMemoryCommitCoordinatorClient(
+        batchSize = catalogOwnedCoordinatorBackfillBatchSize.get) {
+      override def commit(
+          logStore: LogStore,
+          hadoopConf: Configuration,
+          tableDesc: TableDescriptor,
+          commitVersion: Long,
+          actions: java.util.Iterator[String],
+          updatedActions: UpdatedActions): CommitResponse = {
+        val response =
+          super.commit(logStore, hadoopConf, tableDesc, commitVersion, actions, updatedActions)
+        if (lostAckVersion.compareAndSet(commitVersion, -1L)) {
+          landed.countDown()
+          respond.await()
+          throw new CommitFailedException(true, true, "Lost commit response")
+        }
+        response
+      }
+    }
+    CatalogManagedCommitCoordinatorProvider.clearBuilders()
+    CatalogManagedCommitCoordinatorProvider.registerBuilder(
+      CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
+      TrackingInMemoryCommitCoordinatorBuilder(
+        batchSize = catalogOwnedCoordinatorBackfillBatchSize.get,
+        defaultCommitCoordinatorClientOpt = Some(new TrackingCommitCoordinatorClient(coordinator))))
+    withConf(DeltaSQLConf.DELTA_COMMIT_IDEMPOTENCY_CHECK_ENABLED.key -> "true") {
+      val name = "amt_post_commit_idempotent_retry"
+      withTable(name) {
+        createAMTTable(name, checkpointInterval = Int.MaxValue)
+        sql(s"INSERT INTO $name VALUES (0)")
+        val deltaLog = deltaLogForName(name)
+        commitCheckpoint(deltaLog, incremental = false)
+        val version = deltaLog.update().version + 1
+        lostAckVersion.set(version)
+        withInline {
+          val commitA = Future(sql(s"INSERT INTO $name VALUES (1)"))(ExecutionContext.global)
+          try {
+            assert(landed.await(2, TimeUnit.MINUTES), "Transaction A's commit did not land.")
+            DeltaLog.clearCache()
+            sql(s"INSERT INTO $name VALUES (2)")
+          } finally {
+            respond.countDown()
+            ThreadUtils.awaitReady(commitA, Duration.Inf)
+          }
+          ThreadUtils.awaitResult(commitA, Duration.Inf)
+        }
+        assert(checkpointAt(deltaLog, version).isDefined)
+        assert(checkpointAt(deltaLog, version + 1).isDefined)
+        val postCommitSnapshot = deltaLog.unsafeVolatileSnapshot
+        assert(postCommitSnapshot.version == version + 1)
+        assert(amtProvider(postCommitSnapshot).map(_.version) == Some(version + 1))
       }
     }
   }

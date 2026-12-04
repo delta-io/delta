@@ -16,7 +16,10 @@
 
 package org.apache.spark.sql.delta.amt
 
-import org.apache.spark.sql.delta.{CurrentTransactionInfo, DeletionVectorsTestUtils, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, IsolationLevel, OptimisticTransaction, Snapshot, WinningCommitMetrics}
+import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.Duration
+
+import org.apache.spark.sql.delta.{CurrentTransactionInfo, DeletionVectorsTestUtils, DeltaLog, DeltaLogFileIndex, DeltaMinorCompactionTestUtils, DeltaOperations, IsolationLevel, OptimisticTransaction, Snapshot, WinningCommitMetrics}
 import org.apache.spark.sql.delta.actions.{Action, AddFile, BackReference, InMemoryLogReplay, RemoveFile}
 import org.apache.spark.sql.delta.deletionvectors.RoaringBitmapArray
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -24,7 +27,10 @@ import org.apache.spark.sql.delta.util.FileNames
 import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.paths.SparkPath
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.functions.col
+import org.apache.spark.util.ThreadUtils
 
 class AMTBackReferenceSuite
   extends AMTCheckpointTestBase
@@ -539,6 +545,63 @@ class AMTBackReferenceSuite
       assert(rebasedRemove.head.backReference == winnerRef,
         s"the rebased tombstone must carry the winning tree's back reference $winnerRef, " +
           s"was ${rebasedRemove.head.backReference}.")
+    }
+  }
+
+  test("an AMT provider reuses its manifest DV filters across reads") {
+    withTable("amt_mdv_filter_reuse") {
+      val name = "amt_mdv_filter_reuse"
+      val adds = emitStampedAddFiles(name)
+      val deltaLog = deltaLogForName(name)
+      val victim = adds.head
+      // The incremental checkpoint carries the victim's leaf forward with its position MDV-masked.
+      commitActions(name, Seq(victim.removeWithTimestamp()))
+      commitCheckpoint(deltaLog, incremental = true)
+      val provider =
+        amtProvider(deltaLog.update()).getOrElse(fail("expected AMTCheckpointProvider"))
+      assert(provider.leaves.exists(_.manifestDV.isDefined),
+        "precondition: the victim's leaf must carry a manifest DV.")
+
+      // Each read builds a new file index. Deserializing the MDVs again would attach new filter
+      // instances to it.
+      def manifestFilters(df: DataFrame): Map[String, AnyRef] =
+        df.queryExecution.logical.collect {
+          case relation: LogicalRelation => relation.relation
+        }.collect {
+          case fsRelation: HadoopFsRelation => fsRelation.location
+        }.collect {
+          case index: DeltaLogFileIndex => index.perFileRowIndexFilters
+        }.flatMap(_.toSeq).toMap
+      def stateReconstruction(): DataFrame =
+        provider.loadActionsForStateReconstruction(spark, deltaLog).get
+      val filters = manifestFilters(stateReconstruction())
+      assert(filters.nonEmpty, "the state reconstruction must apply the manifest DV.")
+      def assertReusesFilters(df: DataFrame): Unit = {
+        val reused = manifestFilters(df)
+        assert(reused.keySet == filters.keySet &&
+          reused.forall { case (leaf, filter) => filter eq filters(leaf) },
+          "every read of the provider must reuse its manifest DV filters.")
+      }
+      assertReusesFilters(stateReconstruction())
+
+      // The shared filters still mask the victim, also when two threads read at the same time.
+      val expectedPaths = adds.map(_.path).toSet - victim.path
+      val pool = ThreadUtils.newDaemonFixedThreadPool(2, "amt-mdv-filter-reader")
+      implicit val ec: ExecutionContext = ExecutionContext.fromExecutorService(pool)
+      try {
+        allowReadWithinDeltaLog {
+          val readers = Seq.fill(2)(Future {
+            stateReconstruction().where(col("add").isNotNull).select("add.path")
+              .collect().map(_.getString(0)).toSet
+          })
+          readers.foreach { reader =>
+            assert(ThreadUtils.awaitResult(reader, Duration.Inf) == expectedPaths,
+              "each concurrent read must return the live files without the masked victim.")
+          }
+        }
+      } finally {
+        pool.shutdownNow()
+      }
     }
   }
 

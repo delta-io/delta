@@ -64,6 +64,9 @@ trait AMTCheckpointTestBase
     // An `adaptiveMetadata` table can be created only when its SQL conf is on.
     .set(DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key,
       (amtTableFeature == AdaptiveMetadataTableFeature).toString)
+    // AMT suites run with non-content sidecar writes on; below the thresholds this writes no
+    // sidecar, so existing checkpoints are unchanged.
+    .set(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key, "true")
 
   /**
    * Runs `body` with the format check that rejects reading AMT manifest parquet files directly

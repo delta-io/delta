@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.delta.{ConcurrentAMTCheckpointLandedException, CurrentTransactionInfo, DeltaErrors, DeltaLog, DeltaOperations, FullAMTWriteFailedWithConflict, LogSegment, MaintenanceOperation, Snapshot, WinningCommitMetrics}
-import org.apache.spark.sql.delta.actions.{Action, Checkpoint, ContentRoot, FileAction}
+import org.apache.spark.sql.delta.actions.{Action, Checkpoint, ContentRoot, FileAction, LastManifestCommit}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -29,6 +29,7 @@ import org.apache.spark.sql.delta.util.DeltaTestBarrier
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.hadoop.fs.FileStatus
 
+import org.apache.spark.SparkException
 import org.apache.spark.internal.MDC
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
@@ -200,9 +201,9 @@ case class SingleAMTWriteMetrics(
     numLiveDataEntries: Long,
     // Tombstoned data files: DELETED/REPLACED entries plus deletion-vector-masked ones.
     numTombstoneDataEntries: Long,
-    // Number of SetTransaction entries carried in the tree.
+    // Number of SetTransaction entries carried in the tree, inline plus non-content sidecars.
     numSetTransactions: Long,
-    // Number of DomainMetadata entries carried in the tree.
+    // Number of DomainMetadata entries carried in the tree, inline plus non-content sidecars.
     numDomainMetadata: Long,
     // Effective size of the previous AMT tree this write built on; -1 if none (the first
     // checkpoint).
@@ -294,10 +295,10 @@ class LazyAMTCheckpointProvider(
     readSnapshot: Snapshot,
     manifestCommitVersion: Long) {
   lazy val providerOpt: Option[AMTCheckpointProvider] = checkpointOpt.map { checkpoint =>
+    val tree = LastManifestCommit(manifestCommitVersion, checkpoint.contentRoot.version)
     readSnapshot.checkpointProvider match {
-      case amt: AMTCheckpointProvider if amt.checkpointAction.version == checkpoint.version => amt
-      case lazyAmt: LazyCompleteAMTCheckpointProvider
-          if lazyAmt.checkpointAction.version == checkpoint.version =>
+      case amt: AMTCheckpointProvider if amt.lastManifestCommit == tree => amt
+      case lazyAmt: LazyCompleteAMTCheckpointProvider if lazyAmt.lastManifestCommit == tree =>
         lazyAmt.underlyingCheckpointProvider
       case _ =>
         AMTCheckpointProvider.fromCheckpoint(
@@ -355,7 +356,10 @@ class AMTWriterManager(
    * This is updated after every round of [[ConflictChecker]] rebase.
    */
   private var preCommitLatestAMTCheckpointProvider: LazyAMTCheckpointProvider =
-    new LazyAMTCheckpointProvider(readSnapshotAMTCheckpointOpt, readSnapshot, readSnapshot.version)
+    new LazyAMTCheckpointProvider(
+      readSnapshotAMTCheckpointOpt,
+      readSnapshot,
+      readSnapshot.lastManifestCommitOpt.map(_.version).getOrElse(readSnapshot.version))
 
   /**
    * The folded-latest AMT provider the committed actions' back references are stamped against after
@@ -364,8 +368,8 @@ class AMTWriterManager(
   private[delta] def preCommitLatestAMTCheckpointProviderOpt: Option[AMTCheckpointProvider] =
     preCommitLatestAMTCheckpointProvider.providerOpt
 
-  /** The folded AMT tree version the committed actions were last re-stamped against. */
-  private var lastRebasedAMTVersion: Option[Long] = None
+  /** The folded AMT tree the committed actions were last re-stamped against. */
+  private var lastRebasedTree: Option[LastManifestCommit] = None
 
   /** The version this transaction's previous attempt targeted. */
   private var lastAttemptVersion: Long = readSnapshot.version + 1
@@ -699,18 +703,21 @@ class AMTWriterManager(
   /** True when there was a winning manifest commit concurrent to this transaction */
   private def winningCommitInstalledNewAMTTree(
       currentTransactionInfo: CurrentTransactionInfo): Boolean = {
-    val readSnapshotAMTVersion = readSnapshot.lastManifestCommitOpt.map(_.contentRootVersion)
-    val preCommitAMTVersion = currentTransactionInfo.preCommitLatestAMTCheckpointOpt.map(_.version)
-    (readSnapshotAMTVersion, preCommitAMTVersion) match {
+    val readTree = readSnapshot.lastManifestCommitOpt
+    val foldedTree = currentTransactionInfo.commitInfo.flatMap(_.lastManifestCommit)
+    (readTree, foldedTree) match {
       case (Some(_), None) =>
         throw new IllegalStateException(
           "The read snapshot has an AMT but the winning commits has no AMT -- this can happen " +
             "only during downgrade -- not supported yet")
-      case (Some(readVersion), Some(foldedVersion)) if readVersion > foldedVersion =>
-        throw new IllegalStateException(
-          s"The rebased AMT moved backwards: read-snapshot tree version $readVersion is newer " +
-            s"than the folded tree version $foldedVersion.")
-      case (readOpt, foldedOpt) => readOpt != foldedOpt
+      case (Some(read), Some(folded)) if read.contentRootVersion > folded.contentRootVersion =>
+        throw SparkException.internalError(
+          s"The rebased AMT moved backwards: read-snapshot tree version " +
+            s"${read.contentRootVersion} is newer than the folded tree version " +
+            s"${folded.contentRootVersion}.")
+      case (readOpt, foldedOpt) =>
+        // A winner can write a new tree with the read tree's contentRootVersion.
+        readOpt != foldedOpt
     }
   }
 
@@ -749,7 +756,12 @@ class AMTWriterManager(
         attemptVersion = commitVersion,
         actionsToCommit = currentTransactionInfo.actions,
         snapshotId = snapshotId,
-        trigger = trigger)
+        trigger = trigger,
+        // Drop the txns that expired under the retention of the metadata this commit writes, as
+        // the snapshot at commitVersion and a full rewrite of it do.
+        minSetTransactionRetentionTimestamp =
+          DeltaLog.minSetTransactionRetentionInterval(currentTransactionInfo.metadata)
+            .map(deltaLog.clock.getTimeMillis() - _))
     } else {
       assert(currentTransactionInfo.actions.isEmpty,
         "A full AMT rewrite must carry no actions, got " +
@@ -811,9 +823,16 @@ class AMTWriterManager(
    */
   def updatePreCommitLatestAMTCheckpointProvider(
       currentTransactionInfo: CurrentTransactionInfo): Unit = {
-    val manifestCommitVersion = currentTransactionInfo.commitInfo
-      .flatMap(_.lastManifestCommit).map(_.version)
-      .orElse(currentTransactionInfo.preCommitLatestAMTCheckpointOpt.map(_.version)).getOrElse(0L)
+    val manifestCommitVersion = (
+      currentTransactionInfo.preCommitLatestAMTCheckpointOpt,
+      currentTransactionInfo.commitInfo.flatMap(_.lastManifestCommit)) match {
+      case (Some(_), Some(lastManifestCommit)) => lastManifestCommit.version
+      case (Some(_), None) =>
+        throw SparkException.internalError(
+          "The folded AMT checkpoint has no lastManifestCommit in the transaction's commitInfo.")
+      // No tree, so LazyAMTCheckpointProvider never reads the version.
+      case (None, _) => -1L
+    }
     preCommitLatestAMTCheckpointProvider = new LazyAMTCheckpointProvider(
       currentTransactionInfo.preCommitLatestAMTCheckpointOpt, readSnapshot, manifestCommitVersion)
   }
@@ -854,8 +873,10 @@ class AMTWriterManager(
         BackRefRebaseMetrics(SKIP_REASON_NO_FILE_ACTIONS)
       return currentTransactionInfo
     }
-    val foldedAMTVersion = currentTransactionInfo.preCommitLatestAMTCheckpointOpt.map(_.version)
-    if (foldedAMTVersion == lastRebasedAMTVersion) {
+    val foldedTree = currentTransactionInfo.commitInfo.flatMap(_.lastManifestCommit)
+    val foldedAMTVersion = foldedTree.map(_.contentRootVersion)
+    // A full rewrite can keep the contentRootVersion of the last re-stamp target.
+    if (foldedTree == lastRebasedTree) {
       // No new tree was installed since the last rebase, so the actions are already re-stamped
       // against it -- nothing to re-derive.
       pendingBackRefRebaseMetrics =
@@ -864,7 +885,7 @@ class AMTWriterManager(
     }
     // The tree the actions were last stamped against: the previous rebase target, or -- on the
     // first rebase -- the read snapshot's own tree, which is what the writer originally stamped.
-    val oldAMTVersion = lastRebasedAMTVersion
+    val oldAMTVersion = lastRebasedTree.map(_.contentRootVersion)
       .orElse(readSnapshot.lastManifestCommitOpt.map(_.contentRootVersion))
       .getOrElse(0L)
     val foldedContentRootVersion =
@@ -891,7 +912,7 @@ class AMTWriterManager(
           BackRefRebaseMetrics(SKIP_REASON_NO_AMT_PROVIDER)
         actions
     }
-    lastRebasedAMTVersion = foldedAMTVersion
+    lastRebasedTree = foldedTree
     DeltaTestBarrier.waitIfEnabled(AMTWriterManager.REBASE_BACK_REFERENCES_TEST_BARRIER)
     currentTransactionInfo.copy(actions = restampedActions)
   }

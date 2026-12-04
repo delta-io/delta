@@ -162,4 +162,9 @@ object AMTUsageLogs {
   // A txn appId or domain name appears more than once across the inline entries and the
   // non-content sidecars of one checkpoint.
   val ALERT_NON_CONTENT_SIDECAR_DUPLICATE_KEY = "amt.nonContentSidecar.duplicateKey"
+
+  // A domain merged into a written checkpoint after the writer ran is not an always-inline
+  // domain, so it could also be carried by a sidecar.
+  val ALERT_NON_CONTENT_SIDECAR_MERGED_DOMAIN_NOT_INLINE =
+    "amt.nonContentSidecar.mergedDomainNotInline"
 }

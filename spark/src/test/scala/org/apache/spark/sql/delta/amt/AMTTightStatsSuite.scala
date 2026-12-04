@@ -19,11 +19,13 @@ package org.apache.spark.sql.delta.amt
 import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, DeltaColumnMapping, DeltaLog, DeltaOperations, TableFeature}
 import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.stats.DataSkippingDeltaTestsUtils
 import org.apache.spark.sql.delta.stats.DeltaStatistics.{MAX, MIN, NULL_COUNT, NUM_RECORDS, TIGHT_BOUNDS, TIGHT_STATS}
 import org.apache.spark.sql.delta.util.JsonUtils
 import com.fasterxml.jackson.databind.node.ObjectNode
 
 import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.functions.{from_json, lit}
 import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StructType}
 
@@ -31,7 +33,7 @@ import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StructTyp
  * Tests for the `tightStats` stats flag, which writers of tables with the `adaptiveMetadata` AMT
  * feature emit instead of `tightBounds`.
  */
-class AMTTightStatsSuite extends AMTCheckpointTestBase {
+class AMTTightStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTestsUtils {
 
   // TODO(v4amt): test tables that gain or lose `adaptiveMetadata` once upgrades and downgrades are
   //   supported. Enabling the feature keeps the legacy stats of existing files. Dropping it must
@@ -44,6 +46,8 @@ class AMTTightStatsSuite extends AMTCheckpointTestBase {
     .set(DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key, "true")
     // Writers and stats recomputations collect a tightness flag unless this conf disables it.
     .set(DeltaSQLConf.TIGHT_BOUND_COLUMN_ON_FILE_INIT_DISABLED.key, "false")
+    // The data skipping cases count the files that stats skipping keeps.
+    .set(DeltaSQLConf.DELTA_STATS_SKIPPING.key, "true")
 
   private val testTable = "amt_tight_stats"
 
@@ -134,6 +138,20 @@ class AMTTightStatsSuite extends AMTCheckpointTestBase {
       val stats = parseStats(onlyFile(deltaLog))
       assert(!stats.get(TIGHT_BOUNDS).asBoolean(true), stats)
       assert(!stats.has(TIGHT_STATS), stats)
+    }
+  }
+
+  test("a metadata-only MIN, MAX and COUNT ignore the stats of a file widened by a DV") {
+    withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "true") {
+      withNullsTable() { deltaLog =>
+        sql(s"DELETE FROM $testTable WHERE id = 0")
+        val stats = parseStats(onlyFile(deltaLog))
+        assert(!stats.get(TIGHT_STATS).asBoolean(true) && !stats.has(TIGHT_BOUNDS), stats)
+        // The stats still hold the deleted row: MIN(id) = 0 and MAX(n) = 7.
+        checkAnswer(
+          sql(s"SELECT MIN(id), MAX(id), MAX(n), COUNT(*) FROM $testTable"),
+          Row(1, 2, null, 2L))
+      }
     }
   }
 

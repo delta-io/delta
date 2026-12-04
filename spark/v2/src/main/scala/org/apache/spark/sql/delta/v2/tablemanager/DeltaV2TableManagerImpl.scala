@@ -39,6 +39,7 @@ import io.delta.kernel.internal.{DeltaHistoryManager => KernelDeltaHistoryManage
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.util.Utils
 
 /**
  * Process-cached [[DeltaV2TableManager]] implementation.
@@ -96,7 +97,9 @@ private[tablemanager] class DeltaV2TableManagerImpl(
     var attempt = 1
     while (commitRange == null) {
       try {
-        commitRange = cachedSnapshotManager.getTableChanges(
+        // Opens the range through this manager's own getTableChanges, so that every range this
+        // manager opens goes through one method.
+        commitRange = getTableChanges(
           kernelEngine,
           GetTableChangesParam(earliestVersionToFetch, endVersion, false, failOnDataLoss),
           queryContext)
@@ -116,13 +119,28 @@ private[tablemanager] class DeltaV2TableManagerImpl(
       }
       attempt += 1
     }
-    val kernelCommitFiles = commitRange.getCommitFiles()
+    // The returned iterator owns the range: closing it closes the commit files, then the range.
+    val kernelCommitFiles =
+      try commitRange.getCommitFiles()
+      catch {
+        case e: Throwable => Utils.tryWithSafeFinally { throw e } { closeCommitRange(commitRange) }
+      }
     new ClosableIterator[DeltaSingleCommit] {
+      private var closed = false
       override def hasNext: Boolean = kernelCommitFiles.hasNext
       override def next(): DeltaSingleCommit =
         DeltaV2SingleCommit(kernelCommitFiles.next(), logStore, hadoopConf)
-      override def close(): Unit = kernelCommitFiles.close()
+      override def close(): Unit = if (!closed) {
+        closed = true
+        Utils.tryWithSafeFinally { kernelCommitFiles.close() } { closeCommitRange(commitRange) }
+      }
     }
+  }
+
+  /** Closes `commitRange` if it is closeable, since a range can own a native handle. */
+  private def closeCommitRange(commitRange: KernelCommitRange): Unit = commitRange match {
+    case closeable: AutoCloseable => closeable.close()
+    case _ =>
   }
 
   override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =

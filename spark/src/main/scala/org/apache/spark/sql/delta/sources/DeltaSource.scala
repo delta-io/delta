@@ -169,7 +169,7 @@ trait DeltaSourceBase extends Source
   protected val emptyDataFrame: DataFrame =
     DataFrameUtils.ofRows(spark, LocalRelation(schema).copy(isStreaming = true))
 
-  protected def getFileChangesWithRateLimit(
+  override protected def getFileChangesWithRateLimit(
       fromVersion: Long,
       fromIndex: Long,
       isInitialSnapshot: Boolean,
@@ -183,18 +183,9 @@ trait DeltaSourceBase extends Source
       getFileChangesForCDC(fromVersion, fromIndex, isInitialSnapshot, limits, None).flatMap(_._2)
         .toClosable
     } else {
-      val changes = getFileChanges(fromVersion, fromIndex, isInitialSnapshot)
-
-      // Take each change until we've seen the configured number of addFiles. Some changes don't
-      // represent file additions; we retain them for offset tracking, but they don't count towards
-      // the maxFilesPerTrigger conf.
-      if (limits.isEmpty) {
-        changes
-      } else {
-        val admissionControl = limits.get
-        changes.withClose { it => it.takeWhile { admissionControl.admit(_) }
-        }
-      }
+      getFileChangesWithAdmissionLimits(
+        fromVersion, fromIndex, isInitialSnapshot, limits
+      )
     }
     // Stop before any schema change barrier if detected.
     stopIndexedFileIteratorAtSchemaChangeBarrier(iter)
@@ -338,87 +329,6 @@ trait DeltaSourceBase extends Source
   }
 
   /**
-   * Returns the offset that starts from a specific delta table version. This function is
-   * called when starting a new stream query.
-   *
-   * @param fromVersion The version of the delta table to calculate the offset from.
-   * @param isInitialSnapshot Whether the delta version is for the initial snapshot or not.
-   * @param limits Indicates how much data can be processed by a micro batch.
-   */
-  protected def getStartingOffsetFromSpecificDeltaVersion(
-      fromVersion: Long,
-      isInitialSnapshot: Boolean,
-      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
-    // Initialize schema tracking log if possible, no-op if already initialized
-    // This is one of the two places can initialize schema tracking.
-    // This case specifically handles when we have a fresh stream.
-    if (readyToInitializeMetadataTrackingEagerly) {
-      initializeMetadataTrackingAndExitStream(fromVersion)
-    }
-
-    val changes = getFileChangesWithRateLimit(
-      fromVersion,
-      fromIndex = DeltaSourceOffset.BASE_INDEX,
-      isInitialSnapshot = isInitialSnapshot,
-      limits)
-
-    val lastFileChange = DeltaSource.iteratorLast(changes)
-
-    if (lastFileChange.isEmpty) {
-      None
-    } else {
-      // Block latestOffset() from generating an invalid offset by proactively verifying
-      // incompatible schema changes under column mapping. See more details in the method doc.
-      checkReadIncompatibleSchemaChangeOnStreamStartOnce(fromVersion)
-      Some(DeltaSource.buildOffsetFromIndexedFile(
-        tableId,
-        lastFileChange.get.version,
-        lastFileChange.get.index,
-        fromVersion,
-        isInitialSnapshot))
-    }
-  }
-
-  /**
-   * Return the next offset when previous offset exists.
-   */
-  protected def getNextOffsetFromPreviousOffset(
-      previousOffset: DeltaSourceOffset,
-      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
-    if (trackingMetadataChange) {
-      getNextOffsetFromPreviousOffsetIfPendingSchemaChange(previousOffset) match {
-        case None =>
-        case updatedPreviousOffsetOpt =>
-          // Stop generating new offset if there were pending schema changes
-          return updatedPreviousOffsetOpt
-      }
-    }
-
-    val changes = getFileChangesWithRateLimit(
-      previousOffset.reservoirVersion,
-      previousOffset.index,
-      previousOffset.isInitialSnapshot,
-      limits)
-
-    val lastFileChange = DeltaSource.iteratorLast(changes)
-
-    if (lastFileChange.isEmpty) {
-      Some(previousOffset)
-    } else {
-      // Similarly, block latestOffset() from generating an invalid offset by proactively
-      // verifying incompatible schema changes under column mapping. See more details in the
-      // method scala doc.
-      checkReadIncompatibleSchemaChangeOnStreamStartOnce(previousOffset.reservoirVersion)
-      Some(DeltaSource.buildOffsetFromIndexedFile(
-        tableId,
-        lastFileChange.get.version,
-        lastFileChange.get.index,
-        previousOffset.reservoirVersion,
-        previousOffset.isInitialSnapshot))
-    }
-  }
-
-  /**
    * Return the DataFrame between start and end offset.
    */
   protected def createDataFrameBetweenOffsets(
@@ -461,7 +371,7 @@ trait DeltaSourceBase extends Source
    *                           schema changes in between as well before we can lazily initialize the
    *                           schema log if needed.
    */
-  protected def checkReadIncompatibleSchemaChangeOnStreamStartOnce(
+  override protected def checkReadIncompatibleSchemaChangeOnStreamStartOnce(
       batchStartVersion: Long,
       batchEndVersionOpt: Option[Long] = None): Unit = {
     if (trackingMetadataChange) return
@@ -559,7 +469,7 @@ case class DeltaSource(
   // This was checked before creating ReservoirSource
   assert(schema.nonEmpty)
 
-  protected val tableId = snapshotAtSourceInit.metadata.id
+  override protected val tableId = snapshotAtSourceInit.metadata.id
 
   /** The Delta log operations that compute offsets. */
   protected lazy val streamingBackend: DeltaStreamingBackend =

@@ -30,7 +30,7 @@ import scala.util.control.NonFatal
 import org.apache.spark.sql.delta.AMTCheckpoint.AMTCheckpointProviderUpdateMetrics
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.actions.{Action, Checkpoint, CheckpointMetadata, CommitInfo, LastManifestCommit, Metadata, SidecarFile, SingleAction}
-import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCheckpointProviderBase, AMTTriggerMode, AMTUsageLogs, AMTUtils, AMTWriteResult, AMTWriterManager, DataManifestEntry, UninitializedAMTCheckpointProvider}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCheckpointProviderBase, AMTDowngrade, AMTTriggerMode, AMTUsageLogs, AMTUtils, AMTWriteResult, AMTWriterManager, DataManifestEntry, UninitializedAMTCheckpointProvider}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -550,13 +550,15 @@ trait Checkpoints extends DeltaLogging {
         initSegment
 
       case (amtCheckpointProvider: AMTCheckpointProviderBase, Some(lastManifestCommit)) =>
-        if (amtCheckpointProvider.version == lastManifestCommit.contentRootVersion) {
-          // Happy-path: the versions match. Safe to use the initial AMT checkpoint provider.
+        if (amtCheckpointProvider.lastManifestCommit == lastManifestCommit) {
+          // Happy-path: the provider is the tree that the last manifest commit wrote.
           initSegment
-        } else if (amtCheckpointProvider.version < lastManifestCommit.contentRootVersion) {
+        } else if (amtCheckpointProvider.version <= lastManifestCommit.contentRootVersion) {
           // The initial AMT checkpoint provider is stale, which could happen during:
           //  - `deltaLog.createSnapshotAtInit()` when _last_checkpoint is stale;
           //  - `deltaLog.update()` when a manifest commit has landed after last cached snapshot.
+          //  - a full rewrite of an inline tree's version: the same content version with new
+          //    leaves.
           //
           // We must NOT use the stale AMT checkpoint provider, because:
           //  - A newer content root version is discoverable at the target version, meaning that at
@@ -630,7 +632,7 @@ trait Checkpoints extends DeltaLogging {
       .map { lastManifestCommit =>
         val LastManifestCommit(manifestCommitVersion, contentRootVersion) = lastManifestCommit
         val checkpoint = readCheckpointActionFromCommit(
-          deltaCommitFileProvider, lastManifestCommit)
+          deltaCommitFileProvider.deltaFile(manifestCommitVersion), lastManifestCommit)
         val amtCheckpointProvider = AMTCheckpointProvider.fromCheckpoint(
           spark, this, checkpoint, manifestCommitVersion)
         val lastCheckpointInfo = Checkpoints.buildLastCheckpointInfoForAMT(
@@ -659,7 +661,8 @@ trait Checkpoints extends DeltaLogging {
       val startTimeNs = System.nanoTime()
       val (checkpoint, manifestCommitReadDurationMs) = Utils.timeTakenMs {
         val commitFileProvider = DeltaCommitFileProvider(logPath, logSegment)
-        readCheckpointActionFromCommit(commitFileProvider, lastManifestCommit)
+        readCheckpointActionFromCommit(
+          commitFileProvider.deltaFile(manifestCommitVersion), lastManifestCommit)
       }
       val newCheckpointProvider =
         new UninitializedAMTCheckpointProvider(this, checkpoint, manifestCommitVersion)
@@ -733,12 +736,15 @@ trait Checkpoints extends DeltaLogging {
       checkpointProvider = newCheckpointProvider)
   }
 
-  /** Reads the [[actions.Checkpoint]] action from the manifest commit. */
-  private def readCheckpointActionFromCommit(
-      deltaCommitFileProvider: DeltaCommitFileProvider,
+  /**
+   * Reads the [[actions.Checkpoint]] action from `commitFile`, the manifest commit. The caller
+   * must pass the correct path of the manifest commit: the backfilled file, or the unbackfilled
+   * file if the commit is not backfilled yet.
+   */
+  protected def readCheckpointActionFromCommit(
+      commitFile: Path,
       lastManifestCommit: LastManifestCommit): Checkpoint = {
     val LastManifestCommit(manifestCommitVersion, contentRootVersion) = lastManifestCommit
-    val commitFile = deltaCommitFileProvider.deltaFile(manifestCommitVersion)
     val actions = store.readAsIterator(commitFile, newDeltaHadoopConf())
     val checkpoint = try {
       actions
@@ -752,7 +758,6 @@ trait Checkpoints extends DeltaLogging {
               s"$contentRootVersion, but that commit carries no Checkpoint action.",
             deltaLog = this,
             data = Map(
-              "maxVersionInclusive" -> deltaCommitFileProvider.maxVersionInclusive,
               "commitFilePath" -> commitFile.toString,
               "manifestCommitVersion" -> manifestCommitVersion,
               "contentRootVersion" -> contentRootVersion)
@@ -937,6 +942,8 @@ trait Checkpoints extends DeltaLogging {
     //         [ iter-3 window  ]
     //              |
     //        latest checkpoint
+    val stopAtNonDeltaFiles =
+      spark.conf.get(DeltaSQLConf.DELTA_FIND_LAST_CHECKPOINT_STOP_AT_NON_DELTA_FILES_ENABLED)
     while (listingEndVersion >= 0) {
       iterations += 1
       eventData("iterations") = iterations.toString
@@ -945,11 +952,17 @@ trait Checkpoints extends DeltaLogging {
         .listFrom(listingPrefix(logPath, listingStartVersion), newDeltaHadoopConf())
         .map { file => numFilesScanned += 1 ; file }
         .collect {
-          // Also collect delta files from the listing result so that the next takeWhile helps us
-          // terminate iterator early if no checkpoint exists upto the `listingEndVersion`
-          // version.
+          // Also collect delta, checksum and compacted delta files from the listing result so
+          // that the next takeWhile ends the listing at the first file after `listingEndVersion`.
+          // Without checksum and compacted delta files, a range that holds only those files (left
+          // behind when a cleanup deleted their .json) is listed to its end in every window.
           case DeltaFile(file, version) => (file, FileType.DELTA, version)
           case CheckpointFile(file, version) => (file, FileType.CHECKPOINT, version)
+          case ChecksumFile(file, version) if stopAtNonDeltaFiles =>
+            (file, FileType.CHECKSUM, version)
+          // The listing orders compacted delta files by their start version.
+          case CompactedDeltaFile(file, startVersion, _) if stopAtNonDeltaFiles =>
+            (file, FileType.COMPACTED_DELTA, startVersion)
         }
         .takeWhile { case (_, _, currentFileVersion) => currentFileVersion <= listingEndVersion }
         // Checkpoint files of 0 size are invalid but Spark will ignore them silently when
@@ -1199,6 +1212,7 @@ object Checkpoints
     }.getOrElse(1L).toInt
     val legacyMultiPartCheckpoint = !v2CheckpointEnabled && numParts > 1
 
+    val checkpointConversion = AMTDowngrade.checkpointConversion(snapshot)
     val base = {
       val repartitioned = snapshot.stateDS
         .repartition(numParts, coalesce(col("add.path"), col("remove.path")))
@@ -1206,7 +1220,7 @@ object Checkpoints
           if (action.add != null) {
             numOfFiles.add(1)
           }
-          action
+          checkpointConversion.map(_(action)).getOrElse(action)
         }
       // commitInfo, cdc and remove.tags are not included in both classic and V2 checkpoints.
       if (v2CheckpointEnabled) {
