@@ -549,7 +549,7 @@ For a `DATA_MANIFEST` entry whose `tight_stats` is `false` or absent, a `null_va
 
 When writing an `add` without `tightStats` into an AMT manifest, writers must omit a `minValues` or `maxValues` of a `float` or `double` column that is NaN, and must not write `nan_value_count` for that column, since the file's NaN count is unknown.
 
-The stats of such an `add` may also not distinguish `-0.0` from `+0.0` in a `float` or `double` column. If `minValues` is `0.0` or `-0.0`, writers must write `lower_bound` as `-0.0`. If `maxValues` is `0.0` or `-0.0`, writers must write `upper_bound` as `+0.0`.
+The stats of such an `add` may also not distinguish `-0.0` from `+0.0` in a `float` or `double` column. If `minValues` is `+0.0` or `-0.0`, writers must write `lower_bound` as `-0.0`. If `maxValues` is `+0.0` or `-0.0`, writers must write `upper_bound` as `+0.0`.
 
 ## Passthrough Fields
 
