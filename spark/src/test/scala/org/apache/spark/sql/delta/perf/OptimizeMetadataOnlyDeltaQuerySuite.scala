@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.IntegerType
 
 class OptimizeMetadataOnlyDeltaQuerySuite
   extends QueryTest
@@ -963,6 +964,7 @@ class OptimizeMetadataOnlyDeltaQuerySuite
         s"SELECT DISTINCT p1 FROM $tableName WHERE id > 1",
         s"SELECT DISTINCT p1 + 1 FROM $tableName",
         s"SELECT DISTINCT a FROM (SELECT p2 AS a FROM $tableName)",
+        s"SELECT DISTINCT p1 FROM (SELECT id AS p1 FROM $tableName)",
         s"SELECT p1, COUNT(*) FROM $tableName GROUP BY p1",
         s"SELECT COUNT(DISTINCT p1) FROM $tableName"
       ).foreach(checkOptimizationIsNotTriggered)
@@ -1012,6 +1014,15 @@ class OptimizeMetadataOnlyDeltaQuerySuite
       assert(hiddenFiles.length === 1)
       assert(hiddenFiles.head.numLogicalRecords === Some(0L))
 
+      // Add a second file to the live partition p = 0 and hide all its rows, so the partition has
+      // one live file and one fully hidden file.
+      val liveFiles = filesOfPartition("0").map(_.path).toSet
+      spark.range(6, 12, 3, 1).withColumn("p", (col("id") % 3).cast("int"))
+        .write.format("delta").mode("append").save(tempPath)
+      val newFile = filesOfPartition("0").filterNot(f => liveFiles.contains(f.path)).head
+      removeRowsFromFile(log, newFile, Seq(0L, 1L))
+      assert(filesOfPartition("0").map(_.numLogicalRecords).sorted === Seq(Some(0L), Some(2L)))
+
       checkDistinctPartitionsOptimized(s"SELECT DISTINCT p FROM delta.`$tempPath`")
       withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "true") {
         checkAnswer(spark.sql(s"SELECT DISTINCT p FROM delta.`$tempPath`"), Seq(Row(0), Row(1)))
@@ -1033,6 +1044,11 @@ class OptimizeMetadataOnlyDeltaQuerySuite
       log.startTransaction().commitManually(DeltaTestUtils.createTestAddFile(
         encodedPath = "empty.parquet",
         partitionValues = Map(physicalName -> "7"),
+        stats = "{\"numRecords\": 0}"))
+      // AddFile with no rows in partition p = 1, which also has live rows
+      log.startTransaction().commitManually(DeltaTestUtils.createTestAddFile(
+        encodedPath = "empty-in-live-partition.parquet",
+        partitionValues = Map(physicalName -> "1"),
         stats = "{\"numRecords\": 0}"))
 
       withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "true") {
@@ -1126,6 +1142,28 @@ class OptimizeMetadataOnlyDeltaQuerySuite
       }
       withSQLConf(maxValuesKey -> "0") {
         checkOptimizationIsNotTriggered(s"SELECT DISTINCT p FROM $tableName")
+        // Also skipped when there are no partition values at all
+        spark.sql(s"DELETE FROM $tableName")
+        checkOptimizationIsNotTriggered(s"SELECT DISTINCT p FROM $tableName")
+      }
+    }
+  }
+
+  test("distinct partition values - output expressions are not materialized in the plan") {
+    val tableName = "TestDistinctPartitionsProjection"
+    withTable(tableName) {
+      spark.sql(s"CREATE TABLE $tableName (id INT, p INT) USING DELTA PARTITIONED BY (p)")
+      spark.sql(s"INSERT INTO $tableName VALUES (1, 1), (2, 2)")
+
+      val query = s"SELECT repeat('x', 10 + p) FROM $tableName GROUP BY p"
+      checkDistinctPartitionsOptimized(query)
+      withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "true") {
+        // The LocalRelation must only hold the partition values. The output expression is
+        // evaluated at execution time, not while planning.
+        val localRelations = spark.sql(query).queryExecution.optimizedPlan.collect {
+          case l: LocalRelation => l
+        }
+        assert(localRelations.map(_.output.map(_.dataType)) === Seq(Seq(IntegerType)))
       }
     }
   }

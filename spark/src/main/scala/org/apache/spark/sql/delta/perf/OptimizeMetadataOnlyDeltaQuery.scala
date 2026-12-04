@@ -138,6 +138,11 @@ trait OptimizeMetadataOnlyDeltaQuery extends Logging {
   private def createDistinctPartitionValuesPlan(
       plan: Aggregate,
       tahoeLogFileIndex: TahoeLogFileIndex): LogicalPlan = {
+    val maxValues = SQLConf.get.getConf(
+      DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_DISTINCT_PARTITIONS_MAX_VALUES)
+    if (maxValues == 0) {
+      return plan
+    }
     val snapshot = getDeltaScanGenerator(tahoeLogFileIndex).snapshotToScan
     val groupingAttributes = plan.groupingExpressions.map(_.asInstanceOf[AttributeReference])
     val partitionColumns = groupingAttributes.map { attr =>
@@ -177,8 +182,6 @@ trait OptimizeMetadataOnlyDeltaQuery extends Logging {
     // Collect InternalRows to keep values in Catalyst form. Converting through external Rows would
     // rebase DATE and TIMESTAMP values via java.sql types, shifting e.g. 1582-10-10 to 1582-10-15.
     // At most maxValues + 1 groups are collected, to bound the rows held on the driver.
-    val maxValues = SQLConf.get.getConf(
-      DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_DISTINCT_PARTITIONS_MAX_VALUES)
     val partitions = DataFrameUtils.ofRows(files.sparkSession, aggregate)
       .limit(maxValues + 1)
       .queryExecution.executedPlan.executeCollect()
