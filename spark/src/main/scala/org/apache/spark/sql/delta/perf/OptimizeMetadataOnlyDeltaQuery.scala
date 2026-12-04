@@ -136,10 +136,12 @@ trait OptimizeMetadataOnlyDeltaQuery extends Logging {
    * Catalyst internal format. Converting them to external types (e.g. java.sql.Date) and back
    * would rebase dates between the Julian and Gregorian calendars and shift dates such as
    * 1582-10-10.
+   * The execution is named "head", as with `Dataset.head`, so that QueryExecutionListeners are
+   * still notified (they only receive named executions).
    */
   private def collectAggregateRow(df: DataFrame): InternalRow = {
     val queryExecution = df.queryExecution
-    SQLExecution.withNewExecutionId(queryExecution) {
+    SQLExecution.withNewExecutionId(queryExecution, Some("head")) {
       queryExecution.executedPlan.executeCollect().head
     }
   }

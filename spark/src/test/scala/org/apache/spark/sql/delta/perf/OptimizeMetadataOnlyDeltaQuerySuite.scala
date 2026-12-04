@@ -35,10 +35,12 @@ import org.scalatest.BeforeAndAfterAll
 import org.apache.spark.sql.{DataFrame, Dataset, QueryTest, Row, SaveMode}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DateType, LongType, StringType}
+import org.apache.spark.sql.util.QueryExecutionListener
 
 class OptimizeMetadataOnlyDeltaQuerySuite
   extends QueryTest
@@ -792,6 +794,46 @@ class OptimizeMetadataOnlyDeltaQuerySuite
         checkResultsAndOptimizedPlan(query, "LocalRelation [none#0, none#1, none#2, none#3, " +
           "none#4, none#5, none#6, none#7, none#8L]")
         checkAnswer(spark.sql(query), Row(expectedDates.map(LocalDate.parse) :+ 3L: _*))
+      }
+    }
+  }
+
+  test("min-max - metadata queries are reported to QueryExecutionListener") {
+    val tableName = "TestMetadataQueryListener"
+    withTable(tableName) {
+      spark.sql(s"CREATE TABLE $tableName (p INT, d INT) USING DELTA PARTITIONED BY (p)")
+      spark.sql(s"INSERT INTO $tableName VALUES (1, 10), (2, 20)")
+
+      // Successful executions named "head" whose output has min_* columns, i.e. the stats
+      // and partitionValues aggregates run by the optimization.
+      val metadataQueries = mutable.ArrayBuffer.empty[Seq[String]]
+      val listener = new QueryExecutionListener {
+        override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit = {
+          val outputNames = qe.analyzed.output.map(_.name)
+          if (funcName == "head" && outputNames.exists(_.startsWith("min_"))) {
+            metadataQueries.synchronized { metadataQueries += outputNames }
+          }
+        }
+        override def onFailure(funcName: String, qe: QueryExecution, e: Exception): Unit = {}
+      }
+
+      Seq(
+        s"SELECT MIN(p), MAX(p) FROM $tableName" -> 1, // partitionValues path
+        s"SELECT MIN(d), MAX(d) FROM $tableName" -> 1, // stats path
+        s"SELECT MIN(p), MAX(d) FROM $tableName" -> 2 // both paths
+      ).foreach { case (query, expectedMetadataQueries) =>
+        spark.sparkContext.listenerBus.waitUntilEmpty(15000)
+        metadataQueries.clear()
+        spark.listenerManager.register(listener)
+        try {
+          val df = spark.sql(query)
+          assert(df.queryExecution.optimizedPlan.isInstanceOf[LocalRelation])
+          df.collect()
+          spark.sparkContext.listenerBus.waitUntilEmpty(15000)
+        } finally {
+          spark.listenerManager.unregister(listener)
+        }
+        assert(metadataQueries.size === expectedMetadataQueries, s"query: $query")
       }
     }
   }
