@@ -210,7 +210,19 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       name: String,
       actionsToCommit: Seq[Action] = Nil,
       minSetTransactionRetentionTimestamp: Option[Long] = None)(
-      edit: BaseAMTActionsResult => BaseAMTActionsResult): Checkpoint = {
+      edit: BaseAMTActionsResult => BaseAMTActionsResult): Checkpoint =
+    writeIncrementalResultOnEditedBase(
+      name, actionsToCommit, minSetTransactionRetentionTimestamp)(edit).checkpoint
+
+  /**
+   * Like [[writeIncrementalOnEditedBase]], but returns the whole write result, with its AMT write
+   * metrics.
+   */
+  private def writeIncrementalResultOnEditedBase(
+      name: String,
+      actionsToCommit: Seq[Action] = Nil,
+      minSetTransactionRetentionTimestamp: Option[Long] = None)(
+      edit: BaseAMTActionsResult => BaseAMTActionsResult): AMTWriteResult = {
     val deltaLog = deltaLogForName(name)
     val snapshot = deltaLog.update()
     val provider = amtProvider(snapshot).getOrElse(fail("expected an AMT checkpoint provider"))
@@ -227,7 +239,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       actionsToCommit = actionsToCommit,
       snapshotId = 1L,
       trigger = AMTTriggerMode.CheckpointIntervalIncremental.name,
-      minSetTransactionRetentionTimestamp = minSetTransactionRetentionTimestamp).checkpoint
+      minSetTransactionRetentionTimestamp = minSetTransactionRetentionTimestamp)
   }
 
   // ---- Write policy of the non-content sidecar writer. ----
@@ -848,6 +860,223 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       }
     }
   }
+
+  /**
+   * Asserts the non-content sidecar fields of `metrics`, and that the logged size is the total
+   * size of the sidecar files `cp` references, as found under `_delta_log/_sidecars/`.
+   */
+  private def assertSidecarMetrics(
+      name: String,
+      cp: Checkpoint,
+      metrics: SingleAMTWriteMetrics,
+      txnWritten: Int,
+      txnReused: Int,
+      dmWritten: Int,
+      dmReused: Int): Unit = {
+    assert(metrics.numTxnSidecarsWritten == txnWritten)
+    assert(metrics.numTxnSidecarsReused == txnReused)
+    assert(metrics.numDomainMetadataSidecarsWritten == dmWritten)
+    assert(metrics.numDomainMetadataSidecarsReused == dmReused)
+    val sidecarDir = new File(FileNames.sidecarDirPath(deltaLogForName(name).logPath).toUri)
+    val sizeOnDisk = cp.sidecars.map(sidecar => new File(sidecarDir, sidecar.path).length()).sum
+    assert(metrics.nonContentSidecarSizeInBytes == sizeOnDisk)
+    assert(metrics.nonContentSidecarSizeInBytes == cp.sidecars.map(_.sizeInBytes).sum)
+    assert((metrics.nonContentSidecarSizeInBytes > 0L) == cp.sidecars.nonEmpty)
+  }
+
+  test("write metrics report the sidecars written and reused per kind") {
+    withSmallSidecarTable("amt_sidecar_metrics_written_reused") {
+      val name = "amt_sidecar_metrics_written_reused"
+      // 5 txns -> sidecars of 2, 2 and 1; 4 user domains plus the always-inline row tracking
+      // domain are above the threshold, so the 4 user domains -> sidecars of 2 and 2.
+      commit(name, (1 to 5).map(txn(_)), (1 to 4).map(userDomain(_)))
+      val (full, fullMetrics) = checkpointWithMetrics(name, incremental = false)
+      assertSidecarMetrics(name, full, fullMetrics,
+        txnWritten = 3, txnReused = 0, dmWritten = 2, dmReused = 0)
+
+      // Only data changes: an incremental write reuses both kinds and writes no sidecar.
+      sql(s"INSERT INTO $name VALUES (2)")
+      val (dataOnly, dataOnlyMetrics) = checkpointWithMetrics(name, incremental = true)
+      assert(dataOnly.sidecars == full.sidecars)
+      assertSidecarMetrics(name, dataOnly, dataOnlyMetrics,
+        txnWritten = 0, txnReused = 3, dmWritten = 0, dmReused = 2)
+      assert(dataOnlyMetrics.nonContentSidecarSizeInBytes ==
+        fullMetrics.nonContentSidecarSizeInBytes)
+
+      // A new txn: 6 txns -> 3 new txn sidecars of 2; the domain metadata kind is reused.
+      commit(name, txns = Seq(txn(6)))
+      val (txnChanged, txnChangedMetrics) = checkpointWithMetrics(name, incremental = true)
+      assert(dmSidecars(txnChanged) == dmSidecars(full))
+      assertSidecarMetrics(name, txnChanged, txnChangedMetrics,
+        txnWritten = 3, txnReused = 0, dmWritten = 0, dmReused = 2)
+
+      // A full rewrite never reuses.
+      val (rewritten, rewrittenMetrics) = checkpointWithMetrics(name, incremental = false)
+      assertSidecarMetrics(name, rewritten, rewrittenMetrics,
+        txnWritten = 3, txnReused = 0, dmWritten = 2, dmReused = 0)
+    }
+  }
+
+  test("write metrics report no sidecars when every entry stays inline") {
+    withSmallSidecarTable("amt_sidecar_metrics_inline") {
+      val name = "amt_sidecar_metrics_inline"
+      // The insert of withTestTable wrote the row tracking domain, which counts towards the
+      // domain metadata threshold, so the user domains fill the threshold minus one. Both kinds
+      // are then exactly at the threshold of 3 and stay inline.
+      assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
+      commit(name, (1 to smallThreshold).map(txn(_)), (1 until smallThreshold).map(userDomain(_)))
+      Seq(false, true).foreach { incremental =>
+        val (cp, metrics) = checkpointWithMetrics(name, incremental)
+        assert(cp.sidecars.isEmpty, s"incremental = $incremental")
+        assertSidecarMetrics(name, cp, metrics,
+          txnWritten = 0, txnReused = 0, dmWritten = 0, dmReused = 0)
+        assert(metrics.numSetTransactions == smallThreshold.toLong)
+        assert(cp.domainMetadata.size == smallThreshold)
+      }
+
+      // Above the threshold (5 txns; 4 user domains plus the row tracking domain) but with the
+      // write switch off, everything also stays inline.
+      commit(name, (4 to 5).map(txn(_)),
+        (smallThreshold to smallThreshold + 1).map(userDomain(_)))
+      withSQLConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key -> "false") {
+        Seq(false, true).foreach { incremental =>
+          val (cp, metrics) = checkpointWithMetrics(name, incremental)
+          assert(cp.sidecars.isEmpty, s"incremental = $incremental")
+          assertSidecarMetrics(name, cp, metrics,
+            txnWritten = 0, txnReused = 0, dmWritten = 0, dmReused = 0)
+          assert(metrics.numSetTransactions == 5L)
+          assert(userDomains(cp.domainMetadata) == (1 to 4).map(userDomain(_)).toSet)
+          assert(cp.domainMetadata.size == 5)
+        }
+      }
+    }
+  }
+
+  test("write metrics count the old sidecars without a count tag per kind") {
+    withSmallSidecarTable("amt_sidecar_metrics_untagged") {
+      val name = "amt_sidecar_metrics_untagged"
+      // 5 txns -> txn sidecars of 2, 2 and 1; the 4 user domains -> domain metadata sidecars of 2
+      // and 2. The writer tags every sidecar it writes.
+      commit(name, (1 to 5).map(txn(_)), (1 to 4).map(userDomain(_)))
+      val (full, fullMetrics) = checkpointWithMetrics(name, incremental = false)
+      assert(fullMetrics.numTxnSidecarsWithoutCountTag == 0)
+      assert(fullMetrics.numDomainMetadataSidecarWithoutCountTag == 0)
+      val deltaLog = deltaLogForName(name)
+
+      // An incremental write on the tagged sidecars counts none and reuses both kinds.
+      sql(s"INSERT INTO $name VALUES (2)")
+      val (tagged, taggedMetrics) = checkpointWithMetrics(name, incremental = true)
+      assert(tagged.sidecars == full.sidecars)
+      assert(taggedMetrics.numTxnSidecarsWithoutCountTag == 0)
+      assert(taggedMetrics.numDomainMetadataSidecarWithoutCountTag == 0)
+
+      // 3 untagged txn sidecars: the txn kind is written afresh into 3 sidecars, and the tagged
+      // domain metadata sidecars are reused.
+      val untaggedTxnSidecars = (1 to 5).map(txn(_)).grouped(2).map { chunk =>
+        writeSidecar(deltaLog, SidecarType.Type.Txn, chunk.map(t => SingleAction(txn = t)))(
+          numEntriesTag = None)
+      }.toSeq
+      val untaggedTxnMetrics = writeIncrementalResultOnEditedBase(name) { base =>
+        base.copy(nonContentSidecars = untaggedTxnSidecars ++ dmSidecars(full))
+      }.amtWriteMetrics
+      assert(untaggedTxnMetrics.numTxnSidecarsWithoutCountTag == 3)
+      assert(untaggedTxnMetrics.numDomainMetadataSidecarWithoutCountTag == 0)
+      assert(untaggedTxnMetrics.numTxnSidecarsWritten == 3)
+      assert(untaggedTxnMetrics.numTxnSidecarsReused == 0)
+      assert(untaggedTxnMetrics.numDomainMetadataSidecarsWritten == 0)
+      assert(untaggedTxnMetrics.numDomainMetadataSidecarsReused == 2)
+
+      // One of the 2 domain metadata sidecars untagged: the domain metadata kind is written afresh
+      // into 2 sidecars, and the tagged txn sidecars are reused.
+      val partlyTaggedDmSidecars = Seq(
+        domainSidecar(deltaLog, (1 to 2).map(userDomain(_))),
+        writeSidecar(deltaLog, SidecarType.Type.DomainMetadata,
+          (3 to 4).map(d => SingleAction(domainMetadata = userDomain(d))))(numEntriesTag = None))
+      val untaggedDmMetrics = writeIncrementalResultOnEditedBase(name) { base =>
+        base.copy(nonContentSidecars = txnSidecars(full) ++ partlyTaggedDmSidecars)
+      }.amtWriteMetrics
+      assert(untaggedDmMetrics.numTxnSidecarsWithoutCountTag == 0)
+      assert(untaggedDmMetrics.numDomainMetadataSidecarWithoutCountTag == 1)
+      assert(untaggedDmMetrics.numTxnSidecarsWritten == 0)
+      assert(untaggedDmMetrics.numTxnSidecarsReused == 3)
+      assert(untaggedDmMetrics.numDomainMetadataSidecarsWritten == 2)
+      assert(untaggedDmMetrics.numDomainMetadataSidecarsReused == 0)
+    }
+  }
+
+  /**
+   * Asserts the inline and sidecar counts of `metrics`, and that they match the Checkpoint action
+   * `cp` the write committed.
+   */
+  private def assertInlineAndSidecarCounts(
+      cp: Checkpoint,
+      metrics: SingleAMTWriteMetrics,
+      inlineTxns: Long,
+      txnSidecarCount: Int,
+      inlineSystemDms: Long,
+      inlineOtherDms: Long,
+      dmSidecarCount: Int): Unit = {
+    assert(metrics.numInlineSetTransactions == inlineTxns)
+    assert(metrics.numSetTransactionSidecars == txnSidecarCount)
+    assert(metrics.numInlineSystemDomainMetadata == inlineSystemDms)
+    assert(metrics.numInlineOtherDomainMetadata == inlineOtherDms)
+    assert(metrics.numDomainMetadataSidecars == dmSidecarCount)
+    assert(cp.txns.size == inlineTxns)
+    assert(txnSidecars(cp).size == txnSidecarCount)
+    assert(cp.domainMetadata.count(dm =>
+      AMTNonContentSidecars.isAlwaysInlineDomain(dm.domain)) == inlineSystemDms)
+    assert(cp.domainMetadata.size == inlineSystemDms + inlineOtherDms)
+    assert(dmSidecars(cp).size == dmSidecarCount)
+    // A referenced sidecar is either written or reused by the write.
+    assert(metrics.numSetTransactionSidecars ==
+      metrics.numTxnSidecarsWritten + metrics.numTxnSidecarsReused)
+    assert(metrics.numDomainMetadataSidecars ==
+      metrics.numDomainMetadataSidecarsWritten + metrics.numDomainMetadataSidecarsReused)
+  }
+
+  test("write metrics report the inline entries and the sidecars referenced per kind") {
+    withSmallSidecarTable("amt_sidecar_metrics_counts") {
+      val name = "amt_sidecar_metrics_counts"
+      // The insert of withTestTable wrote the row tracking domain, the only system domain.
+      assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
+      // 3 txns, and 2 user domains plus the row tracking domain: both kinds are exactly at the
+      // threshold of 3 and stay inline.
+      commit(name, (1 to 3).map(txn(_)), (1 to 2).map(userDomain(_)))
+      Seq(false, true).foreach { incremental =>
+        val (cp, metrics) = checkpointWithMetrics(name, incremental)
+        assertInlineAndSidecarCounts(cp, metrics, inlineTxns = 3, txnSidecarCount = 0,
+          inlineSystemDms = 1, inlineOtherDms = 2, dmSidecarCount = 0)
+      }
+
+      // 5 txns -> txn sidecars of 2, 2 and 1; 4 user domains plus the row tracking domain are
+      // above the threshold, so the 4 user domains -> sidecars of 2 and 2, and the row tracking
+      // domain stays inline.
+      commit(name, (4 to 5).map(txn(_)), (3 to 4).map(userDomain(_)))
+      val (full, fullMetrics) = checkpointWithMetrics(name, incremental = false)
+      assertInlineAndSidecarCounts(full, fullMetrics, inlineTxns = 0, txnSidecarCount = 3,
+        inlineSystemDms = 1, inlineOtherDms = 0, dmSidecarCount = 2)
+
+      // Only data changes: the incremental write reuses the sidecars of both kinds, which count
+      // as referenced too.
+      sql(s"INSERT INTO $name VALUES (2)")
+      val (reused, reusedMetrics) = checkpointWithMetrics(name, incremental = true)
+      assert(reused.sidecars == full.sidecars)
+      assert(reusedMetrics.numTxnSidecarsReused == 3)
+      assert(reusedMetrics.numDomainMetadataSidecarsReused == 2)
+      assertInlineAndSidecarCounts(reused, reusedMetrics, inlineTxns = 0, txnSidecarCount = 3,
+        inlineSystemDms = 1, inlineOtherDms = 0, dmSidecarCount = 2)
+
+      // With the write switch off, every entry stays inline.
+      withSQLConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key -> "false") {
+        Seq(false, true).foreach { incremental =>
+          val (cp, metrics) = checkpointWithMetrics(name, incremental)
+          assertInlineAndSidecarCounts(cp, metrics, inlineTxns = 5, txnSidecarCount = 0,
+            inlineSystemDms = 1, inlineOtherDms = 4, dmSidecarCount = 0)
+        }
+      }
+    }
+  }
+
 
   // ---- Real default boundaries. ----
 

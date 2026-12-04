@@ -328,6 +328,8 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       numSetTransactions = nonContent.numSetTransactions,
       numDomainMetadata = nonContent.numDomainMetadata,
       incrementalWriteMetrics = Some(incrementalWriteMetrics))
+      .withNonContentSidecarMetrics(nonContent)
+      .withOldSidecarsWithoutCountTag(oldAMT.nonContentSidecars)
     AMTWriteResult(
       contentRootVersion = contentTreeVersion,
       checkpoint = checkpoint,
