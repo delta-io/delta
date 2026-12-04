@@ -34,7 +34,7 @@ import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.hadoop.mapred.{JobConf, TaskAttemptContextImpl, TaskAttemptID}
 import org.apache.hadoop.mapreduce.{Job, TaskType}
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.internal.MDC
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{DataFrame, SparkSession}
@@ -179,7 +179,9 @@ object AMTWriteHelper extends DeltaLogging {
       postCommitProtocol: Protocol,
       contentRootVersion: Long,
       contentRootVersionSetTxns: Seq[SetTransaction],
-      contentRootVersionDomainMetadata: Seq[DomainMetadata]): AMTNonContentWriteResult = {
+      contentRootVersionDomainMetadata: Seq[DomainMetadata],
+      reusePlan: AMTNonContentSidecarReusePlan = AMTNonContentSidecarReusePlan.none)
+      : AMTNonContentWriteResult = {
     // Non-content sidecars are not written for PrPr tables (adaptiveMetadata-preview), as older
     // releases have no read support for them.
     if (AMTUtils.amtSupported(postCommitProtocol, isPreviewCompatible = false)) {
@@ -188,8 +190,15 @@ object AMTWriteHelper extends DeltaLogging {
         deltaLog = deltaLog,
         writeVersion = contentRootVersion,
         txns = contentRootVersionSetTxns,
-        domainMetadata = contentRootVersionDomainMetadata)
+        domainMetadata = contentRootVersionDomainMetadata,
+        reusePlan = reusePlan)
     } else {
+      // A reused kind is not read, so its entries are not in txns or domainMetadata: keeping
+      // them inline here would drop them.
+      if (reusePlan != AMTNonContentSidecarReusePlan.none) {
+        throw SparkException.internalError("Non-content sidecars can be reused only on tables " +
+          "with the adaptiveMetadata-dev feature.")
+      }
       AMTNonContentWriteResult(
         inlineTxns = contentRootVersionSetTxns,
         inlineDomainMetadata = contentRootVersionDomainMetadata,
