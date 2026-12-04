@@ -3193,6 +3193,10 @@ trait OptimisticTransactionImpl extends TransactionHelper
    * winning commit should match exactly with what we were trying to write. Note that the
    * conflict checking logic injects a `version` in the winning commit's CommitInfo (see
    * [[WinningCommitSummary]]), which we explicitly ignore during the comparison.
+   *
+   * Here if the commit itself is an AMT inline manifest commit, we intentionally do not
+   * validate file actions. The prepared files actions may not be equal to those read from
+   * the tree. The checkpoint itself is still compared.
    */
   private def validateIdempotentCommitInvariants(
       prepared: PrepareCommitResult,
@@ -3208,11 +3212,16 @@ trait OptimisticTransactionImpl extends TransactionHelper
       case ci: CommitInfo => ci.copy(version = None)
       case other => other
     }
+    val shouldOmitFileActions = landedActions.collectFirst { case ci: CommitInfo => ci }
+      .exists(_.isAMTInlineManifestCommit(prepared.commitVersion))
+    def comparedActions(actions: Seq[Action]): Seq[Action] =
+      (if (shouldOmitFileActions) actions.filter(!FileAction.isAddOrRemove(_)) else actions)
+        .map(clearCommitInfoVersion)
+
     val msg = "Prepared commit actions do not match the actions read back from the landed " +
       "idempotent self-commit (ignoring CommitInfo.version)."
     deltaAssertAndThrow(
-      prepared.actionsToWriteInLogFile.map(clearCommitInfoVersion) ==
-        landedActions.map(clearCommitInfoVersion),
+      comparedActions(prepared.actionsToWriteInLogFile) == comparedActions(landedActions),
       name = "idempotentCommitPreparedActionsMismatch",
       msg = msg,
       throwable = new IllegalStateException(msg),
