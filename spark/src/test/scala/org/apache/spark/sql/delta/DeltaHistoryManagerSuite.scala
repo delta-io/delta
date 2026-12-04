@@ -662,7 +662,7 @@ abstract class DeltaHistoryManagerBase extends DeltaTimeTravelTests {
     }
   }
 
-  test("getAllStagedAndCommittedFileActions returns add and remove actions across the commit range") {
+  test("getAllCommittedFileActions returns add and remove actions across the commit range") {
     val tblName = "delta_get_all_file_actions"
     withTable(tblName) {
       sql(s"CREATE TABLE $tblName (id INT) USING delta")
@@ -670,18 +670,21 @@ abstract class DeltaHistoryManagerBase extends DeltaTimeTravelTests {
       sql(s"INSERT INTO $tblName VALUES (4), (5)")        // adds
       sql(s"INSERT OVERWRITE $tblName VALUES (6)")        // removes the earlier files, adds new
       val deltaLog = DeltaTableV2(spark, TableIdentifier(tblName)).deltaLog
-      val latest = deltaLog.update().version
+      val snapshot = deltaLog.update()
+      val latest = snapshot.version
       val historyManager = deltaLog.history
 
       {
-        val allActions = historyManager.getAllStagedAndCommittedFileActions(0, latest).collect()
+        val allActions = historyManager.getAllCommittedFileActions(0, latest, snapshot).collect()
         assert(allActions.exists(_.add != null), "expected AddFile actions in the range")
         assert(allActions.exists(_.remove != null), "expected RemoveFile actions in the range")
 
         // Up to the version before the overwrite there are only adds (no removes yet), so the
-        // adds getAllStagedAndCommittedFileActions returns must equal the files of the snapshot as of that version.
+        // adds getAllCommittedFileActions returns must equal the files of the snapshot as of that
+        // version.
         val beforeOverwriteVersion = latest - 1
-        val beforeOverwrite = historyManager.getAllStagedAndCommittedFileActions(0, beforeOverwriteVersion).collect()
+        val beforeOverwrite = historyManager
+          .getAllCommittedFileActions(0, beforeOverwriteVersion, snapshot).collect()
         assert(!beforeOverwrite.exists(_.remove != null),
           "no file was removed before the overwrite commit")
         val addPathsBeforeOverwrite = beforeOverwrite.filter(_.add != null).map(_.add.path).toSet
@@ -692,8 +695,77 @@ abstract class DeltaHistoryManagerBase extends DeltaTimeTravelTests {
 
         // An inverted range (startVersion > endVersion) is rejected.
         intercept[IllegalArgumentException] {
-          historyManager.getAllStagedAndCommittedFileActions(latest + 1, latest)
+          historyManager.getAllCommittedFileActions(latest + 1, latest, snapshot)
         }
+        // The unbackfilled commits are resolved from the snapshot, so a range past it is rejected.
+        intercept[IllegalArgumentException] {
+          historyManager.getAllCommittedFileActions(0, latest + 1, snapshot)
+        }
+      }
+    }
+  }
+
+  test("getAllCommittedFileActions ignores staged commit files the catalog did not accept") {
+    val tblName = "delta_get_file_actions_rejected_staged_commit"
+    withTable(tblName) {
+      sql(s"CREATE TABLE $tblName (id INT) USING delta")
+      sql(s"INSERT INTO $tblName VALUES (1), (2), (3)")
+      sql(s"INSERT INTO $tblName VALUES (4), (5)")
+      val deltaLog = DeltaTableV2(spark, TableIdentifier(tblName)).deltaLog
+      val snapshot = deltaLog.update()
+      val latest = snapshot.version
+      val hadoopConf = deltaLog.newDeltaHadoopConf()
+
+      // A writer staged this file for the latest version and lost that version to the INSERT
+      // above: on a catalog-managed table the catalog rejected the attempt. The file stays in
+      // `_staged_commits/` although it never became a commit, so its actions must not be returned.
+      val rejectedRemove =
+        createTestAddFile(encodedPath = "rejected-attempt.parquet").removeWithTimestamp(1L)
+      val stagedCommitDir = FileNames.commitDirPath(deltaLog.logPath)
+      stagedCommitDir.getFileSystem(hadoopConf).mkdirs(stagedCommitDir)
+      deltaLog.store.write(
+        FileNames.unbackfilledDeltaFile(deltaLog.logPath, latest),
+        Iterator(rejectedRemove.json),
+        overwrite = false,
+        hadoopConf)
+
+      {
+        val historyManager = deltaLog.history
+        val actions = historyManager.getAllCommittedFileActions(0, latest, snapshot).collect()
+        assert(actions.exists(_.add != null), "expected the adds of the accepted commits")
+        assert(!actions.exists(a => a.remove != null && a.remove.path == rejectedRemove.path),
+          "the remove of the rejected staged commit attempt must not be returned")
+        assert(historyManager.getRemoveFileActions(0, latest, snapshot).count() === 0)
+      }
+    }
+  }
+
+  test("getAllCommittedFileActions reads a commit once when it is backfilled after " +
+      "the snapshot was loaded") {
+    val tblName = "delta_get_file_actions_backfilled_after_snapshot"
+    withTable(tblName) {
+      sql(s"CREATE TABLE $tblName (id INT) USING delta")
+      sql(s"INSERT INTO $tblName VALUES (1), (2), (3)")
+      sql(s"INSERT INTO $tblName VALUES (4), (5)")
+      sql(s"INSERT OVERWRITE $tblName VALUES (6)")
+      val table = DeltaTableV2(spark, TableIdentifier(tblName))
+      val deltaLog = table.deltaLog
+      val snapshot = deltaLog.update()
+      val latest = snapshot.version
+      // On a catalog-managed table the commits are still unbackfilled staged files at this point.
+      // Backfill them: they are now both in `_delta_log/` and in the snapshot's log segment.
+      snapshot.ensureCommitFilesBackfilled(table.catalogTable)
+
+      {
+        val actions = deltaLog.history.getAllCommittedFileActions(0, latest, snapshot).collect()
+        val addPaths = actions.filter(_.add != null).map(_.add.path)
+        val removePaths = actions.filter(_.remove != null).map(_.remove.path)
+        assert(addPaths.nonEmpty && removePaths.nonEmpty)
+        assert(addPaths.distinct.size === addPaths.size, s"adds were read twice: $addPaths")
+        assert(removePaths.distinct.size === removePaths.size,
+          s"removes were read twice: $removePaths")
+        // Every file the overwrite removed was added once by an earlier commit.
+        assert(removePaths.toSet.subsetOf(addPaths.toSet))
       }
     }
   }
@@ -705,20 +777,21 @@ abstract class DeltaHistoryManagerBase extends DeltaTimeTravelTests {
       sql(s"INSERT INTO $tblName VALUES (1), (2), (3)")   // adds only
       sql(s"INSERT OVERWRITE $tblName VALUES (4)")        // removes the earlier files
       val deltaLog = DeltaTableV2(spark, TableIdentifier(tblName)).deltaLog
-      val latest = deltaLog.update().version
+      val snapshot = deltaLog.update()
+      val latest = snapshot.version
       val historyManager = deltaLog.history
 
       {
-        val removes = historyManager.getRemoveFileActions(0, latest).collect()
+        val removes = historyManager.getRemoveFileActions(0, latest, snapshot).collect()
         assert(removes.nonEmpty, "expected removed files in the range")
         assert(removes.forall(_.path != null))
 
         // A range that excludes the overwrite commit has no removes.
-        assert(historyManager.getRemoveFileActions(0, latest - 1).count() === 0)
+        assert(historyManager.getRemoveFileActions(0, latest - 1, snapshot).count() === 0)
 
         // An inverted range (startVersion > endVersion) is rejected.
         intercept[IllegalArgumentException] {
-          historyManager.getRemoveFileActions(latest + 1, latest)
+          historyManager.getRemoveFileActions(latest + 1, latest, snapshot)
         }
       }
     }
