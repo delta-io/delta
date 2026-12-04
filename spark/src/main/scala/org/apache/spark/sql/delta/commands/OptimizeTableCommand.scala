@@ -30,7 +30,7 @@ import org.apache.spark.sql.delta.files.SQLMetricsReporting
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.schema.{SchemaUtils, UnsupportedDataTypeInfo}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.util.BinPackingUtils
+import org.apache.spark.sql.delta.util.{BinPackingUtils, SamePathFileActionMetrics}
 
 import org.apache.spark.SparkContext
 import org.apache.spark.SparkContext.SPARK_JOB_GROUP_ID
@@ -582,8 +582,10 @@ class OptimizeExecutor(
       metrics: Map[String, SQLMetric])(f: OptimisticTransaction => Boolean): Unit = {
     try {
       txn.registerSQLMetrics(sparkSession, metrics)
-      txn.commit(actions, optimizeOperation,
-        RowTracking.addPreservedRowTrackingTagIfNotSet(txn.snapshot))
+      txn.withKnownFileMetrics(actions, SamePathFileActionMetrics.empty) {
+        txn.commit(actions, optimizeOperation,
+          RowTracking.addPreservedRowTrackingTagIfNotSet(txn.snapshot))
+      }
     } catch {
       case e: ConcurrentModificationException =>
         val newTxn = txn.deltaLog.startTransaction(txn.catalogTable)
