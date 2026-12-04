@@ -31,6 +31,7 @@ import org.apache.spark.sql.delta.commands.DeletionVectorUtils.isTableDVFree
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.DeltaScanGenerator
+import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -182,9 +183,14 @@ trait OptimizeMetadataOnlyDeltaQuery extends Logging {
     // Collect InternalRows to keep values in Catalyst form. Converting through external Rows would
     // rebase DATE and TIMESTAMP values via java.sql types, shifting e.g. 1582-10-10 to 1582-10-15.
     // At most maxValues + 1 groups are collected, to bound the rows held on the driver.
-    val partitions = DataFrameUtils.ofRows(files.sparkSession, aggregate)
+    // The execution is named like Dataset.collect, so that it shows up in the SQL tab and is
+    // reported to QueryExecutionListeners, which only receive executions that have a name.
+    val queryExecution = DataFrameUtils.ofRows(files.sparkSession, aggregate)
       .limit(maxValues + 1)
-      .queryExecution.executedPlan.executeCollect()
+      .queryExecution
+    val partitions = SQLExecution.withNewExecutionId(queryExecution, Some("collect")) {
+      queryExecution.executedPlan.executeCollect()
+    }
 
     if (partitions.length > maxValues) {
       logInfo(log"Query can't be optimized using metadata because there are too many " +

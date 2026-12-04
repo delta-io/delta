@@ -34,10 +34,12 @@ import org.scalatest.BeforeAndAfterAll
 import org.apache.spark.sql.{DataFrame, Dataset, QueryTest, Row, SaveMode}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.util.QueryExecutionListener
 
 class OptimizeMetadataOnlyDeltaQuerySuite
   extends QueryTest
@@ -1165,6 +1167,42 @@ class OptimizeMetadataOnlyDeltaQuerySuite
         }
         assert(localRelations.map(_.output.map(_.dataType)) === Seq(Seq(IntegerType)))
       }
+    }
+  }
+
+  test("distinct partition values - metadata query is reported to QueryExecutionListener") {
+    val tableName = "TestDistinctPartitionsListener"
+    withTable(tableName) {
+      spark.sql(s"CREATE TABLE $tableName (id INT, p INT) USING DELTA PARTITIONED BY (p)")
+      spark.sql(s"INSERT INTO $tableName VALUES (1, 1), (2, 2)")
+
+      // Successful executions named "collect" whose output has partition_* columns, i.e. the
+      // aggregate over the Delta log run by the optimization.
+      val metadataQueries = mutable.ArrayBuffer.empty[Seq[String]]
+      val listener = new QueryExecutionListener {
+        override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit = {
+          val outputNames = qe.analyzed.output.map(_.name)
+          if (funcName == "collect" && outputNames.exists(_.startsWith("partition_"))) {
+            metadataQueries.synchronized { metadataQueries += outputNames }
+          }
+        }
+        override def onFailure(funcName: String, qe: QueryExecution, e: Exception): Unit = {}
+      }
+
+      withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "true") {
+        spark.sparkContext.listenerBus.waitUntilEmpty(15000)
+        spark.listenerManager.register(listener)
+        try {
+          val df = spark.sql(s"SELECT DISTINCT p FROM $tableName")
+          assert(df.queryExecution.optimizedPlan.collectFirst { case l: LocalRelation => l }
+            .isDefined)
+          df.collect()
+          spark.sparkContext.listenerBus.waitUntilEmpty(15000)
+        } finally {
+          spark.listenerManager.unregister(listener)
+        }
+      }
+      assert(metadataQueries.size === 1)
     }
   }
 
