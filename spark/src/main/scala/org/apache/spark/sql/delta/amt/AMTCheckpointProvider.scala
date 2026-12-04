@@ -45,17 +45,17 @@ import org.apache.spark.sql.types.StructType
 
 /**
  * Leaf pointers and optional cached root rows. The cached schema is
- * [[AMTSingleAction.persistedSchema]]. Rows contain DATA and DATA_MANIFEST entries as
- * [[InternalRow]]s, with partition and content_stats kept as typed structs when present.
+ * [[AMTSingleAction.persistedSchema]]. Rows contain DATA and DATA_MANIFEST entries, with partition
+ * and content_stats kept as typed structs when present.
  */
 private[delta] class AMTRootInfo(
     val leaves: Seq[DataManifestEntry],
-    private val cachedRows: Option[(StructType, Seq[InternalRow])]) {
-  def hasCachedRows: Boolean = cachedRows.isDefined
+    private val cachedRootRows: Option[AMTRows]) {
+  def hasCachedRootRows: Boolean = cachedRootRows.isDefined
 
   // Build a fresh plan for the caller's session over the collected rows.
-  def toDF(spark: SparkSession): Option[DataFrame] = cachedRows.map { case (schema, rows) =>
-    DataFrameUtils.ofRows(spark, LocalRelation(toAttributes(schema), rows))
+  def toDF(spark: SparkSession): Option[DataFrame] = cachedRootRows.map { rootRows =>
+    DataFrameUtils.ofRows(spark, LocalRelation(toAttributes(rootRows.schema), rootRows.rows))
   }
 }
 
@@ -174,10 +174,24 @@ final class AMTCheckpointProvider(
         Tracking.Status.liveEntryStatuses),
       manifestReader.inheritedBaseRowId)
 
-  /** Reuses prefetched root for incremental writes as well as snapshot state reconstruction. */
-  override private[amt] def readLiveRootDataEntries(
-      spark: SparkSession, deltaLog: DeltaLog): Seq[AddFile] =
-    rootLiveAddSingleActions(spark, deltaLog).collect().toSeq.map(_.add)
+  /** Reads live root DATA rows without decoding their partition values or content stats. */
+  private[amt] def readLiveRootDataRows(
+      spark: SparkSession, deltaLog: DeltaLog): AMTRows = {
+    val persistedSchema =
+      AMTSingleAction.persistedSchema(checkpointAction.metaData, checkpointAction.protocol)
+    val liveDataRows = manifestReader
+      .withStatuses(rootEntries(spark, deltaLog), Tracking.Status.liveEntryStatuses)
+      .select(persistedSchema.fieldNames.toIndexedSeq.map(col): _*)
+    val rowsToCollect = if (rootInfo.hasCachedRootRows) {
+      DataFrameUtils.ofRows(
+        spark, AMTUtils.convertToLocalRelationFully(liveDataRows.queryExecution.analyzed))
+    } else {
+      liveDataRows
+    }
+    val rows =
+        rowsToCollect.queryExecution.executedPlan.executeCollect().toSeq
+    AMTRows(rows, persistedSchema)
+  }
 }
 
 /**
@@ -344,10 +358,6 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
   protected def leafLiveAddSingleActions(
       spark: SparkSession,
       deltaLog: DeltaLog): Dataset[SingleAction]
-
-  /** The live AddFiles that the root holds, for the incremental writer. */
-  private[amt] def readLiveRootDataEntries(
-      spark: SparkSession, deltaLog: DeltaLog): Seq[AddFile]
 
   /** The live leaves, each with the row-index filter of its manifest DV, if it has one. */
   // Every read of every snapshot on this checkpoint reuses these filters. A manifest bitmap's
@@ -673,7 +683,7 @@ object AMTCheckpointProvider extends DeltaLogging {
     apply(
       manifestCommitVersion,
       checkpointAction,
-      new AMTRootInfo(leaves, cachedRows = None),
+      new AMTRootInfo(leaves, cachedRootRows = None),
       tableRoot)
 
   def apply(
@@ -749,7 +759,8 @@ object AMTCheckpointProvider extends DeltaLogging {
       }
       val leaves = pointersToCollect
         .collect().toSeq.map(_.unwrap.asInstanceOf[DataManifestEntry])
-      new AMTRootInfo(leaves, collectedRows.map(persistedSchema -> _))
+      val cachedRootRows = collectedRows.map(rows => AMTRows(rows, persistedSchema))
+      new AMTRootInfo(leaves, cachedRootRows)
     }
     recordDeltaEvent(
       deltaLog,
@@ -777,6 +788,21 @@ object AMTCheckpointProvider extends DeltaLogging {
       checkpointAction = writeResult.checkpoint,
       rootInfo = writeResult.rootInfo,
       tableRoot = deltaLog.dataPath)
+  }
+
+  private[amt] def decodeRootDataRows(
+      spark: SparkSession,
+      rootDataRows: AMTRows,
+      metadata: Metadata,
+      protocol: Protocol): Seq[DataEntry] = {
+    if (rootDataRows.rows.isEmpty) return Seq.empty
+    val persisted = DataFrameUtils.ofRows(
+      spark, LocalRelation(toAttributes(rootDataRows.schema), rootDataRows.rows))
+    val decoded = decodeEntries(persisted, metadata, protocol)
+    val decodedLocally = DataFrameUtils.ofRows(
+      spark, AMTUtils.convertToLocalRelationFully(decoded.queryExecution.analyzed))
+      .as[AMTSingleAction](decoded.encoder)
+      decodedLocally.collect().toSeq.map(_.unwrap.asInstanceOf[DataEntry])
   }
 
   /** Decodes persisted rows after callers have selected the entries they need. */

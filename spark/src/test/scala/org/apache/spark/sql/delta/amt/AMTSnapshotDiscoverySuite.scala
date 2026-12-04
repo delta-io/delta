@@ -169,7 +169,7 @@ class AMTSnapshotDiscoverySuite
               checkpoint,
               checkpointProvider.leaves)
 
-            assert(root.hasCachedRows == (canCacheRoot && belowThreshold))
+            assert(root.hasCachedRootRows == (canCacheRoot && belowThreshold))
             assertLeavesEqual(root.leaves, checkpointProvider.leaves)
             assert(CheckpointInstance(uninitializedProvider).numParts.contains(expectedNumLeaves))
             assert(
@@ -205,7 +205,7 @@ class AMTSnapshotDiscoverySuite
         context.manifestCommitVersion, checkpoint,
         context.provider.leaves, deltaLog.dataPath)
       val expected = uncached.loadActionsForStateReconstruction(spark, deltaLog).get.collect()
-      val expectedRootFiles = uncached.readLiveRootDataEntries(spark, deltaLog)
+      val expectedRootFiles = readLiveRootAddFiles(uncached, deltaLog)
       if (layout == "empty") {
         assert(expectedRootFiles.isEmpty)
       } else if (layout == "root-only") {
@@ -234,7 +234,7 @@ class AMTSnapshotDiscoverySuite
                 deltaLog, checkpoint, context.manifestCommitVersion)
               root = uninitialized.nonFateSharingCheckpointReadFuture.get(Duration.Inf)
             })
-            assert(root.hasCachedRows == shouldCache)
+            assert(root.hasCachedRootRows == shouldCache)
             assert(root.toDF(spark).isDefined == shouldCache)
             assert(root.leaves == context.provider.leaves)
 
@@ -262,8 +262,11 @@ class AMTSnapshotDiscoverySuite
                   assert(actions.sparkSession eq session)
                   assert(!actions.inputFiles.map(new Path(_)).contains(rootPath))
                   checkCheckpointActions(actions, expected.toSeq, checkRDD = sessionIndex == 0)
-                  assert(new BaseAMTCheckpointActionsProvider(session, deltaLog, provider)
-                    .load().fileActionsFromRoot == expectedRootFiles)
+                  val base =
+                    new BaseAMTCheckpointActionsProvider(session, deltaLog, provider).load()
+                  assert(AMTCheckpointProvider.decodeRootDataRows(
+                    session, base.liveRootDataRows, base.metadata, base.protocol)
+                    .map(_.toAddFile(deltaLog.dataPath)) == expectedRootFiles)
                 }
               } finally {
                 assert(fs.rename(savedRoot, rootPath))
@@ -275,7 +278,7 @@ class AMTSnapshotDiscoverySuite
                 assert(actions.inputFiles.map(new Path(_)).contains(rootPath) == !shouldCache)
                 val checkRDD = threshold == numRootEntries
                 checkCheckpointActions(actions, expected.toSeq, checkRDD)
-                assert(provider.readLiveRootDataEntries(spark, deltaLog) == expectedRootFiles)
+                assert(readLiveRootAddFiles(provider, deltaLog) == expectedRootFiles)
               }
             }
           }
@@ -328,7 +331,7 @@ class AMTSnapshotDiscoverySuite
         context.checkpoint,
         context.provider.leaves,
         deltaLog.dataPath)
-      val expectedRootFiles = uncached.readLiveRootDataEntries(spark, deltaLog)
+      val expectedRootFiles = readLiveRootAddFiles(uncached, deltaLog)
       val expectedActions =
         uncached.loadActionsForStateReconstruction(spark, deltaLog).get.collect()
       if (layout == "root-only") assert(expectedRootFiles.nonEmpty)
@@ -337,7 +340,7 @@ class AMTSnapshotDiscoverySuite
       val fs = rootPath.getFileSystem(deltaLog.newDeltaHadoopConf())
       assert(fs.rename(rootPath, savedRoot))
       try {
-        assert(context.provider.readLiveRootDataEntries(spark, deltaLog) == expectedRootFiles)
+        assert(readLiveRootAddFiles(context.provider, deltaLog) == expectedRootFiles)
         val actions = context.provider.loadActionsForStateReconstruction(spark, deltaLog).get
         assert(!actions.inputFiles.map(new Path(_)).contains(rootPath))
         checkAnswer(actions, expectedActions.toSeq)

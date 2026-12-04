@@ -85,6 +85,17 @@ trait AMTCheckpointTestBase
       case _ => None
     }
 
+  protected def readLiveRootAddFiles(
+      provider: AMTCheckpointProvider,
+      deltaLog: DeltaLog): Seq[AddFile] = {
+    val checkpoint = provider.checkpointAction
+    AMTCheckpointProvider.decodeRootDataRows(
+      spark,
+      provider.readLiveRootDataRows(spark, deltaLog),
+      checkpoint.metaData,
+      checkpoint.protocol).map(_.toAddFile(deltaLog.dataPath))
+  }
+
   /**
    * A fake AMT checkpoint provider built directly (not via `fromCheckpoint`, which would read the
    * root manifest parquet).
