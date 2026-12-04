@@ -368,13 +368,14 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
    */
   protected def toAddSingleActions(entries: DataFrame, baseRowId: Column): Dataset[SingleAction] = {
     import org.apache.spark.sql.delta.implicits._
-    val entriesWithAdd = manifestReader.addFileEntries(entries, baseRowId)
-    entriesWithAdd.select(addActionColumns(Action.logSchema): _*).as[SingleAction]
+    manifestReader.selectAddFileEntries(entries, baseRowId) { addFile =>
+      addActionColumns(Action.logSchema, addFile)
+    }.as[SingleAction]
   }
 
-  protected def addActionColumns(schema: StructType): Seq[Column] =
+  protected def addActionColumns(schema: StructType, addFile: Column): Seq[Column] =
     schema.fields.toIndexedSeq.map { field =>
-      (if (field.name == "add") col("add") else lit(null).cast(field.dataType)).as(field.name)
+      (if (field.name == "add") addFile else lit(null).cast(field.dataType)).as(field.name)
     }
 
   /**

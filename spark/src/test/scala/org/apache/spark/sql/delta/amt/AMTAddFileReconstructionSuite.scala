@@ -479,7 +479,9 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
       val withContext = reader.withRootEntryContext(entries)
         .withColumn(AMTManifestReader.IS_ROOT_ENTRY_COLUMN, lit(false))
         .withColumn("pos", lit(0L))
-      val actions = reader.addFileEntries(withContext, lit(0L))
+      val actions = reader.selectAddFileEntries(withContext, lit(0L)) { addFile =>
+        Seq(addFile.as("add"))
+      }
 
       assert(actions.select(lit(1)).collect().toSeq == Seq(Row(1), Row(1)))
     }
