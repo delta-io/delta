@@ -54,6 +54,7 @@ import io.delta.kernel.internal.replay.LogReplay;
 import io.delta.kernel.internal.rowtracking.RowTracking;
 import io.delta.kernel.internal.rowtracking.RowTrackingMetadataDomain;
 import io.delta.kernel.internal.snapshot.LogSegment;
+import io.delta.kernel.internal.stats.DeletedRecordCountsHistogram;
 import io.delta.kernel.internal.stats.FileSizeHistogram;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
 import io.delta.kernel.internal.util.*;
@@ -553,6 +554,10 @@ public class TransactionImpl implements Transaction {
       final AtomicBoolean hasAddWithDataChange = new AtomicBoolean(false);
       final AtomicBoolean hasRemoveWithDataChange = new AtomicBoolean(false);
 
+      // Data files cannot be written to tables with VOID columns yet. The schema is checked when
+      // the first AddFile of this attempt arrives, so commits without AddFiles do not parse it.
+      AtomicBoolean checkVoidTypesOnAddFile = new AtomicBoolean(true);
+
       // Create a new CloseableIterator that will return the metadata actions followed by the
       // data actions.
       CloseableIterator<Row> dataAndMetadataActions =
@@ -561,6 +566,14 @@ public class TransactionImpl implements Transaction {
               .map(
                   action -> {
                     incrementMetricsForFileActionRow(transactionMetrics, action);
+                    // Connectors can commit AddFiles for data files written without
+                    // transformLogicalData or getWriteContext, so the VOID check is repeated here.
+                    // Conservative: every AddFile is treated as a new data file. A future DV-update
+                    // or re-add API must bypass this check (delta-kernel-rs exempts DV updates).
+                    if (!action.isNullAt(ADD_FILE_ORDINAL)
+                        && checkVoidTypesOnAddFile.getAndSet(false)) {
+                      SchemaUtils.blockDataWriteIfVoidTypeInSchema(metadata.getSchema());
+                    }
                     if (!action.isNullAt(REMOVE_FILE_ORDINAL)) {
                       if (isBlindAppend) {
                         throw DeltaErrors.cannotRemoveFilesInBlindAppend(dataPath.toString());
@@ -875,9 +888,19 @@ public class TransactionImpl implements Transaction {
       long commitAtVersion, TransactionMetricsResult metricsResult) {
     // TODO(#8026): Use the incremental operation allowlist for SIMPLE CRCs.
     Optional<Long> numDeletedRecords =
-        updatedDvMetric(CRCInfo::getNumDeletedRecords, metricsResult.getNumDeletedRecordsDelta());
+        baseDvMetric(CRCInfo::getNumDeletedRecords, () -> 0L)
+            .map(base -> base + metricsResult.getNumDeletedRecordsDelta());
     Optional<Long> numDeletionVectors =
-        updatedDvMetric(CRCInfo::getNumDeletionVectors, metricsResult.getNumDeletionVectorsDelta());
+        baseDvMetric(CRCInfo::getNumDeletionVectors, () -> 0L)
+            .map(base -> base + metricsResult.getNumDeletionVectorsDelta());
+    // TODO(#8291): Recover a missing base histogram from allFiles or table feature information.
+    Optional<DeletedRecordCountsHistogram> deletedRecordCountsHistogram =
+        baseDvMetric(CRCInfo::getDeletedRecordCountsHistogram, DeletedRecordCountsHistogram::empty)
+            .flatMap(
+                base ->
+                    metricsResult
+                        .getDeletedRecordCountsHistogramDelta()
+                        .map(delta -> new DeletedRecordCountsHistogram(delta).applyToBase(base)));
     if (isCreateOrReplace) {
       // We don't need to worry about conflicting transaction here since new tables always commit
       // metadata (and thus fail any conflicts)
@@ -897,7 +920,8 @@ public class TransactionImpl implements Transaction {
               Optional.empty(), // setTransactions
               numDeletedRecords,
               numDeletionVectors,
-              Optional.empty())); // allFiles
+              Optional.empty(), // allFiles
+              deletedRecordCountsHistogram));
     }
 
     return currentCrcInfo
@@ -924,10 +948,12 @@ public class TransactionImpl implements Transaction {
                     Optional.empty(), // setTransactions
                     numDeletedRecords,
                     numDeletionVectors,
-                    Optional.empty())); // allFiles
+                    Optional.empty(), // allFiles
+                    deletedRecordCountsHistogram));
   }
 
-  private Optional<Long> updatedDvMetric(Function<CRCInfo, Optional<Long>> getter, long delta) {
+  private <T> Optional<T> baseDvMetric(
+      Function<CRCInfo, Optional<T>> getter, Supplier<T> initialValue) {
     if (!protocol.supportsFeature(TableFeatures.DELETION_VECTORS_RW_FEATURE)) {
       return Optional.empty();
     }
@@ -936,8 +962,7 @@ public class TransactionImpl implements Transaction {
       return Optional.empty();
     }
     // Only new tables start from zero; existing tables need the metric from the previous CRC.
-    Optional<Long> baseValue = isCreate ? Optional.of(0L) : currentCrcInfo.flatMap(getter);
-    return baseValue.map(value -> value + delta);
+    return isCreate ? Optional.of(initialValue.get()) : currentCrcInfo.flatMap(getter);
   }
 
   private TransactionReport recordTransactionReport(

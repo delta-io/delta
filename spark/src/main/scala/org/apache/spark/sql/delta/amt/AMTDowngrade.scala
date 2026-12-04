@@ -18,8 +18,8 @@ package org.apache.spark.sql.delta.amt
 
 import scala.util.Try
 
-import org.apache.spark.sql.delta.DeltaConfigs
-import org.apache.spark.sql.delta.actions.{Action, AddFile, DeletionVectorDescriptor, RemoveFile}
+import org.apache.spark.sql.delta.{DeltaConfigs, Snapshot}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, DeletionVectorDescriptor, RemoveFile, SingleAction}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.AlterTableSetPropertiesDeltaCommand
 import org.apache.spark.sql.delta.metering.DeltaLogging
@@ -31,7 +31,8 @@ import org.apache.spark.sql.SparkSession
  * The downgrade of an AMT table:
  *  1. The pre-downgrade commit sets the AMT property to false. From then on:
  *     - writers write Delta file actions (no back references, no snapshot IDs);
- *     - no commit or checkpoint writes a tree, and checkpoints are classic or V2 again;
+ *     - no commit or checkpoint writes a tree, and checkpoints are classic or V2 again, in Delta
+ *       form;
  *     - each commit still carries `lastManifestCommit` until the drop commit.
  */
 object AMTDowngrade extends DeltaLogging {
@@ -75,6 +76,32 @@ object AMTDowngrade extends DeltaLogging {
     snapshotId = None,
     modifiedSnapshotId = None,
     deletionVector = toClassicDV(remove.deletionVector, tableRoot))
+
+  /** `action` in the Delta form that a checkpoint of a downgrade writes. */
+  def toCheckpointForm(action: SingleAction, tableRoot: Path): SingleAction =
+    if (action.add != null) {
+      action.copy(add = toDeltaForm(action.add, tableRoot))
+    } else if (action.remove != null) {
+      action.copy(remove = toDeltaForm(action.remove, tableRoot))
+    } else {
+      action
+    }
+
+  /**
+   * The conversion a checkpoint of `snapshot` applies to each action, if any. After the drop
+   * commit, clients without AMT start from one of the last three checkpoints before it. A
+   * scheduled checkpoint can land between the barriers and be one of these three, so every
+   * checkpoint written while the table is downgrading holds Delta form. Until the first checkpoint
+   * after the pre-downgrade commit, Delta builds the snapshot from the tree, so its file actions
+   * hold AMT fields.
+   */
+  def checkpointConversion(snapshot: Snapshot): Option[SingleAction => SingleAction] =
+    if (AMTUtils.amtState(snapshot.metadata, snapshot.protocol) == AMTUtils.Downgrading) {
+      val tableRoot = snapshot.deltaLog.dataPath
+      Some(toCheckpointForm(_, tableRoot))
+    } else {
+      None
+    }
 
   /**
    * `dv` in a form clients without AMT can read. The AMT writer stores every in-table DV in the

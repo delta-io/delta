@@ -15,7 +15,14 @@
  */
 package org.apache.spark.sql.delta.v2;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
 import io.delta.kernel.engine.Engine;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collections;
@@ -28,6 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.AttributeReference;
 import org.apache.spark.sql.catalyst.expressions.Expression;
 import org.apache.spark.sql.catalyst.expressions.Literal;
 import org.apache.spark.sql.connector.read.Scan;
+import org.apache.spark.sql.delta.InvalidProtocolVersionException;
 import org.apache.spark.sql.delta.actions.Action;
 import org.apache.spark.sql.delta.actions.AddCDCFile;
 import org.apache.spark.sql.delta.actions.AddFile;
@@ -268,6 +276,24 @@ public abstract class DeltaV2TestBase {
         // Test cleanup best-effort.
       }
     }
+  }
+
+  /**
+   * Commits version 2 with a reader version (4) that Kernel does not support, then checks that
+   * {@code read} fails with V1's {@link InvalidProtocolVersionException}, with the Kernel exception
+   * as its cause.
+   */
+  protected static void assertFailsLikeV1OnUnsupportedProtocol(File tableDir, ThrowingRunnable read)
+      throws IOException {
+    Files.writeString(
+        new File(tableDir, "_delta_log/00000000000000000002.json").toPath(),
+        "{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":2}}\n");
+    InvalidProtocolVersionException error =
+        assertThrows(InvalidProtocolVersionException.class, read::run);
+    assertEquals("DELTA_INVALID_PROTOCOL_VERSION", error.getCondition());
+    assertEquals("KD004", error.getSqlState());
+    assertEquals(4, error.readerRequiredVersion());
+    assertNotNull(error.getCause());
   }
 
   protected static void createPartitionedTable(String tableName, String path) {

@@ -30,7 +30,7 @@ import scala.util.control.NonFatal
 // scalastyle:off import.ordering.noEmptyLine
 import com.databricks.spark.util.TagDefinitions.TAG_ASYNC
 import org.apache.spark.sql.delta.actions.{Checkpoint, Metadata}
-import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTUsageLogs, AMTUtils}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTUsageLogs, AMTUtils, UninitializedAMTCheckpointProvider}
 import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CoordinatedCommitsUsageLogs, CoordinatedCommitsUtils, TableCommitCoordinatorClient}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
@@ -555,6 +555,34 @@ trait SnapshotManagement { self: DeltaLog =>
             lastCheckpointVersion, new FileNotFoundException(
               s"Checkpoint file to load version: $lastCheckpointVersion is missing."))
         }
+        // For AMT tables, the AMT checkpoint has no file in the listing, so without a hint it is
+        // not found here.
+        // If the log no longer starts at version 0, find the AMT checkpoint from the last commit.
+        if (deltas.headOption.exists(deltaVersion(_) > 0)) {
+          val firstDeltaVersion = deltaVersion(deltas.head)
+          DeltaHistoryManager
+            .getCommitInfoOpt(store, deltas.last.getPath, newDeltaHadoopConf())
+            .flatMap(_.lastManifestCommit)
+            .foreach { lastManifestCommit =>
+              if (lastManifestCommit.contentRootVersion >= firstDeltaVersion) {
+                deltas.find(deltaVersion(_) == lastManifestCommit.version)
+                  .foreach { manifestCommitFile =>
+                    val checkpoint = readCheckpointActionFromCommit(
+                      manifestCommitFile.getPath, lastManifestCommit)
+                    val amtCheckpointProvider = new UninitializedAMTCheckpointProvider(
+                      this, checkpoint, lastManifestCommit.version)
+                    return getLogSegmentForVersion(
+                      versionToLoad,
+                      files,
+                      validateLogSegmentWithoutCompactedDeltas,
+                      tableCommitCoordinatorClientOpt,
+                      catalogTableOpt,
+                      oldCheckpointProviderOpt = Some(amtCheckpointProvider),
+                      lastCheckpointInfo = None)
+                  }
+              }
+            }
+        }
         -1L
       }
 
@@ -595,7 +623,7 @@ trait SnapshotManagement { self: DeltaLog =>
       // In the case where `deltasAfterCheckpoint` is empty, `deltas` should still not be empty,
       // they may just be before the checkpoint version unless we have a bug in log cleanup.
       if (deltas.isEmpty) {
-        throw new IllegalStateException(s"Could not find any delta files for version $newVersion")
+        throw DeltaErrors.logFileNotFoundException(logPath, versionToLoad, newCheckpointVersion)
       }
       if (versionToLoad.exists(_ != newVersion)) {
         throwNonExistentVersionError(versionToLoad.get)
@@ -1541,7 +1569,10 @@ trait SnapshotManagement { self: DeltaLog =>
    * @param preCommitLogSegment the log segment of the table prior to commit
    * @param catalogTableOpt the current catalog table
    * @param amtCheckpointProviderForPostCommitSnapshot the authoritative AMT checkpoint provider to
-   *                                                   install on the post-commit snapshot
+   *                                                   install on the post-commit snapshot. Ignored
+   *                                                   on an idempotent retry, whose post-commit
+   *                                                   snapshot reconciles its provider with the
+   *                                                   last manifest commit.
    * @param isIdempotentRetry when true, this is an idempotent retry of a commit that already
    *                          landed
    */
@@ -1567,7 +1598,7 @@ trait SnapshotManagement { self: DeltaLog =>
         val segment = if (isIdempotentRetry) {
           // The commit already landed and the preCommitLogSegment has been advanced to a
           // segment at  >= committedVersion by conflict checking, so it is already the
-          // post-commit segment.
+          // post-commit segment. This log segment is not AMT aware and must be reconciled later.
           preCommitLogSegment
         } else {
           val commit = commitOpt.getOrElse {
@@ -1620,7 +1651,7 @@ trait SnapshotManagement { self: DeltaLog =>
         // The supplied provider is the latest checkpoint through committedVersion.
         val shouldReconcileAMTCheckpointProvider =
           AMTUtils.amtSupported(previousSnapshot.protocol, isPreviewCompatible = true) &&
-          amtCheckpointProviderForPostCommitSnapshot.isEmpty
+          (amtCheckpointProviderForPostCommitSnapshot.isEmpty || isIdempotentRetry)
         val newSnapshot = createSnapshotAfterCommit(
           segment,
           newChecksumOpt,

@@ -168,6 +168,12 @@ class DefaultExpressionUtils {
           rowId ->
               booleanComparator.test(
                   BINARY_COMPARTOR.compare(left.getBinary(rowId), right.getBinary(rowId)));
+    } else if (dataType instanceof VoidType) {
+      // VOID values are always null, and the comparator is only called for non-null values.
+      vectorValueComparator =
+          rowId -> {
+            throw new IllegalStateException("VOID values are always null");
+          };
     } else {
       throw new UnsupportedOperationException(dataType + " can not be compared.");
     }

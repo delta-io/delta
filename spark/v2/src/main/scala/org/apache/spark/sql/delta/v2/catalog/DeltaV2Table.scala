@@ -68,6 +68,7 @@ import org.apache.spark.sql.delta.v2.utils.ScalaUtils.{
   toScalaOption
 }
 import org.apache.spark.sql.delta.v2.utils.StatsUtils.toV2Statistics
+import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import org.apache.spark.sql.delta.v2.write.{
   DeltaRowLevelOperationBuilder,
   DeltaV2WriteBuilder
@@ -175,6 +176,12 @@ class DeltaV2Table private (
       // Rethrow as the Delta-module wrapper so catalog/interop layer never names a Kernel type.
       throw new TableNotFoundException(tablePath)
     case kernelError: KernelException =>
+      // A protocol version that Kernel does not support fails with V1's error, so a stream or a
+      // batch read on such a table fails like V1 already when the table is loaded.
+      val protocolError = StreamingHelper.toInvalidProtocolVersionError(kernelError)
+      if (protocolError.isPresent) {
+        throw protocolError.get()
+      }
       // Missing earliest commit file surfaces as a base KernelException, so match on its message.
       val reason = kernelError.getMessage
       if (reason != null && reason.contains("Missing delta file")) {

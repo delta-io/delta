@@ -3848,9 +3848,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
           winningCommitSummary,
           commitIsolationLevel)
 
-        updatedCurrentTransactionInfo = resolveAgainstWinningCommit(
-            winningCommitSummary, firstWinningVersion, updatedCurrentTransactionInfo).getOrElse {
-          conflictChecker.checkConflictsAndValidateActions()
+        // The winners after this transaction's own landed commit committed on top of it.
+        if (updatedCurrentTransactionInfo.idempotentCommitAlreadyLandedAt.isEmpty) {
+          updatedCurrentTransactionInfo = resolveAgainstWinningCommit(
+              winningCommitSummary, firstWinningVersion, updatedCurrentTransactionInfo).getOrElse {
+            conflictChecker.checkConflictsAndValidateActions()
+          }
         }
 
         logInfo(logPrefix +

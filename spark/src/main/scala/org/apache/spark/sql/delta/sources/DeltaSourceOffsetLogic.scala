@@ -69,6 +69,9 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
   /** Options that control how the source handles schema changes. */
   protected def schemaReadOptions: DeltaStreamUtils.SchemaReadOptions
 
+  /** The id of the table, from [[snapshotAtSourceInit]]. */
+  protected def tableId: String
+
   /**
    * Returns the files of the snapshot at `version`, with BEGIN and END markers, and the in-commit
    * timestamp of that snapshot if it has one.
@@ -77,6 +80,36 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
 
   /** The metadata tracking log (schema tracking log) of the stream, if it has one. */
   protected def metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog]
+
+  /**
+   * Returns the next offset if `previousOffset` is a schema change offset, see
+   * [[DeltaSourceMetadataEvolutionSupport.getNextOffsetFromPreviousOffsetIfPendingSchemaChange]]:
+   *  - At `METADATA_CHANGE_INDEX`: the same offset at `POST_METADATA_CHANGE_INDEX`.
+   *  - At `POST_METADATA_CHANGE_INDEX`, while the stream's schema still differs from the table's
+   *    schema at that version: the same offset, so the caller does not read past the change.
+   *  - Otherwise `None`, and the caller reads the file changes after `previousOffset`.
+   */
+  protected def getNextOffsetFromPreviousOffsetIfPendingSchemaChange(
+      previousOffset: DeltaSourceOffset): Option[DeltaSourceOffset]
+
+  /**
+   * Checks read-incompatible schema changes once at stream (re)start, see
+   * [[DeltaSourceBase.checkReadIncompatibleSchemaChangeOnStreamStartOnce]].
+   */
+  protected def checkReadIncompatibleSchemaChangeOnStreamStartOnce(
+      batchStartVersion: Long,
+      batchEndVersionOpt: Option[Long]): Unit
+
+  /**
+   * Returns the file changes after (`fromVersion`, `fromIndex`), cut by the admission `limits` and
+   * stopped at a schema change barrier, see [[DeltaSourceBase.getFileChangesWithRateLimit]].
+   */
+  protected def getFileChangesWithRateLimit(
+      fromVersion: Long,
+      fromIndex: Long,
+      isInitialSnapshot: Boolean,
+      limits: Option[DeltaSource.AdmissionLimits]
+  ): ClosableIterator[IndexedFile]
 
   /** An internal `latestOffsetInternal` to get the latest offset. */
   protected def latestOffsetInternal(
@@ -88,6 +121,15 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
   /** The `skipChangeCommits` option. */
   protected def skipChangeCommits: Boolean
 
+  /**
+   * Writes the first entry to the metadata tracking log, and fails the stream when the new
+   * entry's metadata or protocol differs from the source's at initialization (schema, partition
+   * schema, `delta.*` table properties, or protocol), or `alwaysFailUponLogInitialized` is set.
+   */
+  protected def initializeMetadataTrackingAndExitStream(
+      batchStartVersion: Long,
+      batchEndVersionOpt: Option[Long],
+      alwaysFailUponLogInitialized: Boolean): Unit
 
   /**
    * When the source tracks metadata changes, returns a metadata change barrier [[IndexedFile]] if
@@ -528,6 +570,124 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
       log"isInitialSnapshot=${MDC(DeltaLogKeys.IS_INIT_SNAPSHOT, isInitialSnapshot)} " +
       log"took timeMs=${MDC(DeltaLogKeys.DURATION, duration)} ms")
     result
+  }
+
+  /**
+   * Returns the file changes after (`fromVersion`, `fromIndex`), cut by the admission `limits`.
+   * Used for a non-CDC read.
+   */
+  protected def getFileChangesWithAdmissionLimits(
+      fromVersion: Long,
+      fromIndex: Long,
+      isInitialSnapshot: Boolean,
+      limits: Option[DeltaSource.AdmissionLimits]
+  ): ClosableIterator[IndexedFile] = {
+    val changes = getFileChanges(fromVersion, fromIndex, isInitialSnapshot)
+
+    // Take each change until we've seen the configured number of addFiles. Some changes don't
+    // represent file additions; we retain them for offset tracking, but they don't count towards
+    // the maxFilesPerTrigger conf.
+    if (limits.isEmpty) {
+      changes
+    } else {
+      val admissionControl = limits.get
+      changes.withClose { it => it.takeWhile { admissionControl.admit(_) }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Next offset
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Returns the offset that starts from a specific delta table version. This function is
+   * called when starting a new stream query.
+   *
+   * @param fromVersion The version of the delta table to calculate the offset from.
+   * @param isInitialSnapshot Whether the delta version is for the initial snapshot or not.
+   * @param limits Indicates how much data can be processed by a micro batch.
+   */
+  protected def getStartingOffsetFromSpecificDeltaVersion(
+      fromVersion: Long,
+      isInitialSnapshot: Boolean,
+      limits: Option[DeltaSource.AdmissionLimits]
+  ): Option[DeltaSourceOffset] = {
+    // Initialize schema tracking log if possible, no-op if already initialized
+    // This is one of the two places can initialize schema tracking.
+    // This case specifically handles when we have a fresh stream.
+    if (readyToInitializeMetadataTrackingEagerly) {
+      initializeMetadataTrackingAndExitStream(
+        fromVersion, batchEndVersionOpt = None, alwaysFailUponLogInitialized = false)
+    }
+
+    val changes = getFileChangesWithRateLimit(
+      fromVersion,
+      fromIndex = DeltaSourceOffset.BASE_INDEX,
+      isInitialSnapshot = isInitialSnapshot,
+      limits
+    )
+
+    val lastFileChange = DeltaSource.iteratorLast(changes)
+
+    if (lastFileChange.isEmpty) {
+      None
+    } else {
+      // Block latestOffset() from generating an invalid offset by proactively verifying
+      // incompatible schema changes under column mapping. See more details in the method doc.
+      checkReadIncompatibleSchemaChangeOnStreamStartOnce(fromVersion, batchEndVersionOpt = None)
+      Some(DeltaSource.buildOffsetFromIndexedFile(
+        tableId,
+        lastFileChange.get.version,
+        lastFileChange.get.index,
+        fromVersion,
+        isInitialSnapshot))
+    }
+  }
+
+  /**
+   * Return the next offset when previous offset exists.
+   *
+   * On a restart, each source does its own setup before it calls this: it initializes the metadata
+   * tracking log and checks the read schema when needed (V1 in the recovery `getBatch`, V2 in
+   * `initMetadataTrackingAndCheckSchemaOnRestart`). The schema check in this method covers only the
+   * version of `previousOffset`, so it does not replace that setup.
+   */
+  protected def getNextOffsetFromPreviousOffset(
+      previousOffset: DeltaSourceOffset,
+      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
+    if (trackingMetadataChange) {
+      getNextOffsetFromPreviousOffsetIfPendingSchemaChange(previousOffset) match {
+        case None =>
+        case updatedPreviousOffsetOpt =>
+          // Stop generating new offset if there were pending schema changes
+          return updatedPreviousOffsetOpt
+      }
+    }
+
+    val changes = getFileChangesWithRateLimit(
+      previousOffset.reservoirVersion,
+      previousOffset.index,
+      previousOffset.isInitialSnapshot,
+      limits)
+
+    val lastFileChange = DeltaSource.iteratorLast(changes)
+
+    if (lastFileChange.isEmpty) {
+      Some(previousOffset)
+    } else {
+      // Similarly, block latestOffset() from generating an invalid offset by proactively
+      // verifying incompatible schema changes under column mapping. See more details in the
+      // method scala doc.
+      checkReadIncompatibleSchemaChangeOnStreamStartOnce(
+        previousOffset.reservoirVersion, batchEndVersionOpt = None)
+      Some(DeltaSource.buildOffsetFromIndexedFile(
+        tableId,
+        lastFileChange.get.version,
+        lastFileChange.get.index,
+        previousOffset.reservoirVersion,
+        previousOffset.isInitialSnapshot))
+    }
   }
 
   // ---------------------------------------------------------------------------------------------

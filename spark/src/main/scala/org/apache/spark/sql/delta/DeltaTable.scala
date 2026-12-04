@@ -301,6 +301,37 @@ object DeltaTableUtils extends PredicateHelper
   }
 
   /**
+   * Checks if a relative path (or any of its parent directories) is hidden.
+   * A path is hidden if any directory component or the filename itself matches
+   * hidden directory patterns (_delta_log, .hidden, etc.), as checked by [[isHiddenDirectory]].
+   * This matches the filesystem listing of Vacuum, which checks each directory and file name.
+   *
+   * @param relativePath Relative path within the table (e.g., "partition=a/file.parquet")
+   * @param partitionColumns Partition columns from table metadata
+   * @param shouldIcebergMetadataDirBeHidden Whether to hide Iceberg metadata
+   * @return true if path or any parent is hidden, false otherwise
+   */
+  def isPathHidden(
+      relativePath: String,
+      partitionColumns: Seq[String],
+      shouldIcebergMetadataDirBeHidden: Boolean): Boolean = {
+    val pathParts = relativePath.split("/")
+    val dirComponents = pathParts.dropRight(1) // All except filename.
+    val fileName = pathParts.lastOption.getOrElse("")
+
+    // Check if any directory component is hidden.
+    val hasHiddenDir = dirComponents.exists(dir =>
+      dir.nonEmpty && isHiddenDirectory(partitionColumns, dir, shouldIcebergMetadataDirBeHidden)
+    )
+
+    // Check if filename itself is hidden.
+    val fileIsHidden = fileName.nonEmpty &&
+      isHiddenDirectory(partitionColumns, fileName, shouldIcebergMetadataDirBeHidden)
+
+    hasHiddenDir || fileIsHidden
+  }
+
+  /**
    * Does the predicate only contains partition columns?
    */
   def isPredicatePartitionColumnsOnly(
