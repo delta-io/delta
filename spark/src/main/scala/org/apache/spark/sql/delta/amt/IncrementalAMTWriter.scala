@@ -126,19 +126,38 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
     assertWindowCoversRange(intermediateLogCommits, oldAMTVersion, attemptVersion)
 
     // ---- Step 1: gather the actions of all three parts and process them. ----
-    // 1.a: old AMT root -- its live root-resident files, plus its full non-content state
-    // (protocol, metadata, setTxns, domainMetadata): the inline entries and the entries of its
-    // non-content sidecars, read here on the driver. Leaf-resident files are NOT read here.
+    // 1.a: old AMT root -- its live root-resident files. Leaf-resident files are NOT read here.
     val fileActionsFromOldRoot = oldAMT.fileActionsFromRoot
+    // 1.b: the log commits / minor compactions committed after the old AMT, read in parallel (the
+    // MinorCompactionHook primitive). Each segment delta file becomes a RangedSingleCommit with its
+    // start and end version, so that compacted deltas can be replayed correctly.
+    val windowCommits = intermediateLogCommits.map(RangedSingleCommit(deltaLog, _))
+    val actionsFromDeltas =
+      DeltaFileProviderUtils.parallelReadAndParseDeltaFilesAsSeq(spark, windowCommits.map(_.commit))
+    // 1.a (cont.): the old AMT's non-content state (protocol, metadata, setTxns, domainMetadata).
+    // A kind (txn, spillable domain metadata) that no window commit and not this commit touched
+    // may reference the old checkpoint's sidecars again unread (see planReuse); every other kind
+    // seeds the replay with its full old set, the inline entries plus the entries of its
+    // sidecars read here on the driver, and is written afresh.
     // Note: We are collecting all non-content actions from sidecars on driver. For non-amt
     // tables, we already do this when a user access any domain metadata or set transaction.
-    val oldSidecarTxns =
-      AMTNonContentSidecarReader.readTxnSidecars(deltaLog, oldAMT.nonContentSidecars)
-    val oldSidecarDomainMetadata =
-      AMTNonContentSidecarReader.readDomainMetadataSidecars(deltaLog, oldAMT.nonContentSidecars)
+    val reusePlan = AMTNonContentSidecarWriter.planReuse(
+      spark, oldAMT, actionsFromDeltas.iterator.flatten ++ actionsToCommit.iterator)
+    val oldSidecarTxns = reusePlan.reusedTxnSidecars match {
+      case Some(_) => Seq.empty[SetTransaction]
+      case None =>
+        AMTNonContentSidecarReader.readTxnSidecars(deltaLog, oldAMT.nonContentSidecars)
+    }
+    val oldSidecarDomainMetadata = reusePlan.reusedDomainMetadataSidecars match {
+      case Some(_) => Seq.empty[DomainMetadata]
+      case None =>
+        AMTNonContentSidecarReader.readDomainMetadataSidecars(deltaLog, oldAMT.nonContentSidecars)
+    }
     // Each key of the old checkpoint is inline or in exactly one sidecar. A duplicated key makes
     // the old state ambiguous (the replay would keep whichever entry it sees last, which can be
     // an older txn version), so the commit fails instead of writing a new checkpoint from it.
+    // Only the kinds read here are checked: a reused kind is not read, and planReuse reuses a kind
+    // only when none of its spillable entries are inline.
     if (oldAMT.nonContentSidecars.nonEmpty) {
       assertNoDuplicateKeys(SidecarType.Type.Txn, oldAMTVersion,
         (oldAMT.inlineSetTransactions ++ oldSidecarTxns).map(_.appId))
@@ -149,12 +168,6 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       Seq[Action](oldAMT.protocol, oldAMT.metadata) ++
         oldAMT.inlineSetTransactions ++ oldSidecarTxns ++
         oldAMT.inlineDomainMetadatas ++ oldSidecarDomainMetadata
-    // 1.b: the log commits / minor compactions committed after the old AMT, read in parallel (the
-    // MinorCompactionHook primitive). Each segment delta file becomes a RangedSingleCommit with its
-    // start and end version, so that compacted deltas can be replayed correctly.
-    val windowCommits = intermediateLogCommits.map(RangedSingleCommit(deltaLog, _))
-    val actionsFromDeltas =
-      DeltaFileProviderUtils.parallelReadAndParseDeltaFilesAsSeq(spark, windowCommits.map(_.commit))
     // 1.c: this commit attempt's own actions (actionsToCommit).
     val processedActions = new ProcessedActions(
       oldAMTVersion = oldAMTVersion,
@@ -252,16 +265,15 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       lastManifestCommitWithFullRewrite = lastFullRewriteVersion,
       numLeaves = allLeafPointers.size.toLong,
       numRootEntries = rootRows.size.toLong)
-    // Split the post-commit non-content state into inline entries and sidecars. A spilled kind
-    // is written afresh from the full replayed set, which includes the old sidecars' entries. Only
-    // tables with the adaptiveMetadata-dev feature write sidecars.
+    // Split the post-commit non-content state into inline entries and sidecars.
     val nonContent = AMTWriteHelper.writeNonContentSidecarsIfNeeded(
       spark = spark,
       deltaLog = deltaLog,
       postCommitProtocol = processedActions.postCommitProtocol,
       contentRootVersion = contentTreeVersion,
       contentRootVersionSetTxns = processedActions.transactions,
-      contentRootVersionDomainMetadata = processedActions.domainMetadatas)
+      contentRootVersionDomainMetadata = processedActions.domainMetadatas,
+      reusePlan = reusePlan)
     val checkpoint = Checkpoint(
       version = contentTreeVersion,
       contentRoot = contentRoot,

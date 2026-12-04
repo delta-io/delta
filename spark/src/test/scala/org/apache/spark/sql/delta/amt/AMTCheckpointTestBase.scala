@@ -32,7 +32,7 @@ import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{DataFrame, QueryTest}
@@ -779,6 +779,36 @@ trait AMTCheckpointTestBase
       }
     }
     live.values.toSeq
+  }
+
+  /**
+   * Removes the AddFile and RemoveFile actions from every log file of the commit at `version`, the
+   * backfilled one and the staged one under `_delta_log/_commits/`, and keeps its other actions.
+   * Returns the actions kept.
+   */
+  protected def stripInlineAddAndRemoveActions(
+      deltaLog: DeltaLog,
+      version: Long): Seq[Action] = {
+    val hadoopConf = deltaLog.newDeltaHadoopConf()
+    val fs = deltaLog.logPath.getFileSystem(hadoopConf)
+    val commitDir = FileNames.commitDirPath(deltaLog.logPath)
+    val logFiles = fs.listStatus(deltaLog.logPath) ++
+      (if (fs.exists(commitDir)) fs.listStatus(commitDir) else Array.empty[FileStatus])
+    val commitFiles = logFiles.map(_.getPath).filter { path =>
+      (FileNames.isDeltaFile(path) || FileNames.isUnbackfilledDeltaFile(path)) &&
+        FileNames.deltaVersion(path) == version
+    }
+    assert(commitFiles.nonEmpty, s"no log file for commit $version")
+    commitFiles.map { path =>
+      val retainedJson = deltaLog.store.read(path, hadoopConf).filter { json =>
+        Action.fromJson(json) match {
+          case _: AddFile | _: RemoveFile => false
+          case _ => true
+        }
+      }
+      deltaLog.store.write(path, retainedJson.iterator, overwrite = true, hadoopConf)
+      retainedJson.map(Action.fromJson)
+    }.head
   }
 
   /** The [[Checkpoint]] committed at exactly `version`, if any. */
