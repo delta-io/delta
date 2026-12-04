@@ -3118,8 +3118,9 @@ trait OptimisticTransactionImpl extends TransactionHelper
                   prepMetrics = rebaseResult.prepMetrics,
                   newChecksumOpt = None,
                   amtWriteResultOpt = rebaseResult.amtWriteResultForLastCheckpointOpt,
-                  amtCheckpointProviderForPostCommitSnapshot =
-                    rebaseResult.amtCheckpointProviderForPostCommitSnapshot,
+                  // An idempotent retry reconciles the post-commit AMT provider with the last
+                  // manifest commit, so it supplies none.
+                  amtCheckpointProviderForPostCommitSnapshot = None,
                   commitOpt = None,
                   isIdempotentRetry = true
                 )
