@@ -155,6 +155,140 @@ class AMTTightStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTes
     }
   }
 
+  /** Checks that `query` returns `expected` with metadata-only optimization off and on. */
+  private def checkMetadataOnlyAggregate(
+      query: String, expected: Row, answeredFromMetadata: Option[Boolean] = None): Unit = {
+    withConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "false") {
+      checkAnswer(sql(query), Seq(expected))
+    }
+    withConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "true") {
+      checkAnswer(sql(query), Seq(expected))
+    }
+  }
+
+  // The DV'd file keeps its wide bounds. COUNT(*) only needs the logical row counts, which stay
+  // exact under the DV. MIN, MAX and COUNT of a column need tight bounds, so they scan instead.
+  testAcrossAMTCheckpointScenarios(
+      "COUNT(*) is answered from metadata and COUNT(column) scans on a tree with a DV",
+      "amt_metadata_only_count",
+      sqlConfs = leafPackingConfs,
+      tableSchema = "id INT, c INT",
+      amtFeature = AdaptiveMetadataTableFeature)(
+      setup = name => appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles, rowsPerFile = 3,
+        columnExprs = Seq("CAST(id AS INT)", "IF(id = 5, NULL, CAST(id AS INT))")),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"DELETE FROM $name WHERE id = 0"))) { context =>
+    // The DELETE removes row 0 and c is NULL in row 5.
+    val rows = 3 * leafPackedFiles
+    checkMetadataOnlyAggregate(
+      s"SELECT COUNT(*) FROM ${context.tableName}", Row(rows - 1L),
+      answeredFromMetadata = Some(true))
+    checkMetadataOnlyAggregate(
+      s"SELECT COUNT(c) FROM ${context.tableName}", Row(rows - 2L))
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "MIN and MAX on a tree with a DV skip the stale bounds of the DV'd file",
+      "amt_metadata_only_min_max",
+      sqlConfs = leafPackingConfs,
+      tableSchema = "id INT, c INT",
+      amtFeature = AdaptiveMetadataTableFeature)(
+      setup = name => appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles, rowsPerFile = 3,
+        columnExprs = Seq("CAST(id AS INT)", "IF(id = 5, NULL, CAST(id AS INT))")),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"DELETE FROM $name WHERE id = 0"))) { context =>
+    // The stats of the DV'd file still hold the deleted row 0, so MIN(c) must not be 0.
+    val rows = 3 * leafPackedFiles
+    checkMetadataOnlyAggregate(
+      s"SELECT MIN(c) FROM ${context.tableName}", Row(1), answeredFromMetadata = Some(false))
+    checkMetadataOnlyAggregate(
+      s"SELECT MAX(c) FROM ${context.tableName}", Row(rows - 1), answeredFromMetadata = Some(false))
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "COUNT(*) is answered from metadata, and COUNT, MIN and MAX of a renamed and widened " +
+        "column scan on a tree with a DV",
+      "amt_metadata_only_renamed_widened",
+      sqlConfs = leafPackingConfs,
+      tableSchema = "id INT, c INT",
+      amtFeature = AdaptiveMetadataTableFeature)(
+      setup = name => {
+        sql(s"ALTER TABLE $name SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')")
+        appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles, rowsPerFile = 3,
+          columnExprs = Seq("CAST(id AS INT)", "IF(id = 5, NULL, CAST(id AS INT))"))
+        sql(s"ALTER TABLE $name RENAME COLUMN c TO r")
+        sql(s"ALTER TABLE $name ALTER COLUMN r TYPE BIGINT")
+        // A value past the INT range, so the bounds of the new file must be read as BIGINT.
+        sql(s"INSERT INTO $name VALUES (${3 * leafPackedFiles}, CAST(3000000000 AS BIGINT))")
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"DELETE FROM $name WHERE id = 0"))) { context =>
+    val rows = 3 * leafPackedFiles
+    checkMetadataOnlyAggregate(
+      s"SELECT COUNT(*) FROM ${context.tableName}", Row(rows.toLong),
+      answeredFromMetadata = Some(true))
+    checkMetadataOnlyAggregate(
+      s"SELECT COUNT(r) FROM ${context.tableName}", Row(rows - 1L))
+    checkMetadataOnlyAggregate(
+      s"SELECT MIN(r) FROM ${context.tableName}", Row(1L), answeredFromMetadata = Some(false))
+    checkMetadataOnlyAggregate(
+      s"SELECT MAX(r) FROM ${context.tableName}", Row(3000000000L),
+      answeredFromMetadata = Some(false))
+  }
+
+  // Tight files have exact bounds and null counts, so the metadata answers each aggregate.
+  testAcrossAMTCheckpointScenarios(
+      "metadata-only MIN, MAX and COUNT(column) on a tree of tight files",
+      "amt_metadata_only_tight",
+      sqlConfs = leafPackingConfs,
+      tableSchema = "id INT, c INT",
+      amtFeature = AdaptiveMetadataTableFeature)(
+      setup = name => appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles, rowsPerFile = 3,
+        columnExprs = Seq("CAST(id AS INT)", "IF(id = 5, NULL, CAST(id AS INT))")),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (-1, -1)"))) { context =>
+    val rows = 3 * leafPackedFiles
+    checkMetadataOnlyAggregate(
+      s"SELECT MIN(c) FROM ${context.tableName}", Row(-1), answeredFromMetadata = Some(true))
+    checkMetadataOnlyAggregate(
+      s"SELECT MAX(c) FROM ${context.tableName}", Row(rows - 1),
+      answeredFromMetadata = Some(true))
+    // The table has rows + 1 rows, one with a NULL c.
+    checkMetadataOnlyAggregate(
+      s"SELECT COUNT(c) FROM ${context.tableName}", Row(rows.toLong),
+      answeredFromMetadata = Some(true))
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "metadata-only MIN, MAX and COUNT(column) of a renamed and widened column on a tree of " +
+        "tight files",
+      "amt_metadata_only_tight_renamed_widened",
+      sqlConfs = leafPackingConfs,
+      tableSchema = "id INT, c INT",
+      amtFeature = AdaptiveMetadataTableFeature)(
+      setup = name => {
+        sql(s"ALTER TABLE $name SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')")
+        appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles, rowsPerFile = 3,
+          columnExprs = Seq("CAST(id AS INT)", "IF(id = 5, NULL, CAST(id AS INT))"))
+        sql(s"ALTER TABLE $name RENAME COLUMN c TO r")
+        sql(s"ALTER TABLE $name ALTER COLUMN r TYPE BIGINT")
+        sql(s"INSERT INTO $name VALUES (${3 * leafPackedFiles}, CAST(3000000000 AS BIGINT))")
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (-1, CAST(7 AS BIGINT))"))) { context =>
+    // Non-null values: 3N - 1 from the INT rows of the files, plus the two rows inserted after
+    // the widening.
+    val nonNull = 3L * leafPackedFiles + 1
+    // MIN is the INT row with value 0, written before the widening; MAX is the BIGINT row.
+    checkMetadataOnlyAggregate(
+      s"SELECT MIN(r) FROM ${context.tableName}", Row(0L), answeredFromMetadata = Some(true))
+    checkMetadataOnlyAggregate(
+      s"SELECT MAX(r) FROM ${context.tableName}", Row(3000000000L),
+      answeredFromMetadata = Some(true))
+    checkMetadataOnlyAggregate(
+      s"SELECT COUNT(r) FROM ${context.tableName}", Row(nonNull), answeredFromMetadata = Some(true))
+  }
+
   private def fileWithStats(stats: String): AddFile =
     AddFile(
       "file.parquet", Map.empty, size = 1L, modificationTime = 1L, dataChange = true, stats = stats)
