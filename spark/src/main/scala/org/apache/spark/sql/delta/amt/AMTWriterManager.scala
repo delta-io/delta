@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.delta.{ConcurrentAMTCheckpointLandedException, CurrentTransactionInfo, DeltaErrors, DeltaLog, DeltaOperations, FullAMTWriteFailedWithConflict, LogSegment, MaintenanceOperation, Snapshot, WinningCommitMetrics}
-import org.apache.spark.sql.delta.actions.{Action, Checkpoint, ContentRoot, FileAction, LastManifestCommit}
+import org.apache.spark.sql.delta.actions.{Action, Checkpoint, ContentRoot, FileAction, LastManifestCommit, SidecarFile, SidecarType}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -213,7 +213,70 @@ case class SingleAMTWriteMetrics(
     // Number of json delta files in the pre-commit log segment folded into this checkpoint.
     numJsonsInSnapshotSinceLastCheckpoint: Long = -1L,
     // Detailed shape breakdown of an incremental write; None for a full rewrite.
-    incrementalWriteMetrics: Option[IncrementalAMTWriteMetrics] = None)
+    incrementalWriteMetrics: Option[IncrementalAMTWriteMetrics] = None,
+    // SetTransaction entries carried inline on the checkpoint action.
+    numInlineSetTransactions: Long = 0L,
+    // Non-content txn sidecars referenced by the new checkpoint, written plus reused.
+    numSetTransactionSidecars: Int = 0,
+    // Inline DomainMetadata entries of the system domains, which always stay inline (see
+    // AMTNonContentSidecars.isAlwaysInlineDomain).
+    numInlineSystemDomainMetadata: Long = 0L,
+    // Inline DomainMetadata entries of the other domains, which may spill to sidecars.
+    numInlineOtherDomainMetadata: Long = 0L,
+    // Non-content domain metadata sidecars referenced by the new checkpoint, written plus reused.
+    numDomainMetadataSidecars: Int = 0,
+    // Non-content txn sidecars written by this write.
+    numTxnSidecarsWritten: Int = 0,
+    // Non-content txn sidecars reused from the previous checkpoint by this write.
+    numTxnSidecarsReused: Int = 0,
+    // Non-content domain metadata sidecars written by this write.
+    numDomainMetadataSidecarsWritten: Int = 0,
+    // Non-content domain metadata sidecars reused from the previous checkpoint by this write.
+    numDomainMetadataSidecarsReused: Int = 0,
+    // The previous checkpoint's txn sidecars without a count tag, which block the reuse of the
+    // txn sidecars (see AMTNonContentSidecarWriter.planReuse). 0 for a full rewrite.
+    numTxnSidecarsWithoutCountTag: Int = 0,
+    // The previous checkpoint's domain metadata sidecars without a count tag, which block the
+    // reuse of the domain metadata sidecars (see AMTNonContentSidecarWriter.planReuse). 0 for a
+    // full rewrite.
+    numDomainMetadataSidecarWithoutCountTag: Int = 0,
+    // Total size of the non-content sidecars referenced by the new checkpoint, in bytes.
+    nonContentSidecarSizeInBytes: Long = 0L) {
+
+  /**
+   * These metrics with the inline and sidecar counts and the non-content sidecar fields set from
+   * the non-content part `nonContent` of the checkpoint.
+   */
+  def withNonContentSidecarMetrics(nonContent: AMTNonContentWriteResult): SingleAMTWriteMetrics = {
+    val sidecarMetrics = nonContent.metrics
+    copy(
+      numInlineSetTransactions = nonContent.numInlineSetTransactions,
+      numSetTransactionSidecars = nonContent.numSetTransactionSidecars,
+      numInlineSystemDomainMetadata = nonContent.numInlineSystemDomainMetadata,
+      numInlineOtherDomainMetadata = nonContent.numInlineOtherDomainMetadata,
+      numDomainMetadataSidecars = nonContent.numDomainMetadataSidecars,
+      numTxnSidecarsWritten = sidecarMetrics.numTxnSidecarsWritten,
+      numTxnSidecarsReused = sidecarMetrics.numTxnSidecarsReused,
+      numDomainMetadataSidecarsWritten = sidecarMetrics.numDomainMetadataSidecarsWritten,
+      numDomainMetadataSidecarsReused = sidecarMetrics.numDomainMetadataSidecarsReused,
+      nonContentSidecarSizeInBytes = sidecarMetrics.nonContentSidecarSizeInBytes)
+  }
+
+  /**
+   * These metrics with the counts of the previous checkpoint's non-content sidecars
+   * `oldSidecars` that have no count tag, per kind. Such a sidecar blocks the reuse of its kind
+   * (see [[AMTNonContentSidecarWriter.planReuse]]).
+   */
+  def withOldSidecarsWithoutCountTag(oldSidecars: Seq[SidecarFile]): SingleAMTWriteMetrics = {
+    def numWithoutCountTag(sidecarType: String): Int =
+      AMTNonContentSidecars.sidecarsOfType(oldSidecars, sidecarType)
+        .count(AMTNonContentSidecars.numEntries(_).isEmpty)
+    copy(
+      numTxnSidecarsWithoutCountTag = numWithoutCountTag(SidecarType.Type.Txn),
+      numDomainMetadataSidecarWithoutCountTag =
+        numWithoutCountTag(SidecarType.Type.DomainMetadata))
+  }
+}
 
 object SingleAMTWriteMetrics {
   def apply(

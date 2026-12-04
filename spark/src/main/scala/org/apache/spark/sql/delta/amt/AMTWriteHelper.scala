@@ -151,6 +151,7 @@ object AMTWriteHelper extends DeltaLogging {
       numSetTransactions = nonContentWriteResult.numSetTransactions,
       numDomainMetadata = nonContentWriteResult.numDomainMetadata,
       incrementalWriteMetrics = None)
+      .withNonContentSidecarMetrics(nonContentWriteResult)
     AMTWriteResult(
       contentRootVersion = contentTreeVersion,
       checkpoint = checkpoint,
@@ -203,8 +204,7 @@ object AMTWriteHelper extends DeltaLogging {
         inlineTxns = contentRootVersionSetTxns,
         inlineDomainMetadata = contentRootVersionDomainMetadata,
         sidecars = Seq.empty,
-        numTxnsInSidecars = 0L,
-        numDomainMetadataInSidecars = 0L)
+        metrics = AMTNonContentSidecarMetrics.none)
     }
   }
 

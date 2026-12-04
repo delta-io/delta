@@ -42,23 +42,72 @@ import org.apache.spark.util.SerializableConfiguration
  * @param inlineTxns                  the set transactions carried on the checkpoint action.
  * @param inlineDomainMetadata        the domain metadata carried on the checkpoint action.
  * @param sidecars                    the non-content sidecars the checkpoint references.
- * @param numTxnsInSidecars           the set transactions the txn sidecars carry, from their
- *                                    count tags.
- * @param numDomainMetadataInSidecars the domain metadata entries the domain metadata sidecars
- *                                    carry, from their count tags.
+ * @param metrics                     the entries the sidecars carry and the sidecars written and
+ *                                    reused by this write.
  */
 case class AMTNonContentWriteResult(
     inlineTxns: Seq[SetTransaction],
     inlineDomainMetadata: Seq[DomainMetadata],
     sidecars: Seq[SidecarFile],
-    numTxnsInSidecars: Long,
-    numDomainMetadataInSidecars: Long) {
+    metrics: AMTNonContentSidecarMetrics) {
 
   /** All set transactions of the checkpoint, inline plus sidecar. */
-  def numSetTransactions: Long = inlineTxns.size + numTxnsInSidecars
+  def numSetTransactions: Long = inlineTxns.size + metrics.numTxnsInSidecars
 
   /** All domain metadata entries of the checkpoint, inline plus sidecar. */
-  def numDomainMetadata: Long = inlineDomainMetadata.size + numDomainMetadataInSidecars
+  def numDomainMetadata: Long = inlineDomainMetadata.size + metrics.numDomainMetadataInSidecars
+
+  /** The set transactions carried inline on the checkpoint action. */
+  def numInlineSetTransactions: Long = inlineTxns.size
+
+  /** The txn sidecars the checkpoint references, written plus reused. */
+  def numSetTransactionSidecars: Int =
+    AMTNonContentSidecars.sidecarsOfType(sidecars, SidecarType.Type.Txn).size
+
+  /**
+   * The inline domains that always stay inline, as
+   * [[AMTNonContentSidecars.isAlwaysInlineDomain]] defines them.
+   */
+  def numInlineSystemDomainMetadata: Long =
+    inlineDomainMetadata.count(dm => AMTNonContentSidecars.isAlwaysInlineDomain(dm.domain))
+
+  /** The inline domains that are not always inline, that is spillable ones kept inline. */
+  def numInlineOtherDomainMetadata: Long =
+    inlineDomainMetadata.size - numInlineSystemDomainMetadata
+
+  /** The domain metadata sidecars the checkpoint references, written plus reused. */
+  def numDomainMetadataSidecars: Int =
+    AMTNonContentSidecars.sidecarsOfType(sidecars, SidecarType.Type.DomainMetadata).size
+}
+
+/**
+ * The non-content sidecars of one AMT checkpoint write, as reported in [[SingleAMTWriteMetrics]].
+ *
+ * @param numTxnsInSidecars                the set transactions the txn sidecars carry, from their
+ *                                         count tags.
+ * @param numDomainMetadataInSidecars      the domain metadata entries the domain metadata
+ *                                         sidecars carry, from their count tags.
+ * @param numTxnSidecarsWritten            the txn sidecars this write created.
+ * @param numTxnSidecarsReused             the old checkpoint's txn sidecars this write
+ *                                         references again unread.
+ * @param numDomainMetadataSidecarsWritten the domain metadata sidecars this write created.
+ * @param numDomainMetadataSidecarsReused  the old checkpoint's domain metadata sidecars this
+ *                                         write references again unread.
+ * @param nonContentSidecarSizeInBytes     the total size of the non-content sidecars the new
+ *                                         checkpoint references, written plus reused.
+ */
+case class AMTNonContentSidecarMetrics(
+    numTxnsInSidecars: Long,
+    numDomainMetadataInSidecars: Long,
+    numTxnSidecarsWritten: Int,
+    numTxnSidecarsReused: Int,
+    numDomainMetadataSidecarsWritten: Int,
+    numDomainMetadataSidecarsReused: Int,
+    nonContentSidecarSizeInBytes: Long)
+
+object AMTNonContentSidecarMetrics {
+  /** No non-content sidecar written or referenced. */
+  val none: AMTNonContentSidecarMetrics = AMTNonContentSidecarMetrics(0L, 0L, 0, 0, 0, 0, 0L)
 }
 
 /**
@@ -210,7 +259,8 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
         throw SparkException.internalError(
           "Non-content sidecars can be reused only when the sidecar write switch is on.")
       }
-      return AMTNonContentWriteResult(txns, domainMetadata, Seq.empty, 0L, 0L)
+      return AMTNonContentWriteResult(
+        txns, domainMetadata, Seq.empty, AMTNonContentSidecarMetrics.none)
     }
     val SidecarLimits(txnThreshold, dmThreshold, maxEntriesPerSidecar) = sidecarLimits(spark)
 
@@ -259,12 +309,22 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
     // Every referenced sidecar carries its count tag: written ones by this writer, reused ones
     // because planReuse requires it.
     def entriesIn(sidecars: Seq[SidecarFile]): Long = sidecars.flatMap(numEntries).sum
+    // A kind either references its old sidecars alone or writes all of its sidecars afresh.
+    val numTxnSidecarsReused = reusePlan.reusedTxnSidecars.map(_.size).getOrElse(0)
+    val numDmSidecarsReused = reusePlan.reusedDomainMetadataSidecars.map(_.size).getOrElse(0)
+    val sidecars = txnSidecars ++ dmSidecars
     AMTNonContentWriteResult(
       inlineTxns = inlineTxns,
       inlineDomainMetadata = inlineDms,
-      sidecars = txnSidecars ++ dmSidecars,
-      numTxnsInSidecars = entriesIn(txnSidecars),
-      numDomainMetadataInSidecars = entriesIn(dmSidecars))
+      sidecars = sidecars,
+      metrics = AMTNonContentSidecarMetrics(
+        numTxnsInSidecars = entriesIn(txnSidecars),
+        numDomainMetadataInSidecars = entriesIn(dmSidecars),
+        numTxnSidecarsWritten = txnSidecars.size - numTxnSidecarsReused,
+        numTxnSidecarsReused = numTxnSidecarsReused,
+        numDomainMetadataSidecarsWritten = dmSidecars.size - numDmSidecarsReused,
+        numDomainMetadataSidecarsReused = numDmSidecarsReused,
+        nonContentSidecarSizeInBytes = sidecars.map(_.sizeInBytes).sum))
   }
 
   /**
