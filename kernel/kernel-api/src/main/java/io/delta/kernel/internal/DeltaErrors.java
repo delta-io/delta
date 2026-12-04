@@ -242,6 +242,11 @@ public final class DeltaErrors {
     return new KernelException(message);
   }
 
+  public static KernelException voidTypeDataWriteNotSupported() {
+    return new KernelException(
+        "Writing data files to a table whose schema contains a VOID type is not supported yet.");
+  }
+
   public static KernelException unsupportedDataType(DataType dataType) {
     return new KernelException("Kernel doesn't support writing data of type: " + dataType);
   }
@@ -472,11 +477,6 @@ public final class DeltaErrors {
 
   public static KernelException protocolChangedException(long attemptVersion) {
     return new ProtocolChangedException(attemptVersion);
-  }
-
-  public static KernelException voidTypeEncountered() {
-    return new KernelException(
-        "Failed to parse the schema. Encountered unsupported Delta data type: VOID");
   }
 
   public static KernelException cannotModifyTableProperty(String key) {

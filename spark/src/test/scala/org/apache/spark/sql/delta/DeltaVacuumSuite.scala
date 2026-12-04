@@ -30,7 +30,7 @@ import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, Metadata, Remove
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.VacuumCommand
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.fuzzer.{OptimisticTransactionPhases, PhaseLockingTransactionExecutionObserver => TransactionObserver}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
@@ -63,7 +63,7 @@ trait DeltaVacuumSuiteBase extends QueryTest
   with DeltaSQLTestUtils
   with DeletionVectorsTestUtils
   with DeltaTestUtilsForTempViews
-  with CatalogOwnedTestBaseSuite {
+  with CatalogManagedTestBaseSuite {
 
   private def executeWithEnvironment(file: File)(f: (File, ManualClock) => Unit): Unit = {
     val clock = new ManualClock()
@@ -812,6 +812,47 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
           CheckFiles(Seq("_underscore_col_=10/test.txt", "_underscore_col_=10/test2.txt"))
         )
       }
+    }
+  }
+
+  test("vacuum using inventory does not touch files in a nested hidden directory") {
+    withEnvironment { (tempDir, clock) =>
+      val table = DeltaTableV2(spark, tempDir, clock)
+      val txn = table.startTransaction()
+      val schema = new StructType()
+        .add("p", IntegerType).add("_q", IntegerType).add("n", IntegerType)
+      // `_q=2` is a partition directory, so it is not hidden even though it starts with `_`.
+      val metadata = Metadata(schemaString = schema.json, partitionColumns = Seq("p", "_q"))
+      val version = txn.commitActions(
+        DeltaOperations.CreateTable(metadata, isManaged = true), metadata)
+      setCommitClock(table, version, clock)
+      val dataPath = table.deltaLog.dataPath
+      val committedFile = "p=1/_q=2/file1.txt"
+      val visibleFiles = Seq("file2.txt", "p=1/_q=2/file3.txt")
+      // Each of these has a hidden segment below the first one: a hidden directory under a
+      // partition directory, or a hidden file name. Inventory VACUUM used to check the whole
+      // relative path as one name, so it deleted all of them; the filesystem listing never did.
+      val hiddenFiles = Seq(
+        "p=1/_hidden/file4.txt",
+        "p=1/.hidden/file5.txt",
+        "p=1/_q=2/_hidden/nested/file6.txt",
+        "p=1/_q=2/.file7.txt")
+      val data = (committedFile +: (visibleFiles ++ hiddenFiles)).map { file =>
+        Row(s"$dataPath/$file", 300000L, false, 0L)
+      } :+ Row(s"$dataPath", 300000L, true, 0L)
+      val inventory = spark.createDataFrame(spark.sparkContext.parallelize(data),
+        VacuumCommand.INVENTORY_SCHEMA)
+      val operations: Seq[Operation] =
+        Seq(CreateFile(committedFile, commitToActionLog = true, Map("p" -> "1", "_q" -> "2"))) ++
+          (visibleFiles ++ hiddenFiles).map(CreateFile(_, commitToActionLog = false)) ++
+          Seq(
+            AdvanceClock(defaultTombstoneInterval + 1000),
+            GCByInventory(dryRun = true, expectedDf = visibleFiles.map(f => s"$dataPath/$f"),
+              inventory = Some(inventory)),
+            GCByInventory(dryRun = false, expectedDf = Seq(tempDir), inventory = Some(inventory)),
+            CheckFiles(committedFile +: hiddenFiles),
+            CheckFiles(visibleFiles, exist = false))
+      gcTest(table, clock)(operations: _*)
     }
   }
 

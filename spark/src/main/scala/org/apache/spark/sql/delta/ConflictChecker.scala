@@ -146,9 +146,11 @@ object CurrentTransactionInfo {
 
 /**
  * Summary of the Winning commit against which we want to check the conflict
- * @param actions - delta log actions committed by the winning commit
+ * @param actions - delta log actions committed by the winning commit. An inline AMT manifest
+ *                  commit's AddFile and RemoveFile actions come from its tree (see
+ *                  [[SingleCommit.getActionsIterator]]).
  * @param fileStatus - descriptor for the commit file
- * @param readTimeMs - time taken to read the commit file
+ * @param readTimeMs - time taken to read `actions`
  */
 private[delta] class WinningCommitSummary(
       val actions: Seq[Action],
@@ -254,10 +256,9 @@ object WinningCommitSummary {
       fileStatus: FileStatus): WinningCommitSummary = {
     val startTimeNs = System.nanoTime()
 
-    val actions = deltaLog.store.read(
-      fileStatus,
-      deltaLog.newDeltaHadoopConf()
-    ).map(Action.fromJson)
+    val actions = SingleCommit(deltaLog, FileNames.deltaVersion(fileStatus), fileStatus)
+      .getActionsIterator()
+      .processAndClose(_.toList)
 
     val readTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTimeNs)
 

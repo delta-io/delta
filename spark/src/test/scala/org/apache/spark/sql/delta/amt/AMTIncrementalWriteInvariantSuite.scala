@@ -44,7 +44,8 @@ class AMTIncrementalWriteInvariantSuite extends AMTIncrementalWriteTestBase {
       attemptVersion = 1L,
       actionsToCommit = actionsToCommit,
       tableRoot = new org.apache.hadoop.fs.Path("s3://bucket/prefix/amt_test_table"),
-      useDeletionVectorObjectIdentity = true)
+      useDeletionVectorObjectIdentity = true,
+      minSetTransactionRetentionTimestamp = None)
 
   test("writeIncremental rejects intermediate commits with a hole up to attemptVersion") {
     withSQLConf(leafPackingConfs: _*) {
