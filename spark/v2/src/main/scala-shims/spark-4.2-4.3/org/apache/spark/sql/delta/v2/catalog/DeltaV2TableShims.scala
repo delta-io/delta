@@ -45,6 +45,7 @@ private[v2] abstract class DeltaV2TableShims extends SupportsSchemaEvolution wit
   protected def kernelEngine(): KernelEngine
   protected def initialSnapshot(): Snapshot
   protected def catalogTable(): Option[CatalogTable]
+  protected def requireSupportedDelete(): Unit
 
   /**
    * Whether an analyzer-proposed schema-evolution column change (adding a column or widening a
@@ -74,9 +75,11 @@ private[v2] abstract class DeltaV2TableShims extends SupportsSchemaEvolution wit
       case _ => false
     }
 
-  override def deleteWhere(predicates: Array[Predicate]): Unit =
+  override def deleteWhere(predicates: Array[Predicate]): Unit = {
+    requireSupportedDelete()
     DeltaMetadataOnlyDeleteExecutor
       .deleteWhere(kernelEngine(), initialSnapshot(), toJavaOptional(catalogTable()), predicates)
+  }
 }
 
 object DeltaV2TableShims {

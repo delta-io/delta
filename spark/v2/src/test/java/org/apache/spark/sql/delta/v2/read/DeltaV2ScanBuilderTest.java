@@ -869,7 +869,9 @@ public class DeltaV2ScanBuilderTest extends DeltaV2TestBase {
             partitionSchema,
             tableSchema,
             Option.empty(),
-            options);
+            options,
+            filters -> scala.runtime.BoxedUnit.UNIT,
+            files -> scala.runtime.BoxedUnit.UNIT);
   }
 
   // Limit Pushdown Tests
