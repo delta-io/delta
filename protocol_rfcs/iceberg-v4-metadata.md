@@ -563,14 +563,14 @@ The file metadata fields are:
 
 The type of each field's `lower_bound` is given in the table. It is not the type of a table column. Only `lower_bound` is used. Readers must ignore the other fields of the stats struct.
 
-For `tags`, `lower_bound` is a variant object with one field per tag key. Each field name is the tag key. A null tag value is stored as a variant null. A non-null tag value is stored as a variant integer if it is the canonical decimal form of a signed 64-bit integer; otherwise, it is stored as a variant string. Writers may use any variant integer type that holds the value.
+For `tags`, `lower_bound` is a variant object with one field per tag key. Each field name is the tag key. A null tag value is stored as a variant null. Writers may store a non-null tag value as a variant integer only if the value is the canonical decimal form of a signed 64-bit integer. They may use any variant integer type that holds the value. Writers must store all other non-null tag values as variant strings.
 
 Canonical decimal form consists of ASCII digits `0` through `9`, with a leading `-` if and only if the integer is negative. It has no leading zeros, and zero is `0`.
 
-| Tag string | Stored variant type |
+| Tag string | Allowed variant types |
 | - | - |
-| `"42"`, `"-42"`, `"0"`, `"-9223372036854775808"` | Integer |
-| `"042"`, `"+42"`, `"-0"`, `"4.0"`, `" 42"`, `"9223372036854775808"` | String |
+| `"42"`, `"-42"`, `"0"`, `"-9223372036854775808"` | Integer or string |
+| `"042"`, `"+42"`, `"-0"`, `"4.0"`, `" 42"`, `"9223372036854775808"` | String only |
 
 #### Field ID Mapping
 
@@ -624,7 +624,7 @@ and the `domainMetadata` action is:
 
 An `add` with `"clusteringProvider": "z-order"` is stored in its `DATA` entry's `content_stats` as the string `"z-order"` in `lower_bound` (field ID 30001) of stats struct 30000.
 
-An `add` with `"tags": {"label": "042", "n": "42"}` stores the variant object `{"label": "042", "n": 42}` in `lower_bound` (field ID 30201) of stats struct 30200. The value `"042"` is a variant string, and `42` is a variant integer.
+An `add` with `"tags": {"label": "042", "n": "42"}` can store the variant object `{"label": "042", "n": 42}` in `lower_bound` (field ID 30201) of stats struct 30200. The value `"042"` must be a variant string. The value `"42"` can be the variant integer `42`, as shown, or the variant string `"42"`.
 
 ## Passthrough Fields
 
