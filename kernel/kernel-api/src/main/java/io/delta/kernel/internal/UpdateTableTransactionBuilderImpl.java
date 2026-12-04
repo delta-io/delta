@@ -167,6 +167,10 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
             descriptionOpt,
             updatedSchemaOpt,
             inputLogicalClusteringColumnsOpt);
+    checkArgument(
+        !isBlindAppend
+            || (!txnMetadata.newMetadata.isPresent() && !txnMetadata.newProtocol.isPresent()),
+        "withBlindAppend() does not support metadata or protocol changes");
 
     return new TransactionImpl(
         false /* isCreateOrReplace */,

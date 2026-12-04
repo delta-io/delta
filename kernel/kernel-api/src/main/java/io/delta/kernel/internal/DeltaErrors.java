@@ -572,6 +572,15 @@ public final class DeltaErrors {
             tablePath));
   }
 
+  public static KernelException cannotAddFilesWithoutDataChangeInBlindAppend(String tablePath) {
+    return new KernelException(
+        String.format(
+            "Cannot add files with dataChange=false in a blind append. The transaction was built "
+                + "with withBlindAppend() and tried to add a file with dataChange=false to "
+                + "table `%s`.",
+            tablePath));
+  }
+
   public static KernelException cdfMixedAddRemoveNotSupported(String tablePath) {
     return new KernelException(
         String.format(

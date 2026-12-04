@@ -578,6 +578,10 @@ public class TransactionImpl implements Transaction {
                     }
                     if (!action.isNullAt(ADD_FILE_ORDINAL)) {
                       AddFile addFile = new AddFile(action.getStruct(ADD_FILE_ORDINAL));
+                      if (isBlindAppend && !addFile.getDataChange()) {
+                        throw DeltaErrors.cannotAddFilesWithoutDataChangeInBlindAppend(
+                            dataPath.toString());
+                      }
                       if (isCdfEnabled && addFile.getDataChange()) {
                         hasAddWithDataChange.set(true);
                         if (hasRemoveWithDataChange.get()) {
