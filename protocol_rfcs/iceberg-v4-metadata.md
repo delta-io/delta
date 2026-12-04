@@ -396,7 +396,7 @@ Only `EXISTING`, `ADDED`, and `MODIFIED` entries are live (visible to scans). `D
   new DATA entry with updated metadata exists elsewhere in the tree as the live entry for this file path.
 - `MODIFIED` (4): When a data file's deletion vector is updated. Live.
 
-Non-live entries are transient: they are dropped in the next manifest commit that rewrites the affected manifest (root or leaf).
+Non-live entries are transient: they are dropped in the next manifest commit that rewrites the affected manifest (root or leaf). For a `DATA_MANIFEST` entry, `MODIFIED` means that its `manifest_info.dv` changed in this tree, and `DELETED` means that the leaf manifest was removed as described in [Removing a Leaf Manifest](#removing-a-leaf-manifest).
 
 **Inheritance:** Inheritance applies only to leaf manifest entries inheriting from the root. Following the [Iceberg specification](https://iceberg.apache.org/spec/#sequence-number-inheritance):
 
@@ -456,12 +456,9 @@ Summary information for `content_type` = DATA_MANIFEST entries. Includes the man
 
 MDVs track which entries in a leaf manifest are not live. The `dv` field in `manifest_info` contains all invalidated positions (cumulative, used for reading). The `deleted_positions` and `replaced_positions` fields in `tracking` represent what changed in the current commit only (used for CDF). All three bitmaps are encoded using the [Mumbling bitmap](https://iceberg.apache.org/mumbling-spec/) spec:
 
-- **`manifest_info.dv`**: Cumulative set of all invalidated positions. Grows
-  monotonically. Used by readers to skip entries.
-- **`tracking.deleted_positions`**: Positions newly deleted in this
-  commit (for CDF).
-- **`tracking.replaced_positions`**: Positions newly replaced in this
-  commit (for CDF).
+- **`manifest_info.dv`**: Cumulative set of all invalidated positions. Grows monotonically. Used by readers to skip entries. A `DELETED` entry excludes the positions its own commit removed (see [Removing a Leaf Manifest](#removing-a-leaf-manifest)).
+- **`tracking.deleted_positions`**: Positions newly deleted in this commit (for CDF).
+- **`tracking.replaced_positions`**: Positions newly replaced in this commit (for CDF).
 
 A position cannot be set in both `deleted_positions` and `replaced_positions` simultaneously.
 
@@ -668,6 +665,7 @@ A reader derives an inline manifest commit's file actions from its tree as follo
 
 - A `DATA` entry in the root manifest, or in a leaf manifest referenced by an `ADDED` `DATA_MANIFEST` entry, produces an `add` if its status is `ADDED` or `MODIFIED`, and a `remove` if its status is `DELETED` or `REPLACED`.
 - Leaf entries at positions set in a `DATA_MANIFEST` entry's `tracking.deleted_positions` or `tracking.replaced_positions` produce `remove`s.
+- The live entries of a leaf manifest whose `DATA_MANIFEST` entry is `DELETED` produce `remove`s (see [Removing a Leaf Manifest](#removing-a-leaf-manifest)).
 
 Each action is converted as described in [Stats Reconciliation](#stats-reconciliation), [Partition Values](#partition-values), and [Passthrough Fields](#passthrough-fields), with `dataChange` taken from the commit's `commitInfo.dataChange`. Readers must not derive any commit's file actions from a deferred manifest commit's tree.
 
@@ -690,6 +688,21 @@ DATA_MANIFEST entry:
 ```
 
 When reading a leaf manifest, readers must check the `DATA_MANIFEST` entry for a non-null `manifest_info.dv`. If present, deserialize the bitmap and skip entries at positions marked in it.
+
+### Removing a Leaf Manifest
+
+The *live entries* of a leaf manifest are its entries with status `EXISTING`, `ADDED`, or `MODIFIED` whose positions are not set in its `DATA_MANIFEST` entry's `manifest_info.dv`. A leaf manifest leaves the tree in one of two ways. A writer *drops* a leaf by not referencing it from the new root manifest, which records no file change; it may do so only if the file of every live entry is live with the same deletion vector elsewhere in the new tree, for example after [manifest compaction](#manifest-compaction) moved the live entries into a new leaf manifest.
+
+A writer *marks* a leaf `DELETED` by setting its `DATA_MANIFEST` entry to status `DELETED`, which records that the commit removed every live entry of the leaf. A writer must not mark a leaf `DELETED` while the file of any live entry is still live with the same deletion vector elsewhere in the tree; it drops the leaf instead. A `DELETED` `DATA_MANIFEST` entry sets neither `tracking.deleted_positions` nor `tracking.replaced_positions`, and the next manifest commit drops it.
+
+When a commit removes the last live entries of a leaf manifest, the writer records the removal in one of two ways, and readers must accept both. The writer may set the `DATA_MANIFEST` entry to `MODIFIED` and add the positions to `manifest_info.dv` and to `tracking.deleted_positions` or `tracking.replaced_positions`, as for any other MDV change; the leaf then has no live entries, and a later manifest commit marks it `DELETED` or drops it without recording a further change. Or the writer may mark the leaf `DELETED` in the same commit. Its `manifest_info.dv` then holds the positions invalidated before the commit's own changes, including the positions removed by the log commits folded into the tree, and none of the positions the commit itself removes. Its live entries are then exactly the entries the commit removed.
+
+For example, a leaf manifest has entries 0 to 9, and its `manifest_info.dv` in the previous tree is {0-4}. A log commit removes entry 7, and the next inline manifest commit removes entries 5, 6, 8, and 9. The inline manifest commit's tree can record the leaf in either of these ways, and in both the remove of entry 7 belongs only to the log commit that made it:
+
+| `status` | `manifest_info.dv` | `tracking.deleted_positions` | Removes a reader derives for the inline manifest commit |
+|---|---|---|---|
+| `MODIFIED` | {0-9} | {5, 6, 8, 9} | 5, 6, 8, 9 |
+| `DELETED` | {0-4, 7} | none | 5, 6, 8, 9 |
 
 ## Reader Requirements for Adaptive Metadata
 
@@ -754,7 +767,7 @@ When `adaptiveMetadata` is supported and active, writers must:
     commit's file actions unless an inline manifest commit omits them
 ```
 
-The `status` field reflects what changed in the commit that produces the tree, not the original Delta log commit. Files from preceding log commits must be marked `EXISTING`. Only files added in the current commit are marked `ADDED`. In a deferred manifest commit the tree reflects a version before the commit, so step 5 does not apply and the commit's own file actions stay in the commit file. An inline manifest commit may omit its file actions (see [File Actions in the Delta Log](#file-actions-in-the-delta-log)).
+The `status` field reflects what changed in the commit that produces the tree, not the original Delta log commit. Files from preceding log commits must be marked `EXISTING`. Only files added in the current commit are marked `ADDED`. In a deferred manifest commit the tree reflects a version before the commit, so step 5 does not apply and the commit's own file actions stay in the commit file. An inline manifest commit may omit its file actions (see [File Actions in the Delta Log](#file-actions-in-the-delta-log)). A leaf manifest whose last live entries the commit removes may be marked `DELETED` instead of updating its MDV in step 3 (see [Removing a Leaf Manifest](#removing-a-leaf-manifest)).
 
 ## Conflict Resolution
 
