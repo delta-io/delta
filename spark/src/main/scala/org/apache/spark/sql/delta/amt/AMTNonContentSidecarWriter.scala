@@ -19,13 +19,14 @@ package org.apache.spark.sql.delta.amt
 import java.util.UUID
 
 import org.apache.spark.sql.delta.{Checkpoints, DeltaLog}
-import org.apache.spark.sql.delta.actions.{DomainMetadata, SetTransaction, SidecarFile, SidecarType, SingleAction}
+import org.apache.spark.sql.delta.actions.{Action, DomainMetadata, SetTransaction, SidecarFile, SidecarType, SingleAction}
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.mapreduce.Job
 
+import org.apache.spark.SparkException
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
@@ -61,6 +62,25 @@ case class AMTNonContentWriteResult(
 }
 
 /**
+ * A plan describing whether to reuse old non-content metadata sidecars or not, as decided by
+ * [[AMTNonContentSidecarWriter.planReuse]]. None for a kind means that the kind is recomputed
+ * from its full set and written afresh.
+ *
+ * @param reusedTxnSidecars            the old checkpoint's txn sidecars to reference again.
+ * @param reusedDomainMetadataSidecars the old checkpoint's domain metadata sidecars to reference
+ *                                     again.
+ */
+case class AMTNonContentSidecarReusePlan(
+    reusedTxnSidecars: Option[Seq[SidecarFile]],
+    reusedDomainMetadataSidecars: Option[Seq[SidecarFile]])
+
+object AMTNonContentSidecarReusePlan {
+  /** Recomputes both kinds. */
+  val none: AMTNonContentSidecarReusePlan =
+    AMTNonContentSidecarReusePlan(reusedTxnSidecars = None, reusedDomainMetadataSidecars = None)
+}
+
+/**
  * Writes the non-content sidecars of an AMT checkpoint (see [[AMTNonContentSidecars]]).
  *
  * Write policy, decided per kind on every manifest commit from the live set (no stored state),
@@ -79,9 +99,10 @@ case class AMTNonContentWriteResult(
  *    type, and is named `<type>-v<writeVersion>-<uuid>.parquet` by the task attempt that writes
  *    it.
  *
- * A spilled kind is written afresh on every manifest commit. The sidecars a later checkpoint no
- * longer references stay on storage as orphans, and so do the files of failed, retried or
- * speculative write task attempts.
+ * A spilled kind is written afresh on every manifest commit, with one exception: an incremental
+ * write reuses the old checkpoint's sidecars of a kind that did not change (see [[planReuse]]).
+ * Full rewrites never reuse sidecars. Sidecars that no checkpoint references anymore stay on
+ * storage as orphans, and so do the files of failed, retried or speculative write task attempts.
  */
 object AMTNonContentSidecarWriter extends DeltaLogging {
   import AMTNonContentSidecars._
@@ -90,55 +111,153 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
   private def writeEnabled(spark: SparkSession): Boolean =
     spark.sessionState.conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED)
 
+  /** The per-kind thresholds and the per-sidecar cap of the session's sidecar write confs. */
+  private case class SidecarLimits(
+      txnThreshold: Int,
+      domainMetadataThreshold: Int,
+      maxEntriesPerSidecar: Int)
+
+  private def sidecarLimits(spark: SparkSession): SidecarLimits = {
+    val conf = spark.sessionState.conf
+    SidecarLimits(
+      txnThreshold = conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD),
+      domainMetadataThreshold =
+        conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_DOMAIN_METADATA_THRESHOLD),
+      maxEntriesPerSidecar =
+        conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_MAX_ENTRIES_PER_SIDECAR))
+  }
+
   /**
-   * Writes a new set of sidecars for each non-content kind that is over its threshold, and splits
-   * the full post-checkpoint non-content sets into inline entries and those sidecars. With the
-   * write switch off, nothing is written and everything stays inline.
+   * Decides whether to reuse old non-content metadata sidecars or not. `newActions` are the
+   * actions of the window commits plus this commit.
+   * `txn` sidecars are reused only when:
+   *  - the sidecar write switch is on;
+   *  - no [[SetTransaction]] appears in `newActions`;
+   *  - the old checkpoint has txn sidecars and no set transaction inline;
+   *  - every old txn sidecar has a count tag, the counts add up to more than the current txn
+   *    threshold, and no count is above the current per-sidecar cap.
+   * `domainMetadata` sidecars are reused only when:
+   *  - the sidecar write switch is on;
+   *  - no [[DomainMetadata]] of a spillable domain, removals included, appears in `newActions`
+   *    (always-inline domains do not count);
+   *  - the old checkpoint has domain metadata sidecars and no spillable domain inline;
+   *  - every old domain metadata sidecar has a count tag, the counts add up to more than the
+   *    current domain metadata threshold, and no count is above the current per-sidecar cap.
+   * A kind that is not reused is recomputed: its old sidecars are read and it is written afresh.
+   *
+   * A reused txn kind keeps any txn that expired since the old checkpoint; readers drop expired
+   * txns when they read them, and the next rewrite of the kind prunes them.
+   */
+  def planReuse(
+      spark: SparkSession,
+      oldAMT: BaseAMTActionsResult,
+      newActions: Iterator[Action]): AMTNonContentSidecarReusePlan = {
+    if (!writeEnabled(spark)) return AMTNonContentSidecarReusePlan.none
+    var txnChanged = false
+    var domainMetadataChanged = false
+    newActions.foreach {
+      case _: SetTransaction => txnChanged = true
+      case dm: DomainMetadata if isSpillable(dm) => domainMetadataChanged = true
+      case _ =>
+    }
+    val limits = sidecarLimits(spark)
+    def reusable(
+        sidecarType: String,
+        changed: Boolean,
+        nothingInline: Boolean,
+        threshold: Int): Option[Seq[SidecarFile]] = {
+      val oldSidecars = sidecarsOfType(oldAMT.nonContentSidecars, sidecarType)
+      val oldSidecarCounts = oldSidecars.map(numEntries)
+      val reuse = !changed && nothingInline && oldSidecars.nonEmpty &&
+        oldSidecarCounts.forall(_.isDefined) && oldSidecarCounts.flatten.sum > threshold &&
+        oldSidecarCounts.flatten.forall(_ <= limits.maxEntriesPerSidecar)
+      if (reuse) Some(oldSidecars) else None
+    }
+    AMTNonContentSidecarReusePlan(
+      reusedTxnSidecars = reusable(
+        SidecarType.Type.Txn,
+        changed = txnChanged,
+        nothingInline = oldAMT.inlineSetTransactions.isEmpty,
+        threshold = limits.txnThreshold),
+      reusedDomainMetadataSidecars = reusable(
+        SidecarType.Type.DomainMetadata,
+        changed = domainMetadataChanged,
+        nothingInline = !oldAMT.inlineDomainMetadatas.exists(isSpillable),
+        threshold = limits.domainMetadataThreshold))
+  }
+
+  /**
+   * Splits the full post-checkpoint non-content sets into inline entries and sidecars.
    *
    * @param writeVersion   the version of the checkpoint being written, recorded in the names of
    *                       the new sidecars.
-   * @param txns           every live set transaction at the checkpoint version.
-   * @param domainMetadata every live domain at the checkpoint version.
+   * @param txns           all live set transactions at the checkpoint version. Empty when the
+   *                       txn sidecars are reused.
+   * @param domainMetadata all live domains at the checkpoint version. Only the always-inline
+   *                       domains when the domain metadata sidecars are reused.
+   * @param reusePlan      the kinds whose old sidecars are referenced again unread.
    */
   def writeSidecarsIfNeeded(
       spark: SparkSession,
       deltaLog: DeltaLog,
       writeVersion: Long,
       txns: Seq[SetTransaction],
-      domainMetadata: Seq[DomainMetadata]): AMTNonContentWriteResult = {
+      domainMetadata: Seq[DomainMetadata],
+      reusePlan: AMTNonContentSidecarReusePlan = AMTNonContentSidecarReusePlan.none)
+      : AMTNonContentWriteResult = {
     if (!writeEnabled(spark)) {
+      if (reusePlan != AMTNonContentSidecarReusePlan.none) {
+        throw SparkException.internalError(
+          "Non-content sidecars can be reused only when the sidecar write switch is on.")
+      }
       return AMTNonContentWriteResult(txns, domainMetadata, Seq.empty, 0L, 0L)
     }
-    val conf = spark.sessionState.conf
-    val txnThreshold = conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD)
-    val dmThreshold =
-      conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_DOMAIN_METADATA_THRESHOLD)
-    val maxEntriesPerSidecar =
-      conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_MAX_ENTRIES_PER_SIDECAR)
+    val SidecarLimits(txnThreshold, dmThreshold, maxEntriesPerSidecar) = sidecarLimits(spark)
 
-    // Txn kind: every txn spills once the count is strictly above the threshold.
-    val (inlineTxns, txnSidecars) = if (txns.size > txnThreshold) {
-      val writtenSidecar = writeSidecars(spark, deltaLog, SidecarType.Type.Txn, writeVersion,
-        txns.sortBy(_.appId).map(_.wrap).grouped(maxEntriesPerSidecar).toSeq)
-      (Seq.empty[SetTransaction], writtenSidecar)
-    } else {
-      (txns, Seq.empty[SidecarFile])
+    // Txn kind: a reused kind keeps its old sidecars; otherwise every txn spills once the count
+    // is strictly above the threshold.
+    val (inlineTxns, txnSidecars) = reusePlan.reusedTxnSidecars match {
+      case Some(reused) =>
+        if (txns.nonEmpty) {
+          throw SparkException.internalError(
+            "A reused txn kind must not carry set transactions inline.")
+        }
+        (txns, reused)
+      case None if txns.size > txnThreshold =>
+        val writtenSidecar = writeSidecars(spark, deltaLog, SidecarType.Type.Txn, writeVersion,
+          txns.sortBy(_.appId).map(_.wrap).grouped(maxEntriesPerSidecar).toSeq)
+        (Seq.empty[SetTransaction], writtenSidecar)
+      case None => (txns, Seq.empty[SidecarFile])
     }
 
-    // Domain metadata kind: the always-inline domains count towards the threshold but never
-    // spill, so the spillable domains stay inline only while all domains together fit within the
-    // threshold. Otherwise every spillable domain spills.
-    val (spillable, alwaysInline) = domainMetadata.partition(isSpillable)
-    val spillDms = spillable.nonEmpty && domainMetadata.size > dmThreshold
-    val (inlineDms, dmSidecars) = if (spillDms) {
-      val writtenSidecar = writeSidecars(spark, deltaLog, SidecarType.Type.DomainMetadata,
-        writeVersion, spillable.sortBy(_.domain).map(_.wrap).grouped(maxEntriesPerSidecar).toSeq)
-      (alwaysInline, writtenSidecar)
-    } else {
-      (domainMetadata, Seq.empty[SidecarFile])
+    // Domain metadata kind: a reused kind keeps its old sidecars. Otherwise the always-inline
+    // domains count towards the threshold but never spill, so the spillable domains stay inline
+    // only while all domains together fit within the threshold, and else every spillable domain
+    // spills.
+    val (inlineDms, dmSidecars) = reusePlan.reusedDomainMetadataSidecars match {
+      case Some(reused) =>
+        // planReuse requires that no spillable domain is inline and that none changed, so only
+        // always-inline domains can be here.
+        if (domainMetadata.exists(isSpillable)) {
+          throw SparkException.internalError(
+            "A reused domain metadata kind must not carry spillable domains inline.")
+        }
+        (domainMetadata, reused)
+      case None =>
+        val (spillable, alwaysInline) = domainMetadata.partition(isSpillable)
+        val spillDms = spillable.nonEmpty && domainMetadata.size > dmThreshold
+        if (spillDms) {
+          val writtenSidecar = writeSidecars(spark, deltaLog, SidecarType.Type.DomainMetadata,
+            writeVersion,
+            spillable.sortBy(_.domain).map(_.wrap).grouped(maxEntriesPerSidecar).toSeq)
+          (alwaysInline, writtenSidecar)
+        } else {
+          (domainMetadata, Seq.empty[SidecarFile])
+        }
     }
 
-    // Every sidecar written here carries its count tag.
+    // Every referenced sidecar carries its count tag: written ones by this writer, reused ones
+    // because planReuse requires it.
     def entriesIn(sidecars: Seq[SidecarFile]): Long = sidecars.flatMap(numEntries).sum
     AMTNonContentWriteResult(
       inlineTxns = inlineTxns,
