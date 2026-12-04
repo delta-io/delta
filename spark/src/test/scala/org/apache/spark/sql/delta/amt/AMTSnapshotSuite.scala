@@ -16,7 +16,10 @@
 
 package org.apache.spark.sql.delta.amt
 
-import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, Checkpoints, DeletionVectorsTestUtils, DeltaIllegalStateException, DeltaLog, DeltaOperations, Snapshot}
+import scala.collection.JavaConverters._
+
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, Checkpoints, DeletionVectorsTestUtils, DeltaColumnMapping, DeltaIllegalStateException, DeltaLog, DeltaOperations, Snapshot}
+import org.apache.spark.sql.delta.CatalogManagedTableMaintenanceOperation
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions.{Action, AddFile, Checkpoint, ContentRoot, RemoveFile}
 import org.apache.spark.sql.delta.actions.DeletionVectorDescriptor
@@ -24,11 +27,12 @@ import org.apache.spark.sql.delta.deletionvectors.ManifestBitmap
 import org.apache.spark.sql.delta.deletionvectors.RoaringBitmapArray
 import org.apache.spark.sql.delta.deletionvectors.RoaringBitmapArrayFormat
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.util.FileNames
+import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.col
 
@@ -862,6 +866,152 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
       "Reconstructed physical record count must match the committed file.")
     assert(reconstructed.head.numLogicalRecords.contains(2L),
       "Reconstructed logical record count must match the committed file.")
+  }
+
+
+  testAcrossAMTCheckpointScenarios(
+      "REORG APPLY (PURGE) leaves the next incremental and full trees without DVs or removals",
+      "amt_back_ref_purge_tree",
+      sqlConfs = leafPackingConfs ++ Seq(
+        DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true"))(
+      setup = name => {
+        appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles, rowsPerFile = 2)
+        // Deleting one row of a file leaves a DV on it; deleting both rows removes the file.
+        sql(s"DELETE FROM $name WHERE id IN (0, 2, 4)")
+        sql(s"DELETE FROM $name WHERE id IN (6, 7)")
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (99)"))) { context =>
+    val name = context.tableName
+    val deltaLog = context.postCheckpointSnapshot.deltaLog
+    val dvFiles = liveAddFiles(context.postCheckpointSnapshot).filter(_.deletionVector != null)
+    assert(dvFiles.size == 3 && dvFiles.forall(_.backReference.isDefined),
+      "precondition: three leaf-derived files must carry a DV before PURGE.")
+    val removedBeforePurge = getJsonOnlyChanges(deltaLog, 0).flatMap(_._2).collect {
+      case r: RemoveFile => r.path
+    }.toSet
+    val expectedIds = (0 until 2 * leafPackedFiles).filterNot(Set(0, 2, 4, 6, 7).contains) :+ 99
+    val expectedRows = expectedIds.map(Row(_))
+
+    val catalog = spark.sessionState.catalog
+    val identifier = TableIdentifier(name)
+    val catalogTable = catalog.getTableMetadata(identifier)
+    catalog.alterTable(catalogTable.copy(storage = catalogTable.storage.copy(
+      properties = catalogTable.storage.properties +
+        (CatalogManagedTableMaintenanceOperation.ALLOWED_OPERATIONS_PROPERTY ->
+          CatalogManagedTableMaintenanceOperation.DATA_REORGANIZATION))))
+    catalog.invalidateCachedTable(identifier)
+
+    sql(s"REORG TABLE $name APPLY (PURGE)")
+    val purgeSnapshot = deltaLog.update()
+    val purgeVersion = purgeSnapshot.version
+    val purgedFiles = liveAddFiles(purgeSnapshot)
+    val purgedWithDv = purgedFiles.filter(_.deletionVector != null).map(_.path)
+    assert(purgedWithDv.isEmpty, s"PURGE must leave no live file with a DV; got $purgedWithDv.")
+    checkAnswer(spark.read.table(name), expectedRows)
+
+    Seq(true, false).foreach { incremental =>
+      commitCheckpoint(deltaLogForName(name), incremental = incremental)
+      // Reads the table from a cold log, so the files come from the tree.
+      DeltaLog.clearCache()
+      val snapshot = deltaLogForName(name).update()
+      val provider = amtProvider(snapshot).getOrElse(
+        fail(s"incremental=$incremental: expected an AMT tree."))
+      assert(provider.checkpointAction.contentRoot.isIncremental.contains(incremental),
+        s"incremental=$incremental: the checkpoint must be incremental=$incremental.")
+      assert(provider.checkpointVersion >= purgeVersion,
+        s"incremental=$incremental: the tree at v${provider.checkpointVersion} must cover " +
+          s"the PURGE commit at v$purgeVersion.")
+      val treeFiles = amtFilesInTree(snapshot)
+      val treeWithDv = treeFiles.filter(_.deletionVector != null).map(_.path)
+      assert(treeWithDv.isEmpty,
+        s"incremental=$incremental: the tree must hold no file with a DV; got $treeWithDv.")
+      assert(!treeFiles.exists(f => removedBeforePurge.contains(f.path)),
+        s"incremental=$incremental: the tree must hold no removed file.")
+      assert(treeFiles.map(_.path).toSet == purgedFiles.map(_.path).toSet,
+        s"incremental=$incremental: the tree must hold the files PURGE left live.")
+      val crc = snapshot.deltaLog.readChecksum(snapshot.version).getOrElse(
+        fail(s"expected a CRC at version ${snapshot.version}."))
+      assert(crc.numFiles == treeFiles.size && crc.tableSizeBytes == treeFiles.map(_.size).sum,
+        s"incremental=$incremental: the CRC must count the tree's live files; got " +
+          s"${crc.numFiles} files and ${crc.tableSizeBytes} bytes.")
+      checkAnswer(spark.read.table(name), expectedRows)
+    }
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "REORG APPLY (PURGE) rewrites files without a dropped column's stats",
+      "amt_back_ref_purge_dropped_column",
+      sqlConfs = leafPackingConfs,
+      tableSchema = "id INT, c INT")(
+      setup = name => {
+        appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles,
+          columnExprs = Seq("CAST(id AS INT)", "CAST(id AS INT)"))
+        sql(s"ALTER TABLE $name DROP COLUMN c")
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (99)"))) { context =>
+    val name = context.tableName
+    val deltaLog = context.postCheckpointSnapshot.deltaLog
+    val idPhysical = DeltaColumnMapping.getPhysicalName(
+      context.postCheckpointSnapshot.metadata.schema("id"))
+    // The tree drops the stats of a column that is no longer in the schema, so the dropped
+    // column's stats are read from the commit files, which still carry them.
+    val droppedPhysical = liveAddFilesFromLog(deltaLog)
+      .flatMap(add => JsonUtils.mapper.readTree(add.stats).path("minValues").fieldNames().asScala)
+      .find(_ != idPhysical)
+      .getOrElse(fail("precondition: a file must carry stats for the dropped column."))
+    // Paths of the files live before PURGE whose stats still hold the dropped column.
+    val pathsWithDropped = liveAddFilesFromLog(deltaLog)
+      .filter(_.stats.contains(droppedPhysical)).map(_.path).toSet
+    assert(context.provider.leaves.size >= 2, "precondition: expected at least two leaves.")
+    val leafPaths = liveAddFiles(context.postCheckpointSnapshot)
+      .filter(_.backReference.isDefined).map(_.path).toSet
+    assert(pathsWithDropped.intersect(leafPaths).nonEmpty,
+      "precondition: a leaf file must carry the dropped column.")
+    val expectedRows = ((0 until leafPackedFiles) :+ 99).map(Row(_))
+
+    val catalog = spark.sessionState.catalog
+    val identifier = TableIdentifier(name)
+    val catalogTable = catalog.getTableMetadata(identifier)
+    catalog.alterTable(catalogTable.copy(storage = catalogTable.storage.copy(
+      properties = catalogTable.storage.properties +
+        (CatalogManagedTableMaintenanceOperation.ALLOWED_OPERATIONS_PROPERTY ->
+          CatalogManagedTableMaintenanceOperation.DATA_REORGANIZATION))))
+    catalog.invalidateCachedTable(identifier)
+
+    sql(s"REORG TABLE $name APPLY (PURGE)")
+    val purgeSnapshot = deltaLog.update()
+    val purgeVersion = purgeSnapshot.version
+    val rewritten = actionsAt(deltaLog, purgeVersion).collect { case a: AddFile => a }
+    assert(rewritten.nonEmpty, "PURGE must rewrite files with the dropped column.")
+    val rewrittenWithDropped = rewritten.filter(_.stats.contains(droppedPhysical)).map(_.path)
+    assert(rewrittenWithDropped.isEmpty,
+      s"the rewritten files must carry no stats of the dropped column; got $rewrittenWithDropped.")
+    val purgedFiles = liveAddFiles(purgeSnapshot)
+    val purgedWithDropped = purgedFiles.map(_.path).filter(pathsWithDropped.contains)
+    assert(purgedWithDropped.isEmpty,
+      s"PURGE must leave no live file that carried the dropped column's stats; " +
+        s"got $purgedWithDropped.")
+    checkAnswer(spark.read.table(name), expectedRows)
+
+    Seq(true, false).foreach { incremental =>
+      commitCheckpoint(deltaLogForName(name), incremental = incremental)
+      // Reads the table from a cold log, so the files come from the tree.
+      DeltaLog.clearCache()
+      val snapshot = deltaLogForName(name).update()
+      val provider = amtProvider(snapshot).getOrElse(
+        fail(s"incremental=$incremental: expected an AMT tree."))
+      assert(provider.checkpointAction.contentRoot.isIncremental.contains(incremental),
+        s"incremental=$incremental: the checkpoint must be incremental=$incremental.")
+      assert(provider.checkpointVersion >= purgeVersion,
+        s"incremental=$incremental: the tree at v${provider.checkpointVersion} must cover " +
+          s"the PURGE commit at v$purgeVersion.")
+      val treeFiles = amtFilesInTree(snapshot)
+      assert(treeFiles.map(_.path).toSet == purgedFiles.map(_.path).toSet,
+        s"incremental=$incremental: the tree must hold the rewritten files.")
+      checkAnswer(spark.read.table(name), expectedRows)
+    }
   }
 
   testAcrossAMTCheckpointScenarios(
