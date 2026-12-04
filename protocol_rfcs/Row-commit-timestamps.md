@@ -33,6 +33,8 @@ An update that writes a new row version assigns a new Row Commit Timestamp. A pl
 * In-Commit Timestamps must be enabled. Their values are used as Row Commit Timestamps.
 * Checkpoints and log cleanup operations must retain the existing values.
 * Row Commit Timestamps reuse `add.modificationTime` as the file default, following the [Adaptive Metadata proposal](https://github.com/delta-io/delta/pull/8263). Neither feature requires the other to be enabled.
+* Row Commit Timestamps correspond logically to Iceberg V4's `_last_updated_timestamp`, with the file default in `modificationTime` corresponding to `snapshot_timestamp`. A non-null materialized timestamp takes precedence. Otherwise, the row inherits the file default.
+* Row Commit Timestamps must not be enabled together with `icebergWriterCompatV1` or `icebergWriterCompatV3`.
 
 ## Concurrency
 
@@ -41,6 +43,8 @@ On a retry, the timestamp is the final `inCommitTimestamp` of a successful commi
 ## Alternatives considered
 
 Current way: Use only row commit versions and extract timestamps from the commit files. Reading the commit history may involve scanning many commit files in the case of rows spanning a wide range of versions. Furthermore, the timestamp lookup is impossible if the relevant commit files have been removed by log cleanup.
+
+A centralized dictionary mapping Row Commit Versions to Row Commit Timestamps could reduce duplicated timestamp storage and potentially avoid the extra physical timestamp column. However, it would require additional protocol rules and its own lifecycle and maintenance procedures.
 
 ## Open questions
 
@@ -110,6 +114,7 @@ to false.
 - The materialized Row Commit Timestamp column name MUST be configured through  
 delta.rowTracking.materializedRowCommitTimestampColumnName.
 - The materialized Row Commit Timestamp column name must satisfy the same uniqueness requirements as the materialized Row Commit Version column name.
+- Row Commit Timestamps must not be enabled together with `icebergWriterCompatV1` or `icebergWriterCompatV3`.
 
 Enabling the feature on an existing table is supported. Writers must use each file's existing `modificationTime` as the initial default Row Commit Timestamp and preserve any existing non-null materialized Row Commit Timestamps. Initialization must not change existing `modificationTime` values or stable Row Commit Versions. For existing rows that inherit the file default, the initial Row Commit Timestamp may reflect a file rewrite rather than their last insert or update. Rows inserted or updated in the enablement commit follow the [writer requirements](#writer-requirements-for-row-commit-timestamps) below.
 
@@ -155,21 +160,19 @@ I.e., readers must use the `modificationTime` of the `add` or `remove` action fo
 
 ## Writer Requirements for Row Commit Timestamps
 
-The writer requirements for Row Commit Versions apply correspondingly to Row Commit Timestamps when `rowCommitTimestamp` is present in the protocol with the timestamp-specific rules below. When Row Commit Timestamps are enabled, writers must satisfy the following additional requirements:
+The writer requirements for Row Commit Versions apply correspondingly to Row Commit Timestamps when `rowCommitTimestamp` is present in the protocol with the timestamp-specific rules below. The requirement to preserve `defaultRowCommitVersion` in recommitted `add` actions does not apply to `modificationTime`. When Row Commit Timestamps are enabled, writers must satisfy the following additional requirements:
 
 - Writers must set `modificationTime` in `add` actions for newly written or restored data files to the successful commit's final `inCommitTimestamp`. If a retry changes that timestamp, writers must update these defaults accordingly.
-- Writers must preserve the previously committed `modificationTime` in recommitted `add` actions, except during RESTORE.
 - Writers must set `modificationTime` in new `remove` actions to the value from the removed logical file's corresponding committed `add` action.
 - Writers must preserve `modificationTime` in checkpointed `add` and `remove` actions and in recommitted `remove` actions.
-- Writers must ensure every written row has a resolvable Row Commit Timestamp, either from a non-null materialized value or from the file's `modificationTime`.
-  - Writers must preserve the Row Commit Timestamps of rows that are copied (but not updated) using materialized Row Commit Timestamps.
-    - The preserved Row Commit Timestamp must equal the resolved Commit Timestamp of the same logical row before it was copied.
-    - Materialized Row Commit Timestamps must be written to the column determined by `delta.rowTracking.materializedRowCommitTimestampColumnName` in the `configuration` of the table's `metaData` action.
-    For newly inserted or updated rows, the materialized column must be absent or set to `NULL`, making these rows inherit the file default.
-  - Writers must preserve the stable Row Commit Version together with the Row Commit Timestamp for rows copied without an update.
-  - Writers performing RESTORE must preserve each restored row's historical Row Commit Timestamp.
-    - Existing non-null materialized Row Commit Timestamps must be preserved.
-    - For restored rows whose materialized timestamp is `null` or whose materialized column is absent, writers must materialize the historical file's `modificationTime` so that the restored file's new `modificationTime` does not change their Row Commit Timestamp.
+- Writers must preserve the Row Commit Timestamps of rows that are copied (but not updated) using materialized Row Commit Timestamps.
+  - The preserved Row Commit Timestamp must equal the resolved Commit Timestamp of the same logical row before it was copied.
+  - Materialized Row Commit Timestamps must be written to the column determined by `delta.rowTracking.materializedRowCommitTimestampColumnName` in the `configuration` of the table's `metaData` action.
+  For newly inserted or updated rows, the materialized column must be absent or set to `NULL`, making these rows inherit the file default.
+- Writers must preserve the stable Row Commit Version together with the Row Commit Timestamp for rows copied without an update.
+- Writers performing RESTORE must preserve each restored row's historical Row Commit Timestamp.
+  - Existing non-null materialized Row Commit Timestamps must be preserved.
+  - For restored rows whose materialized timestamp is `null` or whose materialized column is absent, writers must materialize the historical file's `modificationTime` so that the restored file's new `modificationTime` does not change their Row Commit Timestamp.
 
 ## Changes to existing sections
 
