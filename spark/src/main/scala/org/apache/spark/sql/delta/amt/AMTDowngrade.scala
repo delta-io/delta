@@ -58,20 +58,20 @@ object AMTDowngrade extends DeltaLogging {
    * it add no AMT fields to new actions. These commands still copy the fields of the snapshot
    * files, and this function removes them.
    */
-  def toDeltaForm(action: Action, tableRoot: Path): Action = action match {
-    case a: AddFile => toDeltaForm(a, tableRoot)
-    case r: RemoveFile => toDeltaForm(r, tableRoot)
+  def toNonAMTForm(action: Action, tableRoot: Path): Action = action match {
+    case a: AddFile => toNonAMTForm(a, tableRoot)
+    case r: RemoveFile => toNonAMTForm(r, tableRoot)
     case other => other
   }
 
-  def toDeltaForm(add: AddFile, tableRoot: Path): AddFile = add.copy(
+  def toNonAMTForm(add: AddFile, tableRoot: Path): AddFile = add.copy(
     backReference = None,
     snapshotId = None,
     modifiedSnapshotId = None,
     amtPassthrough = None,
     deletionVector = toClassicDV(add.deletionVector, tableRoot))
 
-  def toDeltaForm(remove: RemoveFile, tableRoot: Path): RemoveFile = remove.copy(
+  def toNonAMTForm(remove: RemoveFile, tableRoot: Path): RemoveFile = remove.copy(
     backReference = None,
     snapshotId = None,
     modifiedSnapshotId = None,
