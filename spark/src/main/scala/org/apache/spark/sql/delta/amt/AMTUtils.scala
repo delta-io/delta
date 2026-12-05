@@ -28,8 +28,8 @@ import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, ReplaceExpressions, ReplaceUpdateFieldsExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Union}
 
 /**
  * Path helpers for AMT (Adaptive Metadata Tree) manifest files.
@@ -397,9 +397,18 @@ object AMTUtils extends DeltaLogging {
    * Applies [[ConvertToLocalRelation]] until the plan stops changing. When the rule visits the plan
    * top-down, one application folds only the `Project` directly above the `LocalRelation`.
    */
+  private[amt] def convertToLocalRelationFully(plan: LogicalPlan): LogicalPlan =
+    // Only the optimizer evaluates `RuntimeReplaceable` expressions such as `to_json`.
+    foldLocally(ReplaceExpressions(ReplaceUpdateFieldsExpression(plan)))
+
   @tailrec
-  private[amt] def convertToLocalRelationFully(plan: LogicalPlan): LogicalPlan = {
-    val converted = ConvertToLocalRelation(plan)
-    if (converted.fastEquals(plan)) plan else convertToLocalRelationFully(converted)
+  private def foldLocally(plan: LogicalPlan): LogicalPlan = {
+    val converted = ConvertToLocalRelation(plan).transformUp {
+      // `ConvertToLocalRelation` does not fold a positional `Union` of `LocalRelation`s.
+      case u: Union if !u.byName && !u.allowMissingCol &&
+          u.children.forall(_.isInstanceOf[LocalRelation]) =>
+        LocalRelation(u.output, u.children.flatMap(_.asInstanceOf[LocalRelation].data))
+    }
+    if (converted.fastEquals(plan)) plan else foldLocally(converted)
   }
 }

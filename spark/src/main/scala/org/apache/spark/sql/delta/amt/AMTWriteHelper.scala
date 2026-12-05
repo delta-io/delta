@@ -40,6 +40,7 @@ import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
+import org.apache.spark.sql.catalyst.optimizer.ReplaceUpdateFieldsExpression
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.datasources.OutputWriter
@@ -52,7 +53,7 @@ object AMTWriteHelper extends DeltaLogging {
 
   private[amt] case class WrittenRoot(
       contentRoot: ContentRoot,
-      cachedRows: Option[(StructType, Seq[InternalRow])])
+      cachedRootRows: Option[AMTRows])
 
   /**
    * Writes a new AMT from scratch representing the readSnapshot content metadata. Unlike the
@@ -295,7 +296,7 @@ object AMTWriteHelper extends DeltaLogging {
           numRootEntries = onlyLeaf.record_count)
         AMTClusteredWriteResult(
           contentRoot,
-          rootInfo = new AMTRootInfo(leaves = Seq.empty, cachedRows = None),
+          rootInfo = new AMTRootInfo(leaves = Seq.empty, cachedRootRows = None),
           numRootLiveDataEntries = onlyLeaf.manifest_info.liveFilesCount.toLong,
           numRootTombstoneDataEntries = onlyLeaf.manifest_info.tombstoneFilesCount.toLong)
       case _ =>
@@ -305,7 +306,6 @@ object AMTWriteHelper extends DeltaLogging {
           fs = fs,
           hadoopConf = hadoopConf,
           tableRoot = tableRoot,
-          metadataDir = metadataDir,
           metadata = metadata,
           protocol = protocol,
           rows = leafEntries.map(_.wrap),
@@ -320,7 +320,7 @@ object AMTWriteHelper extends DeltaLogging {
           numRootEntries = leafEntries.size.toLong)
         AMTClusteredWriteResult(
           contentRoot,
-          rootInfo = new AMTRootInfo(leafEntries, writtenRoot.cachedRows),
+          rootInfo = new AMTRootInfo(leafEntries, writtenRoot.cachedRootRows),
           numRootLiveDataEntries = 0L,
           numRootTombstoneDataEntries = 0L)
     }
@@ -687,22 +687,24 @@ object AMTWriteHelper extends DeltaLogging {
       fs: FileSystem,
       hadoopConf: Configuration,
       tableRoot: Path,
-      metadataDir: Path,
       metadata: Metadata,
       protocol: Protocol,
       rows: Seq[AMTSingleAction],
-      version: Long): WrittenRoot = {
-    val rootFile = FileNames.newAMTRootManifestFile(metadataDir)
-    val cachedRows = writeAMTParquet(
+      version: Long,
+      persistedRows: Option[DataFrame] = None,
+      numPersistedRows: Int = 0): WrittenRoot = {
+    val rootFile = FileNames.newAMTRootManifestFile(FileNames.amtMetadataDirPath(tableRoot))
+    val cachedRootRows = writeAMTParquet(
       spark, hadoopConf, rootFile, metadata, protocol, rows,
-      cacheRows = AMTUtils.shouldCacheRootRows(spark, rows.size.toLong))
+      persistedRows = persistedRows,
+      cacheRows = AMTUtils.shouldCacheRootRows(spark, rows.size.toLong + numPersistedRows))
     val status = fs.getFileStatus(rootFile)
     WrittenRoot(
       contentRoot = ContentRoot(
         path = AMTUtils.relativizeLocation(tableRoot.toString, rootFile.toString),
         sizeInBytes = status.getLen,
         version = version),
-      cachedRows = cachedRows)
+      cachedRootRows = cachedRootRows)
   }
 
   // Returns a copy of a carried-forward leaf's ManifestInfo with `mdv` recorded as its Manifest
@@ -744,11 +746,13 @@ object AMTWriteHelper extends DeltaLogging {
       metadata: Metadata,
       protocol: Protocol,
       rows: Seq[AMTSingleAction],
-      cacheRows: Boolean = false): Option[(StructType, Seq[InternalRow])] = {
+      persistedRows: Option[DataFrame] = None,
+      cacheRows: Boolean = false): Option[AMTRows] = {
     import org.apache.spark.sql.delta.implicits._
     val withPartition = AMTPartitionValues.forWrite(
       spark.createDataset(rows).toDF(), metadata.partitionSchema)
-    val df = AMTContentStats.forWrite(withPartition, metadata, protocol)
+    val encoded = AMTContentStats.forWrite(withPartition, metadata, protocol)
+    val df = persistedRows.map(encoded.unionByName(_)).getOrElse(encoded)
     val persistedSchema = AMTSingleAction.persistedSchema(metadata, protocol)
     val onDriver = spark.sessionState.conf.getConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER)
     // A driver write and the root cache need the persisted rows on the driver.
@@ -768,7 +772,7 @@ object AMTWriteHelper extends DeltaLogging {
           outputSchema = Some(persistedSchema),
           format = new AMTParquetFileFormat)
     }
-    if (cacheRows) localOpt.map(local => persistedSchema -> local.data) else None
+    if (cacheRows) localOpt.map(local => AMTRows(local.data, persistedSchema)) else None
   }
 
   /**
@@ -776,7 +780,11 @@ object AMTWriteHelper extends DeltaLogging {
    * `LocalRelation`. With `copyRows`, each row is an `UnsafeRow` copy, which the root cache keeps.
    */
   private def persistedLocalRelation(df: DataFrame, copyRows: Boolean): Option[LocalRelation] = {
-    val converted = AMTUtils.convertToLocalRelationFully(df.queryExecution.analyzed)
+    // `existingRootRowsToDF` resets tracking via `withField`, which creates unevaluable
+    // `UpdateFields` expressions. `ConvertToLocalRelation` skips projects containing them,
+    // so expand these expressions to avoid falling back to regular Spark execution.
+    val evaluable = ReplaceUpdateFieldsExpression(df.queryExecution.analyzed)
+    val converted = AMTUtils.convertToLocalRelationFully(evaluable)
     deltaAssert(
       converted.isInstanceOf[LocalRelation],
       name = "amtManifestRowsMustFoldToLocalRelation",
