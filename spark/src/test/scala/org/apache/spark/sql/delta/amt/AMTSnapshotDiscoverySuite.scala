@@ -40,7 +40,8 @@ import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.execution.metric.SQLMetrics
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.sql.streaming.{StreamingQueryException, Trigger}
+import org.apache.spark.util.{ThreadUtils, Utils}
 
 class AMTSnapshotDiscoverySuite
   extends AMTCheckpointTestBase
@@ -1280,6 +1281,58 @@ class AMTSnapshotDiscoverySuite
         expectedTrailingDeltas = Seq(7L, 8L, 9L),
         expectedLmc = Some(lmcAtV9))
     }
+  }
+
+  testAcrossAMTCheckpointScenarios(
+    "a stream restarted inside its initial snapshot reads each file once after a new AMT",
+    "amt_stream_initial_snapshot_restart")(
+    setup = name => appendRowsAsSeparateFiles(name, numFiles = 10)) { context =>
+    val name = context.tableName
+    val deltaLog = deltaLogForName(name)
+    appendRowsAsSeparateFiles(name, numFiles = 10, startId = 10)
+    val snapshotVersion = deltaLog.update().version
+
+    var readIds = Seq.empty[Int]
+    def runStream(checkpointDir: String, failedBatchId: Option[Long]): Unit = {
+      val query = spark.readStream
+        .option("maxFilesPerTrigger", 10)
+        .table(name)
+        .writeStream
+        .option("checkpointLocation", checkpointDir)
+        .foreachBatch { (batch: DataFrame, batchId: Long) =>
+          if (failedBatchId.contains(batchId)) {
+            throw new IllegalStateException(s"Batch $batchId fails")
+          }
+          readIds ++= batch.collect().map(_.getInt(0))
+        }
+        .trigger(Trigger.AvailableNow())
+        .start()
+      try {
+        query.awaitTermination()
+      } finally {
+        query.stop()
+      }
+    }
+
+    // The initial snapshot orders its files by (modificationTime, path). Files read from an AMT
+    // have modificationTime 0, and files read from a log commit keep theirs.
+    withTempDir { dir =>
+      // Batch 0 reads the 10 files of the AMT. Batch 1 fails before it reads the other 10.
+      val error = intercept[StreamingQueryException] {
+        runStream(dir.getCanonicalPath, failedBatchId = Some(1L))
+      }
+      val cause = Utils.getRootCause(error)
+      assert(cause.isInstanceOf[IllegalStateException])
+      assert(cause.getMessage == "Batch 1 fails")
+      assert(readIds.sorted === (0 until 10))
+      // A new AMT describes the snapshot version. The restart must still rebuild that version
+      // from the AMT of its lastManifestCommit, or the files change order.
+      commitCheckpoint(deltaLog, incremental = context.scenario.isIncremental)
+      assert(checkpointAt(deltaLog, snapshotVersion + 1)
+        .exists(_.contentRoot.version == snapshotVersion))
+      runStream(dir.getCanonicalPath, failedBatchId = None)
+    }
+    assert(readIds.sorted === (0 until 20))
   }
 
   testInline("[time travel] resolves the content root discoverable as of each target version") {
