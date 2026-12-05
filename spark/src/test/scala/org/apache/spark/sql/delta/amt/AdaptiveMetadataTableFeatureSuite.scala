@@ -21,6 +21,7 @@ import java.util.Locale
 import org.apache.spark.sql.delta.{
   AdaptiveMetadataPreviewTableFeature,
   AdaptiveMetadataTableFeature,
+  AdaptiveMetadataTableFeatureBase,
   CatalogManagedTableFeature,
   ColumnMappingTableFeature,
   DeletionVectorsTableFeature,
@@ -481,6 +482,42 @@ class AdaptiveMetadataTableFeatureSuite
           }
           assert(ex.getMessage.contains(s"Dropping the ${feature.name} table feature"),
             s"Unexpected error: ${ex.getMessage}")
+        }
+      }
+    }
+  }
+
+  AdaptiveMetadataTableFeatureBase.features.foreach { amtFeature =>
+    test(s"dropping a feature that ${amtFeature.name} requires is rejected") {
+      withConf(
+          DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true",
+          DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_PREVIEW_ENABLED.key -> "true") {
+        withTable("amt_drop_required") {
+          createAdaptiveMetadataTable("amt_drop_required", feature = amtFeature)
+          val protocolBefore = protocolOf("amt_drop_required")
+          // Each required feature, with the features on this table that block its drop.
+          val expectedDependents: Map[TableFeature, Set[String]] = Map(
+            CatalogManagedTableFeature -> Set(amtFeature.name),
+            RowTrackingFeature -> Set(amtFeature.name),
+            DomainMetadataTableFeature -> Set(amtFeature.name, RowTrackingFeature.name),
+            DeletionVectorsTableFeature -> Set(amtFeature.name),
+            ColumnMappingTableFeature -> Set(amtFeature.name))
+          assert(expectedDependents.keySet == amtFeature.requiredFeatures)
+          expectedDependents.foreach { case (required, dependentFeatures) =>
+            // The error lists the dependent features in no fixed order, so accept any order.
+            // Feature names hold no regex metacharacters.
+            val inAnyOrder =
+              dependentFeatures.toSeq.permutations.map(_.mkString(", ")).mkString("|")
+            checkError(
+              intercept[DeltaTableFeatureException] {
+                sql(s"ALTER TABLE amt_drop_required DROP FEATURE '${required.name}'")
+              },
+              condition = "DELTA_FEATURE_DROP_DEPENDENT_FEATURE",
+              sqlState = Some("55000"),
+              parameters = Map("feature" -> required.name, "dependentFeatures" -> inAnyOrder),
+              matchPVals = true)
+          }
+          assert(protocolOf("amt_drop_required") == protocolBefore)
         }
       }
     }
