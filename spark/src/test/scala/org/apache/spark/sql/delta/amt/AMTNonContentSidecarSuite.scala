@@ -21,7 +21,7 @@ import java.nio.file.Files
 import java.util.UUID
 
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions, UsageRecord}
-import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CommitStats, DeltaConfigs, DeltaLog, DeltaOperations, DeltaTestUtils, Snapshot, TableFeature}
+import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CommitStats, DeltaConfigs, DeltaIllegalStateException, DeltaLog, DeltaOperations, DeltaTestUtils, Snapshot, TableFeature, VersionChecksum}
 import org.apache.spark.sql.delta.actions.{Action, Checkpoint, DomainMetadata, SetTransaction, SidecarFile, SidecarType, SingleAction}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
@@ -155,9 +155,13 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
 
   /**
    * `snapshot` served from its AMT checkpoint rewritten by `edit`, as if that checkpoint had been
-   * written that way. It has no checksum, so its txns and domains come from state reconstruction.
+   * written that way. With the default `checksumOpt` of None, its txns and domains come from state
+   * reconstruction.
    */
-  private def withEditedCheckpoint(snapshot: Snapshot)(edit: Checkpoint => Checkpoint): Snapshot = {
+  private def withEditedCheckpoint(
+      snapshot: Snapshot,
+      checksumOpt: Option[VersionChecksum] = None)(
+      edit: Checkpoint => Checkpoint): Snapshot = {
     val provider = amtProvider(snapshot).getOrElse(fail("expected an AMT checkpoint provider"))
     val edited = AMTCheckpointProvider(
       manifestCommitVersion = provider.manifestCommitVersion,
@@ -169,7 +173,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       version = snapshot.version,
       logSegment = snapshot.logSegment.copy(checkpointProvider = edited),
       deltaLog = snapshot.deltaLog,
-      checksumOpt = None
+      checksumOpt = checksumOpt
     )
   }
 
@@ -610,13 +614,12 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       // is not reused: its sidecars are read and the duplicated key fails the write.
       val duplicateSidecar = txnSidecar(deltaLog, Seq(txn(1, version = 9L)))
       val logs = Log4jUsageLogger.track {
-        val error = intercept[IllegalStateException] {
+        val error = intercept[DeltaIllegalStateException] {
           writeIncrementalOnEditedBase(name, actionsToCommit = Seq(txn(6))) { base =>
             base.copy(nonContentSidecars = txnSidecars(full) :+ duplicateSidecar)
           }
         }
-        assert(error.getMessage.contains("duplicated txn keys"), error)
-        assert(error.getMessage.contains("app-001"), error)
+        checkDuplicateKeyError(error, SidecarType.Type.Txn, full.contentRoot.version)
       }
       assert(countRecords(logs, AMTUsageLogs.ALERT_NON_CONTENT_SIDECAR_DUPLICATE_KEY) == 1)
     }
@@ -862,8 +865,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   }
 
   /**
-   * Asserts the non-content sidecar fields of `metrics`, and that the logged size is the total
-   * size of the sidecar files `cp` references, as found under `_delta_log/_sidecars/`.
+   * Asserts the non-content sidecar fields of `metrics`, that the logged size is the total size
+   * of the sidecar files `cp` references, as found under `_delta_log/_sidecars/`, and that the
+   * logged checkpoint size counts them as the effective size of the committed checkpoint does.
    */
   private def assertSidecarMetrics(
       name: String,
@@ -882,6 +886,11 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     assert(metrics.nonContentSidecarSizeInBytes == sizeOnDisk)
     assert(metrics.nonContentSidecarSizeInBytes == cp.sidecars.map(_.sizeInBytes).sum)
     assert((metrics.nonContentSidecarSizeInBytes > 0L) == cp.sidecars.nonEmpty)
+    val provider = amtProvider(deltaLogForName(name).update())
+      .getOrElse(fail("expected an AMT checkpoint provider"))
+    assert(provider.checkpointAction.version == cp.version)
+    assert(metrics.checkpointSizeInBytes == provider.effectiveCheckpointSizeInBytes())
+    assert(metrics.checkpointSizeInBytes > metrics.nonContentSidecarSizeInBytes)
   }
 
   test("write metrics report the sidecars written and reused per kind") {
@@ -960,7 +969,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       commit(name, (1 to 5).map(txn(_)), (1 to 4).map(userDomain(_)))
       val (full, fullMetrics) = checkpointWithMetrics(name, incremental = false)
       assert(fullMetrics.numTxnSidecarsWithoutCountTag == 0)
-      assert(fullMetrics.numDomainMetadataSidecarWithoutCountTag == 0)
+      assert(fullMetrics.numDomainMetadataSidecarsWithoutCountTag == 0)
       val deltaLog = deltaLogForName(name)
 
       // An incremental write on the tagged sidecars counts none and reuses both kinds.
@@ -968,7 +977,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       val (tagged, taggedMetrics) = checkpointWithMetrics(name, incremental = true)
       assert(tagged.sidecars == full.sidecars)
       assert(taggedMetrics.numTxnSidecarsWithoutCountTag == 0)
-      assert(taggedMetrics.numDomainMetadataSidecarWithoutCountTag == 0)
+      assert(taggedMetrics.numDomainMetadataSidecarsWithoutCountTag == 0)
 
       // 3 untagged txn sidecars: the txn kind is written afresh into 3 sidecars, and the tagged
       // domain metadata sidecars are reused.
@@ -980,7 +989,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
         base.copy(nonContentSidecars = untaggedTxnSidecars ++ dmSidecars(full))
       }.amtWriteMetrics
       assert(untaggedTxnMetrics.numTxnSidecarsWithoutCountTag == 3)
-      assert(untaggedTxnMetrics.numDomainMetadataSidecarWithoutCountTag == 0)
+      assert(untaggedTxnMetrics.numDomainMetadataSidecarsWithoutCountTag == 0)
       assert(untaggedTxnMetrics.numTxnSidecarsWritten == 3)
       assert(untaggedTxnMetrics.numTxnSidecarsReused == 0)
       assert(untaggedTxnMetrics.numDomainMetadataSidecarsWritten == 0)
@@ -996,7 +1005,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
         base.copy(nonContentSidecars = txnSidecars(full) ++ partlyTaggedDmSidecars)
       }.amtWriteMetrics
       assert(untaggedDmMetrics.numTxnSidecarsWithoutCountTag == 0)
-      assert(untaggedDmMetrics.numDomainMetadataSidecarWithoutCountTag == 1)
+      assert(untaggedDmMetrics.numDomainMetadataSidecarsWithoutCountTag == 1)
       assert(untaggedDmMetrics.numTxnSidecarsWritten == 0)
       assert(untaggedDmMetrics.numTxnSidecarsReused == 3)
       assert(untaggedDmMetrics.numDomainMetadataSidecarsWritten == 2)
@@ -1013,19 +1022,19 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       metrics: SingleAMTWriteMetrics,
       inlineTxns: Long,
       txnSidecarCount: Int,
-      inlineSystemDms: Long,
+      alwaysInlineDms: Long,
       inlineOtherDms: Long,
       dmSidecarCount: Int): Unit = {
     assert(metrics.numInlineSetTransactions == inlineTxns)
     assert(metrics.numSetTransactionSidecars == txnSidecarCount)
-    assert(metrics.numInlineSystemDomainMetadata == inlineSystemDms)
+    assert(metrics.numAlwaysInlineDomainMetadata == alwaysInlineDms)
     assert(metrics.numInlineOtherDomainMetadata == inlineOtherDms)
     assert(metrics.numDomainMetadataSidecars == dmSidecarCount)
     assert(cp.txns.size == inlineTxns)
     assert(txnSidecars(cp).size == txnSidecarCount)
     assert(cp.domainMetadata.count(dm =>
-      AMTNonContentSidecars.isAlwaysInlineDomain(dm.domain)) == inlineSystemDms)
-    assert(cp.domainMetadata.size == inlineSystemDms + inlineOtherDms)
+      AMTNonContentSidecars.isAlwaysInlineDomain(dm.domain)) == alwaysInlineDms)
+    assert(cp.domainMetadata.size == alwaysInlineDms + inlineOtherDms)
     assert(dmSidecars(cp).size == dmSidecarCount)
     // A referenced sidecar is either written or reused by the write.
     assert(metrics.numSetTransactionSidecars ==
@@ -1037,7 +1046,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   test("write metrics report the inline entries and the sidecars referenced per kind") {
     withSmallSidecarTable("amt_sidecar_metrics_counts") {
       val name = "amt_sidecar_metrics_counts"
-      // The insert of withTestTable wrote the row tracking domain, the only system domain.
+      // The insert of withTestTable wrote the row tracking domain, the only always-inline domain.
       assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
       // 3 txns, and 2 user domains plus the row tracking domain: both kinds are exactly at the
       // threshold of 3 and stay inline.
@@ -1045,7 +1054,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       Seq(false, true).foreach { incremental =>
         val (cp, metrics) = checkpointWithMetrics(name, incremental)
         assertInlineAndSidecarCounts(cp, metrics, inlineTxns = 3, txnSidecarCount = 0,
-          inlineSystemDms = 1, inlineOtherDms = 2, dmSidecarCount = 0)
+          alwaysInlineDms = 1, inlineOtherDms = 2, dmSidecarCount = 0)
       }
 
       // 5 txns -> txn sidecars of 2, 2 and 1; 4 user domains plus the row tracking domain are
@@ -1054,7 +1063,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       commit(name, (4 to 5).map(txn(_)), (3 to 4).map(userDomain(_)))
       val (full, fullMetrics) = checkpointWithMetrics(name, incremental = false)
       assertInlineAndSidecarCounts(full, fullMetrics, inlineTxns = 0, txnSidecarCount = 3,
-        inlineSystemDms = 1, inlineOtherDms = 0, dmSidecarCount = 2)
+        alwaysInlineDms = 1, inlineOtherDms = 0, dmSidecarCount = 2)
 
       // Only data changes: the incremental write reuses the sidecars of both kinds, which count
       // as referenced too.
@@ -1064,14 +1073,14 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       assert(reusedMetrics.numTxnSidecarsReused == 3)
       assert(reusedMetrics.numDomainMetadataSidecarsReused == 2)
       assertInlineAndSidecarCounts(reused, reusedMetrics, inlineTxns = 0, txnSidecarCount = 3,
-        inlineSystemDms = 1, inlineOtherDms = 0, dmSidecarCount = 2)
+        alwaysInlineDms = 1, inlineOtherDms = 0, dmSidecarCount = 2)
 
       // With the write switch off, every entry stays inline.
       withSQLConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key -> "false") {
         Seq(false, true).foreach { incremental =>
           val (cp, metrics) = checkpointWithMetrics(name, incremental)
           assertInlineAndSidecarCounts(cp, metrics, inlineTxns = 5, txnSidecarCount = 0,
-            inlineSystemDms = 1, inlineOtherDms = 4, dmSidecarCount = 0)
+            alwaysInlineDms = 1, inlineOtherDms = 4, dmSidecarCount = 0)
         }
       }
     }
@@ -1364,6 +1373,63 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   }
 
 
+  /**
+   * Checks that `error` is the duplicate-key internal error for one duplicated `sidecarType` key
+   * in the AMT checkpoint at `checkpointVersion`.
+   */
+  private def checkDuplicateKeyError(
+      error: DeltaIllegalStateException,
+      sidecarType: String,
+      checkpointVersion: Long): Unit =
+    checkError(
+      exception = error,
+      condition = "INTERNAL_ERROR",
+      sqlState = Some("XX000"),
+      parameters = Map("message" ->
+        (s"The AMT checkpoint at version $checkpointVersion carries 1 duplicated $sidecarType " +
+          "keys across its inline entries and non-content sidecars.")))
+
+  test("snapshot reads of an AMT table fail on duplicated keys in their result") {
+    withTestTable("amt_sidecar_snapshot_duplicate_result") {
+      val name = "amt_sidecar_snapshot_duplicate_result"
+      commit(name, (1 to 5).map(txn(_)), (1 to 3).map(userDomain(_)))
+      checkpoint(name, incremental = false)
+      val original = deltaLogForName(name).update()
+      val checksum = original.checksumOpt.getOrElse(fail("expected a checksum"))
+      // The checksum the snapshot is served from holds app-001 and user.domain001 twice.
+      val edited = withEditedCheckpoint(original, Some(checksum.copy(
+        setTransactions = Some((1 to 5).map(txn(_)) :+ txn(1, version = 9L)),
+        domainMetadata = Some((1 to 3).map(userDomain(_)) :+ userDomain(1)))))(identity)
+
+      Seq(
+        ("setTransactions", "app-001", () => edited.setTransactions),
+        ("domainMetadata", "user.domain001", () => edited.domainMetadata)
+      ).foreach { case (kind, key, read) =>
+        val logs = Log4jUsageLogger.track {
+          val error = intercept[DeltaIllegalStateException](read())
+          checkError(
+            exception = error,
+            condition = "INTERNAL_ERROR",
+            sqlState = Some("XX000"),
+            parameters = Map("message" ->
+              s"The snapshot at version ${edited.version} has 1 duplicated keys in its $kind."))
+          assert(!error.getMessage.contains(key), error)
+        }
+        val records = DeltaTestUtils.filterUsageRecords(
+          logs, "delta.assertions.snapshot.duplicateTxnOrDomainKeys")
+        assert(records.size == 1)
+        assert(!records.head.blob.contains(key), records.head.blob)
+      }
+
+      // With the check off, the duplicated keys are returned as they are.
+      withSQLConf(
+          DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS.key -> "false") {
+        assert(edited.setTransactions.count(_.appId == txn(1).appId) == 2)
+        assert(edited.domainMetadata.count(_.domain == userDomain(1).domain) == 2)
+      }
+    }
+  }
+
   test("the incremental writer reads the old sidecars and writes their entries inline") {
     withTestTable("amt_sidecar_incremental_base") {
       val name = "amt_sidecar_incremental_base"
@@ -1416,7 +1482,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
 
       // app-001 is inline (version 9) and in a sidecar (version 1).
       val txnLogs = Log4jUsageLogger.track {
-        val error = intercept[IllegalStateException] {
+        val error = intercept[DeltaIllegalStateException] {
           writeIncrementalOnEditedBase(name) { base =>
             base.copy(
               inlineSetTransactions = Seq(txn(1, version = 9L)),
@@ -1424,13 +1490,12 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
               nonContentSidecars = spilledCp.sidecars)
           }
         }
-        assert(error.getMessage.contains("duplicated txn keys"), error)
-        assert(error.getMessage.contains("app-001"), error)
+        checkDuplicateKeyError(error, SidecarType.Type.Txn, cp.contentRoot.version)
       }
       assert(countRecords(txnLogs, AMTUsageLogs.ALERT_NON_CONTENT_SIDECAR_DUPLICATE_KEY) == 1)
 
       // user.domain001 is inline and in the domain metadata sidecar.
-      val domainError = intercept[IllegalStateException] {
+      val domainError = intercept[DeltaIllegalStateException] {
         writeIncrementalOnEditedBase(name) { base =>
           base.copy(
             inlineSetTransactions = Nil,
@@ -1438,8 +1503,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
             nonContentSidecars = spilledCp.sidecars)
         }
       }
-      assert(domainError.getMessage.contains("duplicated domainMetadata keys"), domainError)
-      assert(domainError.getMessage.contains("user.domain001"), domainError)
+      checkDuplicateKeyError(domainError, SidecarType.Type.DomainMetadata, cp.contentRoot.version)
 
       // Without duplicates the same base is written in full.
       val written = writeIncrementalOnEditedBase(name) { base =>

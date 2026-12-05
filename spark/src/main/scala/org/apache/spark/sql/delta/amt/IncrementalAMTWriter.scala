@@ -651,24 +651,25 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
   /**
    * Fails if a key of one non-content sidecarType (a [[SidecarType]] value) appears more than
    * once in `keys`, the inline entries and the sidecar entries of the old checkpoint.
+   *
+   * The error and its assertion event carry only the number of duplicated keys, never the keys:
+   * txn appIds and user domain names are set by the customer.
    */
   private def assertNoDuplicateKeys(
       sidecarType: String,
       oldAMTVersion: Long,
       keys: Seq[String]): Unit = {
-    val duplicates = keys.groupBy(identity).collect { case (k, vs) if vs.size > 1 => k }
-      .toSeq.sorted
+    val numDuplicates = keys.groupBy(identity).count { case (_, entries) => entries.size > 1 }
     AMTUtils.invariantCheckWithLogging(
-      checkInvariant = duplicates.isEmpty,
+      checkInvariant = numDuplicates == 0,
       opTypeSuffix = AMTUsageLogs.ALERT_NON_CONTENT_SIDECAR_DUPLICATE_KEY,
-      message = s"The AMT checkpoint at version $oldAMTVersion carries ${duplicates.size} " +
-        s"duplicated $sidecarType keys across its inline entries and non-content sidecars: " +
-        s"${duplicates.take(10).mkString(", ")}.",
+      message = s"The AMT checkpoint at version $oldAMTVersion carries $numDuplicates " +
+        s"duplicated $sidecarType keys across its inline entries and non-content sidecars.",
       deltaLog = deltaLog,
       data = Map(
         "sidecarType" -> sidecarType,
-        "numDuplicates" -> duplicates.size,
-        "duplicates" -> duplicates.take(10)))
+        "checkpointVersion" -> oldAMTVersion,
+        "numDuplicates" -> numDuplicates))
   }
 }
 

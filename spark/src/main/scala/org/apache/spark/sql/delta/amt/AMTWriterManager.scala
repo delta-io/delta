@@ -192,7 +192,9 @@ case class SingleAMTWriteMetrics(
     materializeDurationMs: Long,
     // Size of the root manifest file, in bytes.
     contentRootSizeInBytes: Long,
-    // Effective checkpoint size: the root manifest plus the live leaf manifest files, in bytes.
+    // Effective checkpoint size: the root manifest, the live leaf manifest files and the
+    // non-content sidecars, in bytes, as previousCheckpointSizeInBytes counts the previous tree
+    // (see AMTCheckpointProvider.effectiveCheckpointSizeInBytes).
     checkpointSizeInBytes: Long,
     // Number of live (non-tombstoned) leaf-pointer manifests in the tree.
     numLeaves: Long,
@@ -218,9 +220,9 @@ case class SingleAMTWriteMetrics(
     numInlineSetTransactions: Long = 0L,
     // Non-content txn sidecars referenced by the new checkpoint, written plus reused.
     numSetTransactionSidecars: Int = 0,
-    // Inline DomainMetadata entries of the system domains, which always stay inline (see
-    // AMTNonContentSidecars.isAlwaysInlineDomain).
-    numInlineSystemDomainMetadata: Long = 0L,
+    // Inline DomainMetadata entries of the domains that always stay inline: the system domains
+    // and the Iceberg domain (see AMTNonContentSidecars.isAlwaysInlineDomain).
+    numAlwaysInlineDomainMetadata: Long = 0L,
     // Inline DomainMetadata entries of the other domains, which may spill to sidecars.
     numInlineOtherDomainMetadata: Long = 0L,
     // Non-content domain metadata sidecars referenced by the new checkpoint, written plus reused.
@@ -239,7 +241,7 @@ case class SingleAMTWriteMetrics(
     // The previous checkpoint's domain metadata sidecars without a count tag, which block the
     // reuse of the domain metadata sidecars (see AMTNonContentSidecarWriter.planReuse). 0 for a
     // full rewrite.
-    numDomainMetadataSidecarWithoutCountTag: Int = 0,
+    numDomainMetadataSidecarsWithoutCountTag: Int = 0,
     // Total size of the non-content sidecars referenced by the new checkpoint, in bytes.
     nonContentSidecarSizeInBytes: Long = 0L) {
 
@@ -250,9 +252,12 @@ case class SingleAMTWriteMetrics(
   def withNonContentSidecarMetrics(nonContent: AMTNonContentWriteResult): SingleAMTWriteMetrics = {
     val sidecarMetrics = nonContent.metrics
     copy(
+      // Replaces the non-content sidecar size counted so far (none for the content tree alone).
+      checkpointSizeInBytes = checkpointSizeInBytes - nonContentSidecarSizeInBytes +
+        sidecarMetrics.nonContentSidecarSizeInBytes,
       numInlineSetTransactions = nonContent.numInlineSetTransactions,
       numSetTransactionSidecars = nonContent.numSetTransactionSidecars,
-      numInlineSystemDomainMetadata = nonContent.numInlineSystemDomainMetadata,
+      numAlwaysInlineDomainMetadata = nonContent.numAlwaysInlineDomainMetadata,
       numInlineOtherDomainMetadata = nonContent.numInlineOtherDomainMetadata,
       numDomainMetadataSidecars = nonContent.numDomainMetadataSidecars,
       numTxnSidecarsWritten = sidecarMetrics.numTxnSidecarsWritten,
@@ -273,7 +278,7 @@ case class SingleAMTWriteMetrics(
         .count(AMTNonContentSidecars.numEntries(_).isEmpty)
     copy(
       numTxnSidecarsWithoutCountTag = numWithoutCountTag(SidecarType.Type.Txn),
-      numDomainMetadataSidecarWithoutCountTag =
+      numDomainMetadataSidecarsWithoutCountTag =
         numWithoutCountTag(SidecarType.Type.DomainMetadata))
   }
 }
@@ -299,6 +304,7 @@ object SingleAMTWriteMetrics {
       incremental = incremental,
       materializeDurationMs = materializeDurationMs,
       contentRootSizeInBytes = contentRoot.sizeInBytes,
+      // The content tree only; withNonContentSidecarMetrics adds the non-content sidecars.
       checkpointSizeInBytes = contentRoot.sizeInBytes + liveLeaves.map(_.file_size_in_bytes).sum,
       numLeaves = liveLeaves.size.toLong,
       numLiveDataEntries = numRootLiveDataEntries +
