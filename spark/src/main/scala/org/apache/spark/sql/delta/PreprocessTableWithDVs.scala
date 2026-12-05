@@ -92,10 +92,14 @@ object ScanWithDeletionVectors {
     if (filesWithDVs.isEmpty) return None
 
     // At this point, we know there are actual files with DVs, so we need a pinned snapshot.
-    // TahoeLogFileIndex (non-pinned) cannot be used with deletion vectors as it may not
-    // have a consistent view of the table state required for correct DV filtering.
-    require(!index.isInstanceOf[TahoeLogFileIndex],
-      "Cannot work with a non-pinned table snapshot of the TahoeFileIndex")
+    // TahoeLogFileIndex cannot be used with deletion vectors unless it is pinned to a snapshot
+    // like a time travel index, as it may not have a consistent view of the table state required
+    // for correct DV filtering.
+    val isPinned = index match {
+      case logIndex: TahoeLogFileIndex => logIndex.isTimeTravelQuery
+      case _ => true
+    }
+    require(isPinned, "Cannot work with a non-pinned table snapshot of the TahoeFileIndex")
 
     // Get the list of columns in the output of the `LogicalRelation` we are
     // trying to modify. At the end of the plan, we need to return a

@@ -346,6 +346,14 @@ case class TahoeLogFileIndex(
     snapshotToScan
   }
 
+  /**
+   * Returns a copy of this index pinned to the given snapshot of its table, e.g. one returned by
+   * [[getSnapshot]]. Like a time travel index, the copy lists files from that snapshot every time.
+   */
+  def pinSnapshot(snapshot: Snapshot): TahoeLogFileIndex = {
+    copy(snapshotAtAnalysis = snapshot, isTimeTravelQuery = true)
+  }
+
   override def matchingFiles(
       partitionFilters: Seq[Expression],
       dataFilters: Seq[Expression]): Seq[AddFile] = {
