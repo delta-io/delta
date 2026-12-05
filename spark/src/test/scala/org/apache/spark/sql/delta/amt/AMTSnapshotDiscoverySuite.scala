@@ -35,7 +35,7 @@ import org.apache.commons.io.IOUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.execution.metric.SQLMetrics
@@ -1561,6 +1561,38 @@ class AMTSnapshotDiscoverySuite
         assert(postCommitSnapshot.version == version + 1)
         assert(amtProvider(postCommitSnapshot).map(_.version) == Some(version + 1))
       }
+    }
+  }
+
+  test("[post-commit] updateAfterCommit rejects an AMT provider on an idempotent retry") {
+    val name = "amt_post_commit_idempotent_retry_rejects_provider"
+    withTable(name) {
+      createAMTTable(name, checkpointInterval = Int.MaxValue)
+      sql(s"INSERT INTO $name VALUES (0)")
+      val deltaLog = deltaLogForName(name)
+      commitCheckpoint(deltaLog, incremental = false)
+      val snapshot = deltaLog.update()
+      val provider = amtProvider(snapshot)
+      assert(provider.isDefined)
+      val e = intercept[SparkException] {
+        deltaLog.updateAfterCommit(
+          committedVersion = snapshot.version + 1,
+          commitOpt = None,
+          newChecksumOpt = None,
+          preCommitLogSegment = snapshot.logSegment,
+          catalogTableOpt = Some(catalogTableFor(name)),
+          amtCheckpointProviderForPostCommitSnapshot = provider,
+          isIdempotentRetry = true)
+      }
+      checkError(
+        exception = e,
+        condition = "INTERNAL_ERROR",
+        sqlState = "XX000",
+        parameters = Map("message" ->
+          ("An idempotent retry must not supply an AMT checkpoint provider for the " +
+            "post-commit snapshot.")))
+      // The rejected call leaves the installed snapshot unchanged.
+      assert(deltaLog.unsafeVolatileSnapshot eq snapshot)
     }
   }
 
