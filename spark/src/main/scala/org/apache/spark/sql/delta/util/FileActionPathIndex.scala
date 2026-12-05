@@ -52,25 +52,33 @@ private[delta] object FileActionPathIndex extends FileActionPathIndex {
     !left.hasNext && !right.hasNext
   }
 
+  // Function3 boxes both file sizes on each call.
+  trait PairConsumer {
+    def apply(addSize: Long, dataChange: Boolean, removeSize: Long): Unit
+  }
+
   /** Consume adjacent pairs now. Only the remaining paths need a hash lookup. */
-  def foreachMatch(actions: Seq[Action])(matched: (Long, Boolean, Long) => Unit): Unit = {
-    def unmatched(files: Iterator[Action])(
-        onPair: (Long, Boolean, Long) => Unit): Iterator[Action] = {
+  def foreachMatch(actions: Seq[Action])(matched: PairConsumer): Unit = {
+    def unmatched(files: Iterator[Action])(onPair: PairConsumer): Iterator[Action] = {
       // A Scala 2.12 indexed iterator implements head by reading the element again.
       // Buffer a plain iterator so both head and next share one underlying read.
       val input = files.map(identity).buffered
-      input.filter { action =>
-        if (!input.hasNext) true else (action, input.head) match {
-          case (a: AddFile, r: RemoveFile) if a.path == r.path =>
-            input.next()
-            onPair(a.size, a.dataChange, r.getFileSize)
-            false
-          case (r: RemoveFile, a: AddFile) if a.path == r.path =>
-            input.next()
-            onPair(a.size, a.dataChange, r.getFileSize)
-            false
-          case _ => true
+      def consume(add: AddFile, remove: RemoveFile): Boolean = {
+        if (add.path != remove.path) return false
+        input.next()
+        onPair(add.size, add.dataChange, remove.getFileSize)
+        true
+      }
+      input.filterNot {
+        case add: AddFile if input.hasNext => input.head match {
+          case remove: RemoveFile => consume(add, remove)
+          case _ => false
         }
+        case remove: RemoveFile if input.hasNext => input.head match {
+          case add: AddFile => consume(add, remove)
+          case _ => false
+        }
+        case _ => false
       }
     }
 

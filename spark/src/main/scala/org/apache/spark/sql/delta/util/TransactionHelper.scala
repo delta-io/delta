@@ -564,7 +564,7 @@ private[delta] object SamePathFileActionMetrics {
       numAdds: Long,
       adds: => Iterator[AddFile],
       numRemoves: Long,
-      removes: => Iterator[RemoveFile],
+      removes: => Iterator[FileAction],
       collectFileSizeHistograms: Boolean,
       index: FileActionPathIndex = FileActionPathIndex): SamePathPairMetrics = {
     if (numAdds == 0L || numRemoves == 0L) return empty
