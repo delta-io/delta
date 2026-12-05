@@ -24,6 +24,7 @@ import scala.collection.immutable.ListMap
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions}
 import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CommitStats, DeltaLog, DeltaOperations, Snapshot, TableFeature}
 import org.apache.spark.sql.delta.actions.{Action, AddFile, AMTCheckpointAction, Checkpoint, ContentRoot, Metadata, Protocol, RemoveFile}
+import org.apache.spark.sql.delta.actions.FileAction.UniqueFileActionTuple
 import org.apache.spark.sql.delta.actions.TableFeatureProtocolUtils._
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -781,11 +782,13 @@ trait AMTCheckpointTestBase
    * so a test that needs the DV descriptors a commit actually recorded reads them from the log.
    */
   protected def liveAddFilesFromLog(deltaLog: DeltaLog): Seq[AddFile] = {
-    val live = scala.collection.mutable.LinkedHashMap.empty[String, AddFile]
+    val live = scala.collection.mutable.LinkedHashMap.empty[UniqueFileActionTuple, AddFile]
     getJsonOnlyChanges(deltaLog, 0).foreach { case (_, actions) =>
       actions.foreach {
-        case a: AddFile => live(a.path) = a
-        case r: RemoveFile => live.remove(r.path)
+        case a: AddFile =>
+          live(a.toUniqueFileActionTuple(deltaLog.dataPath, useObjectIdentity = true)) = a
+        case r: RemoveFile =>
+          live.remove(r.toUniqueFileActionTuple(deltaLog.dataPath, useObjectIdentity = true))
         case _ =>
       }
     }
