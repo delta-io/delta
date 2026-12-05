@@ -68,12 +68,12 @@ case class AMTNonContentWriteResult(
    * The inline domains that always stay inline, as
    * [[AMTNonContentSidecars.isAlwaysInlineDomain]] defines them.
    */
-  def numInlineSystemDomainMetadata: Long =
+  def numAlwaysInlineDomainMetadata: Long =
     inlineDomainMetadata.count(dm => AMTNonContentSidecars.isAlwaysInlineDomain(dm.domain))
 
   /** The inline domains that are not always inline, that is spillable ones kept inline. */
   def numInlineOtherDomainMetadata: Long =
-    inlineDomainMetadata.size - numInlineSystemDomainMetadata
+    inlineDomainMetadata.size - numAlwaysInlineDomainMetadata
 
   /** The domain metadata sidecars the checkpoint references, written plus reused. */
   def numDomainMetadataSidecars: Int =
