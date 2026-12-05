@@ -281,9 +281,10 @@ trait ConvertToDeltaSuiteBase extends ConvertToDeltaSuiteBaseCommons
         val tempDir = dir.getCanonicalPath
         writeFiles(tempDir, simpleDF, format)
         // exception from executor reading parquet footer
-        intercept[SparkException] {
+        val e = interceptWithUnwrapping[DeltaIOException] {
           convertToDelta(s"parquet.`$tempDir`")
         }
+        assert(e.getErrorClass == "DELTA_FAILED_READ_FILE_FOOTER")
       }
     }
   }
@@ -307,10 +308,11 @@ trait ConvertToDeltaSuiteBase extends ConvertToDeltaSuiteBaseCommons
         val tempDir = dir.getCanonicalPath
         writeFiles(tempDir, simpleDF, format)
 
-        val se = intercept[SparkException] {
+        val e = interceptWithUnwrapping[DeltaIOException] {
           convertToDelta(s"parquet.`$tempDir`")
         }
-        assert(se.getMessage.contains(invalidParquetMsg))
+        assert(e.getErrorClass == "DELTA_FAILED_READ_FILE_FOOTER")
+        assert(e.getCause.getMessage.contains(invalidParquetMsg))
       }
     }
   }
@@ -333,10 +335,11 @@ trait ConvertToDeltaSuiteBase extends ConvertToDeltaSuiteBaseCommons
         withSQLConf(
           "spark.sql.files.ignoreCorruptFiles" -> "false",
           DeltaSQLConf.DELTA_CONVERT_USE_CATALOG_SCHEMA.key -> "false") {
-          val se = intercept[SparkException] {
+          val e = interceptWithUnwrapping[DeltaIOException] {
             convertToDelta(tableName)
           }
-          assert(se.getMessage.contains(invalidParquetMsg))
+          assert(e.getErrorClass == "DELTA_FAILED_READ_FILE_FOOTER")
+          assert(e.getCause.getMessage.contains(invalidParquetMsg))
         }
 
         withSQLConf(
