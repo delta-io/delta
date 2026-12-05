@@ -173,6 +173,34 @@ trait TypeWideningStatsTests { self: QueryTest with TypeWideningTestMixin =>
     checkFileSkipping(filterValue = Int.MinValue, expectedFilesRead = if (canSkipFiles) 1 else 3)
   }
 
+  test("data skipping after FLOAT to DOUBLE widening, max stats") {
+    sql(s"""
+        |CREATE TABLE delta.`$tempPath` (id INT, x FLOAT)
+        |USING DELTA
+        |TBLPROPERTIES('delta.enableTypeWidening' = 'true')
+      """.stripMargin)
+    sql(s"INSERT INTO delta.`$tempPath` VALUES (1, CAST(0.1 AS FLOAT))")
+    sql(s"ALTER TABLE delta.`$tempPath` ALTER COLUMN x TYPE DOUBLE")
+
+    checkAnswer(
+      sql(s"SELECT id, x FROM delta.`$tempPath` WHERE x > CAST(0.1 AS DOUBLE)"),
+      Row(1, 0.1f.toDouble))
+  }
+
+  test("data skipping after FLOAT to DOUBLE widening, min stats") {
+    sql(s"""
+        |CREATE TABLE delta.`$tempPath` (id INT, x FLOAT)
+        |USING DELTA
+        |TBLPROPERTIES('delta.enableTypeWidening' = 'true')
+      """.stripMargin)
+    sql(s"INSERT INTO delta.`$tempPath` VALUES (1, CAST(0.7 AS FLOAT))")
+    sql(s"ALTER TABLE delta.`$tempPath` ALTER COLUMN x TYPE DOUBLE")
+
+    checkAnswer(
+      sql(s"SELECT id, x FROM delta.`$tempPath` WHERE x < CAST(0.7 AS DOUBLE)"),
+      Row(1, 0.7f.toDouble))
+  }
+
   for {
     partitioned <- BOOLEAN_DOMAIN
     jsonStatsEnabled <- BOOLEAN_DOMAIN
