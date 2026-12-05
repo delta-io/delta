@@ -22,11 +22,12 @@ import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 
-import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, Snapshot}
+import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.DeltaTestUtils.countSparkJobs
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, ContentRoot, LastManifestCommit}
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
 import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedCommitCoordinatorProvider, CatalogManagedTableUtils, PredictableUuidInMemoryCommitCoordinatorClient, TrackingCommitCoordinatorClient, TrackingInMemoryCommitCoordinatorBuilder}
+import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames, JsonUtils}
 import io.delta.storage.LogStore
@@ -1339,6 +1340,57 @@ class AMTSnapshotDiscoverySuite
         expectedProviderVersion = Some(5L),
         expectedTrailingDeltas = Seq.empty,
         expectedLmc = Some(lmcAtV5))
+    }
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "[time travel] TIMESTAMP AS OF resolves to the last commit at or before the timestamp",
+      "amt_tt_timestamp_resolve")(
+      setup = name => (1 to 3).foreach(i => sql(s"INSERT INTO $name VALUES ($i)")),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (4)"))) { context =>
+    val name = context.tableName
+    val deltaLog = deltaLogForName(name)
+    val catalogTable = catalogTableFor(name)
+    // Commit times are in-commit timestamps, so read them from the history of every version.
+    val history = sql(s"DESCRIBE HISTORY $name")
+      .select("version", "timestamp", "operation").collect().sortBy(_.getLong(0)).toSeq
+    val commits = history.map(row => row.getLong(0) -> row.getTimestamp(1).getTime)
+    val writeVersions = history.filter(_.getString(2) == "WRITE").map(_.getLong(0))
+    assert(writeVersions.size == 4)
+    assert(commits.last._1 == deltaLog.unsafeVolatileSnapshot.version)
+
+    def idsOf(df: DataFrame): Seq[Int] = df.collect().map(_.getInt(0)).sorted.toSeq
+
+    def checkTimestampResolves(epochMillis: Long): Unit = {
+      val expectedVersion = commits.collect { case (version, ts) if ts <= epochMillis => version }
+        .max
+      val resolved = deltaLog.history.getActiveCommitAtTime(
+        new java.sql.Timestamp(epochMillis),
+        catalogTableOpt = Some(catalogTable),
+        canReturnLastCommit = false).version
+      assert(resolved == expectedVersion,
+        s"At $epochMillis the history resolves v$resolved; the last commit at or before it is " +
+          s"v$expectedVersion.")
+      // An epoch-based expression is independent of the session time zone.
+      val timestampQuery =
+        sql(s"SELECT id FROM $name TIMESTAMP AS OF timestamp_millis($epochMillis)")
+      // Rows alone cannot tell apart versions with the same rows, such as an OPTIMIZE CHECKPOINT
+      // commit and the commit before it. The analyzed scan records the version it reads.
+      val scannedVersion = timestampQuery.queryExecution.analyzed.collectFirst {
+        case DeltaTable(index: TahoeLogFileIndex) => index.versionToUse
+      }.flatten
+      assert(scannedVersion.contains(expectedVersion),
+        s"TIMESTAMP AS OF at $epochMillis scans $scannedVersion; expected v$expectedVersion.")
+      val expectedIds = (1 to writeVersions.count(_ <= expectedVersion)).toSeq
+      assert(idsOf(timestampQuery) == expectedIds,
+        s"TIMESTAMP AS OF at $epochMillis must return $expectedIds at v$expectedVersion.")
+    }
+
+    commits.foreach { case (_, ts) => checkTimestampResolves(ts) }
+    // A time strictly between two commits needs a gap of at least 2 ms.
+    commits.zip(commits.tail).foreach { case ((_, ts), (_, nextTs)) =>
+      if (nextTs >= ts + 2) checkTimestampResolves(ts + 1)
     }
   }
 
