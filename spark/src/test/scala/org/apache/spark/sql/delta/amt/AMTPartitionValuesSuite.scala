@@ -18,10 +18,12 @@ package org.apache.spark.sql.delta.amt
 
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.AddFile
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
 
 /**
@@ -198,6 +200,50 @@ class AMTPartitionValuesSuite extends AMTCheckpointTestBase {
     assert(context.provider.liveLeafManifestAbsolutePaths.nonEmpty, "expected a tree with leaves")
     DeltaLog.clearCache()
     assert(listedPartitions(context.tableName) == (expectedPartitions, expectedPartitions))
+  }
+
+  /** Epoch seconds of 2026-07-25 08:00 UTC, the first hour of the table's timestamps. */
+  private val firstPartitionEpochSeconds = 1784966400L
+
+  testAcrossAMTCheckpointScenarios(
+      "timestamp partition values written in one session zone are read in another",
+      "amt_partition_timestamp_zone",
+      sqlConfs = Seq(
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "Asia/Tokyo",
+        SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_LTZ",
+        DeltaSQLConf.UTC_TIMESTAMP_PARTITION_VALUES.key -> "true") ++ leafPackingConfs,
+      tableSchema = "id INT, ts TIMESTAMP",
+      partitionColumns = Seq("ts"))(
+      setup = { name =>
+        // The rows are written in Los Angeles, where hours 1 to 4 are 08:00 to 11:00 UTC.
+        withConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles,
+            columnExprs = Seq("CAST(id AS INT)",
+              "make_timestamp(2026, 7, 25, CAST(id % 4 AS INT) + 1, 0, 0)"))
+        }
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (100, TIMESTAMP'2026-07-25T08:00:00Z')"))) { context =>
+    assert(context.provider.liveLeafManifestAbsolutePaths.nonEmpty, "expected a tree with leaves")
+    val snapshot = context.postCheckpointSnapshot
+    def summary(files: Seq[AddFile]): Set[(String, Map[String, String])] =
+      files.map(f => (f.path, f.partitionValues)).toSet
+    assert(summary(liveAddFiles(snapshot)) == summary(liveAddFilesFromLog(snapshot.deltaLog)))
+
+    val name = context.tableName
+    val expectedRows = ((0 until leafPackedFiles).map { id =>
+      (id, firstPartitionEpochSeconds + (id % 4) * 3600L)
+    } :+ ((100, firstPartitionEpochSeconds))).sorted
+    val readRows = sql(s"SELECT id, unix_seconds(ts) FROM $name").collect()
+      .map(row => (row.getInt(0), row.getLong(1))).toSeq.sorted
+    assert(readRows == expectedRows, s"read=$readRows\nexpected=$expectedRows")
+
+    val filtered = sql(s"SELECT id FROM $name WHERE ts = TIMESTAMP'2026-07-25T08:00:00Z'")
+      .collect().map(_.getInt(0)).toSet
+    val expectedFiltered = expectedRows.collect {
+      case (id, seconds) if seconds == firstPartitionEpochSeconds => id
+    }.toSet
+    assert(filtered == expectedFiltered, s"filtered=$filtered\nexpected=$expectedFiltered")
   }
 
 }
