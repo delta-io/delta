@@ -184,7 +184,8 @@ class AMTTightStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTes
       s"SELECT COUNT(*) FROM ${context.tableName}", Row(rows - 1L),
       answeredFromMetadata = Some(true))
     checkMetadataOnlyAggregate(
-      s"SELECT COUNT(c) FROM ${context.tableName}", Row(rows - 2L))
+      s"SELECT COUNT(c) FROM ${context.tableName}", Row(rows - 2L),
+      answeredFromMetadata = Some(false))
   }
 
   testAcrossAMTCheckpointScenarios(
@@ -228,7 +229,8 @@ class AMTTightStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTes
       s"SELECT COUNT(*) FROM ${context.tableName}", Row(rows.toLong),
       answeredFromMetadata = Some(true))
     checkMetadataOnlyAggregate(
-      s"SELECT COUNT(r) FROM ${context.tableName}", Row(rows - 1L))
+      s"SELECT COUNT(r) FROM ${context.tableName}", Row(rows - 1L),
+      answeredFromMetadata = Some(false))
     checkMetadataOnlyAggregate(
       s"SELECT MIN(r) FROM ${context.tableName}", Row(1L), answeredFromMetadata = Some(false))
     checkMetadataOnlyAggregate(
