@@ -291,6 +291,58 @@ class AMTTightStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTes
       s"SELECT COUNT(r) FROM ${context.tableName}", Row(nonNull), answeredFromMetadata = Some(true))
   }
 
+  /**
+   * Checks that the files `context` holds beyond the setup's files keep tightStats, and that the
+   * files with a deletion vector do not.
+   */
+  private def checkDMLFilesStayTight(context: AMTCheckpointScenarioContext): Unit = {
+    val setupPaths = liveAddFiles(context.postSetupSnapshot).map(_.path).toSet
+    val files = liveAddFiles(context.postCheckpointSnapshot)
+    val written = files.filterNot(file => setupPaths.contains(file.path))
+    assert(written.nonEmpty, files)
+    written.foreach { file =>
+      assert(file.deletionVector == null, file)
+      val stats = parseStats(file)
+      assert(stats.get(TIGHT_STATS).asBoolean(false), stats)
+      assert(!stats.has(TIGHT_BOUNDS), stats)
+    }
+    val withDV = files.filter(_.deletionVector != null)
+    assert(withDV.nonEmpty, files)
+    withDV.foreach { file =>
+      assert(!parseStats(file).get(TIGHT_STATS).asBoolean(true), file)
+    }
+  }
+
+  for (dml <- Seq("UPDATE", "MERGE")) {
+    val trigger = if (dml == "UPDATE") {
+      "UPDATE %s SET n = 9 WHERE id = 4"
+    } else {
+      "MERGE INTO %s AS t USING (SELECT 4 AS id, 9 AS n) AS s ON t.id = s.id " +
+        "WHEN MATCHED THEN UPDATE SET n = s.n"
+    }
+    testAcrossAMTCheckpointScenarios(
+        s"$dml output files of a tree keep tightStats, and the file with a DV does not",
+        s"amt_tight_${dml.toLowerCase(java.util.Locale.ROOT)}",
+        tableSchema = "id INT, n INT",
+        amtFeature = AdaptiveMetadataTableFeature)(
+        setup = name => {
+          // Two files, so the DELETE leaves a deletion vector on the first one only.
+          appendRowsAsSeparateFiles(name, numFiles = 2, rowsPerFile = 3,
+            columnExprs = Seq("CAST(id AS INT)", "IF(id = 0, 7, NULL)"))
+          sql(s"DELETE FROM $name WHERE id = 0")
+        },
+        inlineCheckpointTriggerActionsOrSQL = Some(name => Right(trigger.format(name)))) {
+      context =>
+    // After setup only the first file has a DV, so the file without one holds id = 4.
+    val targetPath = liveAddFiles(context.postSetupSnapshot).filter(_.deletionVector == null)
+      .map(_.path)
+    assert(targetPath.size === 1, targetPath)
+    assert(liveAddFiles(context.postCheckpointSnapshot).exists(add =>
+      add.path == targetPath.head && add.deletionVector != null))
+    checkDMLFilesStayTight(context)
+    }
+  }
+
   private def fileWithStats(stats: String): AddFile =
     AddFile(
       "file.parquet", Map.empty, size = 1L, modificationTime = 1L, dataChange = true, stats = stats)
