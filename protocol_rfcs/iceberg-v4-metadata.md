@@ -380,10 +380,10 @@ The root manifest contains entries of the following types:
 | 1 | `snapshot_id` | Long | Optional | Snapshot ID where entry was added or deleted. Inherited when null. |
 | 3 | `sequence_number` | Long | Optional | Data sequence number. Inherited when null and status=ADDED. |
 | 4 | `file_sequence_number` | Long | Optional | File sequence number (when file was physically added). Inherited when null and status=ADDED. |
-| 5 | `dv_snapshot_id` | Long | Optional | Snapshot ID where DV was added or updated. Null when no DV. |
+| 5 | `modified_snapshot_id` | Long | Optional | Snapshot ID where the entry was last modified (its DV changed). Preserved when the entry is carried forward. |
 | 142 | `first_row_id` | Long | Optional | Starting row ID for this file (DATA) or manifest (DATA_MANIFEST) |
-| 6 | `deleted_positions` | Binary | Optional | Bitmap of positions deleted in this commit (DATA_MANIFEST only, for CDF) |
-| 7 | `replaced_positions` | Binary | Optional | Bitmap of positions replaced in this commit (DATA_MANIFEST only, for CDF) |
+| 6 | `deleted_positions` | Binary | Optional | Positions deleted via manifest DV in the `modified_snapshot_id` snapshot (DATA_MANIFEST only, for CDF). See [Manifest Deletion Vectors](#manifest-deletion-vectors-mdvs). |
+| 7 | `replaced_positions` | Binary | Optional | Positions replaced via manifest DV in the `modified_snapshot_id` snapshot (DATA_MANIFEST only, for CDF). See [Manifest Deletion Vectors](#manifest-deletion-vectors-mdvs). |
 
 **Status values:** `status` is required and always materialized (never null). Each entry has exactly one status.
 
@@ -413,7 +413,7 @@ The fields that support inheritance:
 - **`sequence_number`**: Inherited when null and status is `ADDED`.
 - **`file_sequence_number`**: Inherited when null and status is `ADDED`.
 - **`first_row_id`**: Inherited when null.
-- **`dv_snapshot_id`**: Not inherited. Null means no DV is present.
+- **`modified_snapshot_id`**: Not inherited. Null means the entry was never modified.
 
 Root manifest entries must always have explicit (non-null) tracking values since there is nothing above them to inherit from.
 
@@ -454,14 +454,14 @@ Summary information for `content_type` = DATA_MANIFEST entries. Includes the man
 
 ### Manifest Deletion Vectors (MDVs)
 
-MDVs track which entries in a leaf manifest are not live. The `dv` field in `manifest_info` contains all invalidated positions (cumulative, used for reading). The `deleted_positions` and `replaced_positions` fields in `tracking` represent what changed in the current commit only (used for CDF). All three bitmaps are encoded using the [Mumbling bitmap](https://iceberg.apache.org/mumbling-spec/) spec:
+MDVs track which entries in a leaf manifest are not live. The `dv` field in `manifest_info` contains all invalidated positions (cumulative, used for reading). The `deleted_positions` and `replaced_positions` fields in `tracking` represent what changed in the `modified_snapshot_id` snapshot only (used for CDF). All three bitmaps are encoded using the [Mumbling bitmap](https://iceberg.apache.org/mumbling-spec/) spec:
 
 - **`manifest_info.dv`**: Cumulative set of all invalidated positions. Grows
   monotonically. Used by readers to skip entries.
-- **`tracking.deleted_positions`**: Positions newly deleted in this
-  commit (for CDF).
-- **`tracking.replaced_positions`**: Positions newly replaced in this
-  commit (for CDF).
+- **`tracking.deleted_positions`**: Positions newly deleted in the
+  `modified_snapshot_id` snapshot (for CDF).
+- **`tracking.replaced_positions`**: Positions newly replaced in the
+  `modified_snapshot_id` snapshot (for CDF).
 
 A position cannot be set in both `deleted_positions` and `replaced_positions` simultaneously.
 
