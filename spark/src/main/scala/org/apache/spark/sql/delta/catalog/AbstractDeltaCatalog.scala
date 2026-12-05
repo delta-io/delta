@@ -1109,9 +1109,9 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
         "DeltaCatalog", "commitStagedChanges") {
       val conf = spark.sessionState.conf
       val (props, sqlWriteOptions) = getTablePropsAndWriteOptions(properties)
-      if (writeOptions.isEmpty && sqlWriteOptions.nonEmpty) {
-        writeOptions = sqlWriteOptions
-      }
+      // Caller writeOptions win on conflicts; catalog fs.* options are still included.
+      writeOptions = AbstractDeltaCatalog.mergeStagedWriteOptions(
+        writeOptions, sqlWriteOptions)
       expandTableProps(props, writeOptions, conf)
       if (isUnityCatalog) {
         // Unity Catalog callers may still send the deprecated `ucTableId` property key.
@@ -1441,6 +1441,22 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
       case supportsWrite: SupportsWrite => supportsWrite.newWriteBuilder(info)
       case _ => throw DeltaErrors.unsupportedWriteStagedTable(name)
     }
+  }
+}
+
+object AbstractDeltaCatalog {
+  /**
+   * Combines caller-supplied write options with catalog-supplied SQL write options for a
+   * staged table commit.
+   *
+   * Caller `writeOptions` take precedence on duplicate keys so V1 overwrite markers and
+   * other DataFrameWriter options are kept. Catalog options that the caller did not set
+   * (for example Unity Catalog `fs.*` credentials) remain in the result.
+   */
+  private[catalog] def mergeStagedWriteOptions(
+      writeOptions: Map[String, String],
+      sqlWriteOptions: Map[String, String]): Map[String, String] = {
+    sqlWriteOptions ++ writeOptions
   }
 }
 
