@@ -912,7 +912,9 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaT
         val loggedBound = decimalBound(add.stats, statName, physicalD)
         val treeBound = decimalBound(treeStatsByPath(add.path), statName, physicalD)
         val matches =
-          loggedBound.zip(treeBound).exists { case (logged, tree) => logged.compareTo(tree) == 0 }
+          loggedBound.zip(treeBound).exists { case (loggedValue, treeValue) =>
+            loggedValue.compareTo(treeValue) == 0
+          }
         val clue = s"${context.scenario.name}: $statName of ${add.path}\n" +
           s"  logged=$loggedBound\n  tree=$treeBound"
         assert(matches, clue)
@@ -937,7 +939,7 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaT
     // A scan with skipping returns the row a scan with skipping disabled returns.
     checkAnswer(
       sql(s"SELECT id FROM ${context.tableName} WHERE $predicate"), Row(lookupId))
-    withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
+    withConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
       checkAnswer(
         sql(s"SELECT id FROM ${context.tableName} WHERE $predicate"), Row(lookupId))
     }
