@@ -28,11 +28,13 @@ import org.apache.spark.sql.delta.DeltaOperations.Truncate
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CatalogManagedTestBaseSuite, InMemoryCommitCoordinator, TrackingCommitCoordinatorClient}
+import org.apache.spark.sql.delta.deletionvectors.{RoaringBitmapArray, RoaringBitmapArrayFormat}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.stats.FileSizeHistogram
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
-import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
+import org.apache.spark.sql.delta.util.{FileActionPathIndex, FileNames, JsonUtils, SamePathFileActionMetrics}
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 import io.delta.storage.commit.{CommitCoordinatorClient, TableDescriptor}
@@ -59,6 +61,374 @@ class DeltaLogSuite extends QueryTest
 
 
   protected val testOp = Truncate()
+
+  private def trackCommitStatsBlob(operation: => Unit): String = {
+    Log4jUsageLogger.track(operation).filter(_.tags.get("opType").contains("delta.commit.stats"))
+      .last.blob
+  }
+
+  for (enabled <- Seq(true, false)) {
+    def whenEnabled(value: Long): Option[Long] = if (enabled) Some(value) else None
+
+    test(s"CommitStats for an append and a DV DELETE, DV-aware metrics = $enabled") {
+      withSQLConf(
+          DeltaSQLConf.DELTA_DV_AWARE_FILE_METRICS_ENABLED.key -> enabled.toString,
+          DeltaSQLConf.DELTA_FILE_SIZE_HISTOGRAM_ENABLED.key -> "true",
+          DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "true",
+          DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true",
+          DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "false") {
+        withTempDir { dir =>
+          val path = dir.getCanonicalPath
+          val table = s"delta.`$path`"
+          spark.range(0, 4, 1, 1).write.format("delta").save(path)
+          val log = DeltaLog.forTable(spark, dir)
+          val blob = trackCommitStatsBlob {
+            spark.range(4, 8, 1, 1).write.format("delta").mode("append").save(path)
+          }
+          val append = JsonUtils.fromJson[CommitStats](blob)
+          assert(append.numAdd === 1 && append.numRemove === 0 && append.bytesNew > 0)
+          assert(append.bytesRemoved === whenEnabled(0L))
+          assert(append.addFilesHistogram.get.fileCounts.sum === 1L)
+          assert(append.removeFilesHistogram.get.fileCounts.sum === 0L)
+          assert(append.numDeletionVectorsAdded === whenEnabled(0L))
+          assert(append.numDeletionVectorsRemoved === whenEnabled(0L))
+          assert(append.numDeletionVectorsBytesAdded === whenEnabled(0L))
+          assert(append.numDeletionVectorsBytesRemoved === whenEnabled(0L))
+          if (!enabled) {
+            val json = JsonUtils.mapper.readTree(blob)
+            Seq("bytesRemoved", "numDeletionVectorsAdded", "numDeletionVectorsRemoved",
+              "numDeletionVectorsBytesAdded", "numDeletionVectorsBytesRemoved").foreach { field =>
+              assert(!json.has(field), field)
+            }
+          }
+
+          sql(s"DELETE FROM $table WHERE id = 4")
+          val deleted = JsonUtils.fromJson[CommitStats](trackCommitStatsBlob {
+            sql(s"DELETE FROM $table WHERE id = 5").collect()
+          })
+          val actions = log.getChanges(deleted.commitVersion).next()._2
+          val adds = actions.collect { case a: AddFile => a }
+          val removes = actions.collect { case r: RemoveFile => r }
+          assert(adds.size === 1 && removes.size === 1 && adds.head.path === removes.head.path)
+          val addedDV = adds.head.deletionVector
+          val removedDV = removes.head.deletionVector
+          assert(addedDV != null && removedDV != null && addedDV != removedDV)
+          val physicalCount = if (enabled) 0L else 1L
+          assert(deleted.numAdd === physicalCount && deleted.numRemove === physicalCount)
+          assert(deleted.bytesNew === (if (enabled) 0L else adds.head.size))
+          assert(deleted.bytesRemoved === whenEnabled(0L))
+          assert(deleted.addFilesHistogram.get.fileCounts.sum === physicalCount)
+          assert(deleted.removeFilesHistogram.get.fileCounts.sum === physicalCount)
+          assert(deleted.numDeletionVectorsAdded === whenEnabled(1L))
+          assert(deleted.numDeletionVectorsRemoved === whenEnabled(1L))
+          assert(deleted.numDeletionVectorsBytesAdded === whenEnabled(addedDV.sizeInBytes))
+          assert(deleted.numDeletionVectorsBytesRemoved === whenEnabled(removedDV.sizeInBytes))
+        }
+      }
+    }
+
+    test(s"CommitStats for OPTIMIZE with more removes than adds, DV-aware metrics = $enabled") {
+      withSQLConf(
+          DeltaSQLConf.DELTA_DV_AWARE_FILE_METRICS_ENABLED.key -> enabled.toString,
+          DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "false",
+          DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED.key -> "false",
+          DeltaSQLConf.DELTA_OPTIMIZE_MIN_FILE_SIZE.key -> "1048576",
+          DeltaSQLConf.DELTA_OPTIMIZE_MAX_FILE_SIZE.key -> "1048576") {
+        withTempDir { dir =>
+          val path = dir.getCanonicalPath
+          // Catalog-managed tables disallow OPTIMIZE. Run this metric test on a path table.
+          withoutDefaultCCTableFeature {
+            spark.range(0, 4, 1, 1).write.format("delta").save(path)
+          }
+          spark.range(4, 8, 1, 1).write.format("delta").mode("append").save(path)
+          val log = DeltaLog.forTable(spark, dir)
+          val inputs = log.update().allFiles.collect()
+          assert(inputs.length === 2)
+          val stats = JsonUtils.fromJson[CommitStats](trackCommitStatsBlob {
+            sql(s"OPTIMIZE delta.`$path`").collect()
+          })
+          val actions = log.getChanges(stats.commitVersion).next()._2
+          val adds = actions.collect { case a: AddFile => a }
+          val removes = actions.collect { case r: RemoveFile => r }
+          assert(adds.size === 1 && !adds.head.dataChange)
+          assert(removes.size === 2 && removes.forall(r => !r.dataChange))
+          assert(removes.map(_.path).toSet === inputs.map(_.path).toSet)
+          assert(stats.numAdd === 1 && stats.numRemove === 2)
+          assert(stats.bytesNew === 0L)
+          assert(stats.bytesRemoved === whenEnabled(inputs.map(_.size).sum))
+        }
+      }
+    }
+  }
+
+  test("CommitStats for a DV UPDATE with more adds than removes") {
+    withSQLConf(
+        DeltaSQLConf.DELTA_DV_AWARE_FILE_METRICS_ENABLED.key -> "true",
+        DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "true",
+        DeltaSQLConf.UPDATE_USE_PERSISTENT_DELETION_VECTORS.key -> "true") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 4, 1, 1).write.format("delta").save(path)
+        val log = DeltaLog.forTable(spark, dir)
+        val original = log.update().allFiles.head()
+        val stats = JsonUtils.fromJson[CommitStats](trackCommitStatsBlob {
+          sql(s"UPDATE delta.`$path` SET id = 10 WHERE id = 1").collect()
+        })
+        val actions = log.getChanges(stats.commitVersion).next()._2
+        val adds = actions.collect { case a: AddFile => a }
+        val removes = actions.collect { case r: RemoveFile => r }
+        assert(adds.size === 2 && removes.map(_.path) === Seq(original.path))
+        assert(adds.exists(a => a.path == original.path && a.deletionVector != null))
+        assert(stats.numAdd === 1 && stats.numRemove === 0)
+        assert(stats.bytesNew === adds.find(_.path != original.path).get.size)
+        assert(stats.bytesRemoved.contains(0L))
+      }
+    }
+  }
+
+  for (histogramsEnabled <- Seq(true, false)) {
+    test(s"Mixed same-path commit reports physical file metrics, histograms = $histogramsEnabled") {
+      withSQLConf(
+          DeltaSQLConf.DELTA_DV_AWARE_FILE_METRICS_ENABLED.key -> "true",
+          DeltaSQLConf.DELTA_FILE_SIZE_HISTOGRAM_ENABLED.key -> histogramsEnabled.toString,
+          DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "true") {
+        withTempDir { dir =>
+          val log = DeltaLog.forTable(spark, dir)
+          spark.range(0).write.format("delta").save(dir.getCanonicalPath)
+          val paired: AddFile = createTestAddFile("paired", size = 400L,
+            stats = """{"numRecords":2}""")
+          val smallRemove = createTestAddFile("small-remove", size = 100L)
+          val largeRemove = createTestAddFile("large-remove", size = 14000L)
+          log.startTransaction().commit(Seq(paired, smallRemove, largeRemove),
+            DeltaOperations.ManualUpdate)
+
+          val bitmap = RoaringBitmapArray(0L)
+          val dv = DeletionVectorDescriptor.inlineInLog(
+            bitmap.serializeAsByteArray(RoaringBitmapArrayFormat.Portable), bitmap.cardinality)
+          val (pairedAdd, pairedRemove) = paired.removeRows(
+            dv, updateStats = true)
+          val events = Log4jUsageLogger.track {
+            log.startTransaction().commit(Seq(pairedAdd, pairedRemove, smallRemove.remove,
+              largeRemove.remove, createTestAddFile("small-add", size = 300L),
+              createTestAddFile("another-small-add", size = 200L),
+              createTestAddFile("large-add", size = 12000L)), DeltaOperations.ManualUpdate)
+          }
+          val stats = events.filter(_.tags.get("opType").contains("delta.commit.stats"))
+            .map(e => JsonUtils.fromJson[CommitStats](e.blob)).last
+          assert(stats.numAdd === 3 && stats.numRemove === 2)
+          assert(stats.bytesNew === 12500L && stats.bytesRemoved.contains(14100L))
+          assert(stats.numDeletionVectorsAdded.contains(1L))
+          assert(stats.numDeletionVectorsBytesAdded.exists(_ == dv.sizeInBytes.toLong))
+          assert(stats.numDeletionVectorsRemoved.contains(0L))
+          assert(stats.numDeletionVectorsBytesRemoved.contains(0L))
+          if (histogramsEnabled) {
+            val bounds = IndexedSeq(0L, 8192L, 16384L)
+            assert(stats.addFilesHistogram.contains(
+              FileSizeHistogram(bounds, Array(2L, 1L, 0L), Array(500L, 12000L, 0L))))
+            assert(stats.removeFilesHistogram.contains(
+              FileSizeHistogram(bounds, Array(1L, 1L, 0L), Array(100L, 14000L, 0L))))
+          } else {
+            assert(stats.addFilesHistogram.isEmpty && stats.removeFilesHistogram.isEmpty)
+          }
+        }
+      }
+    }
+  }
+
+  for (metricsEnabled <- Seq(true, false)) {
+    test(s"Mixed same-path commit with dataChange=false, DV-aware metrics = $metricsEnabled") {
+      withSQLConf(
+          DeltaSQLConf.DELTA_DV_AWARE_FILE_METRICS_ENABLED.key -> metricsEnabled.toString,
+          DeltaSQLConf.DELTA_FILE_SIZE_HISTOGRAM_ENABLED.key -> "true",
+          DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "true") {
+        withTempDir { dir =>
+          val log = DeltaLog.forTable(spark, dir)
+          spark.range(0).write.format("delta").save(dir.getCanonicalPath)
+          // Both encodings delete the same row, so replacing the DV preserves the logical data.
+          val bitmap = RoaringBitmapArray(0L)
+          def dv(format: RoaringBitmapArrayFormat.Value): DeletionVectorDescriptor =
+            DeletionVectorDescriptor.inlineInLog(
+              bitmap.serializeAsByteArray(format), bitmap.cardinality)
+          val paired: AddFile = createTestAddFile("paired", size = 400L,
+            stats = """{"numRecords":2,"tightBounds":false}""")
+            .copy(deletionVector = dv(RoaringBitmapArrayFormat.Native))
+          val emptyFile = createTestAddFile("empty", size = 100L, stats = """{"numRecords":0}""")
+          log.startTransaction().commit(Seq(paired, emptyFile), DeltaOperations.ManualUpdate)
+
+          val (add, remove) = paired.removeRows(
+            dv(RoaringBitmapArrayFormat.Portable), updateStats = true, dataChange = false)
+          val actions = Seq(remove, emptyFile.removeWithTimestamp(dataChange = false), add)
+          val events = Log4jUsageLogger.track {
+            log.startTransaction().commit(actions, DeltaOperations.ManualUpdate)
+          }
+          val stats = events.filter(_.tags.get("opType").contains("delta.commit.stats"))
+            .map(e => JsonUtils.fromJson[CommitStats](e.blob)).last
+          assert(stats.bytesNew === 0L)
+          if (metricsEnabled) {
+            assert(stats.numAdd === 0 && stats.numRemove === 1)
+            assert(stats.bytesRemoved.contains(emptyFile.size))
+            assert(stats.addFilesHistogram.get.fileCounts.sum === 0L)
+            assert(stats.removeFilesHistogram.get.fileCounts.sum === 1L)
+            assert(stats.numDeletionVectorsAdded.contains(1L))
+            assert(stats.numDeletionVectorsRemoved.contains(1L))
+            assert(stats.numDeletionVectorsBytesAdded.contains(
+              add.deletionVector.sizeInBytes.toLong))
+            assert(stats.numDeletionVectorsBytesRemoved.contains(
+              paired.deletionVector.sizeInBytes.toLong))
+          } else {
+            assert(stats.numAdd === 1 && stats.numRemove === 2)
+            assert(stats.addFilesHistogram.get.fileCounts.sum === 1L)
+            assert(stats.removeFilesHistogram.get.fileCounts.sum === 2L)
+            assert(stats.bytesRemoved.isEmpty)
+            assert(stats.numDeletionVectorsAdded.isEmpty && stats.numDeletionVectorsRemoved.isEmpty)
+            assert(stats.numDeletionVectorsBytesAdded.isEmpty)
+            assert(stats.numDeletionVectorsBytesRemoved.isEmpty)
+          }
+        }
+      }
+    }
+  }
+
+  test("large mixed commit excludes same-path pairs from file metrics") {
+    withSQLConf(
+        DeltaSQLConf.DELTA_DV_AWARE_FILE_METRICS_ENABLED.key -> "true",
+        DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "true") {
+      withTempDir { dir =>
+        spark.range(0).write.format("delta").save(dir.getCanonicalPath)
+        val log = DeltaLog.forTable(spark, new Path(dir.getCanonicalPath))
+        val count = 4097
+        val files: Seq[AddFile] = (0 until count).map { i =>
+          createTestAddFile(s"paired-$i.parquet", size = i + 1L, stats = """{"numRecords":2}""")
+        }
+        val removed = createTestAddFile("removed.parquet", size = 31L)
+        val added = createTestAddFile("added.parquet", size = 47L)
+        val version = log.startTransaction().commit(files :+ removed, DeltaOperations.ManualUpdate)
+        val bitmap = RoaringBitmapArray(0L)
+        val dv = DeletionVectorDescriptor.inlineInLog(
+          bitmap.serializeAsByteArray(RoaringBitmapArrayFormat.Portable), bitmap.cardinality)
+        val (adds, removes) = files.map(_.removeRows(
+          dv, updateStats = true)).unzip
+        val actions = removes.reverse ++ Seq(removed.remove, added) ++ adds
+        val events = Log4jUsageLogger.track {
+          val txn = log.startTransaction()
+          // A caller knew its original inputs were one-sided. The final actions now include pairs.
+          val committed = txn.withKnownFileMetrics(Seq(added), SamePathFileActionMetrics.empty) {
+            txn.commit(actions, DeltaOperations.ManualUpdate)
+          }
+          assert(committed === version + 1)
+        }
+        assert(log.update().version === version + 1)
+        val event = events.filter(_.tags.get("opType").contains("delta.commit.stats")).last
+        val stats = JsonUtils.fromJson[CommitStats](event.blob)
+        assert(stats.numAdd === 1 && stats.numRemove === 1)
+        assert(stats.bytesNew === 47L && stats.bytesRemoved.contains(31L))
+        assert(stats.numDeletionVectorsAdded.contains(count.toLong))
+      }
+    }
+  }
+
+  test("file metrics count adjacent and separated pairs exactly once") {
+    val a = createTestAddFile("a", size = 2L)
+    val b = createTestAddFile("b", size = 3L, dataChange = false)
+    val c = createTestAddFile("c", size = 5L)
+    val d = createTestAddFile("d", size = 7L)
+    val e = createTestAddFile("e", size = 11L)
+    val actions: Seq[Action] = Seq(c.remove, a.remove, a, d.remove, b, b.remove, e, c)
+    val pairs = Vector.newBuilder[(Long, Boolean, Long)]
+    FileActionPathIndex.foreachMatch(actions) { (size, change, removedSize) =>
+      pairs += ((size, change, removedSize))
+    }
+    assert(pairs.result().sortBy(_._1) === Seq((2L, true, 2L), (3L, false, 3L), (5L, true, 5L)))
+    assert(FileActionPathIndex.sameMetricInputs(actions, actions.updated(2, a.copy(stats = null))))
+    assert(!FileActionPathIndex.sameMetricInputs(actions, actions.updated(2, a.copy(size = 99))))
+    assert(!FileActionPathIndex.sameMetricInputs(actions, actions.updated(2, a.copy(path = "z"))))
+    assert(!FileActionPathIndex.sameMetricInputs(actions, actions.updated(2, a.remove)))
+    val restamped = actions.updated(2, a.copy(dataChange = false))
+    assert(!FileActionPathIndex.sameMetricInputs(actions, restamped))
+    assert(!FileActionPathIndex.sameMetricInputs(actions, actions.tail))
+  }
+
+  test("file metrics skip verified DV pairs when probing residual paths") {
+    val removed = createTestAddFile("removed").remove
+    val added = createTestAddFile("added")
+    val middle = Vector.tabulate(100) { i =>
+      val file = createTestAddFile(s"dv-$i")
+      Seq[Action](file.remove, file)
+    }.flatten
+    val input = Vector[Action](removed) ++ middle :+ added
+    val reads = Array.fill(input.size)(0)
+    val counted = new IndexedSeq[Action] {
+      override def length: Int = input.size
+      override def apply(i: Int): Action = {
+        reads(i) += 1
+        input(i)
+      }
+    }
+    var pairs = 0
+    FileActionPathIndex.foreachMatch(counted)((_, _, _) => pairs += 1)
+    assert(pairs === 100)
+    assert(reads.slice(1, reads.length - 1).forall(_ == 1))
+  }
+
+  test("file metrics preserve DV pairs and per-file stats in a multi-file DELETE") {
+    withSQLConf(
+        DeltaSQLConf.DELTA_DV_AWARE_FILE_METRICS_ENABLED.key -> "true",
+        DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "true",
+        DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true",
+        DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "false",
+        DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED.key -> "false") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 16, 1, 4).write.format("delta").save(path)
+        val log = DeltaLog.forTable(spark, dir)
+        val before = log.update()
+        val original = before.allFiles.collect().map { f =>
+          f.path -> JsonUtils.mapper.readTree(f.stats)
+        }.toMap
+        assert(original.size === 4)
+        assert(original.values.map(_.get("minValues").get("id").asLong()).toSet.size === 4)
+
+        sql(s"DELETE FROM delta.`$path` WHERE id % 4 = 0").collect()
+        val actions = log.getChanges(before.version + 1).next()._2.collect {
+          case a: AddFile => a
+          case r: RemoveFile => r
+        }
+        assert(actions.size === 2 * original.size)
+        actions.grouped(2).foreach {
+          case Seq(r: RemoveFile, a: AddFile) =>
+            assert(r.path === a.path)
+            assert(a.deletionVector != null && a.deletionVector.cardinality === 1L)
+            val stats = JsonUtils.mapper.readTree(a.stats)
+            assert(stats.get("minValues") === original(a.path).get("minValues"))
+            assert(stats.get("maxValues") === original(a.path).get("maxValues"))
+          case other => fail(s"Expected the removal and its DV replacement together: $other")
+        }
+      }
+    }
+  }
+
+  test("file metrics count pairs across bounded in-memory batches") {
+    val count = FileActionPathIndex.MaxInMemoryEntries + 1
+    val files = (0 until count).map { i =>
+      createTestAddFile(s"path-$i", size = i + 1L, dataChange = i % 2 == 0)
+    }
+    var scans = 0
+    def removes: Iterator[RemoveFile] = {
+      scans += 1
+      files.reverseIterator.map(_.remove)
+    }
+    val result = SamePathFileActionMetrics.fromFileActions(
+      count, files.iterator, count, removes, collectFileSizeHistograms = true)
+    assert(scans === 2)
+    assert(result.numAddRemovePathPairs === count.toLong)
+    assert(result.addedBytes === files.map(_.size).sum)
+    assert(result.dataChangeAddedBytes === files.filter(_.dataChange).map(_.size).sum)
+    assert(result.removedBytes === result.addedBytes)
+    for (histogram <- Seq(result.addedFileSizeHistogram, result.removedFileSizeHistogram)) {
+      assert(histogram.get.fileCounts.sum === count.toLong)
+      assert(histogram.get.totalBytes.sum === result.addedBytes)
+    }
+  }
 
   testDifferentCheckpoints("checkpoint", quiet = true) { (_, _) =>
     val tempDir = Utils.createTempDir()
