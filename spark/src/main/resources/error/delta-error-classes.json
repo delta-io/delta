@@ -3116,6 +3116,12 @@
     ],
     "sqlState" : "42KD4"
   },
+  "DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE" : {
+    "message" : [
+      "Cannot stream <tablePath>: initial snapshot version <snapshotVersion> has over <maxFiles> files. Raise the limit, or set 'startingVersion' in a new query."
+    ],
+    "sqlState" : "54000"
+  },
   "DELTA_STREAMING_METADATA_EVOLUTION" : {
     "message" : [
       "The schema, table configuration or protocol of your Delta table has changed during streaming.",

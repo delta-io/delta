@@ -195,6 +195,14 @@ class DeltaV2Snapshot(
   override lazy val allFiles: Dataset[AddFile] =
     KernelSnapshotUtils.buildAllFiles(kernelSnapshot, spark, kernelEngine)
 
+  /**
+   * Fails with DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE when this snapshot has more than
+   * `maxFiles` files. A V2 stream calls it before it reads its initial snapshot, because
+   * [[allFiles]] collects every file on the driver.
+   */
+  private[v2] def failIfMoreFilesThan(maxFiles: Int): Unit =
+    KernelSnapshotUtils.failIfMoreFilesThan(kernelSnapshot, kernelEngine, maxFiles)
+
   // --- StatisticsCollection ------------------------------------------------------------------
 
   override lazy val statsColumnSpec: DeltaStatsColumnSpec =
