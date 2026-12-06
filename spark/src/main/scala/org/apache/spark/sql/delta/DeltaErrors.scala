@@ -232,6 +232,16 @@ trait DeltaErrorsBase
     )
   }
 
+  def initialSnapshotTooLargeForStreaming(
+      snapshotVersion: Long,
+      maxFiles: Int,
+      tablePath: String): Throwable = {
+    new DeltaUnsupportedOperationException(
+      errorClass = "DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE",
+      messageParameters = Array(tablePath, snapshotVersion.toString, maxFiles.toString)
+    )
+  }
+
   def deltaSourceIgnoreChangesError(
       version: Long,
       changeInfo: String,
