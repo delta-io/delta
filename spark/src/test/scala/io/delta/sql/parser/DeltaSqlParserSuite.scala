@@ -26,12 +26,14 @@ import org.apache.spark.sql.delta.DeltaTestUtils.BOOLEAN_DOMAIN
 import org.apache.spark.sql.delta.{UnresolvedPathBasedDeltaTable, UnresolvedPathBasedTable}
 import org.apache.spark.sql.delta.commands.{DeltaOptimizeContext, DescribeDeltaDetailCommand, DescribeDeltaHistory, OptimizeTableCommand, DeltaReorgTable}
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{TableIdentifier, TimeTravel}
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedRelation, UnresolvedTable}
-import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.analysis.{NamedParameter, PlanWithUnresolvedIdentifier, UnresolvedAttribute, UnresolvedNamespace, UnresolvedRelation, UnresolvedTable}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Literal}
+import org.apache.spark.sql.catalyst.parser.{
+  NamedParameterContext, ParseException, ParserInterface, PositionalParameterContext}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.plans.logical.{AlterTableDropFeature, CloneTableStatement, CreateTable, CreateTableAsSelect, LogicalPlan, ReplaceTable, ReplaceTableAsSelect, RestoreTableStatement}
+import org.apache.spark.sql.catalyst.plans.logical.{AlterTableDropFeature, CloneTableStatement, CreateNamespace, CreateTable, CreateTableAsSelect, LogicalPlan, Project, ReplaceTable, ReplaceTableAsSelect, RestoreTableStatement}
 import org.apache.spark.sql.execution.SparkSqlParser
 
 class DeltaSqlParserSuite extends SparkFunSuite with SQLHelper {
@@ -63,6 +65,215 @@ class DeltaSqlParserSuite extends SparkFunSuite with SQLHelper {
       VacuumTableCommand(
         UnresolvedPathBasedDeltaTable("/tmp/table", Map.empty, "VACUUM"), None, None, None, false,
         None))
+  }
+
+  test("parsePlanWithParameters substitutes named parameters in a SELECT query") {
+    val delegate = new SparkSqlParser()
+    val parser = new DeltaSqlParser(delegate)
+
+    val actual = parsePlanWithNamedParameters(
+      parser, "SELECT :x AS v", Map("x" -> 1))
+    val expected = delegate.parsePlan("SELECT 1 AS v")
+    assert(actual.sameResult(expected))
+  }
+
+  test("parsePlanWithParameters substitutes named parameters in an IDENTIFIER clause") {
+    val parser = new DeltaSqlParser(new SparkSqlParser())
+
+    val plan = parsePlanWithNamedParameters(
+      parser, "CREATE DATABASE IF NOT EXISTS IDENTIFIER(:name)", Map("name" -> "my_db"))
+    // Spark 4.1 leaves the namespace child as an identifier expression; 4.2 resolves its name.
+    // Inspect these fields directly because the 4.1 plan builder has no structural equality.
+    plan match {
+      case CreateNamespace(unresolved: PlanWithUnresolvedIdentifier, _, _) =>
+        assert(unresolved.identifierExpr === Literal("my_db"))
+      case CreateNamespace(namespace: UnresolvedNamespace, _, _) =>
+        assert(namespace.multipartIdentifier === Seq("my_db"))
+      case other => fail(s"Unexpected plan: $other")
+    }
+  }
+
+  test("parsePlanWithParameters substitutes positional parameters") {
+    val delegate = new SparkSqlParser()
+    val parser = new DeltaSqlParser(delegate)
+
+    val actual = parsePlanWithPositionalParameters(
+      parser, "SELECT ? AS v, ? AS w", Seq(1, "hello"))
+    val expected = delegate.parsePlan("SELECT 1 AS v, 'hello' AS w")
+    assert(actual.sameResult(expected))
+  }
+
+  test("parameter values containing variable references are not expanded") {
+    val parser = new DeltaSqlParser(new SparkSqlParser())
+
+    withSQLConf("review.param" -> "EXPANDED") {
+      val plan = parsePlanWithNamedParameters(
+        parser, "SELECT :x AS v", Map("x" -> "${review.param}"))
+      val value = plan.collectFirst {
+        case Project(Seq(Alias(l: Literal, _)), _) => l.value
+      }
+      assert(value.map(_.toString) === Some("${review.param}"))
+    }
+  }
+
+  test("empty parameter context does not break Delta statements with ':' or '?'") {
+    val parser = new DeltaSqlParser(new SparkSqlParser())
+
+    Seq(
+      "VACUUM 's3://bucket/table'",
+      "VACUUM '/tmp/table' /* ? */",
+      "DESCRIBE DETAIL 's3://bucket/table'"
+    ).foreach { sqlText =>
+      val actual = parsePlanWithEmptyParameters(parser, sqlText)
+      assert(actual.sameResult(parser.parsePlan(sqlText)), s"plan mismatch for: $sqlText")
+    }
+  }
+
+  test("CLUSTER BY delegation keeps working with a parameter context") {
+    val parser = new DeltaSqlParser(new SparkSqlParser())
+
+    Seq(true, false).foreach { asSelect =>
+      val sqlText = clusterByStatement("CREATE", asSelect, "a int, b string", "CLUSTER BY (a)")
+      val actual = parsePlanWithEmptyParameters(parser, sqlText)
+      assert(actual === parser.parsePlan(sqlText), s"plan mismatch for: $sqlText")
+    }
+  }
+
+  test("unbound parameter markers keep the UNBOUND_SQL_PARAMETER error") {
+    val parser = new DeltaSqlParser(new SparkSqlParser())
+
+    val e = intercept[AnalysisException] {
+      parsePlanWithEmptyParameters(parser, "SELECT :x AS v")
+    }
+    checkError(
+      e,
+      "UNBOUND_SQL_PARAMETER",
+      parameters = Map("name" -> "x"),
+      context = ExpectedContext(fragment = ":x", start = 7, stop = 8))
+  }
+
+  test("CLUSTER BY delegation substitutes parameters before and after the clustering clause") {
+    val parser = new DeltaSqlParser(new SparkSqlParser())
+
+    Seq("CREATE", "REPLACE").foreach { clause =>
+      val prefix = s"$clause TABLE tbl USING DELTA "
+      val sqlText = prefix + "COMMENT :comment CLUSTER BY (a) AS SELECT :value AS a"
+      val actual = parsePlanWithNamedParameters(
+        parser, sqlText, Map("comment" -> "longer than the marker", "value" -> 123))
+      val expected = parser.parsePlan(
+        prefix + "COMMENT 'longer than the marker' CLUSTER BY (a) AS SELECT 123 AS a")
+      assert(actual.sameResult(expected))
+      validateClusterByTransform(clause, asSelect = true, actual, Seq(Seq("a")))
+
+      val positional = parsePlanWithPositionalParameters(
+        parser,
+        prefix + "COMMENT ? CLUSTER BY (a) AS SELECT ? AS a",
+        Seq("longer than the marker", 123))
+      assert(positional.sameResult(expected))
+    }
+  }
+
+  test("CLUSTER BY delegation handles variables and literal parameter values") {
+    val parser = new DeltaSqlParser(new SparkSqlParser())
+
+    withSQLConf("parser.table" -> "tbl", "parser.column" -> "a",
+        "parser.literal" -> "EXPANDED") {
+      val sqlText = "CREATE TABLE ${parser.table} USING DELTA " +
+        "CLUSTER BY (${parser.column}) AS SELECT :value AS a"
+      val actual = parsePlanWithNamedParameters(
+        parser, sqlText, Map("value" -> "${parser.literal}"))
+      validateClusterByTransform("CREATE", asSelect = true, actual, Seq(Seq("a")))
+      val query = actual.asInstanceOf[CreateTableAsSelect].query
+      val value = query.collectFirst {
+        case Project(Seq(Alias(l: Literal, _)), _) => l.value.toString
+      }
+      assert(value === Some("${parser.literal}"))
+      assert(actual.asInstanceOf[CreateTableAsSelect].name ===
+        parser.parsePlan("CREATE TABLE tbl USING DELTA CLUSTER BY (a) AS SELECT 1 AS a")
+          .asInstanceOf[CreateTableAsSelect].name)
+    }
+  }
+
+  test("CLUSTER BY delegation handles variable substitution through parsePlan") {
+    val parser = new DeltaSqlParser(new SparkSqlParser())
+    withSQLConf("parser.table" -> "tbl") {
+      val actual = parser.parsePlan(
+        "CREATE TABLE ${parser.table} (a INT) USING DELTA CLUSTER BY (a)")
+      val expected = parser.parsePlan("CREATE TABLE tbl (a INT) USING DELTA CLUSTER BY (a)")
+      assert(actual === expected)
+    }
+  }
+
+  test("CLUSTER BY delegate errors retain their query context") {
+    val delegate = new SparkSqlParser()
+    val parser = new DeltaSqlParser(delegate)
+    val sqlText = "CREATE TABLE tbl USING DELTA CLUSTER BY (a) " +
+      "AS SELECT :value AS a, :missing"
+    val params = Map("value" -> 123)
+    val actual = intercept[AnalysisException] {
+      parsePlanWithNamedParameters(parser, sqlText, params)
+    }
+    // Preserve Spark's error context for the original SQL, including positions after CLUSTER BY.
+    val expected = intercept[AnalysisException] {
+      parsePlanWithNamedParameters(
+        delegate, sqlText, params)
+    }
+    assert(actual.getErrorClass === expected.getErrorClass)
+    assert(actual.getMessageParameters === expected.getMessageParameters)
+    assert(actual.getQueryContext.map(c => (c.fragment(), c.startIndex(), c.stopIndex())).toSeq ===
+      expected.getQueryContext.map(c => (c.fragment(), c.startIndex(), c.stopIndex())).toSeq)
+  }
+
+  test("CLUSTER BY expands SQL variables only once") {
+    val parser = new DeltaSqlParser(new SparkSqlParser())
+    val parseMethods = Seq[String => LogicalPlan](parser.parsePlan) ++
+      Seq[String => LogicalPlan](sql => parsePlanWithEmptyParameters(parser, sql))
+    withSQLConf("parser.dollar" -> "$", "parser.name" -> "EXPANDED",
+        "parser.table" -> "tbl") {
+      // The first expansion joins '$' with '{parser.name}'. The resulting reference is literal.
+      val literal = "'${parser.dollar}{parser.name}'"
+      for (parse <- parseMethods; clause <- Seq("CREATE", "REPLACE")) {
+        val plan = parse(s"$clause TABLE " + "${parser.table} USING DELTA " +
+          s"CLUSTER BY (a) AS SELECT $literal AS a")
+        val value = plan.collectFirst {
+          case Project(Seq(Alias(l: Literal, _)), _) => l.value.toString
+        }
+        assert(value === Some("${parser.name}"))
+        validateClusterByTransform(clause, asSelect = true, plan, Seq(Seq("a")))
+      }
+      val table = parser.parsePlan("CREATE TABLE tbl (a INT) USING DELTA " +
+        s"CLUSTER BY (a) COMMENT $literal").asInstanceOf[CreateTable]
+      assert(table.tableSpec.comment === Some("${parser.name}"))
+    }
+  }
+
+  test("query CLUSTER BY preserves table partitioning") {
+    val delegate = new SparkSqlParser()
+    val parser = new DeltaSqlParser(delegate)
+    for {
+      clause <- Seq("CREATE", "REPLACE")
+      partitioning <- Seq("", "PARTITIONED BY (b)", "CLUSTERED BY (b) INTO 2 BUCKETS")
+    } {
+      val sqlText = s"$clause TABLE tbl USING DELTA $partitioning " +
+        "AS SELECT 1 AS a, 2 AS b CLUSTER BY (a)"
+      val expected = delegate.parsePlan(sqlText)
+      assert(parser.parsePlan(sqlText).sameResult(expected), sqlText)
+      val actual = parsePlanWithEmptyParameters(parser, sqlText)
+      assert(actual.sameResult(expected), sqlText)
+    }
+  }
+
+  test("legacy parameter substitution mode leaves markers for the analyzer") {
+    val parser = new DeltaSqlParser(new SparkSqlParser())
+
+    withSQLConf("spark.sql.legacy.parameterSubstitution.constantsOnly" -> "true") {
+      val plan = parsePlanWithNamedParameters(
+        parser, "SELECT :x AS v", Map("x" -> 1))
+      val markerNames = plan.collect { case p: LogicalPlan => p.expressions }
+        .flatten
+        .flatMap(_.collect { case n: NamedParameter => n.name })
+      assert(markerNames === Seq("x"))
+    }
   }
 
   test("Restore command is parsed as expected") {
@@ -409,6 +620,28 @@ class DeltaSqlParserSuite extends SparkFunSuite with SQLHelper {
       assert(schema != null)
       new TableIdentifier(tblName, Some(schema), Some(catalog))
     }
+  }
+
+  private def parsePlanWithNamedParameters(
+      parser: ParserInterface,
+      sqlText: String,
+      params: Map[String, Any]): LogicalPlan = {
+    val context = NamedParameterContext(params.map { case (name, value) => name -> Literal(value) })
+    parser.parsePlanWithParameters(sqlText, context)
+  }
+
+  private def parsePlanWithPositionalParameters(
+      parser: ParserInterface,
+      sqlText: String,
+      params: Seq[Any]): LogicalPlan = {
+    val context = PositionalParameterContext(params.map(Literal(_)))
+    parser.parsePlanWithParameters(sqlText, context)
+  }
+
+  private def parsePlanWithEmptyParameters(
+      parser: ParserInterface,
+      sqlText: String): LogicalPlan = {
+    parser.parsePlanWithParameters(sqlText, NamedParameterContext(Map.empty))
   }
 
   private def clusterByStatement(
