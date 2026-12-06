@@ -1868,6 +1868,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .longConf
       .createWithDefault(10)
 
+  val DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS =
+    buildConf("snapshot.rejectDuplicateTxnAndDomainKeys.enabled")
+      .internal()
+      .doc("When enabled, Snapshot.setTransactions and Snapshot.domainMetadata fail with an " +
+        "internal error if their result holds two SetTransactions with the same appId or two " +
+        "DomainMetadatas with the same domain. The check runs on the driver over the result " +
+        "only and reads nothing.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_ALL_FILES_IN_CRC_THRESHOLD_FILES =
     buildConf("allFilesInCrc.thresholdNumFiles")
       .internal()

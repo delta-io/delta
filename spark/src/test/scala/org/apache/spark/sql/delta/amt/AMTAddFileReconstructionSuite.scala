@@ -479,7 +479,9 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
       val withContext = reader.withRootEntryContext(entries)
         .withColumn(AMTManifestReader.IS_ROOT_ENTRY_COLUMN, lit(false))
         .withColumn("pos", lit(0L))
-      val actions = reader.addFileEntries(withContext, lit(0L))
+      val actions = reader.selectAddFileEntries(withContext, lit(0L)) { addFile =>
+        Seq(addFile.as("add"))
+      }
 
       assert(actions.select(lit(1)).collect().toSeq == Seq(Row(1), Row(1)))
     }
@@ -542,7 +544,7 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
     }
   }
 
-  test("the incremental writer reads the live root files") {
+  test("the root row reader returns only live root files") {
     withSyntheticTree("amt_add_file_root_read") { tree =>
       val leaf = tree.writeLeaf(Seq(dataEntry("data/leaf.parquet", recordCount = 10L)))
       val checkpoint = tree.checkpoint(Seq(
@@ -550,8 +552,8 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
         dataEntry("data/deleted.parquet", recordCount = 5L,
           tracking = existingTracking().copy(status = Tracking.Status.Deleted)).wrap,
         leafPointer(leaf).wrap))
-      val rootFiles = provider(tree.deltaLog, checkpoint, checkpoint.version)
-        .readLiveRootDataEntries(spark, tree.deltaLog)
+      val rootFiles = readLiveRootAddFiles(
+        provider(tree.deltaLog, checkpoint, checkpoint.version), tree.deltaLog)
       assertAddFiles(rootFiles.map(add => add.path -> add).toMap,
         plainAddFile("data/a.parquet", numRecords = 4L))
     }
@@ -672,10 +674,17 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
               stateReconstructionAddFiles(provider, tree.deltaLog)
             }
             assert(causeMessages(error).contains(expectedMessage), causeMessages(error))
-            val writeError = intercept[Exception] {
-              provider.readLiveRootDataEntries(spark, tree.deltaLog)
+            val decodeError = intercept[Exception] {
+              readLiveRootAddFiles(provider, tree.deltaLog)
             }
-            assert(causeMessages(writeError).contains(expectedMessage), causeMessages(writeError))
+            val expectedDecodeMessage = if (field == "file_format") {
+              "file_format must be missing or 'parquet'; got orc."
+            } else {
+              "manifest_info must be set iff content_type is a manifest pointer; " +
+                "got content_type=0, manifest_info.isDefined=true."
+            }
+            assert(causeMessages(decodeError).contains(expectedDecodeMessage),
+              causeMessages(decodeError))
           }
         }
       }

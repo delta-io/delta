@@ -265,20 +265,59 @@ trait SnapshotStateManager extends DeltaLogging { self: Snapshot =>
     checksumOptForState.map(_.numProtocol).getOrElse {
       recordComputedStateAccess("numOfProtocol") { computedState.numOfProtocol }
     }
-  def setTransactions: Seq[SetTransaction] =
-    setTransactionsIfKnown.getOrElse {
+  def setTransactions: Seq[SetTransaction] = {
+    val txns = setTransactionsIfKnown.getOrElse {
       recordComputedStateAccess("setTransactions") { computedState.setTransactions }
     }
+    assertNoDuplicateKeys("setTransactions", txns.map(_.appId))
+    txns
+  }
   def fileSizeHistogram: Option[FileSizeHistogram] =
     if (fileSizeHistogramEnabled) {
       checksumOptForState.flatMap(_.fileSizeHistogram).orElse {
         recordComputedStateAccess("fileSizeHistogram") { computedState.fileSizeHistogram }
       }
     } else None
-  def domainMetadata: Seq[DomainMetadata] =
-    domainMetadatasIfKnown.getOrElse {
+  def domainMetadata: Seq[DomainMetadata] = {
+    val domainMetadatas = domainMetadatasIfKnown.getOrElse {
       recordComputedStateAccess("domainMetadata") { computedState.domainMetadata }
     }
+    assertNoDuplicateKeys("domainMetadata", domainMetadatas.map(_.domain))
+    domainMetadatas
+  }
+
+  /**
+   * Fails with an internal error if a key appears more than once in `keys`, the appIds of the
+   * result of [[setTransactions]] or the domains of the result of [[domainMetadata]] (`kind`).
+   * Such a result is ambiguous: a caller could read either entry of a duplicated key. The check
+   * runs on the driver over the result only, so it reads nothing, and it is skipped when
+   * [[DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS]] is off.
+   *
+   * The error and its assertion event carry only the number of duplicated keys, never the keys:
+   * txn appIds and user domain names are set by the customer.
+   */
+  private def assertNoDuplicateKeys(kind: String, keys: Seq[String]): Unit = {
+    if (!spark.sessionState.conf.getConf(
+        DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS)) {
+      return
+    }
+    if (keys.toSet.size == keys.size) return
+    val numDuplicates = keys.groupBy(identity).count { case (_, entries) => entries.size > 1 }
+    val message = s"The snapshot at version $version has $numDuplicates duplicated keys in " +
+      s"its $kind."
+    deltaAssertAndThrow(
+      check = false,
+      name = "snapshot.duplicateTxnOrDomainKeys",
+      msg = message,
+      throwable = new DeltaIllegalStateException(
+        errorClass = "INTERNAL_ERROR",
+        messageParameters = Array(message)),
+      deltaLog = deltaLog,
+      data = Map(
+        "version" -> version,
+        "kind" -> kind,
+        "numDuplicates" -> numDuplicates))
+  }
 
   /**
    * Returns the table size in bytes if it is cheaply available from the checksum or from

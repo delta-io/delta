@@ -249,7 +249,11 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
             val timestamp = new Timestamp(deleteBeforeTimestamp)
             val commit = new DeltaHistoryManager(deltaLog).getActiveCommitAtTime(
               timestamp, table.catalogTable, canReturnLastCommit = true, mustBeRecreatable = false)
-            Some(commit.version)
+            // A commit that landed after `snapshot` was loaded can be the active commit at the
+            // cutoff (e.g. with a zero retention). The commits to scan are resolved from
+            // `snapshot`, so stop at its version; the same value is persisted as the progress
+            // marker, and the next VACUUM picks up from there.
+            Some(math.min(commit.version, snapshot.version))
           } catch {
             case ex: DeltaErrors.TimestampEarlierThanCommitRetentionException => None
           }
@@ -468,15 +472,19 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
       snapshot.version,
       latestCommitVersionOutsideOfRetentionWindowAsOfLastVacuumOpt
         .map(_ + 1).getOrElse(earliestCommitVersion))
-    val eligibleEndCommitVersion = latestCommitVersionOutsideOfRetentionWindow
+    // The unbackfilled commits in the range are resolved from `snapshot`, so the range must not
+    // reach past it. The caller already bounds the cutoff by the snapshot; this keeps the method
+    // safe on its own.
+    val eligibleEndCommitVersion =
+      math.min(latestCommitVersionOutsideOfRetentionWindow, snapshot.version)
 
     // If there are no additional commit files to look into, then
     // there is nothing to vacuum.
-    if (eligibleStartCommitVersion > latestCommitVersionOutsideOfRetentionWindow) {
+    if (eligibleStartCommitVersion > eligibleEndCommitVersion) {
       return (spark.emptyDataset[SerializableFileStatus], None, None)
     }
 
-    (getFilesFromDeltaLog(spark, deltaLog, basePath, hadoopConf,
+    (getFilesFromDeltaLog(spark, snapshot, basePath, hadoopConf,
         eligibleStartCommitVersion, eligibleEndCommitVersion, relativizeIgnoreError = None),
       Some(eligibleStartCommitVersion),
       Some(eligibleEndCommitVersion)
@@ -847,15 +855,15 @@ trait VacuumCommandImpl extends DeltaCommand {
    */
   protected def getFilesFromDeltaLog(
       spark: SparkSession,
-      deltaLog: DeltaLog,
+      snapshot: Snapshot,
       basePath: String,
       hadoopConf: Broadcast[SerializableConfiguration],
       eligibleStartCommitVersion: Long,
       eligibleEndCommitVersion: Long,
       relativizeIgnoreError: Option[Boolean]): Dataset[SerializableFileStatus] = {
     import org.apache.spark.sql.delta.implicits._
-    val allActions = new DeltaHistoryManager(deltaLog)
-      .getAllStagedAndCommittedFileActions(eligibleStartCommitVersion, eligibleEndCommitVersion)
+    val allActions = new DeltaHistoryManager(snapshot.deltaLog)
+      .getAllCommittedFileActions(eligibleStartCommitVersion, eligibleEndCommitVersion, snapshot)
     val nonCDFFiles = allActions
       .where("remove IS NOT NULL")
       .select(col("remove")
@@ -1053,7 +1061,7 @@ trait VacuumCommandImpl extends DeltaCommand {
         }
       validFilesFromSnapshot
         .union(getTombstoneProtectionFromCommits(
-          cloneOrBaseDeltaLog, basePath, hadoopConf,
+          snapshot, basePath, hadoopConf,
           startVersion = tombstoneStartVersion,
           endVersion = snapshot.version,
           deleteBeforeTimestamp = deleteBeforeTimestamp,
@@ -1081,7 +1089,7 @@ trait VacuumCommandImpl extends DeltaCommand {
    */
   // scalastyle:off argcount
   protected def getTombstoneProtectionFromCommits(
-      deltaLog: DeltaLog,
+      snapshot: Snapshot,
       basePath: String,
       hadoopConf: Broadcast[SerializableConfiguration],
       startVersion: Long,
@@ -1104,9 +1112,9 @@ trait VacuumCommandImpl extends DeltaCommand {
     // getValidFilesFromSnapshot. Existing tables may not store canonicalized paths, so check both.
     val canonicalizedBasePath = SparkPath.fromPathString(basePath).urlEncoded
 
-    val tombstones =
-      new DeltaHistoryManager(deltaLog).getRemoveFileActions(startVersion, endVersion)
-        .filter(_.delTimestamp >= deleteBeforeTimestamp)
+    val tombstones = new DeltaHistoryManager(snapshot.deltaLog)
+      .getRemoveFileActions(startVersion, endVersion, snapshot)
+      .filter(_.delTimestamp >= deleteBeforeTimestamp)
 
     tombstones.mapPartitions { removes =>
       val reservoirBase = new Path(basePath)
