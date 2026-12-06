@@ -19,11 +19,14 @@ import io.delta.kernel.defaults.internal.parquet.ParquetSchemaUtils.pruneSchema
 import io.delta.kernel.defaults.utils.TestUtils
 import io.delta.kernel.internal.util.ColumnMapping
 import io.delta.kernel.internal.util.ColumnMapping.PARQUET_FIELD_NESTED_IDS_METADATA_KEY
-import io.delta.kernel.types.{ArrayType, DoubleType, FieldMetadata, MapType, StructType}
+import io.delta.kernel.types.{ArrayType, DoubleType, FieldMetadata, GeographyType, GeometryType, MapType, StructType, VoidType}
 import io.delta.kernel.types.IntegerType.INTEGER
 import io.delta.kernel.types.LongType.LONG
 
+import org.apache.parquet.column.schema.EdgeInterpolationAlgorithm
+import org.apache.parquet.schema.LogicalTypeAnnotation
 import org.apache.parquet.schema.MessageTypeParser
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.scalatest.funsuite.AnyFunSuite
 
 class ParquetSchemaUtilsSuite extends AnyFunSuite with TestUtils {
@@ -439,6 +442,83 @@ class ParquetSchemaUtilsSuite extends AnyFunSuite with TestUtils {
       }
   }
 
+  test("toParquetSchema - GeometryType maps to BINARY with GEOMETRY annotation") {
+    val deltaSchema = new StructType()
+      .add("geom", new GeometryType("OGC:CRS84"))
+
+    val parquetSchema = ParquetSchemaUtils.toParquetSchema(deltaSchema)
+    val field = parquetSchema
+      .asGroupType()
+      .getType("geom")
+      .asPrimitiveType()
+
+    assert(field.getPrimitiveTypeName == PrimitiveTypeName.BINARY)
+    val annotation = field.getLogicalTypeAnnotation
+      .asInstanceOf[LogicalTypeAnnotation.GeometryLogicalTypeAnnotation]
+    assert(annotation.getCrs == "OGC:CRS84")
+  }
+
+  test("toParquetSchema - GeometryType with custom CRS preserves crs") {
+    val deltaSchema = new StructType()
+      .add("geom", new GeometryType("EPSG:4326"))
+
+    val parquetSchema = ParquetSchemaUtils.toParquetSchema(deltaSchema)
+    val annotation = parquetSchema
+      .asGroupType()
+      .getType("geom")
+      .asPrimitiveType()
+      .getLogicalTypeAnnotation
+      .asInstanceOf[LogicalTypeAnnotation.GeometryLogicalTypeAnnotation]
+
+    assert(annotation.getCrs == "EPSG:4326")
+  }
+
+  test("toParquetSchema - GeographyType maps to BINARY with GEOGRAPHY annotation") {
+    val deltaSchema = new StructType()
+      .add("geog", new GeographyType("OGC:CRS84", "spherical"))
+
+    val parquetSchema = ParquetSchemaUtils.toParquetSchema(deltaSchema)
+    val field = parquetSchema
+      .asGroupType()
+      .getType("geog")
+      .asPrimitiveType()
+
+    assert(field.getPrimitiveTypeName == PrimitiveTypeName.BINARY)
+    val annotation = field.getLogicalTypeAnnotation
+      .asInstanceOf[LogicalTypeAnnotation.GeographyLogicalTypeAnnotation]
+    assert(annotation.getCrs == "OGC:CRS84")
+    assert(annotation.getAlgorithm == EdgeInterpolationAlgorithm.SPHERICAL)
+  }
+
+  Seq(
+    "spherical" -> EdgeInterpolationAlgorithm.SPHERICAL,
+    "vincenty" -> EdgeInterpolationAlgorithm.VINCENTY,
+    "thomas" -> EdgeInterpolationAlgorithm.THOMAS,
+    "andoyer" -> EdgeInterpolationAlgorithm.ANDOYER,
+    "karney" -> EdgeInterpolationAlgorithm.KARNEY).foreach { case (algorithmStr, expectedAlg) =>
+    test(s"toParquetSchema - GeographyType algorithm '$algorithmStr' maps correctly") {
+      val deltaSchema = new StructType()
+        .add("geog", new GeographyType("OGC:CRS84", algorithmStr))
+
+      val parquetSchema = ParquetSchemaUtils.toParquetSchema(deltaSchema)
+      val annotation = parquetSchema
+        .asGroupType()
+        .getType("geog")
+        .asPrimitiveType()
+        .getLogicalTypeAnnotation
+        .asInstanceOf[LogicalTypeAnnotation.GeographyLogicalTypeAnnotation]
+
+      assert(annotation.getAlgorithm == expectedAlg)
+    }
+  }
+
+  test("GeographyType rejects unknown algorithm at construction time") {
+    val ex = intercept[IllegalArgumentException] {
+      new GeographyType("OGC:CRS84", "unknown_algo")
+    }
+    assert(ex.getMessage.contains("Algorithm must be one of"))
+  }
+
   private def fieldMetadata(id: Int, nestedFieldIds: (String, Int)*): FieldMetadata = {
     val builder = FieldMetadata.builder().putLong(ColumnMapping.PARQUET_FIELD_ID_KEY, id)
 
@@ -449,5 +529,64 @@ class ParquetSchemaUtilsSuite extends AnyFunSuite with TestUtils {
     builder
       .putFieldMetadata(PARQUET_FIELD_NESTED_IDS_METADATA_KEY, nestedFiledMetadata.build())
       .build()
+  }
+
+  test("pruneSchema keeps one leaf column of a struct with no stored requested field") {
+    val fileSchema = MessageTypeParser.parseMessageType(
+      """message fileSchema {
+        |  optional group s {
+        |    optional group t {
+        |      optional int32 x;
+        |      optional int32 y;
+        |    }
+        |    optional int32 k;
+        |  }
+        |  optional group s2 {
+        |    optional group l (LIST) {
+        |      repeated group list {
+        |        optional int32 element;
+        |      }
+        |    }
+        |    optional int32 k;
+        |  }
+        |  optional group s3 {
+        |    optional group m (MAP) {
+        |      repeated group key_value {
+        |        required binary key (STRING);
+        |        optional int32 value;
+        |      }
+        |    }
+        |    optional int32 k;
+        |  }
+        |}""".stripMargin)
+    val readSchema = new StructType()
+      .add("s", new StructType().add("v", VoidType.VOID).add("added", INTEGER))
+      .add("s2", new StructType().add("added", INTEGER))
+      .add("s3", new StructType().add("v", VoidType.VOID))
+    // A plain group is followed down to its first leaf; LIST and MAP groups are kept whole.
+    val expectedSchema = MessageTypeParser.parseMessageType(
+      """message fileSchema {
+        |  optional group s {
+        |    optional group t {
+        |      optional int32 x;
+        |    }
+        |  }
+        |  optional group s2 {
+        |    optional group l (LIST) {
+        |      repeated group list {
+        |        optional int32 element;
+        |      }
+        |    }
+        |  }
+        |  optional group s3 {
+        |    optional group m (MAP) {
+        |      repeated group key_value {
+        |        required binary key (STRING);
+        |        optional int32 value;
+        |      }
+        |    }
+        |  }
+        |}""".stripMargin)
+    assert(pruneSchema(fileSchema, readSchema) === expectedSchema)
   }
 }

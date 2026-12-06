@@ -20,21 +20,26 @@ import static io.delta.kernel.internal.util.Preconditions.checkArgument;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.function.UnaryOperator.identity;
 import static org.apache.hadoop.shaded.com.google.common.collect.ImmutableMap.toImmutableMap;
+import static org.apache.parquet.hadoop.ParquetFileWriter.CURRENT_VERSION;
 
 import io.delta.kernel.defaults.engine.fileio.InputFile;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.expressions.Literal;
+import io.delta.kernel.internal.util.GeometryUtils;
 import io.delta.kernel.statistics.DataFileStatistics;
 import io.delta.kernel.types.*;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.*;
 import org.apache.hadoop.shaded.com.google.common.collect.ImmutableMultimap;
 import org.apache.hadoop.shaded.com.google.common.collect.Multimap;
 import org.apache.parquet.column.statistics.*;
+import org.apache.parquet.column.statistics.geospatial.BoundingBox;
+import org.apache.parquet.column.statistics.geospatial.GeospatialStatistics;
+import org.apache.parquet.format.FileMetaData;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
-import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
@@ -54,11 +59,27 @@ public class ParquetStatsReader {
   public static DataFileStatistics readDataFileStatistics(
       InputFile kernelInputFile, StructType dataSchema, List<Column> statsColumns)
       throws IOException {
-    // Read the Parquet footer to compute the statistics
+    // Read the Parquet footer to compute the statistics. Pass the configuration explicitly so
+    // `parquet-mr` doesn't construct a fresh Hadoop Configuration here; see
+    // ParquetIOUtils#parquetConfiguration.
     org.apache.parquet.io.InputFile parquetFile =
         ParquetIOUtils.createParquetInputFile(kernelInputFile);
     ParquetMetadata footer =
-        ParquetFileReader.readFooter(parquetFile, ParquetMetadataConverter.NO_FILTER);
+        ParquetIOUtils.readFooter(
+            parquetFile, ParquetIOUtils.parquetConfiguration(kernelInputFile));
+    return extractDataFileStatistics(footer, dataSchema, statsColumns);
+  }
+
+  /**
+   * Extract statistics from the in-memory {@link ParquetMetadata}
+   *
+   * @param footer the {@link ParquetMetadata} to extract statistics from
+   * @param dataSchema the schema of the data in the file
+   * @param statsColumns the columns for which statistics should be collected
+   * @return file/column level statistics as a {@link DataFileStatistics} instance
+   */
+  private static DataFileStatistics extractDataFileStatistics(
+      ParquetMetadata footer, StructType dataSchema, List<Column> statsColumns) {
     ImmutableMultimap.Builder<Column, ColumnChunkMetaData> metadataForColumn =
         ImmutableMultimap.builder();
 
@@ -75,6 +96,41 @@ public class ParquetStatsReader {
   }
 
   /**
+   * Extract statistics from the in-memory {@link ParquetMetadata} footer of a {@link
+   * org.apache.parquet.hadoop.ParquetWriter}.
+   *
+   * <p>Statistics collected in memory while writing haven't gone through the normalization
+   * `parquet-java` applies when a footer is serialized to and re-parsed from disk:
+   *
+   * <ul>
+   *   <li>dropping NaN min/max
+   *   <li>canonicalizing +/-0.0
+   *   <li>dropping oversized binary/string min/max
+   *   <li>omitting invalid or empty geospatial bounds
+   * </ul>
+   *
+   * This runs the footer through the same in-memory serialize/deserialize round-trip `parquet-java`
+   * uses (via {@link ParquetMetadataConverter#toParquetMetadata} and {@link
+   * ParquetMetadataConverter#fromParquetMetadata}) to get a normalized copy.
+   *
+   * @param footer the in-memory {@link ParquetMetadata} to extract statistics from
+   * @param dataSchema the schema of the data in the file
+   * @param statsColumns the columns for which statistics should be collected
+   * @return file/column level statistics as a {@link DataFileStatistics} instance
+   */
+  static DataFileStatistics extractDataFileStatisticsFromInMemoryFooter(
+      ParquetMetadata footer, StructType dataSchema, List<Column> statsColumns) {
+    try {
+      ParquetMetadataConverter converter = new ParquetMetadataConverter();
+      FileMetaData serialized = converter.toParquetMetadata(CURRENT_VERSION, footer);
+      ParquetMetadata normalized = converter.fromParquetMetadata(serialized);
+      return extractDataFileStatistics(normalized, dataSchema, statsColumns);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  /**
    * Merge statistics from multiple rowgroups into a single set of statistics for each column.
    *
    * @return Stats for each column in the file as {@link DataFileStatistics}.
@@ -88,6 +144,12 @@ public class ParquetStatsReader {
         metadataForColumn.keySet().stream()
             .collect(
                 toImmutableMap(identity(), key -> mergeMetadataList(metadataForColumn.get(key))));
+
+    Map<Column, Optional<GeospatialStatistics>> geospatialStatsForColumn =
+        metadataForColumn.keySet().stream()
+            .collect(
+                toImmutableMap(
+                    identity(), key -> mergeGeospatialMetadataList(metadataForColumn.get(key))));
 
     Map<Column, Literal> minValues = new HashMap<>();
     Map<Column, Literal> maxValues = new HashMap<>();
@@ -110,18 +172,43 @@ public class ParquetStatsReader {
         continue;
       }
 
-      Literal minValue = decodeMinMaxStat(columnType, statistics, true /* decodeMin */);
+      Optional<GeospatialStatistics> geoStats = geospatialStatsForColumn.get(statsColumn);
+      Literal minValue = decodeMinMaxStat(columnType, statistics, geoStats, true);
       minValues.put(statsColumn, minValue);
 
-      Literal maxValue = decodeMinMaxStat(columnType, statistics, false /* decodeMin */);
+      Literal maxValue = decodeMinMaxStat(columnType, statistics, geoStats, false);
       maxValues.put(statsColumn, maxValue);
     }
 
-    return new DataFileStatistics(rowCount, minValues, maxValues, nullCounts);
+    return new DataFileStatistics(rowCount, minValues, maxValues, nullCounts, Optional.empty());
   }
 
   private static Literal decodeMinMaxStat(
-      DataType dataType, Statistics<?> statistics, boolean decodeMin) {
+      DataType dataType,
+      Statistics<?> statistics,
+      Optional<GeospatialStatistics> geoStats,
+      boolean decodeMin) {
+    if (dataType instanceof GeometryType || dataType instanceof GeographyType) {
+      if (geoStats == null || !geoStats.isPresent()) {
+        return null;
+      }
+      BoundingBox bbox = geoStats.get().getBoundingBox();
+      if (bbox == null) {
+        return null;
+      }
+      double x = decodeMin ? bbox.getXMin() : bbox.getXMax();
+      double y = decodeMin ? bbox.getYMin() : bbox.getYMax();
+      OptionalDouble z =
+          bbox.isZValid()
+              ? OptionalDouble.of(decodeMin ? bbox.getZMin() : bbox.getZMax())
+              : OptionalDouble.empty();
+      OptionalDouble m =
+          bbox.isMValid()
+              ? OptionalDouble.of(decodeMin ? bbox.getMMin() : bbox.getMMax())
+              : OptionalDouble.empty();
+      return Literal.ofGeospatialWKT(GeometryUtils.formatPointWKT(x, y, z, m), dataType);
+    }
+
     Object statValue = decodeMin ? statistics.genericGetMin() : statistics.genericGetMax();
     if (statValue == null) {
       return null;
@@ -216,6 +303,26 @@ public class ParquetStatsReader {
             });
   }
 
+  private static Optional<GeospatialStatistics> mergeGeospatialMetadataList(
+      Collection<ColumnChunkMetaData> metadataList) {
+    if (metadataList == null || metadataList.isEmpty()) {
+      return Optional.empty();
+    }
+    GeospatialStatistics merged = null;
+    for (ColumnChunkMetaData chunk : metadataList) {
+      GeospatialStatistics geoStats = chunk.getGeospatialStatistics();
+      if (geoStats == null || !geoStats.isValid()) {
+        return Optional.empty();
+      }
+      if (merged == null) {
+        merged = geoStats.copy();
+      } else {
+        merged.merge(geoStats);
+      }
+    }
+    return Optional.ofNullable(merged);
+  }
+
   private static boolean hasInvalidStatistics(Collection<ColumnChunkMetaData> metadataList) {
     // If any row group does not have stats collected, stats for the file will not be valid
     return metadataList.stream()
@@ -246,7 +353,7 @@ public class ParquetStatsReader {
         || dataType instanceof TimestampType
         || dataType instanceof TimestampNTZType
         || dataType instanceof StringType
-        || dataType instanceof BinaryType;
+        || DataType.isTypeValueBinaryLike(dataType);
   }
 
   private static byte[] getBinaryStat(Statistics<?> statistics, boolean decodeMin) {

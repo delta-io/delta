@@ -18,18 +18,19 @@ package io.delta.kernel.internal.util;
 import static io.delta.kernel.expressions.AlwaysFalse.ALWAYS_FALSE;
 import static io.delta.kernel.expressions.AlwaysTrue.ALWAYS_TRUE;
 import static io.delta.kernel.internal.DeltaErrors.wrapEngineException;
+import static io.delta.kernel.internal.util.ExpressionUtils.createPredicate;
 import static io.delta.kernel.internal.util.InternalUtils.toLowerCaseSet;
 import static io.delta.kernel.internal.util.Preconditions.checkArgument;
 import static io.delta.kernel.internal.util.SchemaUtils.casePreservingPartitionColNames;
 import static java.util.Arrays.asList;
 
+import io.delta.kernel.PartitionKeyType;
 import io.delta.kernel.data.*;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.engine.ExpressionHandler;
 import io.delta.kernel.expressions.*;
 import io.delta.kernel.internal.DeltaErrorsInternal;
 import io.delta.kernel.internal.InternalScanFileUtils;
-import io.delta.kernel.internal.annotation.VisibleForTesting;
 import io.delta.kernel.internal.fs.Path;
 import io.delta.kernel.types.*;
 import java.math.BigDecimal;
@@ -40,85 +41,78 @@ import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 
 public class PartitionUtils {
   private static final DateTimeFormatter PARTITION_TIMESTAMP_FORMATTER =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS");
+  private static final DateTimeFormatter PARTITION_TIMESTAMP_UTC_FORMATTER =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'").withZone(ZoneOffset.UTC);
 
   private PartitionUtils() {}
 
   /**
-   * Utility method to remove the given columns (as {@code columnsToRemove}) from the given {@code
-   * physicalSchema}.
+   * Utility method to attach partition columns to the given data batch.
    *
-   * @param physicalSchema
-   * @param logicalSchema To create a logical name to physical name map. Partition column names are
-   *     in logical space and we need to identify the equivalent physical column name.
-   * @param columnsToRemove
-   * @return
+   * @param dataBatch Data batch to which the partition columns will be added.
+   * @param logicalReadSchema Logical schema of the table scan. Used to insert partition columns at
+   *     the right positions in the data batch. This logical schema must contain column mapping
+   *     metadata if column mapping is enabled.
+   * @param partitionValues Map of partition column name to value.
+   * @param expressionHandler Expression handler used to evaluate the partition values.
+   * @return A new {@link ColumnarBatch} with the partition columns added.
    */
-  public static StructType physicalSchemaWithoutPartitionColumns(
-      StructType logicalSchema, StructType physicalSchema, Set<String> columnsToRemove) {
-    if (columnsToRemove == null || columnsToRemove.size() == 0) {
-      return physicalSchema;
-    }
-
-    // Partition columns are top-level only
-    Map<String, String> physicalToLogical =
-        new HashMap<String, String>() {
-          {
-            IntStream.range(0, logicalSchema.length())
-                .mapToObj(i -> new Tuple2<>(logicalSchema.at(i), physicalSchema.at(i)))
-                .forEach(tuple2 -> put(tuple2._2.getName(), tuple2._1.getName()));
-          }
-        };
-
-    return new StructType(
-        physicalSchema.fields().stream()
-            .filter(field -> !columnsToRemove.contains(physicalToLogical.get(field.getName())))
-            .collect(Collectors.toList()));
-  }
-
   public static ColumnarBatch withPartitionColumns(
-      ExpressionHandler expressionHandler,
       ColumnarBatch dataBatch,
+      StructType logicalReadSchema,
       Map<String, String> partitionValues,
-      StructType schemaWithPartitionCols) {
-    if (partitionValues == null || partitionValues.size() == 0) {
-      // no partition column vectors to attach to.
+      ExpressionHandler expressionHandler) {
+    if (partitionValues == null || partitionValues.isEmpty()) {
+      // No partition column vectors to attach to the data batch
       return dataBatch;
     }
 
-    for (int colIdx = 0; colIdx < schemaWithPartitionCols.length(); colIdx++) {
-      StructField structField = schemaWithPartitionCols.at(colIdx);
+    // We verify that the number of partition columns in the logical schema plus the number of
+    // columns in the data batch schema is equal to the length of the logical schema.
+    // `partitionValues` contains all partition columns of the table (not just the requested ones),
+    // so we first need to count the number of partition columns in the logical schema.
+    int numPartitionColumnsInSchema =
+        (int)
+            logicalReadSchema.fields().stream()
+                .map(ColumnMapping::getPhysicalName)
+                .filter(partitionValues::containsKey)
+                .count();
+    if (numPartitionColumnsInSchema + dataBatch.getSchema().length()
+        != logicalReadSchema.length()) {
+      throw DeltaErrorsInternal.logicalPhysicalSchemaMismatch(
+          numPartitionColumnsInSchema, dataBatch.getSchema().length(), logicalReadSchema.length());
+    }
 
-      if (partitionValues.containsKey(structField.getName())) {
-        // Create a partition vector
-
-        ColumnarBatch finalDataBatch = dataBatch;
+    for (int colIdx = 0; colIdx < logicalReadSchema.length(); colIdx++) {
+      // We must iterate the logical schema in order since we insert partition columns into the data
+      // batch according to their ordinal in the logical schema.
+      StructField structField = logicalReadSchema.at(colIdx);
+      String physicalName = ColumnMapping.getPhysicalName(structField);
+      if (partitionValues.containsKey(physicalName)) {
+        // Create a partition column vector
+        final ColumnarBatch finalDataBatch = dataBatch;
+        Literal partitionValue =
+            literalForPartitionValue(structField.getDataType(), partitionValues.get(physicalName));
         ExpressionEvaluator evaluator =
             wrapEngineException(
                 () ->
                     expressionHandler.getEvaluator(
-                        finalDataBatch.getSchema(),
-                        literalForPartitionValue(
-                            structField.getDataType(), partitionValues.get(structField.getName())),
-                        structField.getDataType()),
-                "Get the expression evaluator for partition column %s with datatype=%s and "
-                    + "value=%s",
-                structField.getName(),
+                        finalDataBatch.getSchema(), partitionValue, structField.getDataType()),
+                "Get the expression evaluator for partition column %s with type=%s and value=%s",
+                physicalName,
                 structField.getDataType(),
-                partitionValues.get(structField.getName()));
+                partitionValues.get(physicalName));
 
         ColumnVector partitionVector =
             wrapEngineException(
                 () -> evaluator.eval(finalDataBatch),
                 "Evaluating the partition value expression %s",
-                literalForPartitionValue(
-                    structField.getDataType(), partitionValues.get(structField.getName())));
+                partitionValue);
         dataBatch = dataBatch.withNewColumn(colIdx, structField, partitionVector);
       }
     }
@@ -152,9 +146,9 @@ public class PartitionUtils {
   }
 
   /**
-   * Validate {@code partitionValues} contains values for every partition column in the table and
-   * the type of the value is correct. Once validated the partition values are sanitized to match
-   * the case of the partition column names in the table schema and returned
+   * Equivalent to {@link #validateAndSanitizePartitionValues(StructType, List, Map,
+   * PartitionKeyType)} with {@link PartitionKeyType#LOGICAL}; {@code partitionValues} keys are
+   * logical partition column names.
    *
    * @param tableSchema Schema of the table.
    * @param partitionColNames Partition column name. These should be from the table metadata that
@@ -166,13 +160,50 @@ public class PartitionUtils {
       StructType tableSchema,
       List<String> partitionColNames,
       Map<String, Literal> partitionValues) {
+    return validateAndSanitizePartitionValues(
+        tableSchema, partitionColNames, partitionValues, PartitionKeyType.LOGICAL);
+  }
 
-    if (!toLowerCaseSet(partitionColNames).equals(toLowerCaseSet(partitionValues.keySet()))) {
+  /**
+   * Validate {@code partitionValues} contains a value for every partition column and that each
+   * value's type matches its column, then return the values sanitized to the case of the partition
+   * column names.
+   *
+   * @param tableSchema Schema of the table.
+   * @param partitionColNames Logical partition column names, in the same case as in the table
+   *     schema.
+   * @param partitionValues Map of partition column to value given by the connector, keyed per
+   *     {@code partitionKeyType}.
+   * @param partitionKeyType Whether {@code partitionValues} keys are logical or physical column
+   *     names.
+   * @return Sanitized partition values, keyed per {@code partitionKeyType}.
+   */
+  public static Map<String, Literal> validateAndSanitizePartitionValues(
+      StructType tableSchema,
+      List<String> partitionColNames,
+      Map<String, Literal> partitionValues,
+      PartitionKeyType partitionKeyType) {
+
+    // Resolve the partition column names in partitionKeyType's name space, and the field for each
+    // name used to check the value's type.
+    List<String> expectedColNames = new ArrayList<>(partitionColNames.size());
+    Map<String, StructField> colNameToField = new HashMap<>();
+    for (String logicalName : partitionColNames) {
+      StructField field = tableSchema.get(logicalName);
+      String name =
+          partitionKeyType == PartitionKeyType.PHYSICAL
+              ? ColumnMapping.getPhysicalName(field)
+              : logicalName;
+      expectedColNames.add(name);
+      colNameToField.put(name, field);
+    }
+
+    if (!toLowerCaseSet(expectedColNames).equals(toLowerCaseSet(partitionValues.keySet()))) {
       throw new IllegalArgumentException(
           String.format(
               "Partition values provided are not matching the partition columns. "
                   + "Partition columns: %s, Partition values: %s",
-              partitionColNames, partitionValues));
+              expectedColNames, partitionValues));
     }
 
     // Convert the partition column names in given `partitionValues` to schema case. Schema
@@ -182,7 +213,7 @@ public class PartitionUtils {
     // (`partitionValues` in `AddFile`) or generating the target directory for writing the
     // data belonging to a partition.
     Map<String, Literal> schemaCasePartitionValues =
-        casePreservingPartitionColNames(partitionColNames, partitionValues);
+        casePreservingPartitionColNames(expectedColNames, partitionValues);
 
     // validate types are the same
     schemaCasePartitionValues
@@ -191,7 +222,7 @@ public class PartitionUtils {
             entry -> {
               String partColName = entry.getKey();
               Literal partValue = entry.getValue();
-              StructField partColField = tableSchema.get(partColName);
+              StructField partColField = colNameToField.get(partColName);
 
               // this shouldn't happen as we have already validated the partition column names
               checkArgument(
@@ -200,7 +231,7 @@ public class PartitionUtils {
                   partColName);
               DataType partColType = partColField.getDataType();
 
-              if (!partColType.equivalent(partValue.getDataType())) {
+              if (!partColType.isWriteCompatible(partValue.getDataType())) {
                 throw new IllegalArgumentException(
                     String.format(
                         "Partition column %s is of type %s but the value provided is of type %s",
@@ -278,11 +309,12 @@ public class PartitionUtils {
    */
   public static Predicate rewritePartitionPredicateOnCheckpointFileSchema(
       Predicate predicate, Map<String, StructField> partitionColNameToField) {
-    return new Predicate(
+    return createPredicate(
         predicate.getName(),
         predicate.getChildren().stream()
             .map(child -> rewriteColRefOnPartitionValuesParsed(child, partitionColNameToField))
-            .collect(Collectors.toList()));
+            .collect(Collectors.toList()),
+        predicate.getCollationIdentifier());
   }
 
   private static Expression rewriteColRefOnPartitionValuesParsed(
@@ -327,11 +359,12 @@ public class PartitionUtils {
    */
   public static Predicate rewritePartitionPredicateOnScanFileSchema(
       Predicate predicate, Map<String, StructField> partitionColMetadata) {
-    return new Predicate(
+    return createPredicate(
         predicate.getName(),
         predicate.getChildren().stream()
             .map(child -> rewritePartitionColumnRef(child, partitionColMetadata))
-            .collect(Collectors.toList()));
+            .collect(Collectors.toList()),
+        predicate.getCollationIdentifier());
   }
 
   private static Expression rewritePartitionColumnRef(
@@ -364,6 +397,56 @@ public class PartitionUtils {
     }
 
     return expression;
+  }
+
+  /**
+   * Translates the given logical partition column names to their physical (column-mapping) names.
+   *
+   * <p>For a column-mapped table the on-disk Hive-style partition directory and the {@code AddFile}
+   * partition-value keys are stored under the physical {@code col-<uuid>} names. Callers pass
+   * logical partition column names so this rewrites each to {@link
+   * ColumnMapping#getPhysicalName(StructField)}. Returns the input unchanged when column mapping is
+   * disabled.
+   *
+   * @param logicalSchema the table's logical schema.
+   * @param partitionColNames logical partition column names, in partition order.
+   * @param mode the table's column mapping mode.
+   * @return the physical partition column names, in the same order.
+   */
+  public static List<String> toPhysicalPartitionColNames(
+      StructType logicalSchema,
+      List<String> partitionColNames,
+      ColumnMapping.ColumnMappingMode mode) {
+    if (!ColumnMapping.isColumnMappingModeEnabled(mode)) {
+      return partitionColNames;
+    }
+    return partitionColNames.stream()
+        .map(name -> ColumnMapping.getPhysicalName(logicalSchema.get(name)))
+        .collect(Collectors.toList());
+  }
+
+  /**
+   * Rewrites the keys of a logical-keyed partition-value map to their physical (column mapping)
+   * names. Returns the input unchanged when column mapping is disabled.
+   *
+   * @param logicalSchema the table's logical schema.
+   * @param partitionValues partition values keyed by logical partition column name.
+   * @param mode the table's column mapping mode.
+   * @return partition values keyed by physical partition column name.
+   */
+  public static Map<String, Literal> toPhysicalPartitionValues(
+      StructType logicalSchema,
+      Map<String, Literal> partitionValues,
+      ColumnMapping.ColumnMappingMode mode) {
+    if (!ColumnMapping.isColumnMappingModeEnabled(mode)) {
+      return partitionValues;
+    }
+    Map<String, Literal> physicalValues = new LinkedHashMap<>();
+    for (Map.Entry<String, Literal> entry : partitionValues.entrySet()) {
+      physicalValues.put(
+          ColumnMapping.getPhysicalName(logicalSchema.get(entry.getKey())), entry.getValue());
+    }
+    return physicalValues;
   }
 
   /**
@@ -452,9 +535,7 @@ public class PartitionUtils {
    */
   private static Optional<Long> tryParseIsoTimestamp(String value) {
     try {
-      Instant instant = Instant.parse(value);
-      long micros = TimeUnit.MILLISECONDS.toMicros(instant.toEpochMilli());
-      return Optional.of(micros);
+      return Optional.of(TimestampUtils.toEpochMicros(Instant.parse(value)));
     } catch (DateTimeParseException e) {
       return Optional.empty();
     }
@@ -464,19 +545,33 @@ public class PartitionUtils {
    * Try parsing the timestamp, could be in the standard format or ISO8601 format. Return the
    * Literal Object.
    */
-  @VisibleForTesting
-  static Literal tryParseTimestamp(String partitionValue) {
-    Optional<Long> micros = tryParseStandardTimestamp(partitionValue);
+  public static long tryParseTimestamp(String partitionValue) {
+    // ISO8601 format contains 'T' separator, standard format uses space
+    Optional<Long> micros =
+        partitionValue.contains("T")
+            ? tryParseIsoTimestamp(partitionValue)
+            : tryParseStandardTimestamp(partitionValue);
+
+    // If the first attempt failed, try the other format as fallback (this really shouldn't happen)
     if (!micros.isPresent()) {
-      micros = tryParseIsoTimestamp(partitionValue);
+      micros =
+          partitionValue.contains("T")
+              ? tryParseStandardTimestamp(partitionValue)
+              : tryParseIsoTimestamp(partitionValue);
     }
-    return micros
-        .map(Literal::ofTimestamp)
-        .orElseThrow(
-            () -> DeltaErrorsInternal.invalidTimestampFormatForPartitionValue(partitionValue));
+
+    return micros.orElseThrow(
+        () -> DeltaErrorsInternal.invalidTimestampFormatForPartitionValue(partitionValue));
   }
 
-  protected static Literal literalForPartitionValue(DataType dataType, String partitionValue) {
+  /**
+   * Create a Literal object for the given partition value and data type.
+   *
+   * @param dataType The data type of the partition value.
+   * @param partitionValue The partition value to create the Literal object for.
+   * @return The Literal object for the given partition value and data type.
+   */
+  public static Literal literalForPartitionValue(DataType dataType, String partitionValue) {
     if (partitionValue == null) {
       return Literal.ofNull(dataType);
     }
@@ -517,7 +612,7 @@ public class PartitionUtils {
           new BigDecimal(partitionValue), decimalType.getPrecision(), decimalType.getScale());
     }
     if (dataType instanceof TimestampType) {
-      return tryParseTimestamp(partitionValue);
+      return Literal.ofTimestamp(tryParseTimestamp(partitionValue));
     }
     if (dataType instanceof TimestampNTZType) {
       // Both the timestamp and timestamp_ntz have no timezone info, so they are interpreted
@@ -556,18 +651,12 @@ public class PartitionUtils {
     } else if (dataType instanceof DateType) {
       int daysSinceEpochUTC = (int) value;
       return LocalDate.ofEpochDay(daysSinceEpochUTC).toString();
-    } else if (dataType instanceof TimestampType || dataType instanceof TimestampNTZType) {
-      long microsSinceEpochUTC = (long) value;
-      long seconds = microsSinceEpochUTC / 1_000_000;
-      int microsOfSecond = (int) (microsSinceEpochUTC % 1_000_000);
-      if (microsOfSecond < 0) {
-        // also adjust for negative microsSinceEpochUTC
-        microsOfSecond = 1_000_000 + microsOfSecond;
-      }
-      int nanosOfSecond = microsOfSecond * 1_000;
-      LocalDateTime localDateTime =
-          LocalDateTime.ofEpochSecond(seconds, nanosOfSecond, ZoneOffset.UTC);
-      return localDateTime.format(PARTITION_TIMESTAMP_FORMATTER);
+    } else if (dataType instanceof TimestampType) {
+      Instant instant = TimestampUtils.instantFromEpochMicros((long) value);
+      return PARTITION_TIMESTAMP_UTC_FORMATTER.format(instant);
+    } else if (dataType instanceof TimestampNTZType) {
+      Instant instant = TimestampUtils.instantFromEpochMicros((long) value);
+      return PARTITION_TIMESTAMP_FORMATTER.format(LocalDateTime.ofInstant(instant, ZoneOffset.UTC));
     } else if (dataType instanceof DecimalType) {
       return ((BigDecimal) value).toString();
     } else if (dataType instanceof BinaryType) {

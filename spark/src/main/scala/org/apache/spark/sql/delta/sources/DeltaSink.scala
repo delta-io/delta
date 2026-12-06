@@ -19,28 +19,33 @@ package org.apache.spark.sql.delta.sources
 import java.util.concurrent.ConcurrentHashMap
 
 import org.apache.spark.sql.delta._
+import org.apache.spark.sql.delta.Relocated._
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.DeltaOperations.StreamingUpdate
 import org.apache.spark.sql.delta.actions.{FileAction, Metadata, Protocol, SetTransaction}
+import org.apache.spark.sql.delta.catalog.DeltaV2TableMarker
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.{ImplicitMetadataOperation, SchemaMergingUtils, SchemaUtils}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf.AllowAutomaticWideningMode
+import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 import org.apache.hadoop.fs.Path
 
 // scalastyle:off import.ordering.noEmptyLine
 import org.apache.spark.internal.MDC
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.Alias
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, QuotingUtils}
+import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.execution.{QueryExecution, SQLExecution}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, StreamingDataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.execution.metric.SQLMetrics.createMetric
-import org.apache.spark.sql.execution.streaming.{IncrementalExecution, Sink, StreamExecution}
+import org.apache.spark.sql.execution.streaming.Sink
 import org.apache.spark.sql.streaming.OutputMode
-import org.apache.spark.sql.types.{DataType, NullType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 import org.apache.spark.util.Utils
 
 /**
@@ -58,7 +63,8 @@ case class DeltaSink(
     with UpdateExpressionsSupport
     with DeltaLogging {
 
-  private val deltaLog = DeltaLog.forTable(sqlContext.sparkSession, path)
+  private lazy val deltaLog = DeltaUtils.getDeltaLogFromTableOrPath(
+    sqlContext.sparkSession, catalogTable, path)
 
   private val sqlConf = sqlContext.sparkSession.sessionState.conf
 
@@ -107,11 +113,21 @@ case class DeltaSink(
   }
 
 
+  private def isV2TableOfLog(table: Table, sinkLog: DeltaLog): Boolean = table match {
+    case v2Table: DeltaV2TableMarker =>
+      v2Table.compositeId == sinkLog.compositeId
+    case _ => false
+  }
+
   private def addBatchWithStatusImpl(batchId: Long, data: DataFrame): Boolean = {
     val txn = deltaLog.startTransaction(catalogTable)
     assert(queryId != null)
 
-    if (SchemaUtils.typeExistsRecursively(data.schema)(_.isInstanceOf[NullType])) {
+    // Reject streaming writes if the query output schema contains void (NullType), or if the
+    // target table has a generated void column. Stored (non-generated) void columns are allowed.
+    if (SchemaUtils.nullTypeExistsRecursively(data.schema) ||
+      GeneratedColumn.hasGeneratedNullTypeColumn(
+        txn.protocol, txn.snapshot.schema)) {
       throw DeltaErrors.streamWriteNullTypeException
     }
 
@@ -126,6 +142,10 @@ case class DeltaSink(
     // of the executed plan) even before the transaction was started.
     val selfScan = data.queryExecution.analyzed.collectFirst {
       case DeltaTable(index) if index.deltaLog.isSameLogAs(txn.deltaLog) => true
+      case r: DataSourceV2Relation
+          if isV2TableOfLog(r.table, txn.deltaLog) => true
+      case r: StreamingDataSourceV2ScanRelation
+          if isV2TableOfLog(r.relation.table, txn.deltaLog) => true
     }.nonEmpty
     if (selfScan) {
       txn.readWholeTable()
@@ -174,8 +194,6 @@ case class DeltaSink(
    */
   private def getWriteSchema(
       protocol: Protocol, metadata: Metadata, dataSchema: StructType): StructType = {
-    if (!sqlConf.getConf(DeltaSQLConf.DELTA_STREAMING_SINK_ALLOW_IMPLICIT_CASTS)) return dataSchema
-
     if (canOverwriteSchema) return dataSchema
 
     val typeWideningMode = if (canMergeSchema && TypeWidening.isEnabled(protocol, metadata)) {
@@ -195,21 +213,54 @@ case class DeltaSink(
 
   /** Casts columns in the given dataframe to match the target schema. */
   private def castDataIfNeeded(data: DataFrame, targetSchema: StructType): DataFrame = {
-    if (!sqlConf.getConf(DeltaSQLConf.DELTA_STREAMING_SINK_ALLOW_IMPLICIT_CASTS)) return data
-
     // We should respect 'spark.sql.caseSensitive' here but writing to a Delta sink is currently
     // case insensitive so we align with that.
     val targetTypes =
       CaseInsensitiveMap[DataType](targetSchema.map(field => field.name -> field.dataType).toMap)
 
-    val needCast = data.schema.exists { field =>
-      !DataTypeUtils.equalsIgnoreCaseAndNullability(field.dataType, targetTypes(field.name))
-    }
+    val needCast =
+      if (sqlConf.getConf(DeltaSQLConf.DELTA_STREAMING_SINK_IMPLICIT_CAST_FOR_TYPE_MISMATCH_ONLY)) {
+        def hasTypeMismatch(from: DataType, to: DataType): Boolean = (from, to) match {
+          case (from: StructType, to: StructType) =>
+            val otherFields = SchemaMergingUtils.toFieldMap(to.fields, caseSensitive = false)
+            from.exists { field =>
+              otherFields.get(field.name) match {
+                case Some(other) => hasTypeMismatch(field.dataType, other.dataType)
+                // Ignore extra fields.
+                case None => false
+              }
+            }
+          case (from: MapType, to: MapType) =>
+            hasTypeMismatch(from.keyType, to.keyType) ||
+              hasTypeMismatch(from.valueType, to.valueType)
+          case (from: ArrayType, to: ArrayType) =>
+            hasTypeMismatch(from.elementType, to.elementType)
+          case (from, to) => from != to
+        }
+
+        hasTypeMismatch(data.schema, targetSchema)
+      } else {
+        // This will also return true if there are missing/extra nested fields or if nested fields
+        // are in a different order than in the table schema. We don't actually need implicit
+        // casting in these cases since Parquet will automatically fill missing fields with nulls
+        // and resolves fields by name.
+        data.schema.exists { field =>
+          !DataTypeUtils.equalsIgnoreCaseAndNullability(field.dataType, targetTypes(field.name))
+        }
+      }
+
     if (!needCast) return data
+
+    def exprForColumn(df: DataFrame, columnName: String): Expression =
+      if (sqlConf.getConf(DeltaSQLConf.DELTA_STREAMING_SINK_IMPLICIT_CAST_ESCAPE_COLUMN_NAMES)) {
+        df.col(QuotingUtils.quoteIdentifier(columnName)).expr
+      } else {
+        df.col(columnName).expr
+      }
 
     val castColumns = data.columns.map { columnName =>
       val castExpr = castIfNeeded(
-        fromExpression = data.col(columnName).expr,
+        fromExpression = exprForColumn(data, columnName),
         dataType = targetTypes(columnName),
         castingBehavior = CastByName(allowMissingStructField = true),
         columnName = columnName

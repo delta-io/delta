@@ -20,6 +20,7 @@ import io.delta.kernel.annotation.Evolving;
 import io.delta.kernel.data.*;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.expressions.Predicate;
+import io.delta.kernel.types.MetadataColumnSpec;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.*;
@@ -41,15 +42,22 @@ public interface ParquetHandler {
    * Read the Parquet format files at the given locations and return the data as a {@link
    * ColumnarBatch} with the columns requested by {@code physicalSchema}.
    *
-   * <p>If {@code physicalSchema} has a {@link StructField} with column name {@link
-   * StructField#METADATA_ROW_INDEX_COLUMN_NAME} and the field is a metadata column {@link
-   * StructField#isMetadataColumn()} the column must be populated with the file row index.
+   * <p>If {@code physicalSchema} has a {@link StructField} that is a metadata column {@link
+   * StructField#isMetadataColumn()} of type {@link MetadataColumnSpec#ROW_INDEX}, the column must
+   * be populated with the file row index.
    *
    * <p>How does a column in {@code physicalSchema} match to the column in the Parquet file? If the
    * {@link StructField} has a field id in the {@code metadata} with key `parquet.field.id` the
    * column is attempted to match by id. If the column is not found by id, the column is matched by
    * name. When trying to find the column in Parquet by name, first case-sensitive match is used. If
    * not found then a case-insensitive match is attempted.
+   *
+   * <p>If a requested data column (not a metadata column) in {@code physicalSchema} is not found in
+   * the Parquet file, it must be returned as null. For a nested field, this applies within its
+   * parent: the missing field is null in every row where the parent struct is non-null, and a null
+   * parent struct remains null, even when none of its requested fields are in the file. A field of
+   * type {@link io.delta.kernel.types.VoidType} is always returned as null. The default
+   * implementation does not support reading maps whose key type is VOID.
    *
    * @param fileIter Iterator of files to read data from.
    * @param physicalSchema Select list of columns to read from the Parquet file.

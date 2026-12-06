@@ -103,11 +103,18 @@ trait CloneTableTestMixin extends DeltaColumnMappingTestUtils
   }
 
   // Extracted function so it can be overriden in subclasses.
-  protected def uniqueFileActionGroupBy(action: FileAction): String = {
+  protected def uniqueFileActionGroupBy(
+      action: FileAction, tableRoot: Path, useObjectIdentity: Boolean): String = {
     val filePath = action.pathAsUri.toString
     val dvId = action match {
-      case add: AddFile => Option(add.deletionVector).map(_.uniqueId).getOrElse("")
-      case remove: RemoveFile => Option(remove.deletionVector).map(_.uniqueId).getOrElse("")
+      case add: AddFile =>
+        Option(add.deletionVector)
+          .map(_.uniqueId(tableRoot, useObjectIdentity))
+          .getOrElse("")
+      case remove: RemoveFile =>
+        Option(remove.deletionVector)
+          .map(_.uniqueId(tableRoot, useObjectIdentity))
+          .getOrElse("")
       case _ => ""
     }
     filePath + dvId
@@ -250,7 +257,13 @@ trait CloneTableTestMixin extends DeltaColumnMappingTestUtils
         case _ => None
       }
     }
-    assert(filePaths.groupBy(uniqueFileActionGroupBy(_)).forall(_._2.length === 1),
+    val useObjectIdentity = FileAction.useDeletionVectorObjectIdentity(
+      targetLog.unsafeVolatileSnapshot.metadata,
+      targetLog.unsafeVolatileSnapshot.protocol,
+      spark
+    )
+    assert(filePaths.groupBy(uniqueFileActionGroupBy(_, targetLog.dataPath, useObjectIdentity))
+      .forall(_._2.length === 1),
       "A file was added and removed in the same commit")
     // Check whether the resulting datasets are the same
     val targetDf = DataFrameUtils.ofRows(
@@ -292,8 +305,27 @@ trait CloneTableTestMixin extends DeltaColumnMappingTestUtils
     val sourceMetadata = cloneSource.metadata
     val targetMetadata = targetLog.metadata
 
+    /**
+     * Filter out row tracking properties from the configuration map.
+     * These properties are not expected to be the same in source and target metadata.
+     *
+     * @param conf The configuration map to filter.
+     * @return Filtered configuration map without row tracking properties.
+     */
+    def filterOutRowTrackingProps(conf: Map[String, String]): Map[String, String] = {
+      conf.filterNot { case (k, _) =>
+        k == MaterializedRowCommitVersion.MATERIALIZED_COLUMN_NAME_PROP ||
+          k == MaterializedRowId.MATERIALIZED_COLUMN_NAME_PROP
+      }
+    }
+
+    val sourceConfigsWithoutRowTrackingProps =
+      filterOutRowTrackingProps(conf = sourceMetadata.configuration)
+    val targetConfigsWithoutRowTrackingProps =
+      filterOutRowTrackingProps(conf = targetMetadata.configuration)
+
     assert(sourceMetadata.schema === targetMetadata.schema &&
-      sourceMetadata.configuration === targetMetadata.configuration &&
+      sourceConfigsWithoutRowTrackingProps === targetConfigsWithoutRowTrackingProps &&
       sourceMetadata.dataSchema === targetMetadata.dataSchema &&
       sourceMetadata.partitionColumns === targetMetadata.partitionColumns &&
       sourceMetadata.format === sourceMetadata.format)

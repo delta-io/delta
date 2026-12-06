@@ -25,7 +25,7 @@ import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, ExecutionContextExecutorService, Future}
 import scala.concurrent.duration.Duration
 
-import org.apache.spark.sql.delta.actions.{Action, CommitInfo, CommitMarker, JobInfo, NotebookInfo}
+import org.apache.spark.sql.delta.actions.{Action, CommitInfo, CommitMarker, JobInfo, NotebookInfo, RemoveFile, SingleAction}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -39,8 +39,10 @@ import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.SparkEnv
 import org.apache.spark.internal.MDC
+import org.apache.spark.sql.Dataset
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.{SerializableConfiguration, ThreadUtils}
 
@@ -64,6 +66,85 @@ class DeltaHistoryManager(
   }
 
   import DeltaHistoryManager._
+
+  /**
+   * Returns the file actions (as raw `SingleAction`s) of the commits in the inclusive version
+   * range `[startVersion, endVersion]`, read directly by traversing the commit files.
+   *
+   * Backfilled commits are listed from `_delta_log/`. Commits that are not backfilled yet are taken
+   * from the log segment of `snapshot`, which holds exactly the staged commit files the catalog
+   * accepted. `_delta_log/_staged_commits/` is deliberately not listed: it also holds the staged
+   * files of commit attempts the catalog rejected, e.g. because another writer took that version
+   * first, and such a file is not a commit. Reading it surfaces file actions that the rejected
+   * attempt shares with its later, accepted retry, such as change data files, and VACUUM LITE
+   * would delete those although a commit inside the retention window references them. The
+   * unbackfilled commits are resolved from `snapshot`, so `endVersion` must not exceed
+   * `snapshot.version`.
+   *
+   * This reads the file actions straight from the commit JSONs. Note that a commit JSON is not
+   * required to carry its file actions: the Iceberg V4 metadata protocol does not mandate them,
+   * writes from external Iceberg clients may already omit them, and the current implementation
+   * that writes them inline (`includeActionsInCommitJson = true`, alongside the manifest tree) may
+   * stop doing so in the future. When the actions are absent this method will not surface them and
+   * callers must source them elsewhere. The authoritative spec is:
+   * https://github.com/delta-io/delta/blob/master/protocol_rfcs/iceberg-v4-metadata.md
+   */
+  def getAllCommittedFileActions(
+      startVersion: Long,
+      endVersion: Long,
+      snapshot: Snapshot): Dataset[SingleAction] = {
+    import org.apache.spark.sql.delta.implicits._
+    require(startVersion <= endVersion,
+      s"startVersion ($startVersion) must be <= endVersion ($endVersion)")
+    require(endVersion <= snapshot.version,
+      s"endVersion ($endVersion) must be <= the snapshot version (${snapshot.version})")
+    val hadoopConf = deltaLog.newDeltaHadoopConf()
+
+    // Backfilled commits in `_delta_log/`. A recursive LogStore listing also surfaces the files
+    // under `_staged_commits/`; `BackfilledDeltaFile` leaves those out, so a staged file is read
+    // only when the snapshot's log segment names it.
+    val backfilledCommitFiles = deltaLog.store
+      .listFrom(listingPrefix(deltaLog.logPath, startVersion), hadoopConf)
+      .collect { case BackfilledDeltaFile(f, version) => (f, version) }
+      .takeWhile(_._2 <= endVersion)
+      .toSeq
+    val backfilledVersions = backfilledCommitFiles.map(_._2).toSet
+
+    // Unbackfilled commits, taken from the staged commit files the catalog accepted, as recorded
+    // in the snapshot's log segment. A checkpoint is only written once every commit up to it is
+    // backfilled, so the log segment covers every unbackfilled commit in the range. A commit may
+    // have been backfilled after the snapshot was loaded and then appears in both lists; the
+    // backfilled copy wins.
+    val unbackfilledCommitFiles = snapshot.logSegment.unbackfilledDeltas.collect {
+      case (f, version, _)
+          if version >= startVersion && version <= endVersion &&
+            !backfilledVersions.contains(version) =>
+        (f, version)
+    }
+
+    val allCommitFiles = (backfilledCommitFiles ++ unbackfilledCommitFiles).map(_._1)
+    if (allCommitFiles.isEmpty) {
+      return spark.emptyDataset[SingleAction]
+    }
+    val commitFileIndex =
+      DeltaLogFileIndex(DeltaLogFileIndex.COMMIT_FILE_FORMAT, allCommitFiles).get
+    deltaLog.loadIndex(commitFileIndex).as[SingleAction]
+  }
+
+  /**
+   * Returns the `RemoveFile` (tombstone) actions for the removes within the inclusive version
+   * range `[startVersion, endVersion]`, derived by traversing the commits in the range (the
+   * removes-only view of [[getAllCommittedFileActions]]).
+   */
+  def getRemoveFileActions(
+      startVersion: Long,
+      endVersion: Long,
+      snapshot: Snapshot): Dataset[RemoveFile] = {
+    import org.apache.spark.sql.delta.implicits._
+    getAllCommittedFileActions(startVersion, endVersion, snapshot)
+      .where("remove IS NOT NULL")
+      .select(col("remove").as[RemoveFile])
+  }
 
   /**
    * Returns the information of the latest `limit` commits made to this table in reverse
@@ -429,6 +510,47 @@ class DeltaHistoryManager(
     } else if (smallestDeltaVersion < Long.MaxValue) {
       throw DeltaErrors.noRecreatableHistoryFound(deltaLog.logPath)
     } else {
+      // For Catalog Managed tables, there are two cases in which a DELTA_NO_COMMITS_FOUND
+      // exception could be thrown:
+      //
+      // 1. If there is no checkpoint or commit 0, and there are only unbackfilled commits
+      //    in the table.
+      //
+      //    In this case, the DELTA_NO_COMMITS_FOUND exception would be incorrect because there
+      //    are commits in the table, we just did not list them when trying to find the earliest
+      //    recreatable commit. Ideally we should throw the above NO_RECREATABLE_HISTORY_FOUND
+      //    exception but that requires an additional lookup of any unbackfilled commits at
+      //    the commit coordinator.
+      //
+      //    It is not worth doing the extra lookup just to throw the correct exception because:
+      //    1) We are already throwing a DELTA_NO_COMMITS_FOUND exception indicating
+      //       a potential problem.
+      //    2) The table must be corrupted already to end up in this scenario.
+      //
+      //    An example delta log structure for this case is shown below:
+      //    ```
+      //      _delta_log/
+      //        [x] 00000000000000000000.json -- Commit 0 has been backfilled but deleted.
+      //        _staged_commits/
+      //          [√] 00000000000000000001.<uuid>.json -- Commit 1 and 2 have *not* been backfilled.
+      //          [√] 00000000000000000002.<uuid>.json
+      //    ```
+      //    For the above table, we will throw DELTA_NO_COMMITS_FOUND exception when commit
+      //    `0.json` has been manually deleted and users are running commands like `versionAsOf 0`
+      //    on the table at the same time.
+      //
+      // 2. It indicates a real NO_RECREATABLE_HISTORY_FOUND exception, if all commits have been
+      //    backfilled, and we still can't find the recreatable commit.
+      //
+      //    An example delta log structure for this case is shown below:
+      //    ```
+      //      _delta_log/
+      //        [x] 00000000000000000000.json -- Commit 0/1/2 have been backfilled but deleted.
+      //        [x] 00000000000000000001.json
+      //        [x] 00000000000000000002.json
+      //        _staged_commits/
+      //          <empty>
+      //    ```
       throw DeltaErrors.noHistoryFound(deltaLog.logPath)
     }
   }
@@ -944,13 +1066,15 @@ case class DeltaHistory(
 object DeltaHistory {
   /** Create an instance of [[DeltaHistory]] from [[CommitInfo]] */
   def fromCommitInfo(ci: CommitInfo): DeltaHistory = {
+    val operationParameters =
+      CommitInfo.getLegacyPostDeserializationOperationParameters(ci.operationParameters)
     DeltaHistory(
       version = ci.version,
       timestamp = ci.timestamp,
       userId = ci.userId,
       userName = ci.userName,
       operation = ci.operation,
-      operationParameters = ci.operationParameters,
+      operationParameters = operationParameters,
       job = ci.job,
       notebook = ci.notebook,
       clusterId = ci.clusterId,

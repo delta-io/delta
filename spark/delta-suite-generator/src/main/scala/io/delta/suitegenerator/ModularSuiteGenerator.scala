@@ -21,7 +21,7 @@ import java.nio.file.{Files, Paths}
 import scala.meta._
 import scala.util.hashing.MurmurHash3
 
-import org.apache.commons.cli.{DefaultParser, Option, Options}
+import org.apache.commons.cli.{CommandLine, DefaultParser, HelpFormatter, Option, Options}
 import org.apache.commons.codec.binary.Base32
 
 /**
@@ -38,53 +38,68 @@ object ModularSuiteGenerator {
 
   private val DEFAULT_REPO_PATH = "~/delta"
 
-  private val CODE_LINE_LENGTH_CHAR_LIMIT = 100
-
-  def main(args: Array[String]): Unit = {
-    val suitesWriter = parseArgsAndGetWriter(args)
-    generateSuites(suitesWriter)
-  }
-
-  def generateSuites(suitesWriter: SuitesWriter): Unit = {
-    for ((group, testConfigs) <- SuiteGeneratorConfig.GROUPS_WITH_TEST_CONFIGS) {
-      val suites = List.newBuilder[TestSuite]
-      for {
-        testConfig <- testConfigs
-        baseSuite <- testConfig.baseSuites
-        dimensions <- testConfig.dimensionCombinations
-      } {
-        val valueCombinations = dimensions.foldLeft(Seq(Seq.empty[String])) {
-          (acc, dimension) =>
-            for {
-              accValue <- acc
-              value <- dimension.values
-            } yield accValue :+ value
-        }
-        for (values <- valueCombinations) {
-          val mixins = dimensions
-            .zip(values)
-            .map {
-              case (dimension, value) => s"${dimension.name}$value"
-            }
-
-          suites += generateCode(baseSuite, mixins)
-        }
-      }
-
-      suitesWriter.writeGeneratedSuitesOfGroup(suites.result(), group)
-    }
-    suitesWriter.conclude()
-  }
+  /**
+   * Controls when to start truncating and hashing the suite names to prevent extremely long names.
+   */
+  private val SUITE_NAME_CHAR_LIMIT = 255 - 148
 
   private lazy val OPT_REPO_PATH = new Option(
     /* option = */ "p",
     /* longOption = */ "repo-path",
     /* hasArg = */ true,
     /* description = */ s"Path to the repository root. Defaults to $DEFAULT_REPO_PATH")
-  private lazy val OPTIONS = new Options().addOption(OPT_REPO_PATH)
+  private lazy val OPT_HELP = new Option(
+    /* option = */ "h",
+    /* longOption = */ "help",
+    /* hasArg = */ false,
+    /* description = */ "Print help")
+  private lazy val OPTIONS = new Options().addOption(OPT_REPO_PATH).addOption(OPT_HELP)
 
-  private def parseArgsAndGetWriter(args: Array[String]): SuitesWriter = {
+  def main(args: Array[String]): Unit = {
     val cmd = new DefaultParser().parse(OPTIONS, args)
+
+    if (cmd.hasOption(OPT_HELP)) {
+      val formatter = new HelpFormatter()
+      formatter.printHelp(
+        "bazel run //sql/core/delta_suite_generator:generate -- <options>",
+        OPTIONS)
+      System.exit(0)
+    }
+
+    val suitesWriter = getWriter(cmd)
+
+    // scalastyle:off println
+    println("Generating suites...")
+    generateSuites(suitesWriter)
+    println("Suite generation completed successfully.")
+    // scalastyle:on println
+  }
+
+  def generateSuites(suitesWriter: SuitesWriter): Unit = {
+    for (testGroup <- SuiteGeneratorConfig.TEST_GROUPS) {
+      val suites = for {
+        testConfig <- testGroup.testConfigs
+        baseSuite <- testConfig.baseSuites
+        dimensions <- testConfig.dimensionCombinations
+      } yield dimensions
+        // Generate all combinations of dimension traits
+        .foldLeft(List(List.empty[(String, String)])) {
+          (acc, dimension) =>
+            (if (dimension.isOptional) acc else List.empty) :::
+            (for {
+              accValue <- acc
+              traitWithAlias <- dimension.traitsWithAliases
+            } yield accValue :+ traitWithAlias)
+        }
+        .filterNot(dimTraits => SuiteGeneratorConfig.isExcluded(baseSuite, dimTraits.map(_._1)))
+        .map(dimTraits => generateCode(testGroup, baseSuite, dimTraits))
+
+      suitesWriter.writeGeneratedSuitesOfGroup(suites.flatten, testGroup)
+    }
+    suitesWriter.conclude()
+  }
+
+  private def getWriter(cmd: CommandLine): SuitesWriter = {
     var repoPath = cmd.getOptionValue(OPT_REPO_PATH, DEFAULT_REPO_PATH)
 
     // Expand `~` prefix to the user's home directory
@@ -98,24 +113,61 @@ object ModularSuiteGenerator {
       s"Repository could not be detected at $repoPath. Make sure to provide the " +
         s"repository path using the --${OPT_REPO_PATH.getLongOpt} option.")
 
+    // Prevent people with multiple repository copies/worktrees accidentally generating into
+    // the wrong one.
+    // We assume if it's specified explicitly, it's specified correctly, and we don't need to
+    // double-check.
+    if (!cmd.hasOption(OPT_REPO_PATH)) {
+      // scalastyle:off println
+      if (System.console() == null) {
+        // This is not an interactive shell, we can't ask for input.
+        println(
+          s"""Verified that a matching repository exists at target.
+             |Generation target path is: '${outputPath}'
+             |The path can be customised with the --${OPT_REPO_PATH.getLongOpt} option."""
+             .stripMargin)
+      } else {
+        println(
+          s"""Verified that a matching repository exists at target.
+             |Please double check the path: '${outputPath}'
+             |The path can be customised with the --${OPT_REPO_PATH.getLongOpt} option.
+             |If correct, press <enter> to generate or <ctrl>+c to abort.""".stripMargin)
+        scala.io.StdIn.readLine()
+      }
+      // scalastyle:on println
+    }
+
     new SuitesWriter(outputPath)
   }
 
   private lazy val BASE32 = new Base32()
 
-  private def generateCode(baseSuite: String, mixins: Seq[String]): TestSuite = {
-    val allMixins = SuiteGeneratorConfig.applyCustomRulesAndGetAllMixins(baseSuite, mixins).toList
+  private def generateCode(
+      testGroup: TestGroup,
+      baseSuite: String,
+      mixinsAndAliases: List[(String, String)]): TestSuite = {
+    val allMixins = SuiteGeneratorConfig
+      .applyCustomRulesAndGetAllMixins(baseSuite, mixinsAndAliases.map(_._1))
     val suiteParents = (baseSuite :: allMixins).map(_.parse[Init].get)
 
-    // Generate suite name by combining the names of base suite, base mixins, and dimensions
-    // Remove "Suite" / "Mixin" substrings for better readability
-    val baseSuitePrefix = baseSuite.stripSuffix("Suite")
-    val mixinSuffix = mixins.map(_.replace("Mixin", "")).mkString("")
+    // Generate suite name by combining the names of base suite and dimension aliases.
+    // Remove some redundant substrings for better readability
+    val baseSuitePrefix = baseSuite.stripSuffix("Suite").stripSuffix("Tests")
+    val mixinSuffix = mixinsAndAliases
+      .map(_._2.replace("Mixin", ""))
+      .mkString("")
     var suiteName = baseSuitePrefix + mixinSuffix
 
     // Truncate the name and replace with a consistent hash if line becomes longer than the limit
-    val maxSuiteNameLength = CODE_LINE_LENGTH_CHAR_LIMIT - "class Suite".length
+    val maxSuiteNameLength =
+      SUITE_NAME_CHAR_LIMIT - "Suite".length - s"${testGroup.packageName}.".length
     if (suiteName.length > maxSuiteNameLength) {
+      // scalastyle:off println
+      println(s"WARNING: Suite name is too long, truncating and hashing to fit within the limit. " +
+        s"Please consider renaming the base suite or defining shorter dimension aliases. " +
+        s"Suite: $suiteName (${suiteName.length} characters > $maxSuiteNameLength limit).")
+      // scalastyle:on println
+
       val hashBytes = BigInt(MurmurHash3.stringHash(suiteName)).toByteArray
       val hashEncoded = BASE32.encodeToString(hashBytes).replace("=", "")
       suiteName = suiteName.substring(0, maxSuiteNameLength - hashEncoded.length) + hashEncoded

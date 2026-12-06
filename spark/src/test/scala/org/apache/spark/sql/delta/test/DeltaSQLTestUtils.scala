@@ -21,8 +21,9 @@ import java.util.UUID
 
 import scala.util.Random
 
-import org.apache.spark.sql.delta.{DeltaColumnMappingTestUtilsBase, DeltaLog, DeltaTable, Snapshot, TableFeature}
+import org.apache.spark.sql.delta.{CatalogManagedTableFeature, DeltaColumnMappingTestUtilsBase, DeltaLog, DeltaTable, Snapshot, TableFeature}
 import org.apache.spark.sql.delta.actions.Protocol
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedCommitCoordinatorProvider, CatalogManagedTableUtils, TrackingInMemoryCommitCoordinatorBuilder}
 import org.apache.spark.sql.delta.stats.{DeltaStatistics, PreparedDeltaFileIndex}
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 
@@ -99,6 +100,26 @@ trait DeltaSQLTestUtils extends SQLTestUtils {
     withTable(tableName) {
       if (createTable) {
         spark.sql(s"CREATE TABLE $tableName (id LONG) USING delta")
+      }
+      f(tableName)
+    }
+  }
+
+  /**
+   * Creates a Catalog-Managed Delta table for tests.
+   *
+   * @param createTable Whether to create the table with CatalogManagedTableFeature enabled.
+   * @param f The function to execute with the generated table name.
+   */
+  protected def withCatalogManagedTable(createTable: Boolean = true)(f: String => Unit): Unit = {
+    CatalogManagedCommitCoordinatorProvider.clearBuilders()
+    CatalogManagedCommitCoordinatorProvider.registerBuilder(
+      CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
+      TrackingInMemoryCommitCoordinatorBuilder(batchSize = 3))
+    withTempTable(createTable = false) { tableName =>
+      if (createTable) {
+        spark.sql(s"CREATE TABLE $tableName (id INT) USING delta TBLPROPERTIES " +
+          s"('delta.feature.${CatalogManagedTableFeature.name}' = 'supported')")
       }
       f(tableName)
     }

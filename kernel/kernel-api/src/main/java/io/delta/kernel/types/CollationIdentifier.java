@@ -30,6 +30,9 @@ import java.util.Optional;
  */
 @Evolving
 public class CollationIdentifier {
+  /** The default Spark UTF8_BINARY collation. */
+  public static final CollationIdentifier SPARK_UTF8_BINARY =
+      new CollationIdentifier("SPARK", "UTF8_BINARY");
 
   private final String provider;
   private final String name;
@@ -64,6 +67,11 @@ public class CollationIdentifier {
     return version;
   }
 
+  /** @return if this collation is the default Spark UTF8_BINARY collation. */
+  public boolean isSparkUTF8BinaryCollation() {
+    return equals(SPARK_UTF8_BINARY);
+  }
+
   /**
    * @param identifier collation identifier in string form of <br>
    *     {@code PROVIDER.COLLATION_NAME[.COLLATION_VERSION]}.
@@ -92,6 +100,11 @@ public class CollationIdentifier {
     return this.provider.equals(other.provider)
         && this.name.equals(other.name)
         && this.version.equals(other.version);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(provider, name, version);
   }
 
   /** @return collation identifier in form of {@code PROVIDER.COLLATION_NAME}. */

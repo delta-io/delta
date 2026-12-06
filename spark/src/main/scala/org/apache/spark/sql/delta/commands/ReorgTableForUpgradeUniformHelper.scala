@@ -186,7 +186,7 @@ trait ReorgTableForUpgradeUniformHelper extends DeltaLogging {
     } else {
       (None, false)
     }
-    val updatedSnapshot = target.deltaLog.update()
+    val updatedSnapshot = target.update()
     val (numOfAddFiles, numOfAddFilesWithIcebergCompatTag) = getNumOfAddFiles(
       targetIcebergCompatVersion, target, updatedSnapshot)
     if (mayNeedRewrite && numOfAddFilesWithIcebergCompatTag != numOfAddFiles) {
@@ -208,7 +208,7 @@ trait ReorgTableForUpgradeUniformHelper extends DeltaLogging {
         log"${MDC(DeltaLogKeys.TABLE_NAME, target.tableIdentifier)} succeeded.")
     }
 
-    recordDeltaEvent(updatedSnapshot.deltaLog, "delta.upgradeUniform.success", data = Map(
+    recordDeltaEvent(updatedSnapshot, "delta.upgradeUniform.success", data = Map(
       "currIcebergCompatVersion" -> currIcebergCompatVersionOpt.toString,
       "targetIcebergCompatVersion" -> targetIcebergCompatVersion.toString,
       "metrics" -> metricsOpt.toString,
@@ -219,7 +219,7 @@ trait ReorgTableForUpgradeUniformHelper extends DeltaLogging {
       "numOfAddFilesWithIcebergCompatTagBefore" -> numOfAddFilesWithTagBefore.toString,
       "numOfAddFilesAfter" -> numOfAddFiles.toString,
       "numOfAddFilesWithIcebergCompatTagAfter" -> numOfAddFilesWithIcebergCompatTag.toString,
-      "universalFormatIcebergEnabled" -> icebergEnabled(target.deltaLog.update().metadata).toString
+      "universalFormatIcebergEnabled" -> icebergEnabled(target.update().metadata).toString
     ))
     metricsOpt.getOrElse(Seq.empty[Row])
   }

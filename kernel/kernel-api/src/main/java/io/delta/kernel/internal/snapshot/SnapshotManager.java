@@ -26,39 +26,31 @@ import io.delta.kernel.exceptions.TableNotFoundException;
 import io.delta.kernel.internal.*;
 import io.delta.kernel.internal.annotation.VisibleForTesting;
 import io.delta.kernel.internal.checkpoints.*;
-import io.delta.kernel.internal.files.ParsedLogData;
-import io.delta.kernel.internal.files.ParsedLogData.ParsedLogCategory;
-import io.delta.kernel.internal.files.ParsedLogData.ParsedLogType;
+import io.delta.kernel.internal.checksum.CRCInfo;
+import io.delta.kernel.internal.commit.DefaultFileSystemManagedTableOnlyCommitter;
+import io.delta.kernel.internal.files.*;
 import io.delta.kernel.internal.fs.Path;
 import io.delta.kernel.internal.lang.Lazy;
 import io.delta.kernel.internal.lang.ListUtils;
 import io.delta.kernel.internal.metrics.SnapshotQueryContext;
 import io.delta.kernel.internal.replay.LogReplay;
+import io.delta.kernel.internal.replay.ProtocolMetadataLogReplay;
+import io.delta.kernel.internal.table.SnapshotFactory;
 import io.delta.kernel.internal.util.FileNames;
 import io.delta.kernel.internal.util.FileNames.DeltaLogFileType;
 import io.delta.kernel.internal.util.Tuple2;
 import io.delta.kernel.utils.FileStatus;
 import java.util.*;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Function;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public class SnapshotManager {
 
-  /**
-   * The latest {@link SnapshotHint} for this table. The initial value inside the AtomicReference is
-   * `null`.
-   */
-  private final AtomicReference<SnapshotHint> latestSnapshotHint;
-
   private final Path tablePath;
   private final Path logPath;
 
   public SnapshotManager(Path tablePath) {
-    this.latestSnapshotHint = new AtomicReference<>();
     this.tablePath = tablePath;
     this.logPath = new Path(tablePath, "_delta_log");
   }
@@ -84,7 +76,7 @@ public class SnapshotManager {
             .getSnapshotMetrics()
             .loadLogSegmentTotalDurationTimer
             .time(() -> getLogSegmentForVersion(engine, Optional.empty() /* versionToLoad */));
-    snapshotContext.setVersion(logSegment.getVersion());
+    snapshotContext.setResolvedVersion(logSegment.getVersion());
     snapshotContext.setCheckpointVersion(logSegment.getCheckpointVersionOpt());
 
     return createSnapshot(logSegment, engine, snapshotContext);
@@ -110,7 +102,7 @@ public class SnapshotManager {
                 () -> getLogSegmentForVersion(engine, Optional.of(version) /* versionToLoadOpt */));
 
     snapshotContext.setCheckpointVersion(logSegment.getCheckpointVersionOpt());
-    snapshotContext.setVersion(logSegment.getVersion());
+    snapshotContext.setResolvedVersion(logSegment.getVersion());
 
     return createSnapshot(logSegment, engine, snapshotContext);
   }
@@ -131,31 +123,15 @@ public class SnapshotManager {
       long millisSinceEpochUTC,
       SnapshotQueryContext snapshotContext)
       throws TableNotFoundException {
-    long versionToRead =
-        snapshotContext
-            .getSnapshotMetrics()
-            .computeTimestampToVersionTotalDurationTimer
-            .time(
-                () ->
-                    DeltaHistoryManager.getActiveCommitAtTimestamp(
-                            engine,
-                            latestSnapshot,
-                            logPath,
-                            millisSinceEpochUTC,
-                            true /* mustBeRecreatable */,
-                            false /* canReturnLastCommit */,
-                            false /* canReturnEarliestCommit */)
-                        .getVersion());
-    logger.info(
-        "{}: Took {} ms to fetch version at timestamp {}",
-        tablePath,
-        snapshotContext
-            .getSnapshotMetrics()
-            .computeTimestampToVersionTotalDurationTimer
-            .totalDurationMs(),
-        millisSinceEpochUTC);
+    final long versionToLoad =
+        SnapshotFactory.resolveTimestampToSnapshotVersion(
+            engine,
+            snapshotContext,
+            latestSnapshot,
+            millisSinceEpochUTC,
+            Collections.emptyList() /* logDatas */);
 
-    return getSnapshotAt(engine, versionToRead, snapshotContext);
+    return getSnapshotAt(engine, versionToLoad, snapshotContext);
   }
 
   ////////////////////
@@ -178,48 +154,32 @@ public class SnapshotManager {
     }
   }
 
-  /**
-   * Updates the current `latestSnapshotHint` with the `newHint` if and only if the newHint is newer
-   * (i.e. has a later table version).
-   *
-   * <p>Must be thread-safe.
-   */
-  private void registerHint(SnapshotHint newHint) {
-    latestSnapshotHint.updateAndGet(
-        currHint -> {
-          if (currHint == null) return newHint; // the initial reference value is null
-          if (newHint.getVersion() > currHint.getVersion()) return newHint;
-          return currHint;
-        });
-  }
-
   private SnapshotImpl createSnapshot(
       LogSegment initSegment, Engine engine, SnapshotQueryContext snapshotContext) {
-    // Note: LogReplay now loads the protocol and metadata (P & M) only when invoked (as opposed to
-    //       eagerly in its constructor). Nonetheless, we invoke it right away, so SnapshotImpl is
-    //       still constructed with an "eagerly"-loaded P & M.
+    final Lazy<LogSegment> lazyLogSegment = new Lazy<>(() -> initSegment);
 
-    final LogReplay logReplay =
-        new LogReplay(
-            tablePath,
-            engine,
-            new Lazy<>(() -> initSegment),
-            Optional.ofNullable(latestSnapshotHint.get()),
-            snapshotContext.getSnapshotMetrics());
+    final Lazy<Optional<CRCInfo>> lazyCrcInfo =
+        SnapshotFactory.createLazyChecksumFileLoaderWithMetrics(
+            engine, lazyLogSegment, snapshotContext.getSnapshotMetrics());
+
+    final ProtocolMetadataLogReplay.Result protocolMetadataResult =
+        ProtocolMetadataLogReplay.loadProtocolAndMetadata(
+            engine, tablePath, initSegment, lazyCrcInfo, snapshotContext.getSnapshotMetrics());
+
+    // TODO: When LogReplay becomes static utilities, we can create it inside of SnapshotImpl
+    final LogReplay logReplay = new LogReplay(engine, tablePath, lazyLogSegment, lazyCrcInfo);
 
     final SnapshotImpl snapshot =
         new SnapshotImpl(
             tablePath,
-            initSegment,
+            initSegment.getVersion(),
+            lazyLogSegment,
             logReplay,
-            logReplay.getProtocol(),
-            logReplay.getMetadata(),
-            snapshotContext);
-
-    final SnapshotHint hint =
-        new SnapshotHint(snapshot.getVersion(), snapshot.getProtocol(), snapshot.getMetadata());
-
-    registerHint(hint);
+            protocolMetadataResult.protocol,
+            protocolMetadataResult.metadata,
+            DefaultFileSystemManagedTableOnlyCommitter.INSTANCE,
+            snapshotContext,
+            Optional.empty() /* inCommitTimestampOpt */);
 
     return snapshot;
   }
@@ -240,36 +200,130 @@ public class SnapshotManager {
    * </ol>
    */
   public LogSegment getLogSegmentForVersion(Engine engine, Optional<Long> versionToLoadOpt) {
-    return getLogSegmentForVersion(engine, versionToLoadOpt, Collections.emptyList());
+    return getLogSegmentForVersion(
+        engine,
+        versionToLoadOpt,
+        Collections.emptyList() /* parsedLogDatas */,
+        Optional.empty() /* maxCatalogVersionOpt */,
+        Checkpointer.DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE);
   }
 
   /**
-   * [delta-io/delta#4765]: Right now, we are only supporting sorted and contiguous log datas of
-   * type {@link ParsedLogType#RATIFIED_STAGED_COMMIT}s.
+   * [delta-io/delta#4765]: Right now, we only support sorted and contiguous ratified commit log
+   * data.
+   *
+   * @param timeTravelVersionOpt the version to time-travel to for a time-travel query
+   * @param parsedLogDatas the parsed log data from the catalog
+   * @param maxCatalogVersionOpt the maximum version ratified by the catalog for catalog managed
+   *     tables. Empty for file-system managed tables.
    */
   public LogSegment getLogSegmentForVersion(
-      Engine engine, Optional<Long> versionToLoadOpt, List<ParsedLogData> parsedLogDatas) {
-    final long versionToLoad = versionToLoadOpt.orElse(Long.MAX_VALUE);
-
-    // Defaulting to listing the files for now. This has low cost. We can make this a configurable
-    // option in the future if we need to.
-    final boolean USE_COMPACTED_FILES = true;
-
+      Engine engine,
+      Optional<Long> timeTravelVersionOpt,
+      List<ParsedLogData> parsedLogDatas,
+      Optional<Long> maxCatalogVersionOpt,
+      int checkpointSearchBatchSize) {
+    // This is the actual version we want to load. For "latest" (aka non-time-travel) queries for
+    // catalogManaged tables we want to load the maxCatalogVersion
+    final Optional<Long> versionToLoadOpt =
+        timeTravelVersionOpt.isPresent() ? timeTravelVersionOpt : maxCatalogVersionOpt;
     final String versionToLoadStr = versionToLoadOpt.map(String::valueOf).orElse("latest");
     logger.info("Loading log segment for version {}", versionToLoadStr);
     final long logSegmentBuildingStartTimeMillis = System.currentTimeMillis();
 
-    ////////////////////////////////////////////////////////////////////////////////////////////////
-    // Step 1: Find the latest checkpoint version. If $versionToLoadOpt is empty, use the version //
-    //         referenced by the _LAST_CHECKPOINT file. If $versionToLoad is present, search for  //
-    //         the previous latest complete checkpoint at or before $versionToLoad.               //
-    ////////////////////////////////////////////////////////////////////////////////////////////////
+    ///////////////////////////////////////////////////////////////////////////////////////////
+    // Find the latest checkpoint version. If timeTravelVersionOpt is empty, use the        //
+    // version referenced by the _LAST_CHECKPOINT file. If timeTravelVersionOpt is present,  //
+    // search for the previous latest complete checkpoint at or before the version to load.  //
+    ///////////////////////////////////////////////////////////////////////////////////////////
 
     final Optional<Long> startCheckpointVersionOpt =
-        getStartCheckpointVersion(engine, versionToLoadOpt);
+        getStartCheckpointVersion(
+            engine, timeTravelVersionOpt, maxCatalogVersionOpt, checkpointSearchBatchSize);
+
+    // Primary attempt to build the log segment
+    Optional<LogSegment> result =
+        buildLogSegmentFromStartCheckpointVersion(
+            engine, startCheckpointVersionOpt, versionToLoadOpt, parsedLogDatas);
+    if (result.isPresent()) {
+      logger.info(
+          "Successfully constructed LogSegment at version {}, took {}ms",
+          result.get().getVersion(),
+          System.currentTimeMillis() - logSegmentBuildingStartTimeMillis);
+      return result.get();
+    }
+
+    // Primary returned empty -> checkpoint appears stale. Try fallback.
+    if (startCheckpointVersionOpt.isPresent()) {
+      logger.warn(
+          "{}: Checkpoint at version {} appears to have been deleted. "
+              + "Falling back to search for an earlier valid checkpoint.",
+          tablePath,
+          startCheckpointVersionOpt.get());
+      Optional<Long> fallbackStart =
+          findFallbackCheckpointVersion(
+              engine, startCheckpointVersionOpt.get(), checkpointSearchBatchSize);
+      try {
+        Optional<LogSegment> fallbackResult =
+            buildLogSegmentFromStartCheckpointVersion(
+                engine, fallbackStart, versionToLoadOpt, parsedLogDatas);
+        if (fallbackResult.isPresent()) {
+          logger.info(
+              "{}: Fallback successfully constructed LogSegment at version {} "
+                  + "(stale checkpoint was at version {}), took {}ms",
+              tablePath,
+              fallbackResult.get().getVersion(),
+              startCheckpointVersionOpt.get(),
+              System.currentTimeMillis() - logSegmentBuildingStartTimeMillis);
+          return fallbackResult.get();
+        }
+        logger.warn(
+            "{}: Fallback listing from version {} also returned empty",
+            tablePath,
+            fallbackStart.map(String::valueOf).orElse("0"));
+        // Fallback listing also empty -> table doesn't exist
+      } catch (InvalidTableException | IllegalStateException e) {
+        // buildLogSegmentFromStartCheckpointVersion throws InvalidTableException for validation
+        // failures
+        // (non-contiguous deltas, missing delta files) and IllegalStateException for corrupted
+        // checkpoint files. During fallback, these indicate the table state is unrecoverable
+        // from the stale checkpoint — attribute the failure to the stale checkpoint itself.
+        // Other exceptions (KernelException, TableNotFoundException) propagate uncaught.
+        logger.warn(
+            "{}: Fallback attempt also failed for checkpoint version {}",
+            tablePath,
+            startCheckpointVersionOpt.get(),
+            e);
+        throw DeltaErrors.missingCheckpoint(tablePath.toString(), startCheckpointVersionOpt.get());
+      }
+    }
+    throw new TableNotFoundException(
+        tablePath.toString(), format("No delta files found in the directory: %s", logPath));
+  }
+
+  /**
+   * Attempts to build a {@link LogSegment} by listing and validating files starting from the given
+   * checkpoint version. Contains the core logic for listing, partitioning, validating, and
+   * constructing a {@link LogSegment}.
+   *
+   * @return {@link Optional#empty()} when the listing is empty or the expected checkpoint is not
+   *     found (recoverable conditions indicating a stale start point). Throws for genuine table
+   *     corruption (non-contiguous deltas, version mismatch, corrupted checkpoint files, etc.).
+   * @throws InvalidTableException when the listed files fail validation (non-contiguous deltas,
+   *     missing delta file at checkpoint version, etc.)
+   * @throws IllegalStateException when checkpoint files are corrupted or an internal invariant is
+   *     violated
+   */
+  private Optional<LogSegment> buildLogSegmentFromStartCheckpointVersion(
+      Engine engine,
+      Optional<Long> startCheckpointVersionOpt,
+      Optional<Long> versionToLoadOpt,
+      List<ParsedLogData> parsedLogDatas) {
+
+    final long versionToLoad = versionToLoadOpt.orElse(Long.MAX_VALUE);
 
     /////////////////////////////////////////////////////////////////
-    // Step 2: Determine the actual version to start listing from. //
+    // Step 1: Determine the actual version to start listing from. //
     /////////////////////////////////////////////////////////////////
 
     final long listFromStartVersion =
@@ -286,16 +340,16 @@ public class SnapshotManager {
                 });
 
     /////////////////////////////////////////////////////////////////
-    // Step 3: List the files from $startVersion to $versionToLoad //
+    // Step 2: List the files from $startVersion to $versionToLoad //
     /////////////////////////////////////////////////////////////////
 
     Set<DeltaLogFileType> fileTypes =
         new HashSet<>(
             Arrays.asList(
-                DeltaLogFileType.COMMIT, DeltaLogFileType.CHECKPOINT, DeltaLogFileType.CHECKSUM));
-    if (USE_COMPACTED_FILES) {
-      fileTypes.add(DeltaLogFileType.LOG_COMPACTION);
-    }
+                DeltaLogFileType.COMMIT,
+                DeltaLogFileType.CHECKPOINT,
+                DeltaLogFileType.CHECKSUM,
+                DeltaLogFileType.LOG_COMPACTION));
 
     final long listingStartTimeMillis = System.currentTimeMillis();
     final List<FileStatus> listedFileStatuses =
@@ -314,56 +368,47 @@ public class SnapshotManager {
         System.currentTimeMillis() - listingStartTimeMillis);
 
     ////////////////////////////////////////////////////////////////////////
-    // Step 4: Perform some basic validations on the listed file statuses //
+    // Step 3: Perform some basic validations on the listed file statuses //
     ////////////////////////////////////////////////////////////////////////
 
     if (listedFileStatuses.isEmpty()) {
-      if (startCheckpointVersionOpt.isPresent()) {
-        // We either (a) determined this checkpoint version from the _LAST_CHECKPOINT file, or (b)
-        // found the last complete checkpoint before our versionToLoad. In either case, we didn't
-        // see the checkpoint file in the listing.
-        // TODO: throw a more specific error based on case (a) or (b)
-        throw DeltaErrors.missingCheckpoint(tablePath.toString(), startCheckpointVersionOpt.get());
-      } else {
-        // Either no files found OR no *delta* files found even when listing from 0. This means that
-        // the delta table does not exist yet.
-        throw new TableNotFoundException(
-            tablePath.toString(), format("No delta files found in the directory: %s", logPath));
-      }
+      return Optional.empty();
     }
 
     logDebugFileStatuses("listedFileStatuses", listedFileStatuses);
 
     //////////////////////////////////////////////////////////////////////////////////////////
-    // Step 5: Partition $listedFileStatuses into the checkpoints, deltas, and compactions. //
+    // Step 4: Partition $listedFileStatuses into the checkpoints, deltas, and compactions. //
     //////////////////////////////////////////////////////////////////////////////////////////
 
-    final Map<ParsedLogData.ParsedLogCategory, List<ParsedLogData>> partitionedFiles =
+    final Map<Class<? extends ParsedLogData>, List<ParsedLogData>> partitionedFiles =
         listedFileStatuses.stream()
             .map(ParsedLogData::forFileStatus)
             .collect(
                 Collectors.groupingBy(
-                    ParsedLogData::getCategory,
+                    ParsedLogData::getGroupByCategoryClass,
                     LinkedHashMap::new, // Ensure order is maintained
                     Collectors.toList()));
 
-    final List<ParsedLogData> allPublishedDeltas =
-        partitionedFiles.getOrDefault(ParsedLogCategory.DELTA, Collections.emptyList());
+    final List<ParsedPublishedDeltaData> allPublishedDeltas =
+        partitionedFiles.getOrDefault(ParsedPublishedDeltaData.class, Collections.emptyList())
+            .stream()
+            .map(ParsedPublishedDeltaData.class::cast)
+            .collect(Collectors.toList());
 
     final List<FileStatus> listedCheckpointFileStatuses =
-        partitionedFiles.getOrDefault(ParsedLogCategory.CHECKPOINT, Collections.emptyList())
-            .stream()
+        partitionedFiles.getOrDefault(ParsedCheckpointData.class, Collections.emptyList()).stream()
             .map(ParsedLogData::getFileStatus)
             .collect(Collectors.toList());
 
     final List<FileStatus> listedCompactionFileStatuses =
-        partitionedFiles.getOrDefault(ParsedLogCategory.LOG_COMPACTION, Collections.emptyList())
+        partitionedFiles.getOrDefault(ParsedLogCompactionData.class, Collections.emptyList())
             .stream()
             .map(ParsedLogData::getFileStatus)
             .collect(Collectors.toList());
 
     final List<FileStatus> listedChecksumFileStatuses =
-        partitionedFiles.getOrDefault(ParsedLogCategory.CHECKSUM, Collections.emptyList()).stream()
+        partitionedFiles.getOrDefault(ParsedChecksumData.class, Collections.emptyList()).stream()
             .map(ParsedLogData::getFileStatus)
             .collect(Collectors.toList());
 
@@ -373,7 +418,7 @@ public class SnapshotManager {
     logDebugFileStatuses("listedCheckSumFileStatuses", listedChecksumFileStatuses);
 
     /////////////////////////////////////////////////////////////////////////////////////////////
-    // Step 6: Determine the latest complete checkpoint version. The intuition here is that we //
+    // Step 5: Determine the latest complete checkpoint version. The intuition here is that we //
     //         LISTed from the startingCheckpoint but may have found a newer complete          //
     //         checkpoint.                                                                     //
     /////////////////////////////////////////////////////////////////////////////////////////////
@@ -391,9 +436,7 @@ public class SnapshotManager {
             listedCheckpointInstances, notLaterThanCheckpoint);
 
     if (!latestCompleteCheckpointOpt.isPresent() && startCheckpointVersionOpt.isPresent()) {
-      // In Step 1 we found a $startCheckpointVersion but now our LIST of the file system doesn't
-      // see it. This means that the checkpoint we thought should exist no longer does.
-      throw DeltaErrors.missingCheckpoint(tablePath.toString(), startCheckpointVersionOpt.get());
+      return Optional.empty();
     }
 
     final long latestCompleteCheckpointVersion =
@@ -402,17 +445,17 @@ public class SnapshotManager {
     logger.info("Latest complete checkpoint version: {}", latestCompleteCheckpointVersion);
 
     /////////////////////////////////////////////////////////////////////////////////////////////
-    // Step 7: Grab all deltas in range [$latestCompleteCheckpointVersion + 1, $versionToLoad] //
+    // Step 6: Grab all deltas in range [$latestCompleteCheckpointVersion + 1, $versionToLoad] //
     /////////////////////////////////////////////////////////////////////////////////////////////
 
-    final List<ParsedLogData> allDeltasAfterCheckpoint =
+    final List<ParsedDeltaData> allDeltasAfterCheckpoint =
         getAllDeltasAfterCheckpointWithCatalogPriority(
             allPublishedDeltas, parsedLogDatas, latestCompleteCheckpointVersion, versionToLoad);
 
     logDebugParsedLogDatas("allDeltasAfterCheckpoint", allDeltasAfterCheckpoint);
 
     //////////////////////////////////////////////////////////////////////////////////
-    // Step 8: Grab all compactions in range [$latestCompleteCheckpointVersion + 1, //
+    // Step 7: Grab all compactions in range [$latestCompleteCheckpointVersion + 1, //
     //         $versionToLoad]                                                      //
     //////////////////////////////////////////////////////////////////////////////////
 
@@ -430,18 +473,18 @@ public class SnapshotManager {
     logDebugFileStatuses("compactionsAfterCheckpoint", compactionsAfterCheckpoint);
 
     ////////////////////////////////////////////////////////////////////
-    // Step 9: Determine the version of the snapshot we can now load. //
+    // Step 8: Determine the version of the snapshot we can now load. //
     ////////////////////////////////////////////////////////////////////
 
     final long newVersion =
         allDeltasAfterCheckpoint.isEmpty()
             ? latestCompleteCheckpointVersion
-            : ListUtils.getLast(allDeltasAfterCheckpoint).version;
+            : ListUtils.getLast(allDeltasAfterCheckpoint).getVersion();
 
     logger.info("New version to load: {}", newVersion);
 
     /////////////////////////////////////////////
-    // Step 10: Perform some basic validations. //
+    // Step 9: Perform some basic validations. //
     /////////////////////////////////////////////
 
     // Check that we have found at least one checkpoint or delta file
@@ -450,16 +493,13 @@ public class SnapshotManager {
           tablePath.toString(), "No complete checkpoint found and no delta files found");
     }
 
-    final Lazy<Optional<ParsedLogData>> lazyDeltaAtCheckpointVersionOpt =
-        new Lazy<>(
-            () ->
-                allPublishedDeltas.stream()
-                    .filter(x -> x.version == latestCompleteCheckpointVersion)
-                    .findFirst());
+    final Optional<ParsedPublishedDeltaData> deltaAtCheckpointVersionOpt =
+        allPublishedDeltas.stream()
+            .filter(x -> x.getVersion() == latestCompleteCheckpointVersion)
+            .findFirst();
 
     // Check that, for a checkpoint at version N, there's a delta file at N, too.
-    if (latestCompleteCheckpointOpt.isPresent()
-        && !lazyDeltaAtCheckpointVersionOpt.get().isPresent()) {
+    if (latestCompleteCheckpointOpt.isPresent() && !deltaAtCheckpointVersionOpt.isPresent()) {
       throw new InvalidTableException(
           tablePath.toString(),
           String.format("Missing delta file for version %s", latestCompleteCheckpointVersion));
@@ -483,12 +523,12 @@ public class SnapshotManager {
       verifyDeltaVersionsContiguous(
           // TODO: refactor `verifyDeltaVersionsContiguous` to operate on ParsedLogData so we can
           //      avoid making an entirely new list here
-          allDeltasAfterCheckpoint.stream().map(x -> x.version).collect(Collectors.toList()),
+          allDeltasAfterCheckpoint.stream().map(x -> x.getVersion()).collect(Collectors.toList()),
           tablePath);
 
       // Check that the delta versions start with $latestCompleteCheckpointVersion + 1. If they
       // don't, then we have a gap in between the checkpoint and the first delta file.
-      if (allDeltasAfterCheckpoint.get(0).version != latestCompleteCheckpointVersion + 1) {
+      if (allDeltasAfterCheckpoint.get(0).getVersion() != latestCompleteCheckpointVersion + 1) {
         throw new InvalidTableException(
             tablePath.toString(),
             String.format(
@@ -507,7 +547,7 @@ public class SnapshotManager {
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////
-    // Step 11: Grab the actual checkpoint file statuses for latestCompleteCheckpointVersion. //
+    // Step 10: Grab the actual checkpoint file statuses for latestCompleteCheckpointVersion. //
     ////////////////////////////////////////////////////////////////////////////////////////////
 
     final List<FileStatus> latestCompleteCheckpointFileStatuses =
@@ -542,9 +582,20 @@ public class SnapshotManager {
                 })
             .orElse(Collections.emptyList());
 
-    //////////////////////////////////////////
-    // Step 12: Grab the last seen checksum //
-    //////////////////////////////////////////
+    ////////////////////////////////////////////////////////
+    // Step 11: Calculate the remaining LogSegment params //
+    ////////////////////////////////////////////////////////
+
+    // If our LogSegment has deltas (allDeltasAfterCheckpoint), we use the last delta.
+    // Else, our LogSegment only has a checkpoint, and we have checked above that if there's a
+    // checkpoint then the `deltaAtCheckpointVersionOpt` exists.
+    final FileStatus deltaAtEndVersion =
+        allDeltasAfterCheckpoint.isEmpty()
+            ? deltaAtCheckpointVersionOpt.get().getFileStatus()
+            : ListUtils.getLast(allDeltasAfterCheckpoint).getFileStatus();
+
+    final Optional<Long> maxPublishedDeltaVersion =
+        allPublishedDeltas.stream().map(ParsedPublishedDeltaData::getVersion).max(Long::compareTo);
 
     Optional<FileStatus> lastSeenChecksumFile = Optional.empty();
     if (!listedChecksumFileStatuses.isEmpty()) {
@@ -556,32 +607,39 @@ public class SnapshotManager {
     }
 
     ///////////////////////////////////////////////////
-    // Step 13: Construct the LogSegment and return. //
+    // Step 12: Construct the LogSegment and return. //
     ///////////////////////////////////////////////////
 
+    return Optional.of(
+        new LogSegment(
+            logPath,
+            newVersion,
+            allDeltasAfterCheckpoint.stream()
+                .map(ParsedLogData::getFileStatus)
+                .collect(Collectors.toList()),
+            compactionsAfterCheckpoint,
+            latestCompleteCheckpointFileStatuses,
+            deltaAtEndVersion,
+            lastSeenChecksumFile,
+            maxPublishedDeltaVersion));
+  }
+
+  /**
+   * Finds the latest complete checkpoint version strictly before the given version. Used as a
+   * fallback when the primary checkpoint (from _last_checkpoint or backwards search) is stale.
+   */
+  private Optional<Long> findFallbackCheckpointVersion(
+      Engine engine, long maxExclusiveCheckpointVersion, int checkpointSearchBatchSize) {
+    Optional<Long> fallbackVersion =
+        Checkpointer.findLastCompleteCheckpointBefore(
+                engine, logPath, maxExclusiveCheckpointVersion, checkpointSearchBatchSize)
+            .map(cp -> cp.version);
     logger.info(
-        "Successfully constructed LogSegment at version {}, took {}ms",
-        newVersion,
-        System.currentTimeMillis() - logSegmentBuildingStartTimeMillis);
-
-    // If our LogSegment has deltas (allDeltasAfterCheckpoint), we use that timestamp.
-    // Else, our LogSegment only has a checkpoint, and we have checked above that if there's a
-    // checkpoint then the `lazyDeltaAtCheckpointVersionOpt` exists.
-    final long lastCommitTimestamp =
-        allDeltasAfterCheckpoint.isEmpty()
-            ? lazyDeltaAtCheckpointVersionOpt.get().get().getFileStatus().getModificationTime()
-            : ListUtils.getLast(allDeltasAfterCheckpoint).getFileStatus().getModificationTime();
-
-    return new LogSegment(
-        logPath,
-        newVersion,
-        allDeltasAfterCheckpoint.stream()
-            .map(ParsedLogData::getFileStatus)
-            .collect(Collectors.toList()),
-        compactionsAfterCheckpoint,
-        latestCompleteCheckpointFileStatuses,
-        lastSeenChecksumFile,
-        lastCommitTimestamp);
+        "{}: Fallback: Searched for earlier checkpoint before version {}. Found: {}.",
+        tablePath,
+        maxExclusiveCheckpointVersion,
+        fallbackVersion.map(String::valueOf).orElse("none"));
+    return fallbackVersion;
   }
 
   /////////////////////////
@@ -597,85 +655,124 @@ public class SnapshotManager {
    *   <li>Assumes that {@code allPublishedDeltas} is sorted and contiguous.
    *   <li>Assumes that {@code parsedLogDatas} is sorted and contiguous.
    *   <li>[delta-io/delta#4765] For now, only accepts parsedLogData of type {@link
-   *       ParsedLogType#RATIFIED_STAGED_COMMIT}
+   *       ParsedCatalogCommitData} (written to file).
    *   <li>If there is both a published Delta and a ratified staged commit for the same version,
    *       prioritizes the ratified staged commit
    * </ul>
    */
-  private List<ParsedLogData> getAllDeltasAfterCheckpointWithCatalogPriority(
-      List<ParsedLogData> allPublishedDeltas,
+  private List<ParsedDeltaData> getAllDeltasAfterCheckpointWithCatalogPriority(
+      List<ParsedPublishedDeltaData> allPublishedDeltas,
       List<ParsedLogData> parsedLogDatas,
       long latestCompleteCheckpointVersion,
       long versionToLoad) {
-    final List<ParsedLogData> allPublishedDeltasAfterCheckpoint =
+    final List<ParsedDeltaData> allPublishedDeltasAfterCheckpoint =
         allPublishedDeltas.stream()
-            .filter(x -> x.type == ParsedLogType.PUBLISHED_DELTA)
-            .filter(x -> latestCompleteCheckpointVersion < x.version && x.version <= versionToLoad)
+            .filter(ParsedLogData::isFile)
+            .filter(
+                x ->
+                    latestCompleteCheckpointVersion < x.getVersion()
+                        && x.getVersion() <= versionToLoad)
             .collect(Collectors.toList());
 
     if (parsedLogDatas.isEmpty()) {
       return allPublishedDeltasAfterCheckpoint;
     }
 
-    final List<ParsedLogData> allRatifiedCommitsAfterCheckpoint =
+    final List<ParsedDeltaData> allRatifiedCommitsAfterCheckpoint =
         parsedLogDatas.stream()
-            .filter(x -> x.type == ParsedLogType.RATIFIED_STAGED_COMMIT)
-            .filter(x -> latestCompleteCheckpointVersion < x.version && x.version <= versionToLoad)
+            .filter(x -> x instanceof ParsedCatalogCommitData && x.isFile())
+            .filter(
+                x ->
+                    latestCompleteCheckpointVersion < x.getVersion()
+                        && x.getVersion() <= versionToLoad)
+            .map(ParsedCatalogCommitData.class::cast)
             .collect(Collectors.toList());
 
-    if (allRatifiedCommitsAfterCheckpoint.isEmpty()) {
-      return allPublishedDeltasAfterCheckpoint;
-    }
-
-    if (allPublishedDeltasAfterCheckpoint.isEmpty()) {
-      return allRatifiedCommitsAfterCheckpoint;
-    }
-
-    final long firstRatified = allRatifiedCommitsAfterCheckpoint.get(0).version;
-    final long lastRatified = ListUtils.getLast(allRatifiedCommitsAfterCheckpoint).version;
-
-    return Stream.of(
-            allPublishedDeltasAfterCheckpoint.stream().filter(x -> x.version < firstRatified),
-            allRatifiedCommitsAfterCheckpoint.stream(),
-            allPublishedDeltasAfterCheckpoint.stream().filter(x -> x.version > lastRatified))
-        .flatMap(Function.identity())
-        .collect(Collectors.toList());
+    return LogDataUtils.combinePublishedAndRatifiedDeltasWithCatalogPriority(
+        allPublishedDeltasAfterCheckpoint, allRatifiedCommitsAfterCheckpoint);
   }
 
   /**
-   * Determine the starting checkpoint version that is at or before `versionToLoadOpt`. If no
-   * `versionToLoadOpt` is provided, will use the checkpoint pointed to by the _last_checkpoint
-   * file.
+   * Determine the starting checkpoint version that is at or before the version to load.
+   *
+   * <p>Version to load: For time-travel queries, this is the time-travel version. For latest
+   * queries on catalog maanged tables, this is the max ratified catalog version. For latest queries
+   * on file-system managed tables, this is the latest available version on the file-system.
+   *
+   * <p>For non-time travel queries we will use the checkpoint pointed to by the _last_checkpoint
+   * file (except for when it is after the maxRatifiedCatalogVersion, in which case we will search
+   * backwards for a checkpoint).
    */
-  private Optional<Long> getStartCheckpointVersion(Engine engine, Optional<Long> versionToLoadOpt) {
-    return versionToLoadOpt
+  private Optional<Long> getStartCheckpointVersion(
+      Engine engine,
+      Optional<Long> timeTravelVersionOpt,
+      Optional<Long> maxCatalogVersionOpt,
+      int checkpointSearchBatchSize) {
+    // This is a "latest" query, let's try to use the _last_checkpoint file if possible
+    if (!timeTravelVersionOpt.isPresent()) {
+      logger.info("Reading the _last_checkpoint file for 'latest' query");
+      Optional<Long> lastCheckpointFileVersionOpt =
+          new Checkpointer(logPath).readLastCheckpointFile(engine).map(x -> x.version);
+
+      if (!lastCheckpointFileVersionOpt.isPresent()) {
+        logger.info("No _last_checkpoint file found, default to listing from 0");
+        return Optional.empty();
+      }
+
+      long lastCheckpointFileVersion = lastCheckpointFileVersionOpt.get();
+
+      if (!maxCatalogVersionOpt.isPresent()) {
+        // If there is no maxCatalogVersion we don't have to do anything special --> just return
+        return Optional.of(lastCheckpointFileVersion);
+      } else {
+        // When there is a maxCatalogVersion we only want to return the version from the
+        // _last_checkpoint file if it is less than or equal to the maxCatalogVersion. Otherwise,
+        // we should revert to listing backwards from the version to load.
+
+        // This situation is possible due to race conditions. Since fetching the maxCatalogVersion
+        // from the catalog, it is possible that a concurrent writer has committed, published
+        // and checkpointed before this listing code is executed. Thus, it is possible that the
+        // _last_checkpoint file points to a checkpoint later than the maxCatalogVersion.
+        if (lastCheckpointFileVersion <= maxCatalogVersionOpt.get()) {
+          return Optional.of(lastCheckpointFileVersion);
+        }
+        logger.info(
+            "Found checkpoint at version {} in _last_checkpoint file but cannot be used because "
+                + "maxCatalogVersion = {}.",
+            lastCheckpointFileVersion,
+            maxCatalogVersionOpt.get());
+      }
+    }
+
+    long versionToLoad =
+        timeTravelVersionOpt.orElseGet(
+            () ->
+                maxCatalogVersionOpt.orElseThrow(
+                    () ->
+                        new IllegalStateException(
+                            "Impossible state: If timeTravelToVersionOpt and maxCatalogVersion "
+                                + "is empty we should always have returned earlier")));
+    logger.info("Finding last complete checkpoint at or before version {}", versionToLoad);
+    final long startTimeMillis = System.currentTimeMillis();
+    return Checkpointer.findLastCompleteCheckpointBefore(
+            engine, logPath, versionToLoad + 1, checkpointSearchBatchSize)
+        .map(checkpointInstance -> checkpointInstance.version)
         .map(
-            versionToLoad -> {
+            checkpointVersion -> {
+              checkArgument(
+                  checkpointVersion <= versionToLoad,
+                  "Last complete checkpoint version %s was not <= targetVersion %s",
+                  checkpointVersion,
+                  versionToLoad);
+
               logger.info(
-                  "Finding last complete checkpoint at or before version {}", versionToLoad);
-              final long startTimeMillis = System.currentTimeMillis();
-              return Checkpointer.findLastCompleteCheckpointBefore(
-                      engine, logPath, versionToLoad + 1)
-                  .map(checkpointInstance -> checkpointInstance.version)
-                  .map(
-                      checkpointVersion -> {
-                        checkArgument(
-                            checkpointVersion <= versionToLoad,
-                            "Last complete checkpoint version %s was not <= targetVersion %s",
-                            checkpointVersion,
-                            versionToLoad);
+                  "{}: Took {}ms to find last complete checkpoint <= targetVersion {}",
+                  tablePath,
+                  System.currentTimeMillis() - startTimeMillis,
+                  versionToLoad);
 
-                        logger.info(
-                            "{}: Took {}ms to find last complete checkpoint <= targetVersion {}",
-                            tablePath,
-                            System.currentTimeMillis() - startTimeMillis,
-                            versionToLoad);
-
-                        return checkpointVersion;
-                      });
-            })
-        .orElseGet(
-            () -> new Checkpointer(logPath).readLastCheckpointFile(engine).map(x -> x.version));
+              return checkpointVersion;
+            });
   }
 
   private void logDebugFileStatuses(String varName, List<FileStatus> fileStatuses) {
@@ -688,7 +785,7 @@ public class SnapshotManager {
     }
   }
 
-  private void logDebugParsedLogDatas(String varName, List<ParsedLogData> logDatas) {
+  private void logDebugParsedLogDatas(String varName, List<? extends ParsedLogData> logDatas) {
     if (logger.isDebugEnabled()) {
       logger.debug(
           "{}:\n  {}",

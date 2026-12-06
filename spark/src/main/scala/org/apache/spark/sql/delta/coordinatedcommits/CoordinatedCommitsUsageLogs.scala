@@ -16,6 +16,20 @@
 
 package org.apache.spark.sql.delta.coordinatedcommits
 
+/** Class containing usage logs emitted by Catalog Managed. */
+object CatalogManagedUsageLogs {
+  /** Common prefix for all catalog-managed usage logs. */
+  val PREFIX = "delta.catalogOwned"
+
+  /**
+   * Usage log emitted when we populate the commit coordinator via invalid path-based access.
+   * I.e., No catalog table is present when trying to populate commit coordinator, which is
+   *       almost a bug case for CC tables.
+   */
+  val COMMIT_COORDINATOR_POPULATION_INVALID_PATH_BASED_ACCESS =
+    s"$PREFIX.commitCoordinatorPopulation.invalidPathBasedAccess"
+}
+
 /** Class containing usage logs emitted by Coordinated Commits. */
 object CoordinatedCommitsUsageLogs {
 

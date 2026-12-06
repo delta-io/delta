@@ -22,25 +22,25 @@ import java.util.Locale
 import scala.language.implicitConversions
 
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
+import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
+import org.apache.spark.sql.delta.test.shims.UnsupportedTableOperationErrorShims
 
+import org.apache.spark.{SparkThrowable, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
-import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.FileSourceScanLike
 import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.functions.{lit, struct}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
-import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
-abstract class UpdateSuiteBase
+trait UpdateBaseMixin
   extends QueryTest
-  with SharedSparkSession
-  with DeltaDMLByPathTestUtils
+  with DeltaSQLCommandTest
+  with DeltaDMLTestUtils
   with DeltaSQLTestUtils
-  with DeltaTestUtilsForTempViews
-  with DeltaExcludedBySparkVersionTestMixinShims {
-  import testImplicits._
+  with DeltaTestUtilsForTempViews {
+  import deltaImplicits._
 
   protected def executeUpdate(target: String, set: Seq[String], where: String): Unit = {
     executeUpdate(target, set.mkString(", "), where)
@@ -50,22 +50,158 @@ abstract class UpdateSuiteBase
 
   implicit def jsonStringToSeq(json: String): Seq[String] = json.split("\n")
 
-  val fileFormat: String = "parquet"
-
   protected def checkUpdate(
       condition: Option[String],
       setClauses: String,
       expectedResults: Seq[Row],
       tableName: Option[String] = None,
       prefix: String = ""): Unit = {
-    executeUpdate(tableName.getOrElse(s"delta.`$tempPath`"), setClauses, where = condition.orNull)
+    val target = tableName.getOrElse(tableSQLIdentifier)
+    executeUpdate(target, setClauses, where = condition.orNull)
     checkAnswer(
-      tableName
-        .map(spark.read.format("delta").table(_))
-        .getOrElse(readDeltaTable(tempPath))
-        .select(s"${prefix}key", s"${prefix}value"),
+      readDeltaTableByIdentifier(target).select(s"${prefix}key", s"${prefix}value"),
       expectedResults)
   }
+
+  protected def checkUpdateJson(
+      target: Seq[String],
+      source: Seq[String] = Nil,
+      updateWhere: String,
+      set: Seq[String],
+      expected: Seq[String]): Unit = {
+    withTempView("source") {
+      def toDF(jsonStrs: Seq[String]) = spark.read.json(jsonStrs.toDS())
+      append(toDF(target))
+      if (source.nonEmpty) {
+        toDF(source).createOrReplaceTempView("source")
+      }
+      executeUpdate(tableSQLIdentifier, set, updateWhere)
+      checkAnswer(readDeltaTableByIdentifier(), toDF(expected))
+      dropTable()
+    }
+  }
+
+  protected def testAnalysisException(
+      targetDF: DataFrame,
+      set: Seq[String],
+      where: String = null,
+      errMsgs: Seq[String] = Nil): Unit = {
+    dropTable()
+    append(targetDF)
+    val e = intercept[AnalysisException] {
+      executeUpdate(target = tableSQLIdentifier, set, where)
+    }
+    errMsgs.foreach { msg =>
+      assert(e.getMessage.toLowerCase(Locale.ROOT).contains(msg.toLowerCase(Locale.ROOT)))
+    }
+  }
+}
+
+trait UpdateBaseTempViewTests extends UpdateBaseMixin {
+  import deltaImplicits._
+
+  test("different variations of column references - TempView") {
+    append(Seq((99, 2), (100, 4), (101, 3), (102, 5)).toDF("key", "value"))
+
+    readDeltaTableByIdentifier().createOrReplaceTempView("tblName")
+
+    checkUpdate(
+      condition = Some("tblName.key = 101"),
+      setClauses = "tblName.value = -1",
+      expectedResults = Row(99, 2) :: Row(100, 4) :: Row(101, -1) :: Row(102, 5) :: Nil,
+      tableName = Some("tblName"))
+    checkUpdate(
+      condition = Some("`tblName`.`key` = 102"),
+      setClauses = "`tblName`.`value` = -1",
+      expectedResults = Row(99, 2) :: Row(100, 4) :: Row(101, -1) :: Row(102, -1) :: Nil,
+      tableName = Some("tblName"))
+  }
+
+  Seq(true, false).foreach { isPartitioned =>
+    val testName = s"test update on temp view - basic - Partition=$isPartitioned"
+    testWithTempView(testName) { isSQLTempView =>
+      val partitions = if (isPartitioned) "key" :: Nil else Nil
+      append(Seq((2, 2), (1, 4), (1, 1), (0, 3)).toDF("key", "value"), partitions)
+      createTempViewFromTable(tableSQLIdentifier, isSQLTempView)
+        checkUpdate(
+          condition = Some("key >= 1"),
+          setClauses = "value = key + value, key = key + 1",
+          expectedResults = Row(0, 3) :: Row(2, 5) :: Row(2, 2) :: Row(3, 4) :: Nil,
+          tableName = Some("v"))
+    }
+  }
+
+  private def testInvalidTempViews(name: String)(
+      text: String,
+      expectedErrorMsgForSQLTempView: String = null,
+      expectedErrorMsgForDataSetTempView: String = null,
+      expectedErrorClassForSQLTempView: String = null,
+      expectedErrorClassForDataSetTempView: String = null): Unit = {
+    testWithTempView(s"test update on temp view - $name") { isSQLTempView =>
+      withTable("tab") {
+        Seq((0, 3), (1, 2)).toDF("key", "value").write.format(writeFormat).saveAsTable("tab")
+        createTempViewFromSelect(text, isSQLTempView)
+        val ex = intercept[AnalysisException] {
+          executeUpdate(
+            "v",
+            where = "key >= 1 and value < 3",
+            set = "value = key + value, key = key + 1"
+          )
+        }
+        testErrorMessageAndClass(
+          isSQLTempView,
+          ex,
+          expectedErrorMsgForSQLTempView,
+          expectedErrorMsgForDataSetTempView,
+          expectedErrorClassForSQLTempView,
+          expectedErrorClassForDataSetTempView)
+      }
+    }
+  }
+
+  testInvalidTempViews("subset cols")(
+    text = "SELECT key FROM tab",
+    expectedErrorClassForSQLTempView = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+    expectedErrorClassForDataSetTempView = "UNRESOLVED_COLUMN.WITH_SUGGESTION"
+  )
+
+  testInvalidTempViews("superset cols")(
+    text = "SELECT key, value, 1 FROM tab",
+    // The analyzer can't tell whether the table originally had the extra column or not.
+    expectedErrorMsgForSQLTempView = "Can't resolve column 1 in root",
+    expectedErrorMsgForDataSetTempView = "Can't resolve column 1 in root"
+  )
+
+  private def testComplexTempViews(name: String)(text: String, expectedResult: Seq[Row]) = {
+    testWithTempView(s"test update on temp view - $name") { isSQLTempView =>
+        withTable("tab") {
+          Seq((0, 3), (1, 2)).toDF("key", "value").write.format(writeFormat).saveAsTable("tab")
+          createTempViewFromSelect(text, isSQLTempView)
+          executeUpdate(
+            "v",
+            where = "key >= 1 and value < 3",
+            set = "value = key + value, key = key + 1"
+          )
+          checkAnswer(spark.read.format(writeFormat).table("v"), expectedResult)
+        }
+      }
+  }
+
+  testComplexTempViews("nontrivial projection")(
+    text = "SELECT value as key, key as value FROM tab",
+    expectedResult = Seq(Row(3, 0), Row(3, 3))
+  )
+
+  testComplexTempViews("view with too many internal aliases")(
+    text = "SELECT * FROM (SELECT * FROM tab AS t1) AS t2",
+    expectedResult = Seq(Row(0, 3), Row(2, 3))
+  )
+}
+
+trait UpdateBaseMiscTests extends UpdateBaseMixin {
+  import deltaImplicits._
+
+  val fileFormat: String = "parquet"
 
   test("basic case") {
     append(Seq((2, 2), (1, 4), (1, 1), (0, 3)).toDF("key", "value"))
@@ -74,17 +210,14 @@ abstract class UpdateSuiteBase
   }
 
   Seq(true, false).foreach { isPartitioned =>
-    test(s"basic update - Delta table by path - Partition=$isPartitioned") {
-      withTable("deltaTable") {
-        val partitions = if (isPartitioned) "key" :: Nil else Nil
-        append(Seq((2, 2), (1, 4), (1, 1), (0, 3)).toDF("key", "value"), partitions)
+    test(s"basic update - Partition=$isPartitioned") {
+      val partitions = if (isPartitioned) "key" :: Nil else Nil
+      append(Seq((2, 2), (1, 4), (1, 1), (0, 3)).toDF("key", "value"), partitions)
 
-        checkUpdate(
-          condition = Some("key >= 1"),
-          setClauses = "value = key + value, key = key + 1",
-          expectedResults = Row(0, 3) :: Row(2, 5) :: Row(2, 2) :: Row(3, 4) :: Nil,
-          tableName = Some(s"delta.`$tempPath`"))
-      }
+      checkUpdate(
+        condition = Some("key >= 1"),
+        setClauses = "value = key + value, key = key + 1",
+        expectedResults = Row(0, 3) :: Row(2, 5) :: Row(2, 2) :: Row(3, 4) :: Nil)
     }
   }
 
@@ -92,14 +225,16 @@ abstract class UpdateSuiteBase
     test(s"basic update - Delta table by name - Partition=$isPartitioned") {
       withTable("delta_table") {
         val partitionByClause = if (isPartitioned) "PARTITIONED BY (key)" else ""
-        sql(s"""
-             |CREATE TABLE delta_table(key INT, value INT)
-             |USING delta
-             |OPTIONS('path'='$tempPath')
-             |$partitionByClause
-           """.stripMargin)
+        sql(createTableSQL(
+          "delta_table",
+          "key INT, value INT",
+          partitionBy = partitionByClause))
 
-        append(Seq((2, 2), (1, 4), (1, 1), (0, 3)).toDF("key", "value"))
+        Seq((2, 2), (1, 4), (1, 1), (0, 3)).toDF("key", "value")
+          .write
+          .format(writeFormat)
+          .mode("append")
+          .saveAsTable("delta_table")
 
         checkUpdate(
           condition = Some("key >= 1"),
@@ -113,7 +248,7 @@ abstract class UpdateSuiteBase
   Seq(true, false).foreach { skippingEnabled =>
     Seq(true, false).foreach { isPartitioned =>
       test(s"data and partition predicates - Partition=$isPartitioned Skipping=$skippingEnabled") {
-        withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skippingEnabled.toString) {
+        withConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skippingEnabled.toString) {
           val partitions = if (isPartitioned) "key" :: Nil else Nil
           append(Seq((2, 2), (1, 4), (1, 1), (0, 3)).toDF("key", "value"), partitions)
 
@@ -269,11 +404,40 @@ abstract class UpdateSuiteBase
     }
   }
 
+  test("basic case with NullType") {
+    withConf(DeltaSQLConf.DELTA_CREATE_DATAFRAME_DROP_NULL_COLUMNS.key -> "false") {
+      append(Seq((null, 2), (null, 4), (null, 1), (null, 3)).toDF("key", "value"))
+      checkUpdate(condition = None, setClauses = "value = 2",
+        expectedResults = Row(null, 2) :: Row(null, 2) :: Row(null, 2) :: Row(null, 2) :: Nil)
+    }
+  }
+
+  test("basic case with condition on NullType") {
+    withConf(DeltaSQLConf.DELTA_CREATE_DATAFRAME_DROP_NULL_COLUMNS.key -> "false") {
+      append(Seq((null, 2), (null, 4), (null, 1), (null, 3)).toDF("key", "value"))
+      checkUpdate(condition = Some("key is null"), setClauses = "value = 2",
+        expectedResults = Row(null, 2) :: Row(null, 2) :: Row(null, 2) :: Row(null, 2) :: Nil)
+    }
+  }
+
+  test("basic case with nested NullType") {
+    withConf(
+      DeltaSQLConf.DELTA_CREATE_DATAFRAME_DROP_NULL_COLUMNS.key -> "false"
+    ) {
+      append(Seq(((null, 2), 1), ((null, 4), 1), (null, 1), ((null, 1), 1)).toDF("key", "value"))
+      checkUpdate(
+        condition = Some("key._1 IS NULL AND key IS NOT NULL"),
+        setClauses = "value = 5",
+        expectedResults = Row(Row(null, 2), 5) :: Row(Row(null, 4), 5) :: Row(null, 1) ::
+          Row(Row(null, 1), 5) :: Nil)
+    }
+  }
+
   for (storeAssignmentPolicy <- StoreAssignmentPolicy.values)
   test("upcast int source type into long target, storeAssignmentPolicy = " +
     s"$storeAssignmentPolicy") {
     append(Seq((99, 2L), (100, 4L), (101, 3L)).toDF("key", "value"))
-    withSQLConf(
+    withConf(
       SQLConf.STORE_ASSIGNMENT_POLICY.key -> storeAssignmentPolicy.toString,
       DeltaSQLConf.UPDATE_AND_MERGE_CASTING_FOLLOWS_ANSI_ENABLED_FLAG.key -> "false") {
       checkUpdate(
@@ -284,13 +448,13 @@ abstract class UpdateSuiteBase
   }
 
   // Casts that are not valid implicit casts (e.g. string -> boolean) are allowed only when
-  // storeAssignmentPolicy is LEGACY or ANSI. STRICT is tested in [[UpdateSQLSuite]] only due to
+  // storeAssignmentPolicy is LEGACY or ANSI. STRICT is tested in [[UpdateSQLTests]] only due to
   // limitations when using the Scala API.
   for (storeAssignmentPolicy <- StoreAssignmentPolicy.values - StoreAssignmentPolicy.STRICT)
   test("invalid implicit cast string source type into boolean target, " +
     s"storeAssignmentPolicy = $storeAssignmentPolicy") {
     append(Seq((99, true), (100, false), (101, true)).toDF("key", "value"))
-    withSQLConf(
+    withConf(
       SQLConf.STORE_ASSIGNMENT_POLICY.key -> storeAssignmentPolicy.toString,
       DeltaSQLConf.UPDATE_AND_MERGE_CASTING_FOLLOWS_ANSI_ENABLED_FLAG.key -> "false") {
       checkUpdate(
@@ -301,13 +465,13 @@ abstract class UpdateSuiteBase
   }
 
   // Valid implicit casts that are not upcasts (e.g. string -> int) are allowed only when
-  // storeAssignmentPolicy is LEGACY or ANSI. STRICT is tested in [[UpdateSQLSuite]] only due to
+  // storeAssignmentPolicy is LEGACY or ANSI. STRICT is tested in [[UpdateSQLTests]] only due to
   // limitations when using the Scala API.
   for (storeAssignmentPolicy <- StoreAssignmentPolicy.values - StoreAssignmentPolicy.STRICT)
   test("valid implicit cast string source type into int target, " +
      s"storeAssignmentPolicy = ${storeAssignmentPolicy}") {
     append(Seq((99, 2), (100, 4), (101, 3)).toDF("key", "value"))
-    withSQLConf(
+    withConf(
         SQLConf.STORE_ASSIGNMENT_POLICY.key -> storeAssignmentPolicy.toString,
         DeltaSQLConf.UPDATE_AND_MERGE_CASTING_FOLLOWS_ANSI_ENABLED_FLAG.key -> "false") {
       checkUpdate(
@@ -318,20 +482,17 @@ abstract class UpdateSuiteBase
   }
 
   test("update cached table") {
-    Seq((2, 2), (1, 4)).toDF("key", "value")
-      .write.mode("overwrite").format("delta").save(tempPath)
+    append(Seq((2, 2), (1, 4)).toDF("key", "value"))
 
-    spark.read.format("delta").load(tempPath).cache()
-    spark.read.format("delta").load(tempPath).collect()
+    readDeltaTableByIdentifier().cache()
+    readDeltaTableByIdentifier().collect()
 
-    executeUpdate(s"delta.`$tempPath`", set = "key = 3")
-    checkAnswer(spark.read.format("delta").load(tempPath), Row(3, 2) :: Row(3, 4) :: Nil)
+    executeUpdate(tableSQLIdentifier, set = "key = 3")
+    checkAnswer(readDeltaTableByIdentifier(), Row(3, 2) :: Row(3, 4) :: Nil)
   }
 
   test("different variations of column references") {
     append(Seq((99, 2), (100, 4), (101, 3), (102, 5)).toDF("key", "value"))
-
-    spark.read.format("delta").load(tempPath).createOrReplaceTempView("tblName")
 
     checkUpdate(
       condition = Some("key = 99"),
@@ -343,29 +504,12 @@ abstract class UpdateSuiteBase
       expectedResults = Row(99, -1) :: Row(100, -1) :: Row(101, 3) :: Row(102, 5) :: Nil)
   }
 
-  test("different variations of column references - TempView") {
-    append(Seq((99, 2), (100, 4), (101, 3), (102, 5)).toDF("key", "value"))
-
-    spark.read.format("delta").load(tempPath).createOrReplaceTempView("tblName")
-
-    checkUpdate(
-      condition = Some("tblName.key = 101"),
-      setClauses = "tblName.value = -1",
-      expectedResults = Row(99, 2) :: Row(100, 4) :: Row(101, -1) :: Row(102, 5) :: Nil,
-      tableName = Some("tblName"))
-    checkUpdate(
-      condition = Some("`tblName`.`key` = 102"),
-      setClauses = "`tblName`.`value` = -1",
-      expectedResults = Row(99, 2) :: Row(100, 4) :: Row(101, -1) :: Row(102, -1) :: Nil,
-      tableName = Some("tblName"))
-  }
-
   test("target columns can have db and table qualifiers") {
     withTable("target") {
       spark.read.json("""
           {"a": {"b.1": 1, "c.e": 'random'}, "d": 1}
           {"a": {"b.1": 3, "c.e": 'string'}, "d": 2}"""
-        .split("\n").toSeq.toDS()).write.format("delta").saveAsTable("`target`")
+        .split("\n").toSeq.toDS()).write.format(writeFormat).saveAsTable("`target`")
 
       executeUpdate(
         target = "target",
@@ -381,19 +525,34 @@ abstract class UpdateSuiteBase
   }
 
   test("Negative case - non-delta target") {
-    Seq((1, 1), (0, 3), (1, 5)).toDF("key1", "value")
-      .write.mode("overwrite").format("parquet").save(tempPath)
-    val e = intercept[DeltaAnalysisException] {
-      executeUpdate(target = s"delta.`$tempPath`", set = "key1 = 3")
-    }.getMessage
-    assert(e.contains("UPDATE destination only supports Delta sources") ||
-      e.contains("is not a Delta table") || e.contains("doesn't exist") ||
-      e.contains("Incompatible format"))
+    writeTable(
+      Seq((1, 1), (0, 3), (1, 5)).toDF("key1", "value").write.mode("overwrite").format("parquet"),
+      tableSQLIdentifier)
+    intercept[SparkThrowable] {
+      executeUpdate(target = tableSQLIdentifier, set = "key1 = 3")
+    } match {
+      // Thrown when running with path-based SQL
+      case e: DeltaAnalysisException if e.getCondition == "DELTA_TABLE_NOT_FOUND" =>
+        checkError(e, "DELTA_TABLE_NOT_FOUND",
+          parameters = Map("tableName" -> tableSQLIdentifier.stripPrefix("delta.")))
+      case e: DeltaAnalysisException if e.getCondition == "DELTA_MISSING_TRANSACTION_LOG" =>
+        checkErrorMatchPVals(e, "DELTA_MISSING_TRANSACTION_LOG",
+          parameters = Map("operation" -> "read from", "path" -> ".*", "docLink" -> "https://.*"))
+      // Thrown when running with path-based Scala API
+      case e: DeltaAnalysisException if e.getCondition == "DELTA_MISSING_DELTA_TABLE" =>
+        checkError(e, "DELTA_MISSING_DELTA_TABLE",
+          parameters = Map("tableName" -> tableSQLIdentifier.stripPrefix("delta.")))
+      // Thrown when running with name-based SQL
+      case e: SparkUnsupportedOperationException =>
+        checkError(e, UnsupportedTableOperationErrorShims.UNSUPPORTED_TABLE_OPERATION_ERROR_CODE,
+          parameters = UnsupportedTableOperationErrorShims.updateTableErrorParameters(
+            tableSQLIdentifier))
+    }
   }
 
   test("Negative case - check target columns during analysis") {
     withTable("table") {
-      sql("CREATE TABLE table (s int, t string) USING delta PARTITIONED BY (s)")
+      sql(createTableSQL("table", "s int, t string", partitionBy = "PARTITIONED BY (s)"))
       var ae = intercept[AnalysisException] {
         executeUpdate("table", set = "column_doesnt_exist = 'San Francisco'", where = "t = 'a'")
       }
@@ -401,15 +560,19 @@ abstract class UpdateSuiteBase
       assert(ae.getErrorClass == "UNRESOLVED_COLUMN.WITH_SUGGESTION"
         || ae.getErrorClass == "MISSING_COLUMN" )
 
-      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      withConf(SQLConf.CASE_SENSITIVE.key -> "false") {
         executeUpdate(target = "table", set = "S = 1, T = 'b'", where = "T = 'a'")
         ae = intercept[AnalysisException] {
           executeUpdate(target = "table", set = "S = 1, s = 'b'", where = "s = 1")
         }
-        assert(ae.message.contains("There is a conflict from these SET columns"))
+        checkError(
+          exception = ae,
+          condition = "DELTA_CONFLICT_SET_COLUMN",
+          sqlState = "42701",
+          parameters = Map("columnList" -> "[`S`, `s`]"))
       }
 
-      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      withConf(SQLConf.CASE_SENSITIVE.key -> "true") {
         ae = intercept[AnalysisException] {
           executeUpdate(target = "table", set = "S = 1", where = "t = 'a'")
         }
@@ -435,15 +598,21 @@ abstract class UpdateSuiteBase
     }
   }
 
-  test("Negative case - UPDATE the child directory") {
-    append(Seq((2, 2), (3, 2)).toDF("key", "value"), partitionBy = "key" :: Nil)
-    val e = intercept[AnalysisException] {
-      executeUpdate(
-        target = s"delta.`$tempPath/key=2`",
-        set = "key = 1, value = 2",
-        where = "value = 2")
-    }.getMessage
-    assert(e.contains("Expect a full scan of Delta sources, but found a partial scan"))
+  test("Negative case - UPDATE the child directory",
+      NameBasedAccessIncompatible) {
+    withTempDir { dir =>
+      val tempPath = dir.getCanonicalPath
+      val df = Seq((2, 2), (3, 2)).toDF("key", "value")
+      df.write.format(writeFormat).partitionBy("key").save(tempPath)
+
+      val e = intercept[AnalysisException] {
+        executeUpdate(
+          target = s"delta.`$tempPath/key=2`",
+          set = "key = 1, value = 2",
+          where = "value = 2")
+      }.getMessage
+      assert(e.contains("Expect a full scan of Delta sources, but found a partial scan"))
+    }
   }
 
   test("Negative case - do not support subquery test") {
@@ -452,7 +621,7 @@ abstract class UpdateSuiteBase
 
     // basic subquery
     val e0 = intercept[AnalysisException] {
-      executeUpdate(target = s"delta.`$tempPath`",
+      executeUpdate(target = tableSQLIdentifier,
         set = "key = 1",
         where = "key < (SELECT max(c) FROM source)")
     }.getMessage
@@ -460,7 +629,7 @@ abstract class UpdateSuiteBase
 
     // subquery with EXISTS
     val e1 = intercept[AnalysisException] {
-      executeUpdate(target = s"delta.`$tempPath`",
+      executeUpdate(target = tableSQLIdentifier,
         set = "key = 1",
         where = "EXISTS (SELECT max(c) FROM source)")
     }.getMessage
@@ -468,7 +637,7 @@ abstract class UpdateSuiteBase
 
     // subquery with NOT EXISTS
     val e2 = intercept[AnalysisException] {
-      executeUpdate(target = s"delta.`$tempPath`",
+      executeUpdate(target = tableSQLIdentifier,
         set = "key = 1",
         where = "NOT EXISTS (SELECT max(c) FROM source)")
     }.getMessage
@@ -476,7 +645,7 @@ abstract class UpdateSuiteBase
 
     // subquery with IN
     val e3 = intercept[AnalysisException] {
-      executeUpdate(target = s"delta.`$tempPath`",
+      executeUpdate(target = tableSQLIdentifier,
         set = "key = 1",
         where = "key IN (SELECT max(c) FROM source)")
     }.getMessage
@@ -484,7 +653,7 @@ abstract class UpdateSuiteBase
 
     // subquery with NOT IN
     val e4 = intercept[AnalysisException] {
-      executeUpdate(target = s"delta.`$tempPath`",
+      executeUpdate(target = tableSQLIdentifier,
         set = "key = 1",
         where = "key NOT IN (SELECT max(c) FROM source)")
     }.getMessage
@@ -622,7 +791,7 @@ abstract class UpdateSuiteBase
           {"a": {"c": {"d": 'randomNew', "e": 'str0'}, "g": 2}, "z": 20}""")
 
     // With the legacy conf, resolve by position.
-    withSQLConf((DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key, "false")) {
+    withConf((DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key, "false")) {
       checkUpdateJson(
         target = """
           {"a": {"c": {"d": 'RANDOM', "e": 'str'}, "g": 1}, "z": 10}
@@ -706,7 +875,7 @@ abstract class UpdateSuiteBase
     }
 
     val scans = executedPlans.flatMap(_.collect {
-      case f: FileSourceScanExec => f
+      case f: FileSourceScanLike => f
     })
     // The first scan is for finding files to update. We only are matching against the key
     // so that should be the only field in the schema.
@@ -731,7 +900,7 @@ abstract class UpdateSuiteBase
     }
 
     val scans = executedPlans.flatMap(_.collect {
-      case f: FileSourceScanExec => f
+      case f: FileSourceScanLike => f
     })
 
     assert(scans.head.schema == StructType.fromDDL("nested STRUCT<key: int>"))
@@ -746,7 +915,7 @@ abstract class UpdateSuiteBase
    * @param expectException whether an exception is expected to be thrown
    * @param customErrorRegex customized error regex.
    */
-  def testUnsupportedExpression(
+  private def testUnsupportedExpression(
       function: String,
       functionType: String,
       data: => DataFrame,
@@ -756,7 +925,7 @@ abstract class UpdateSuiteBase
       customErrorRegex: Option[String] = None) {
     test(s"$functionType functions in update - expect exception: $expectException") {
       withTable("deltaTable") {
-        data.write.format("delta").saveAsTable("deltaTable")
+        data.write.format(writeFormat).saveAsTable("deltaTable")
 
         val expectedErrorRegex = "(?s).*(?i)unsupported.*(?i).*Invalid expressions.*"
 
@@ -773,7 +942,7 @@ abstract class UpdateSuiteBase
 
 
           if (catchException) {
-            val dataBeforeException = spark.read.format("delta").table("deltaTable").collect()
+            val dataBeforeException = spark.read.format(writeFormat).table("deltaTable").collect()
             val e = intercept[Exception] {
               executeUpdate(
                 "deltaTable",
@@ -784,7 +953,7 @@ abstract class UpdateSuiteBase
               e.getCause.getMessage
             } else e.getMessage
             assert(message.matches(errorRegex))
-            checkAnswer(spark.read.format("delta").table("deltaTable"), dataBeforeException)
+            checkAnswer(spark.read.format(writeFormat).table("deltaTable"), dataBeforeException)
           } else {
             executeUpdate(
               "deltaTable",
@@ -843,137 +1012,21 @@ abstract class UpdateSuiteBase
       Some(".*ore than one row returned by a subquery used as an expression(?s).*")
   )
 
-  protected def checkUpdateJson(
-      target: Seq[String],
-      source: Seq[String] = Nil,
-      updateWhere: String,
-      set: Seq[String],
-      expected: Seq[String]): Unit = {
-    withTempDir { dir =>
-      withTempView("source") {
-        def toDF(jsonStrs: Seq[String]) = spark.read.json(jsonStrs.toDS)
-        toDF(target).write.format("delta").mode("overwrite").save(dir.toString)
-        if (source.nonEmpty) {
-          toDF(source).createOrReplaceTempView("source")
-        }
-        executeUpdate(s"delta.`$dir`", set, updateWhere)
-        checkAnswer(readDeltaTable(dir.toString), toDF(expected))
-      }
-    }
-  }
-
-  protected def testAnalysisException(
-      targetDF: DataFrame,
-      set: Seq[String],
-      where: String = null,
-      errMsgs: Seq[String] = Nil) = {
-    withTempDir { dir =>
-      targetDF.write.format("delta").save(dir.toString)
-      val e = intercept[AnalysisException] {
-        executeUpdate(target = s"delta.`$dir`", set, where)
-      }
-      errMsgs.foreach { msg =>
-        assert(e.getMessage.toLowerCase(Locale.ROOT).contains(msg.toLowerCase(Locale.ROOT)))
-      }
-    }
-  }
-
-  Seq(true, false).foreach { isPartitioned =>
-    val testName = s"test update on temp view - basic - Partition=$isPartitioned"
-    testWithTempView(testName) { isSQLTempView =>
-      val partitions = if (isPartitioned) "key" :: Nil else Nil
-      append(Seq((2, 2), (1, 4), (1, 1), (0, 3)).toDF("key", "value"), partitions)
-      createTempViewFromTable(s"delta.`$tempPath`", isSQLTempView)
-        checkUpdate(
-          condition = Some("key >= 1"),
-          setClauses = "value = key + value, key = key + 1",
-          expectedResults = Row(0, 3) :: Row(2, 5) :: Row(2, 2) :: Row(3, 4) :: Nil,
-          tableName = Some("v"))
-    }
-  }
-
-  protected def testInvalidTempViews(name: String)(
-      text: String,
-      expectedErrorMsgForSQLTempView: String = null,
-      expectedErrorMsgForDataSetTempView: String = null,
-      expectedErrorClassForSQLTempView: String = null,
-      expectedErrorClassForDataSetTempView: String = null): Unit = {
-    testWithTempView(s"test update on temp view - $name") { isSQLTempView =>
-      withTable("tab") {
-        Seq((0, 3), (1, 2)).toDF("key", "value").write.format("delta").saveAsTable("tab")
-        createTempViewFromSelect(text, isSQLTempView)
-        val ex = intercept[AnalysisException] {
-          executeUpdate(
-            "v",
-            where = "key >= 1 and value < 3",
-            set = "value = key + value, key = key + 1"
-          )
-        }
-        testErrorMessageAndClass(
-          isSQLTempView,
-          ex,
-          expectedErrorMsgForSQLTempView,
-          expectedErrorMsgForDataSetTempView,
-          expectedErrorClassForSQLTempView,
-          expectedErrorClassForDataSetTempView)
-      }
-    }
-  }
-
-  testInvalidTempViews("subset cols")(
-    text = "SELECT key FROM tab",
-    expectedErrorClassForSQLTempView = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-    expectedErrorClassForDataSetTempView = "UNRESOLVED_COLUMN.WITH_SUGGESTION"
-  )
-
-  testInvalidTempViews("superset cols")(
-    text = "SELECT key, value, 1 FROM tab",
-    // The analyzer can't tell whether the table originally had the extra column or not.
-    expectedErrorMsgForSQLTempView = "Can't resolve column 1 in root",
-    expectedErrorMsgForDataSetTempView = "Can't resolve column 1 in root"
-  )
-
-  protected def testComplexTempViews(name: String)(text: String, expectedResult: Seq[Row]) = {
-    testWithTempView(s"test update on temp view - $name") { isSQLTempView =>
-        withTable("tab") {
-          Seq((0, 3), (1, 2)).toDF("key", "value").write.format("delta").saveAsTable("tab")
-          createTempViewFromSelect(text, isSQLTempView)
-          executeUpdate(
-            "v",
-            where = "key >= 1 and value < 3",
-            set = "value = key + value, key = key + 1"
-          )
-          checkAnswer(spark.read.format("delta").table("v"), expectedResult)
-        }
-      }
-  }
-
-  testComplexTempViews("nontrivial projection")(
-    text = "SELECT value as key, key as value FROM tab",
-    expectedResult = Seq(Row(3, 0), Row(3, 3))
-  )
-
-  testComplexTempViews("view with too many internal aliases")(
-    text = "SELECT * FROM (SELECT * FROM tab AS t1) AS t2",
-    expectedResult = Seq(Row(0, 3), Row(2, 3))
-  )
-
-  testSparkMasterOnly("Variant type") {
+  test("Variant type") {
     val df = sql(
       """SELECT parse_json(cast(id as string)) v, id i
         FROM range(2)""")
     append(df)
-    executeUpdate(target = s"delta.`$tempPath`",
+    executeUpdate(target = tableSQLIdentifier,
         where = "to_json(v) = '1'", set = "i = 10, v = parse_json('123')")
-    checkAnswer(readDeltaTable(tempPath).selectExpr("i", "to_json(v)"),
+    checkAnswer(readDeltaTableByIdentifier().selectExpr("i", "to_json(v)"),
         Seq(Row(0, "0"), Row(10, "123")))
   }
 
   test("update on partitioned table with special chars") {
     val partA = "part%one"
     val partB = "part%two"
-    spark.range(0, 3, 1, 1).toDF("key").withColumn("value", lit(partA))
-      .write.format("delta").partitionBy("value").save(tempPath)
+    append(spark.range(0, 3, 1, 1).toDF("key").withColumn("value", lit(partA)), "value")
     checkUpdate(
       condition = Some(s"value = '$partA' AND key = 1"),
       setClauses = s"value = '$partB'",

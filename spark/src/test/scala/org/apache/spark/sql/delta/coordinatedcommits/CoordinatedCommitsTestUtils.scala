@@ -16,27 +16,37 @@
 
 package org.apache.spark.sql.delta.coordinatedcommits
 
+import java.io.File
 import java.util.Optional
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
-
 import scala.collection.mutable
 import scala.util.control.NonFatal
-
-import org.apache.spark.sql.delta.{CatalogOwnedTableFeature, DeltaConfigs, DeltaLog, DeltaTestUtilsBase}
+import org.apache.spark.sql.delta.{CatalogManagedTableFeature, CheckpointPolicy, DeltaColumnMappingMode, DeltaConfig, DeltaConfigs, DeltaLog, DeltaTestUtilsBase, DomainMetadataTableFeature, MaterializedRowCommitVersion, MaterializedRowId, RowTrackingFeature, Snapshot, TableFeature}
+import org.apache.spark.sql.delta.DeltaOperations._
 import org.apache.spark.sql.delta.actions.{CommitInfo, Metadata, Protocol, TableFeatureProtocolUtils}
+import org.apache.spark.sql.delta.catalog.DeltaTableV2
+import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, JsonUtils}
 import io.delta.storage.LogStore
-import io.delta.storage.commit.{CommitCoordinatorClient, CommitResponse, GetCommitsResponse => JGetCommitsResponse, TableDescriptor, TableIdentifier, UpdatedActions}
+import io.delta.storage.commit.{CommitCoordinatorClient, CommitResponse, TableDescriptor, TableIdentifier, UpdatedActions, GetCommitsResponse => JGetCommitsResponse}
 import io.delta.storage.commit.actions.{AbstractMetadata, AbstractProtocol}
+import io.delta.storage.commit.uccommitcoordinator.UCCommitCoordinatorClient
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
-
+import org.scalactic.source.Position
+import org.scalatest.Tag
 import org.apache.spark.{SparkConf, SparkFunSuite}
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{QueryTest, Row, SparkSession}
+import org.apache.spark.sql.catalyst.{TableIdentifier => CatalystTableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.test.SharedSparkSession
 
-// This trait is built to serve as a base trait for tests built for both CatalogOwned
+case object CatalogManagedMaintenanceIncompatible
+  extends Tag("CatalogManagedMaintenanceIncompatible")
+
+// This trait is built to serve as a base trait for tests built for both CatalogManaged
 // and commit-coordinators table feature.
 trait CommitCoordinatorUtilBase {
   /**
@@ -46,13 +56,13 @@ trait CommitCoordinatorUtilBase {
 
   /**
    * Runs the function `f` with commit coordinator table feature unset.
-   * Any table created in function `f` have CatalogOwned/CoordinatedCommits disabled by default.
+   * Any table created in function `f` have CatalogManaged/CoordinatedCommits disabled by default.
    */
   def withoutDefaultCCTableFeature(f: => Unit): Unit
 
   /**
    * Runs the function `f` with commit coordinator table feature set.
-   * Any table created in function `f` have CatalogOwned/CoordinatedCommits enabled by default.`
+   * Any table created in function `f` have CatalogManaged/CoordinatedCommits enabled by default.`
    */
   def withDefaultCCTableFeature(f: => Unit): Unit
 
@@ -69,29 +79,43 @@ trait CommitCoordinatorUtilBase {
   def propertiesString: String
 
   /**
-   * Returns true if this test is about CatalogOwned table feature.
+   * Returns true if this test is about CatalogManaged table feature.
    * Returns false if this test is about CoordinatedCommits tabel feature.
    */
-  def isCatalogOwnedTest: Boolean
+  def isCatalogManagedTest: Boolean
+
+  /** Old name of [[isCatalogManagedTest]], for code that still reads it. */
+  final def isCatalogOwnedTest: Boolean = isCatalogManagedTest
 
   /** Keeps track of the number of table names pointing to the location. */
   protected val locRefCount: mutable.Map[String, Int] = mutable.Map.empty
 }
 
-trait CatalogOwnedTestBaseSuite
+trait CatalogManagedTestBaseSuite
   extends SparkFunSuite
   with DeltaTestUtilsBase
   with CommitCoordinatorUtilBase
   with SharedSparkSession {
 
-  val defaultCatalogOwnedFeatureEnabledKey: String =
-    TableFeatureProtocolUtils.defaultPropertyKey(CatalogOwnedTableFeature)
+  val defaultCatalogManagedFeatureEnabledKey: String =
+    TableFeatureProtocolUtils.defaultPropertyKey(CatalogManagedTableFeature)
 
-  // If this config is not overridden, newly created table is not CatalogOwned by default.
+  // If this config is not overridden, newly created table is not CatalogManaged by default.
+  // It returns the old name below. Override the old name until every reader reads this one.
+  def catalogManagedCoordinatorBackfillBatchSize: Option[Int] =
+    catalogOwnedCoordinatorBackfillBatchSize
+
+  /**
+   * Old name of [[catalogManagedCoordinatorBackfillBatchSize]], for suites that still override it.
+   */
   def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = None
 
-  def catalogOwnedDefaultCreationEnabledInTests: Boolean =
-    catalogOwnedCoordinatorBackfillBatchSize.nonEmpty
+  def catalogManagedDefaultCreationEnabledInTests: Boolean =
+    catalogManagedCoordinatorBackfillBatchSize.nonEmpty
+
+  /** Old name of [[catalogManagedDefaultCreationEnabledInTests]], for code that still reads it. */
+  final def catalogOwnedDefaultCreationEnabledInTests: Boolean =
+    catalogManagedDefaultCreationEnabledInTests
 
   /**
    * Returns the commit coordinator client for the specified catalog.
@@ -99,35 +123,37 @@ trait CatalogOwnedTestBaseSuite
    * @param catalogName The name of the catalog to get the commit coordinator client for.
    * @return The commit coordinator client for the specified catalog.
    */
-  protected def getCatalogOwnedCommitCoordinatorClient(
+  protected def getCatalogManagedCommitCoordinatorClient(
       catalogName: String): CommitCoordinatorClient = {
-    CatalogOwnedCommitCoordinatorProvider.getBuilder(catalogName).getOrElse {
+    CatalogManagedCommitCoordinatorProvider.getBuilder(catalogName).getOrElse {
       throw new IllegalStateException(
         s"Commit coordinator builder is not available for the specified catalog: $catalogName")
     }.buildForCatalog(spark, catalogName)
   }
 
   override protected def sparkConf: SparkConf = {
-    if (catalogOwnedDefaultCreationEnabledInTests) {
-      super.sparkConf.set(defaultCatalogOwnedFeatureEnabledKey, "supported")
+    if (catalogManagedDefaultCreationEnabledInTests) {
+      super.sparkConf.set(defaultCatalogManagedFeatureEnabledKey, "supported")
     } else {
       super.sparkConf
     }
   }
 
   override def clearBuilders(): Unit = {
-    CatalogOwnedCommitCoordinatorProvider.clearBuilders()
+    CatalogManagedCommitCoordinatorProvider.clearBuilders()
   }
 
   override def propertiesString: String =
-    s"('delta.feature.${CatalogOwnedTableFeature.name}' = 'supported')"
+    s"('delta.feature.${CatalogManagedTableFeature.name}' = 'supported')"
 
   override protected def beforeEach(): Unit = {
     super.beforeEach()
-    CatalogOwnedCommitCoordinatorProvider.clearBuilders()
-    catalogOwnedCoordinatorBackfillBatchSize.foreach { batchSize =>
-      CatalogOwnedCommitCoordinatorProvider.registerBuilder(
-        "spark_catalog", TrackingInMemoryCommitCoordinatorBuilder(batchSize = batchSize))
+    CatalogManagedCommitCoordinatorProvider.clearBuilders()
+    catalogManagedCoordinatorBackfillBatchSize.foreach { batchSize =>
+      CatalogManagedCommitCoordinatorProvider.registerBuilder(
+        catalogName = CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
+        commitCoordinatorBuilder = TrackingInMemoryCommitCoordinatorBuilder(batchSize)
+      )
     }
     DeltaLog.clearCache()
   }
@@ -141,48 +167,92 @@ trait CatalogOwnedTestBaseSuite
   }
 
   override def withDefaultCCTableFeature(f: => Unit): Unit = {
-    val oldConfig = spark.conf.getOption(defaultCatalogOwnedFeatureEnabledKey)
-    spark.conf.set(defaultCatalogOwnedFeatureEnabledKey, "supported")
+    val oldConfig = spark.conf.getOption(defaultCatalogManagedFeatureEnabledKey)
+    spark.conf.set(defaultCatalogManagedFeatureEnabledKey, "supported")
     try { f } finally {
       if (oldConfig.isDefined) {
-        spark.conf.set(defaultCatalogOwnedFeatureEnabledKey, oldConfig.get)
+        spark.conf.set(defaultCatalogManagedFeatureEnabledKey, oldConfig.get)
       } else {
-        spark.conf.unset(defaultCatalogOwnedFeatureEnabledKey)
+        spark.conf.unset(defaultCatalogManagedFeatureEnabledKey)
       }
     }
   }
 
   override def withoutDefaultCCTableFeature(f: => Unit): Unit = {
-    val oldConfig = spark.conf.getOption(defaultCatalogOwnedFeatureEnabledKey)
-    spark.conf.unset(defaultCatalogOwnedFeatureEnabledKey)
+    val oldConfig = spark.conf.getOption(defaultCatalogManagedFeatureEnabledKey)
+    spark.conf.unset(defaultCatalogManagedFeatureEnabledKey)
     try { f } finally {
       if (oldConfig.isDefined) {
-        spark.conf.set(defaultCatalogOwnedFeatureEnabledKey, oldConfig.get)
+        spark.conf.set(defaultCatalogManagedFeatureEnabledKey, oldConfig.get)
       }
+    }
+  }
+
+  override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(
+      implicit pos: Position): Unit = {
+    super.test(testName, testTags: _*) {
+      if (catalogManagedDefaultCreationEnabledInTests &&
+          testTags.contains(CatalogManagedMaintenanceIncompatible)) {
+        cancel("Maintenance operation is not supported for catalog-managed tables")
+      }
+      testFun
     }
   }
 
   override def testWithDifferentBackfillInterval(testName: String)(f: Int => Unit): Unit = {
     Seq(1, 2, 10).foreach { backfillBatchSize =>
       test(s"$testName [Backfill batch size: $backfillBatchSize]") {
-        CatalogOwnedCommitCoordinatorProvider.clearBuilders()
-        CatalogOwnedCommitCoordinatorProvider.registerBuilder(
+        CatalogManagedCommitCoordinatorProvider.clearBuilders()
+        CatalogManagedCommitCoordinatorProvider.registerBuilder(
           "spark_catalog", TrackingInMemoryCommitCoordinatorBuilder(batchSize = backfillBatchSize))
         f(backfillBatchSize)
       }
     }
   }
 
-  override def registerBuilder(builder: CommitCoordinatorBuilder): Unit = {
-    assert(builder.isInstanceOf[CatalogOwnedCommitCoordinatorBuilder],
-      s"builder $builder(${builder.getName}) must be CatalogOwnedCommitCoordinatorBuilder")
-    CatalogOwnedCommitCoordinatorProvider.registerBuilder(
-      "spark_catalog", builder.asInstanceOf[CatalogOwnedCommitCoordinatorBuilder])
+  /** Run the test with:
+   * 1. Without catalog-managed commits
+   * 2. With catalog-managed commits at backfill batch sizes 1, 2, and 10
+   */
+  def testWithDifferentBackfillIntervalOptional(testName: String)(f: Option[Int] => Unit): Unit = {
+    test(s"$testName [Backfill batch size: None]") {
+      withoutDefaultCCTableFeature {
+        f(None)
+      }
+    }
+    testWithDifferentBackfillInterval(testName) { backfillBatchSize =>
+      withDefaultCCTableFeature {
+        f(Some(backfillBatchSize))
+      }
+    }
   }
 
-  override def isCatalogOwnedTest: Boolean = true
+  /**
+   * Run the test against a [[TrackingCommitCoordinatorClient]] with backfill batch size =
+   * `batchBackfillSize`
+   */
+  def testWithCatalogManaged(backfillBatchSize: Int)(testName: String)(f: => Unit): Unit = {
+    test(s"$testName [Backfill batch size: $backfillBatchSize]") {
+      CatalogManagedCommitCoordinatorProvider.clearBuilders()
+      CatalogManagedCommitCoordinatorProvider.registerBuilder(
+        CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
+        TrackingInMemoryCommitCoordinatorBuilder(batchSize = backfillBatchSize))
+      withDefaultCCTableFeature {
+        f
+      }
+    }
+  }
 
-  def deleteCatalogOwnedTableFromCommitCoordinator(tableName: String): Unit = {
+  override def registerBuilder(builder: CommitCoordinatorBuilder): Unit = {
+    assert(builder.isInstanceOf[CatalogManagedCommitCoordinatorBuilder],
+      s"builder $builder(${builder.getName}) must be CatalogManagedCommitCoordinatorBuilder")
+    CatalogManagedCommitCoordinatorProvider.registerBuilder(
+      "spark_catalog", builder.asInstanceOf[CatalogManagedCommitCoordinatorBuilder])
+  }
+
+  override def isCatalogManagedTest: Boolean = true
+
+  def deleteCatalogManagedTableFromCommitCoordinator(tableName: String): Unit = {
     val location = try {
       spark.sql(s"describe detail $tableName")
         .select("location")
@@ -193,14 +263,14 @@ trait CatalogOwnedTestBaseSuite
         // Ignore if the table does not exist/broken.
         return
     }
-    deleteCatalogOwnedTableFromCommitCoordinator(path = new Path(location))
+    deleteCatalogManagedTableFromCommitCoordinator(path = new Path(location))
   }
 
-  def deleteCatalogOwnedTableFromCommitCoordinator(path: Path): Unit = {
+  def deleteCatalogManagedTableFromCommitCoordinator(path: Path): Unit = {
     val catalogName = "spark_catalog"
-    val cc = CatalogOwnedCommitCoordinatorProvider.getBuilder(catalogName).getOrElse {
+    val cc = CatalogManagedCommitCoordinatorProvider.getBuilder(catalogName).getOrElse {
       throw new IllegalStateException(
-        s"Unable to get CatalogOwnedCommitCoordinatorBuilder for table at path: ${path.toString}")
+        s"Unable to get CatalogManagedCommitCoordinatorBuilder for table at path: ${path.toString}")
     }.buildForCatalog(spark, catalogName)
 
     assert(
@@ -224,12 +294,206 @@ trait CatalogOwnedTestBaseSuite
     DeltaLog.clearCache()
   }
 
-  protected def isICTEnabledForNewTablesCatalogOwned: Boolean = {
-    catalogOwnedCoordinatorBackfillBatchSize.nonEmpty ||
+  /**
+   * Old name of [[deleteCatalogManagedTableFromCommitCoordinator]], for suites that still call it.
+   */
+  final def deleteCatalogOwnedTableFromCommitCoordinator(tableName: String): Unit =
+    deleteCatalogManagedTableFromCommitCoordinator(tableName)
+
+  /**
+   * Constructs the specific table properties for Catalog Managed tables.
+   *
+   * @param spark The Spark session.
+   * @param metadata The metadata of the CC table.
+   * @return A map of CC specific table properties.
+   */
+  def constructCatalogManagedSpecificTableProperties(
+      spark: SparkSession,
+      metadata: Metadata): Map[String, String] = {
+    if (catalogManagedDefaultCreationEnabledInTests) {
+      val qolConfs = CatalogManagedTableUtils.QOL_TABLE_FEATURES_AND_PROPERTIES
+        .collect {
+          case (feature, config, value)
+          => config.key -> value
+        }
+        .toMap
+      // RowTracking specific properties.
+      qolConfs ++ Map(
+        MaterializedRowId.MATERIALIZED_COLUMN_NAME_PROP ->
+          metadata.configuration.getOrElse(
+            MaterializedRowId.MATERIALIZED_COLUMN_NAME_PROP,
+            fail(s"Failed to get ${MaterializedRowId.MATERIALIZED_COLUMN_NAME_PROP}.")
+          ),
+        MaterializedRowCommitVersion.MATERIALIZED_COLUMN_NAME_PROP ->
+          metadata.configuration.getOrElse(
+            MaterializedRowCommitVersion.MATERIALIZED_COLUMN_NAME_PROP,
+            fail(s"Failed to get ${MaterializedRowCommitVersion.MATERIALIZED_COLUMN_NAME_PROP}.")
+          )
+      ) ++
+      Map(DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key -> "true")
+    } else {
+      Map.empty
+    }
+  }
+
+  /**
+   * Returns the properties that are expected to show up in the table properties of a Delta table
+   * when catalog managed is enabled in tests.
+   */
+  def extractCatalogManagedSpecificPropertiesIfEnabled(
+      metadata: Metadata): Iterable[(String, String)] = {
+    if (catalogManagedDefaultCreationEnabledInTests) {
+      val CATALOG_MANAGED_TABLE_QOL_PROPERTY_KEYS =
+        CatalogManagedTableUtils.QOL_TABLE_FEATURES_AND_PROPERTIES
+          .map { case (_, config, _) => config.key }
+          .filterNot(Set(
+            DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.key
+          )) ++
+          Seq(
+            MaterializedRowId.MATERIALIZED_COLUMN_NAME_PROP,
+            MaterializedRowCommitVersion.MATERIALIZED_COLUMN_NAME_PROP
+          )
+      CATALOG_MANAGED_TABLE_QOL_PROPERTY_KEYS.map { key =>
+        key -> metadata.configuration.getOrElse(key,
+          fail( s"Expected $key to be defined in the table properties"))
+      } ++
+      Option(DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key -> "true")
+    } else {
+      Seq.empty
+    }
+  }
+
+  protected def withClassicCheckpointPolicyForCatalogManaged(f: => Unit): Unit = {
+    if (catalogManagedDefaultCreationEnabledInTests) {
+      withSQLConf(
+        DeltaConfigs.CHECKPOINT_POLICY.defaultTablePropertyKey -> CheckpointPolicy.Classic.name) {
+        f
+      }
+    } else {
+      f
+    }
+  }
+
+  protected def getDeltaLogWithSnapshot(
+      tableIdentifier: CatalystTableIdentifier): (DeltaLog, Snapshot) = {
+    DeltaLog.forTableWithSnapshot(spark, tableIdentifier)
+  }
+
+  protected def isICTEnabledForNewTablesCatalogManaged: Boolean = {
+    catalogManagedCoordinatorBackfillBatchSize.nonEmpty ||
       spark.conf.getOption(
         DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.defaultTablePropertyKey).contains("true")
   }
+
+  protected def validateTableFeatureAndMetadata(
+      tableName: String,
+      tableFeature: TableFeature,
+      tableFeatureShouldPresent: Boolean,
+      metadataShouldPresent: Boolean,
+      config: DeltaConfig[_],
+      targetValue: String): Unit = {
+    val (_, snapshot) = getDeltaLogWithSnapshot(CatalystTableIdentifier(tableName))
+    assert(snapshot.protocol.readerAndWriterFeatureNames.contains(tableFeature.name)
+      === tableFeatureShouldPresent, s"expected table feature " +
+      s"${tableFeature.name} to be ${if (tableFeatureShouldPresent) "present" else "absent"}")
+    val metadataValue: String = if (config.key == DeltaConfigs.COLUMN_MAPPING_MODE.key) {
+      config.fromMetaData(snapshot.metadata).asInstanceOf[DeltaColumnMappingMode].name
+    } else if (config.key == DeltaConfigs.CHECKPOINT_POLICY.key) {
+      config.fromMetaData(snapshot.metadata).asInstanceOf[CheckpointPolicy.Policy].name
+    } else {
+      config.fromMetaData(snapshot.metadata).toString
+    }
+    assert((metadataValue == targetValue) === metadataShouldPresent,
+      s"expected the metadata configuration of ${tableFeature.name} to be " +
+        s"${if (metadataShouldPresent) "present" else "absent"}")
+  }
+
+  protected def validateOnlySpecifiedQoLTableFeaturesAndMetadataPresent(
+      tableName: String,
+      supportedTableFeatures: Set[TableFeature]): Unit = {
+    CatalogManagedTableUtils.qolTableFeatureAndProperties.foreach {
+      case (t, config, value) =>
+        val isSpecifiedTableFeature = supportedTableFeatures.contains(t)
+        validateTableFeatureAndMetadata(
+          tableName,
+          tableFeature = t,
+          tableFeatureShouldPresent = isSpecifiedTableFeature,
+          metadataShouldPresent = isSpecifiedTableFeature,
+          config,
+          targetValue = value)
+    }
+    validateRowTrackingEnablement(
+      tableName, expected = supportedTableFeatures.contains(RowTrackingFeature))
+  }
+
+  protected def validateRowTrackingEnablement(tableName: String, expected: Boolean): Unit = {
+    // [[DomainMetadataTableFeature]] is a dependent feature of
+    // [[RowTrackingFeature]] and would be enabled at the same time.
+    // Note: [[DomainMetadataTableFeature]] does not have the corresponding metadata.
+    val (_, snapshot) = getDeltaLogWithSnapshot(CatalystTableIdentifier(tableName))
+    if (expected) {
+      // If row tracking is enabled, we expect domain metadata to be added.
+      // But when row tracking is not enabled, other features
+      // such as Iceberg V2 could still add domain metadata.
+      assert(
+        snapshot.protocol.readerAndWriterFeatureNames.contains(DomainMetadataTableFeature.name))
+    }
+    // All [[AddFiles]] should have `baseRowId` properly propagated if RowTracking is enabled.
+    if (expected) {
+      assert(snapshot.allFiles.where(col("baseRowId").isNull).isEmpty)
+    } else {
+      assert(snapshot.allFiles.where(col("baseRowId").isNotNull).isEmpty)
+    }
+  }
+
+  protected def validateQoLFeaturesEnablement(tableName: String, expected: Boolean): Unit = {
+    CatalogManagedTableUtils.QOL_TABLE_FEATURES_AND_PROPERTIES.foreach { case (t, config, value) =>
+      validateTableFeatureAndMetadata(
+        tableName,
+        tableFeature = t,
+        tableFeatureShouldPresent = expected,
+        metadataShouldPresent = expected,
+        config,
+        targetValue = value)
+    }
+    sql(s"INSERT INTO $tableName VALUES (3), (4), (5), (6)")
+    QueryTest.checkAnswer(sql(s"SELECT * FROM $tableName"),
+      Seq(Row(1), Row(2), Row(3), Row(4), Row(5), Row(6)))
+    validateRowTrackingEnablement(
+      tableName,
+      expected)
+  }
+
+  /**
+   * Helper function to manually populate `UCCommitCoordinatorClient.UC_TABLE_ID_KEY` in the
+   * latest snapshot's metadata so the table looks as if the UC commit coordinator early path had
+   * populated it. The `tableSource` selects between a path-based table (`Left(tempDir)`) and a
+   * catalog table (`Right(tableName)`).
+   */
+  def addUCTableIdToTable(
+      tableSource: Either[File, String],
+      ucTableId: Option[String] = None): String = {
+    val tableIdToUse = ucTableId.getOrElse(UUID.randomUUID().toString)
+    val (txn, initialSnapshot) = tableSource match {
+      case Left(tempDir) =>
+        val (log, initialSnapshot) = DeltaLog.forTableWithSnapshot(spark, tempDir.getCanonicalPath)
+        (log.startTransaction(), initialSnapshot)
+      case Right(tableName) =>
+        val deltaTable = DeltaTableV2(spark, CatalystTableIdentifier(tableName))
+        val txn = deltaTable.startTransaction()
+        (txn, txn.snapshot)
+    }
+    txn.commitActions(
+      op = ManualUpdate,
+      actions = initialSnapshot.metadata.copy(
+        configuration = initialSnapshot.metadata.configuration ++
+          Map(UCCommitCoordinatorClient.UC_TABLE_ID_KEY -> tableIdToUse)))
+    tableIdToUse
+  }
 }
+
+/** Old name of [[CatalogManagedTestBaseSuite]], for suites that still extend it. */
+trait CatalogOwnedTestBaseSuite extends CatalogManagedTestBaseSuite
 
 trait CoordinatedCommitsTestUtils
   extends DeltaTestUtilsBase
@@ -237,19 +501,6 @@ trait CoordinatedCommitsTestUtils
 
   protected val defaultCommitsCoordinatorName = "tracking-in-memory"
   protected val defaultCommitsCoordinatorConf = Map("randomConf" -> "randomConfValue")
-
-  def getCoordinatedCommitsDefaultProperties(withICT: Boolean = false): Map[String, String] = {
-    val coordinatedCommitsConfJson = JsonUtils.toJson(defaultCommitsCoordinatorConf)
-    val properties = Map(
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.key -> defaultCommitsCoordinatorName,
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.key -> coordinatedCommitsConfJson,
-      DeltaConfigs.COORDINATED_COMMITS_TABLE_CONF.key -> "{}")
-    if (withICT) {
-      properties + (DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key -> "true")
-    } else {
-      properties
-    }
-  }
 
   override def testWithDefaultCommitCoordinatorUnset(testName: String)(f: => Unit): Unit = {
     test(testName) {
@@ -322,42 +573,7 @@ trait CoordinatedCommitsTestUtils
       s"'${DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.key}' = '$coordinatedCommitsConfJson')"
   }
 
-  override def isCatalogOwnedTest: Boolean = false
-
-  /**
-   * Run the test against a [[TrackingCommitCoordinatorClient]] with backfill batch size =
-   * `batchBackfillSize`
-   */
-  def testWithCoordinatedCommits(backfillBatchSize: Int)(testName: String)(f: => Unit): Unit = {
-    test(s"$testName [Backfill batch size: $backfillBatchSize]") {
-      CommitCoordinatorProvider.clearNonDefaultBuilders()
-      CommitCoordinatorProvider.registerBuilder(
-        TrackingInMemoryCommitCoordinatorBuilder(backfillBatchSize))
-      withDefaultCCTableFeature {
-        f
-      }
-    }
-  }
-
-  /** Run the test with:
-   * 1. Without coordinated-commits
-   * 2. With coordinated-commits with different backfill batch sizes
-   */
-  def testWithDifferentBackfillIntervalOptional(testName: String)(f: Option[Int] => Unit): Unit = {
-    test(s"$testName [Backfill batch size: None]") {
-      f(None)
-    }
-    testWithDifferentBackfillInterval(testName) { backfillBatchSize =>
-      val coordinatedCommitsCoordinatorJson = JsonUtils.toJson(defaultCommitsCoordinatorConf)
-      withSQLConf(
-          DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.defaultTablePropertyKey ->
-            defaultCommitsCoordinatorName,
-          DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.defaultTablePropertyKey ->
-            coordinatedCommitsCoordinatorJson) {
-        f(Some(backfillBatchSize))
-      }
-    }
-  }
+  override def isCatalogManagedTest: Boolean = false
 
   def getUpdatedActionsForZerothCommit(
       commitInfo: CommitInfo,
@@ -386,7 +602,7 @@ case class TrackingInMemoryCommitCoordinatorBuilder(
     batchSize: Long,
     defaultCommitCoordinatorClientOpt: Option[CommitCoordinatorClient] = None,
     defaultCommitCoordinatorName: String = "tracking-in-memory")
-  extends CatalogOwnedCommitCoordinatorBuilder {
+  extends CatalogManagedCommitCoordinatorBuilder {
   lazy val trackingInMemoryCommitCoordinatorClient =
     defaultCommitCoordinatorClientOpt.getOrElse {
       new TrackingCommitCoordinatorClient(
@@ -401,16 +617,6 @@ case class TrackingInMemoryCommitCoordinatorBuilder(
   override def buildForCatalog(
       spark: SparkSession, catalogName: String): CommitCoordinatorClient = {
     trackingInMemoryCommitCoordinatorClient
-  }
-}
-
-case class TrackingGenericInMemoryCommitCoordinatorBuilder(
-    builderName: String, realBuilder: CommitCoordinatorBuilder)
-  extends CommitCoordinatorBuilder {
-  override def getName: String = builderName
-
-  override def build(spark: SparkSession, conf: Map[String, String]): CommitCoordinatorClient = {
-    new TrackingCommitCoordinatorClient(realBuilder.build(spark, conf))
   }
 }
 
@@ -608,4 +814,16 @@ trait CoordinatedCommitsBaseSuite
       spark.conf.getOption(
         DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.defaultTablePropertyKey).contains("true")
   }
+}
+
+trait WithCatalogOwnedBatch1 { self: CatalogManagedTestBaseSuite =>
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(1)
+}
+
+trait WithCatalogOwnedBatch2 { self: CatalogManagedTestBaseSuite =>
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
+}
+
+trait WithCatalogOwnedBatch100 { self: CatalogManagedTestBaseSuite =>
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(100)
 }

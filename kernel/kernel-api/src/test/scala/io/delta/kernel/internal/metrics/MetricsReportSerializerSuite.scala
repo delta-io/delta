@@ -20,8 +20,9 @@ import java.util.{Collections, Optional, UUID}
 import scala.collection.JavaConverters._
 
 import io.delta.kernel.expressions.{Column, Literal, Predicate}
+import io.delta.kernel.internal.actions.DeletionVectorDescriptor
 import io.delta.kernel.metrics.{ScanReport, SnapshotReport, TransactionReport}
-import io.delta.kernel.types.{IntegerType, StructType}
+import io.delta.kernel.types.{FieldMetadata, IntegerType, StringType, StructType}
 
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -69,7 +70,7 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
          |}
          |}
          |""".stripMargin.replaceAll("\n", "")
-    assert(expectedJson == MetricsReportSerializers.serializeSnapshotReport(snapshotReport))
+    assert(expectedJson == snapshotReport.toJson())
   }
 
   test("SnapshotReport serializer") {
@@ -79,7 +80,7 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
     snapshotContext1.getSnapshotMetrics.loadProtocolMetadataTotalDurationTimer.record(1000)
     snapshotContext1.getSnapshotMetrics.loadLogSegmentTotalDurationTimer.record(500)
     snapshotContext1.getSnapshotMetrics.loadCrcTotalDurationTimer.record(250)
-    snapshotContext1.setVersion(25)
+    snapshotContext1.setResolvedVersion(25)
     snapshotContext1.setCheckpointVersion(Optional.of(20))
     val exception = new RuntimeException("something something failed")
 
@@ -106,7 +107,7 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
         |}
         |}
         |""".stripMargin.replaceAll("\n", "")
-    assert(expectedJson == MetricsReportSerializers.serializeSnapshotReport(snapshotReport1))
+    assert(expectedJson == snapshotReport1.toJson())
 
     // Check with test function
     testSnapshotReport(snapshotReport1)
@@ -148,11 +149,13 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
          |"numRemoveFiles":${transactionMetrics.getNumRemoveFiles},
          |"numTotalActions":${transactionMetrics.getNumTotalActions},
          |"totalAddFilesSizeInBytes":${transactionMetrics.getTotalAddFilesSizeInBytes},
-         |"totalRemoveFilesSizeInBytes":${transactionMetrics.getTotalRemoveFilesSizeInBytes}
+         |"totalRemoveFilesSizeInBytes":${transactionMetrics.getTotalRemoveFilesSizeInBytes},
+         |"numDeletionVectorsDelta":${transactionMetrics.getNumDeletionVectorsDelta},
+         |"numDeletedRecordsDelta":${transactionMetrics.getNumDeletedRecordsDelta}
          |}
          |}
          |""".stripMargin.replaceAll("\n", "")
-    assert(expectedJson == MetricsReportSerializers.serializeTransactionReport(transactionReport))
+    assert(expectedJson == transactionReport.toJson())
   }
 
   test("TransactionReport serializer") {
@@ -164,9 +167,13 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
     val transactionMetrics1 = TransactionMetrics.forNewTable();
     transactionMetrics1.totalCommitTimer.record(200)
     transactionMetrics1.commitAttemptsCounter.increment(2)
-    transactionMetrics1.updateForAddFile(1000)
-    transactionMetrics1.updateForAddFile(100)
-    transactionMetrics1.updateForRemoveFile(1000)
+    transactionMetrics1.updateForAddFile(
+      1000,
+      Optional.of(new DeletionVectorDescriptor("p", "/added.bin", Optional.empty(), 32, 3)))
+    transactionMetrics1.updateForAddFile(100, Optional.empty())
+    transactionMetrics1.updateForRemoveFile(
+      1000,
+      Optional.of(new DeletionVectorDescriptor("p", "/removed.bin", Optional.empty(), 32, 2)))
     transactionMetrics1.totalActionsCounter.increment(90)
 
     val transactionReport1 = new TransactionReportImpl(
@@ -177,7 +184,7 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
       Optional.of(Collections.singletonList(
         new Column(Array[String]("test-clustering-col1", "nested")))),
       transactionMetrics1,
-      snapshotReport1,
+      Optional.of(snapshotReport1),
       Optional.of(exception))
 
     // Manually check expected JSON
@@ -200,13 +207,31 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
          |"numRemoveFiles":1,
          |"numTotalActions":90,
          |"totalAddFilesSizeInBytes":1100,
-         |"totalRemoveFilesSizeInBytes":1000
+         |"totalRemoveFilesSizeInBytes":1000,
+         |"numDeletionVectorsDelta":0,
+         |"numDeletedRecordsDelta":1
          |}
          |}
          |""".stripMargin.replaceAll("\n", "")
-    assert(expectedJson == MetricsReportSerializers.serializeTransactionReport(transactionReport1))
+    assert(expectedJson == transactionReport1.toJson())
     // Check with test function
     testTransactionReport(transactionReport1)
+
+    // A remove-only attempt has negative DV deltas; retries reset them without changing snapshots.
+    transactionMetrics1.resetActionMetricsForRetry()
+    transactionMetrics1.updateForRemoveFile(
+      1000,
+      Optional.of(new DeletionVectorDescriptor("p", "/removed.bin", Optional.empty(), 32, 2)))
+    val removeMetrics = transactionMetrics1.captureTransactionMetricsResult()
+    assert(removeMetrics.getNumDeletionVectorsDelta === -1)
+    assert(removeMetrics.getNumDeletedRecordsDelta === -2)
+    transactionMetrics1.resetActionMetricsForRetry()
+    val resetMetrics = transactionMetrics1.captureTransactionMetricsResult()
+    assert(resetMetrics.getNumDeletionVectorsDelta === 0)
+    assert(resetMetrics.getNumDeletedRecordsDelta === 0)
+    assert(removeMetrics.getNumDeletionVectorsDelta === -1)
+    assert(removeMetrics.getNumDeletedRecordsDelta === -2)
+    assert(expectedJson == transactionReport1.toJson())
 
     // Initialize snapshot report for the empty table case
     val snapshotReport2 = SnapshotReportImpl.forSuccess(
@@ -220,7 +245,7 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
       Optional.of(Collections.singletonList(new Column("test-clustering-col1"))),
       // empty/un-incremented transaction metrics
       TransactionMetrics.withExistingTableFileSizeHistogram(Optional.empty()),
-      snapshotReport2,
+      Optional.of(snapshotReport2),
       Optional.empty() /* exception */
     )
     testTransactionReport(transactionReport2)
@@ -257,14 +282,22 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
          |}
          |}
          |""".stripMargin.replaceAll("\n", "")
-    assert(expectedJson == MetricsReportSerializers.serializeScanReport(scanReport))
+    assert(expectedJson == scanReport.toJson())
   }
 
   test("ScanReport serializer") {
-    val snapshotReportUUID = UUID.randomUUID()
+    val snapshotReportUUID = java.util.UUID.randomUUID()
+
+    // tableSchema now includes FieldMetadata with a null value.
+    val fmNull = FieldMetadata.builder().putString("kNull", null).build()
+    val fmArray =
+      FieldMetadata.builder()
+        .putStringArray("arr", Array[String]("x", null, "z"))
+        .build()
     val tableSchema = new StructType()
-      .add("part", IntegerType.INTEGER)
-      .add("id", IntegerType.INTEGER)
+      .add("part", IntegerType.INTEGER, fmNull)
+      .add("id", IntegerType.INTEGER, fmArray)
+
     val partitionPredicate = new Predicate(">", new Column("part"), Literal.ofInt(1))
     val exception = new RuntimeException("something something failed")
 
@@ -289,11 +322,14 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
       scanMetrics,
       Optional.of(exception))
 
-    // Manually check expected JSON
-    val tableSchemaStr = "struct(StructField(name=part,type=integer,nullable=true,metadata={}," +
-      "typeChanges=[]), StructField(name=id,type=integer,nullable=true,metadata={},typeChanges=[]))"
-    val readSchemaStr = "struct(StructField(name=id,type=integer,nullable=true,metadata={}," +
-      "typeChanges=[]))"
+    // Manually check expected JSON including field metadata
+    val tableSchemaStr =
+      "struct(StructField(name=part,type=integer,nullable=true,metadata={kNull=null}," +
+        "typeChanges=[]), " +
+        "StructField(name=id,type=integer,nullable=true,metadata={arr=[x, null, z]}," +
+        "typeChanges=[]))"
+    val readSchemaStr =
+      "struct(StructField(name=id,type=integer,nullable=true,metadata={},typeChanges=[]))"
 
     val expectedJson =
       s"""
@@ -319,7 +355,7 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
          |}
          |}
          |""".stripMargin.replaceAll("\n", "")
-    assert(expectedJson == MetricsReportSerializers.serializeScanReport(scanReport1))
+    assert(expectedJson == scanReport1.toJson())
 
     // Check with test function
     testScanReport(scanReport1)

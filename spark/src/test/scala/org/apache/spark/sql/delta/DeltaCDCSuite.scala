@@ -21,23 +21,24 @@ import java.text.SimpleDateFormat
 import java.util.Date
 
 import scala.collection.JavaConverters._
+import scala.concurrent.duration._
 
 // scalastyle:off import.ordering.noEmptyLine
 import org.apache.spark.sql.delta.DeltaTestUtils.{modifyCommitTimestamp, BOOLEAN_DOMAIN}
 import org.apache.spark.sql.delta.cdc.CDCEnabled
 import org.apache.spark.sql.delta.commands.cdc.CDCReader._
-import org.apache.spark.sql.delta.coordinatedcommits.CoordinatedCommitsBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.test.DeltaColumnMappingSelectedTestMixin
-import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
+import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
+import org.apache.spark.sql.delta.test.shims.ChangelogSyntaxSupportedShim
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames}
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.functions.{col, current_timestamp, floor, lit, unix_timestamp}
+import org.apache.spark.sql.functions.{col, current_timestamp, floor, lit, rand, udf, unix_timestamp}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamingQueryException
 import org.apache.spark.sql.test.SharedSparkSession
@@ -48,9 +49,12 @@ abstract class DeltaCDCSuiteBase
   with CDCEnabled
   with SharedSparkSession
   with CheckCDCAnswer
-  with DeltaSQLCommandTest {
+  with DeltaSQLCommandTest
+  with CatalogManagedTestBaseSuite
+  with DeltaSQLTestUtils
+  with CDFNondeterministicFilterTests {
 
-  import testImplicits._
+  import deltaImplicits._
 
   /** Represents path or metastore table name */
   abstract case class TblId(id: String)
@@ -106,6 +110,15 @@ abstract class DeltaCDCSuiteBase
       end: Boundary,
       schemaMode: Option[DeltaBatchCDFSchemaMode] = Some(BatchCDFSchemaLegacy),
       readerOptions: Map[String, String] = Map.empty): DataFrame
+
+  override def readCDF(
+      spark: SparkSession,
+      tableName: String,
+      startVersion: Long,
+      endVersion: Long): DataFrame = {
+    cdcRead(new TableName(tableName),
+      StartingVersion(startVersion.toString), EndingVersion(endVersion.toString))
+  }
 
   /** Create table utility method */
   def ctas(srcTbl: String, dstTbl: String, disableCDC: Boolean = false): Unit = {
@@ -203,6 +216,38 @@ abstract class DeltaCDCSuiteBase
     }
   }
 
+  // Test that schema evolution on a table with CDC enabled cannot add reserved columns.
+  for (operation <- Seq("merge", "write")) {
+    test(s"schema evolution with CDC reserved column names - op = $operation") {
+      withTable("src", "dst") {
+        // Create target table with CDC enabled.
+        createTblWithThreeVersions(tblName = Some("dst"))
+        // Create the source table containing the CDC of the destination table.
+        ctas(srcTbl = "dst", dstTbl = "src", disableCDC = true)
+
+        // Write the source back to the target table.
+        val e = intercept[DeltaIllegalStateException] {
+          withSQLConf(DeltaSQLConf.DELTA_SCHEMA_AUTO_MIGRATE.key -> "true") {
+            operation match {
+              case "merge" =>
+                spark.sql(
+                  """
+                    |MERGE INTO dst USING src
+                    |ON dst.id = src.id
+                    |WHEN MATCHED THEN UPDATE SET *
+                    |WHEN NOT MATCHED THEN INSERT *
+                    |""".stripMargin)
+              case "write" =>
+                spark.table("src").write.format("delta")
+                  .option("mergeSchema", "true").mode("append").saveAsTable("dst")
+            }
+          }
+        }
+        assert(e.getErrorClass === "RESERVED_CDC_COLUMNS_ON_WRITE")
+      }
+    }
+  }
+
   test("changes from table by name") {
     withTable("tbl") {
       createTblWithThreeVersions(tblName = Some("tbl"))
@@ -235,26 +280,27 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("changes - start and end are timestamps") {
-    withTempDir { tempDir =>
-      createTblWithThreeVersions(path = Some(tempDir.getAbsolutePath))
-      val deltaLog = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+    withTempTable(createTable = false) { tableName =>
+      createTblWithThreeVersions(tblName = Some(tableName))
+      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
       // modify timestamps
       // version 0
-      modifyCommitTimestamp(deltaLog, 0, 0)
-      val tsAfterV0 = dateFormat.format(new Date(1))
+      val currentTime = System.currentTimeMillis() - 5.days.toMillis
+      modifyCommitTimestamp(deltaLog, 0, currentTime + 0)
+      val tsV0 = dateFormat.format(new Date(currentTime))
 
       // version 1
-      modifyCommitTimestamp(deltaLog, 1, 1000)
-      val tsAfterV1 = dateFormat.format(new Date(1001))
+      modifyCommitTimestamp(deltaLog, 1, currentTime + 1000)
+      val tsAfterV1 = dateFormat.format(new Date(currentTime + 2000))
 
-      modifyCommitTimestamp(deltaLog, 2, 2000)
+      modifyCommitTimestamp(deltaLog, 2, currentTime + 3000)
 
       val readDf = cdcRead(
-        new TablePath(tempDir.getAbsolutePath),
-        StartingTimestamp(tsAfterV0), EndingTimestamp(tsAfterV1))
+        new TableName(tableName), StartingTimestamp(tsV0), EndingTimestamp(tsAfterV1))
+      // Answer should include version 0 and version 1, but not version 2.
       checkCDCAnswer(
-        DeltaLog.forTable(spark, tempDir),
+        DeltaLog.forTable(spark, TableIdentifier(tableName)),
         readDf,
         spark.range(20)
           .withColumn("_change_type", lit("insert"))
@@ -263,19 +309,19 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("changes - only start is a timestamp") {
-    withTempDir { tempDir =>
-      createTblWithThreeVersions(path = Some(tempDir.getAbsolutePath))
-      val deltaLog = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+    withTempTable(createTable = false) { tableName =>
+      createTblWithThreeVersions(tblName = Some(tableName))
+      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
-      modifyCommitTimestamp(deltaLog, 0, 0)
-      modifyCommitTimestamp(deltaLog, 1, 10000)
-      modifyCommitTimestamp(deltaLog, 2, 20000)
+      val currentTime = System.currentTimeMillis() - 5.days.toMillis
+      modifyCommitTimestamp(deltaLog, 0, currentTime + 0)
+      modifyCommitTimestamp(deltaLog, 1, currentTime + 10000)
+      modifyCommitTimestamp(deltaLog, 2, currentTime + 20000)
 
-      val ts0 = dateFormat.format(new Date(2000))
-      val readDf = cdcRead(
-        new TablePath(tempDir.getAbsolutePath), StartingTimestamp(ts0), EndingVersion("1"))
+      val ts0 = dateFormat.format(new Date(currentTime + 2000))
+      val readDf = cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingVersion("1"))
       checkCDCAnswer(
-        DeltaLog.forTable(spark, tempDir),
+        DeltaLog.forTable(spark, TableIdentifier(tableName)),
         readDf,
         spark.range(10, 20)
           .withColumn("_change_type", lit("insert"))
@@ -284,19 +330,19 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("changes - only start is a timestamp - inclusive behavior") {
-    withTempDir { tempDir =>
-      createTblWithThreeVersions(path = Some(tempDir.getAbsolutePath))
-      val deltaLog = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+    withTempTable(createTable = false) { tableName =>
+      createTblWithThreeVersions(tblName = Some(tableName))
+      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
-      modifyCommitTimestamp(deltaLog, 0, 0)
-      modifyCommitTimestamp(deltaLog, 1, 1000)
-      modifyCommitTimestamp(deltaLog, 2, 2000)
+      val currentTime = System.currentTimeMillis() - 5.days.toMillis
+      modifyCommitTimestamp(deltaLog, 0, currentTime + 0)
+      modifyCommitTimestamp(deltaLog, 1, currentTime + 1000)
+      modifyCommitTimestamp(deltaLog, 2, currentTime + 2000)
 
-      val ts0 = dateFormat.format(new Date(0))
-      val readDf = cdcRead(
-        new TablePath(tempDir.getAbsolutePath), StartingTimestamp(ts0), EndingVersion("1"))
+      val ts0 = dateFormat.format(new Date(currentTime + 0))
+      val readDf = cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingVersion("1"))
       checkCDCAnswer(
-        DeltaLog.forTable(spark, tempDir),
+        DeltaLog.forTable(spark, TableIdentifier(tableName)),
         readDf,
         spark.range(20)
           .withColumn("_change_type", lit("insert"))
@@ -305,9 +351,9 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("version from timestamp - before the first version") {
-    withTempDir { tempDir =>
-      createTblWithThreeVersions(path = Some(tempDir.getAbsolutePath))
-      val deltaLog = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+    withTempTable(createTable = false) { tableName =>
+      createTblWithThreeVersions(tblName = Some(tableName))
+      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
       modifyCommitTimestamp(deltaLog, 0, 4000)
       modifyCommitTimestamp(deltaLog, 1, 8000)
@@ -315,20 +361,17 @@ abstract class DeltaCDCSuiteBase
 
       val ts0 = dateFormat.format(new Date(1000))
       val ts1 = dateFormat.format(new Date(3000))
-      intercept[AnalysisException] {
-        cdcRead(
-          new TablePath(tempDir.getAbsolutePath),
-          StartingTimestamp(ts0),
-          EndingTimestamp(ts1))
-          .collect()
-      }.getMessage.contains("before the earliest version")
+      val error = intercept[AnalysisException] {
+        cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingTimestamp(ts1)).collect()
+      }
+      assert(error.getMessage.contains("before the earliest version"))
     }
   }
 
   test("version from timestamp - between two valid versions") {
-    withTempDir { tempDir =>
-      createTblWithThreeVersions(path = Some(tempDir.getAbsolutePath))
-      val deltaLog = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+    withTempTable(createTable = false) { tableName =>
+      createTblWithThreeVersions(tblName = Some(tableName))
+      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
       modifyCommitTimestamp(deltaLog, 0, 0)
       modifyCommitTimestamp(deltaLog, 1, 4000)
@@ -336,10 +379,9 @@ abstract class DeltaCDCSuiteBase
 
       val ts0 = dateFormat.format(new Date(1000))
       val ts1 = dateFormat.format(new Date(3000))
-      val readDf = cdcRead(
-        new TablePath(tempDir.getAbsolutePath), StartingTimestamp(ts0), EndingTimestamp(ts1))
+      val readDf = cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingTimestamp(ts1))
       checkCDCAnswer(
-        DeltaLog.forTable(spark, tempDir),
+        DeltaLog.forTable(spark, TableIdentifier(tableName)),
         readDf,
         spark.range(0)
           .withColumn("_change_type", lit("insert"))
@@ -348,20 +390,20 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("version from timestamp - one version in between") {
-    withTempDir { tempDir =>
-      createTblWithThreeVersions(path = Some(tempDir.getAbsolutePath))
-      val deltaLog = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+    withTempTable(createTable = false) { tableName =>
+      createTblWithThreeVersions(tblName = Some(tableName))
+      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
-      modifyCommitTimestamp(deltaLog, 0, 0)
-      modifyCommitTimestamp(deltaLog, 1, 4000)
-      modifyCommitTimestamp(deltaLog, 2, 8000)
+      val currentTime = System.currentTimeMillis() - 5.days.toMillis
+      modifyCommitTimestamp(deltaLog, 0, currentTime + 0)
+      modifyCommitTimestamp(deltaLog, 1, currentTime + 4000)
+      modifyCommitTimestamp(deltaLog, 2, currentTime + 8000)
 
-      val ts0 = dateFormat.format(new Date(3000))
-      val ts1 = dateFormat.format(new Date(5000))
-      val readDf = cdcRead(
-        new TablePath(tempDir.getAbsolutePath), StartingTimestamp(ts0), EndingTimestamp(ts1))
+      val ts0 = dateFormat.format(new Date(currentTime + 3000))
+      val ts1 = dateFormat.format(new Date(currentTime + 5000))
+      val readDf = cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingTimestamp(ts1))
       checkCDCAnswer(
-        DeltaLog.forTable(spark, tempDir),
+        DeltaLog.forTable(spark, TableIdentifier(tableName)),
         readDf,
         spark.range(10, 20)
           .withColumn("_change_type", lit("insert"))
@@ -370,9 +412,9 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("version from timestamp - end before start") {
-    withTempDir { tempDir =>
-      createTblWithThreeVersions(path = Some(tempDir.getAbsolutePath))
-      val deltaLog = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+    withTempTable(createTable = false) { tableName =>
+      createTblWithThreeVersions(tblName = Some(tableName))
+      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
       modifyCommitTimestamp(deltaLog, 0, 0)
       modifyCommitTimestamp(deltaLog, 1, 4000)
@@ -380,20 +422,21 @@ abstract class DeltaCDCSuiteBase
 
       val ts0 = dateFormat.format(new Date(3000))
       val ts1 = dateFormat.format(new Date(1000))
-      intercept[DeltaIllegalArgumentException] {
-        cdcRead(
-          new TablePath(tempDir.getAbsolutePath),
-          StartingTimestamp(ts0),
-          EndingTimestamp(ts1))
+      val error = intercept[DeltaIllegalArgumentException] {
+        cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingTimestamp(ts1))
           .collect()
-      }.getErrorClass === "DELTA_INVALID_CDC_RANGE"
+      }
+      checkError(
+        exception = error,
+        condition = "DELTA_INVALID_CDC_RANGE",
+        parameters = Map("start" -> "1", "end" -> "0"))
     }
   }
 
   test("version from timestamp - end before start with one version in between") {
-    withTempDir { tempDir =>
-      createTblWithThreeVersions(path = Some(tempDir.getAbsolutePath))
-      val deltaLog = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+    withTempTable(createTable = false) { tableName =>
+      createTblWithThreeVersions(tblName = Some(tableName))
+      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
       modifyCommitTimestamp(deltaLog, 0, 0)
       modifyCommitTimestamp(deltaLog, 1, 4000)
@@ -401,13 +444,14 @@ abstract class DeltaCDCSuiteBase
 
       val ts0 = dateFormat.format(new Date(5000))
       val ts1 = dateFormat.format(new Date(3000))
-      intercept[DeltaIllegalArgumentException] {
-        cdcRead(
-          new TablePath(tempDir.getAbsolutePath),
-          StartingTimestamp(ts0),
-          EndingTimestamp(ts1))
+      val error = intercept[DeltaIllegalArgumentException] {
+        cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingTimestamp(ts1))
           .collect()
-      }.getErrorClass === "DELTA_INVALID_CDC_RANGE"
+      }
+      checkError(
+        exception = error,
+        condition = "DELTA_INVALID_CDC_RANGE",
+        parameters = Map("start" -> "2", "end" -> "0"))
     }
   }
 
@@ -428,12 +472,20 @@ abstract class DeltaCDCSuiteBase
   }
 
   for (readWithVersionNumber <- BOOLEAN_DOMAIN)
-  test(s"CDC read respects timezone and DST - readWithVersionNumber=$readWithVersionNumber") {
+  test(
+    s"CDC read respects timezone and DST - readWithVersionNumber=$readWithVersionNumber") {
     val tblName = "tbl"
     withTable(tblName) {
       createTblWithThreeVersions(tblName = Some(tblName))
 
       val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tblName))
+      val largeRetentionHours = 2 * System.currentTimeMillis().millis.toHours
+      // Set the deletedFileRetentionDuration and logRetentionDuration to a large value so that
+      // older versions can be accessed
+      spark.sql(s"ALTER TABLE $tblName SET TBLPROPERTIES" +
+        s" ('delta.deletedFileRetentionDuration' = 'interval $largeRetentionHours HOURS'," +
+        s"'delta.logRetentionDuration' = 'interval $largeRetentionHours HOURS')")
+
 
       // Set commit time during Daylight savings time change.
       val restoreDate = "2022-11-06 01:42:44"
@@ -543,9 +595,9 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("end timestamp < start timestamp") {
-    withTempDir { tempDir =>
-      createTblWithThreeVersions(path = Some(tempDir.getAbsolutePath))
-      val deltaLog = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+    withTempTable(createTable = false) { tableName =>
+      createTblWithThreeVersions(tblName = Some(tableName))
+      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
       modifyCommitTimestamp(deltaLog, 0, 0)
       modifyCommitTimestamp(deltaLog, 1, 1000)
@@ -554,8 +606,7 @@ abstract class DeltaCDCSuiteBase
       val ts0 = dateFormat.format(new Date(2000))
       val ts1 = dateFormat.format(new Date(1))
       val e = intercept[IllegalArgumentException] {
-        cdcRead(
-          new TablePath(tempDir.getAbsolutePath), StartingTimestamp(ts0), EndingTimestamp(ts1))
+        cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingTimestamp(ts1))
       }
       assert(e.getMessage.contains("End cannot be before start"))
     }
@@ -642,14 +693,13 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("aggregating non-numeric cdc data columns") {
-    withTempDir { dir =>
-      val path = dir.getAbsolutePath
+    withTempTable(createTable = false) { tableName =>
       spark.range(10).selectExpr("id", "'text' as text")
-          .write.format("delta").save(path)
-      val deltaTable = io.delta.tables.DeltaTable.forPath(path)
+          .write.format("delta").saveAsTable(tableName)
+      val deltaTable = io.delta.tables.DeltaTable.forName(tableName)
       deltaTable.delete("id > 5")
 
-      val cdcResult = cdcRead(new TablePath(path), StartingVersion("0"), EndingVersion("3"))
+      val cdcResult = cdcRead(new TableName(tableName), StartingVersion("0"), EndingVersion("3"))
 
       checkAnswer(
         cdcResult.selectExpr("count(distinct text)"),
@@ -664,11 +714,10 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("ending version not specified resolves to latest at execution time") {
-    withTempDir { dir =>
-      val path = dir.getAbsolutePath
+    withTempTable(createTable = false) { tableName =>
       spark.range(5).selectExpr("id", "'text' as text")
-        .write.format("delta").save(path)
-      val cdcResult = cdcRead(new TablePath(path), StartingVersion("0"), Unbounded)
+        .write.format("delta").saveAsTable(tableName)
+      val cdcResult = cdcRead(new TableName(tableName), StartingVersion("0"), Unbounded)
 
       checkAnswer(
         cdcResult.selectExpr("id", "_change_type", "_commit_version"),
@@ -678,7 +727,7 @@ abstract class DeltaCDCSuiteBase
 
       // The next scan of `cdcResult` should include this delete even though the DF was defined
       // before it.
-      val deltaTable = io.delta.tables.DeltaTable.forPath(path)
+      val deltaTable = io.delta.tables.DeltaTable.forName(tableName)
       deltaTable.delete("id > 2")
 
       checkAnswer(
@@ -691,12 +740,11 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("table schema changed after dataframe with ending specified") {
-    withTempDir { dir =>
-      val path = dir.getAbsolutePath
+    withTempTable(createTable = false) { tableName =>
       spark.range(5).selectExpr("id", "'text' as text")
-        .write.format("delta").save(path)
-      val cdcResult = cdcRead(new TablePath(path), StartingVersion("0"), EndingVersion("1"))
-      sql(s"ALTER TABLE delta.`$path` ADD COLUMN (newCol INT)")
+        .write.format("delta").saveAsTable(tableName)
+      val cdcResult = cdcRead(new TableName(tableName), StartingVersion("0"), EndingVersion("1"))
+      sql(s"ALTER TABLE $tableName ADD COLUMN (newCol INT)")
 
       checkAnswer(
         cdcResult.selectExpr("id", "_change_type", "_commit_version"),
@@ -707,13 +755,12 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("table schema changed after dataframe with ending not specified") {
-    withTempDir { dir =>
-      val path = dir.getAbsolutePath
+    withTempTable(createTable = false) { tableName =>
       spark.range(5).selectExpr("id", "'text' as text")
-        .write.format("delta").save(path)
-      val cdcResult = cdcRead(new TablePath(path), StartingVersion("0"), Unbounded)
-      sql(s"ALTER TABLE delta.`$path` ADD COLUMN (newCol STRING)")
-      sql(s"INSERT INTO delta.`$path` VALUES (5, 'text', 'newColVal')")
+        .write.format("delta").saveAsTable(tableName)
+      val cdcResult = cdcRead(new TableName(tableName), StartingVersion("0"), Unbounded)
+      sql(s"ALTER TABLE $tableName ADD COLUMN (newCol STRING)")
+      sql(s"INSERT INTO $tableName VALUES (5, 'text', 'newColVal')")
 
       // Just ignoring the new column is pretty weird, but it's what we do for non-CDC dataframes,
       // so we preserve the behavior rather than adding a special case.
@@ -776,11 +823,10 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("changes - start timestamp exceeding latest commit timestamp") {
-    withTempDir { tempDir =>
+    withTempTable(createTable = false) { tableName =>
       withSQLConf(DeltaSQLConf.DELTA_CDF_ALLOW_OUT_OF_RANGE_TIMESTAMP.key -> "true") {
-        val path = tempDir.getAbsolutePath
-        createTblWithThreeVersions(path = Some(path))
-        val deltaLog = DeltaLog.forTable(spark, path)
+        createTblWithThreeVersions(tblName = Some(tableName))
+        val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
         // modify timestamps
         // version 0
@@ -795,11 +841,9 @@ abstract class DeltaCDCSuiteBase
         val tsEnd = dateFormat.format(new Date(4000))
 
         val readDf = cdcRead(
-          new TablePath(path),
-          StartingTimestamp(tsStart),
-          EndingTimestamp(tsEnd))
+          new TableName(tableName), StartingTimestamp(tsStart), EndingTimestamp(tsEnd))
         checkCDCAnswer(
-          DeltaLog.forTable(spark, tempDir),
+          DeltaLog.forTable(spark, TableIdentifier(tableName)),
           readDf,
           sqlContext.emptyDataFrame)
       }
@@ -807,29 +851,29 @@ abstract class DeltaCDCSuiteBase
   }
 
   test("changes - end timestamp exceeding latest commit timestamp") {
-    withTempDir { tempDir =>
+    withTempTable(createTable = false) { tableName =>
       withSQLConf(DeltaSQLConf.DELTA_CDF_ALLOW_OUT_OF_RANGE_TIMESTAMP.key -> "true") {
-        createTblWithThreeVersions(path = Some(tempDir.getAbsolutePath))
-        val deltaLog = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+        createTblWithThreeVersions(tblName = Some(tableName))
+        val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
 
+        val currentTime = System.currentTimeMillis() - 5.days.toMillis
         // modify timestamps
         // version 0
-        modifyCommitTimestamp(deltaLog, 0, 0)
+        modifyCommitTimestamp(deltaLog, 0, currentTime + 0)
 
         // version 1
-        modifyCommitTimestamp(deltaLog, 1, 1000)
+        modifyCommitTimestamp(deltaLog, 1, currentTime + 1000)
 
         // version 2
-        modifyCommitTimestamp(deltaLog, 2, 2000)
+        modifyCommitTimestamp(deltaLog, 2, currentTime + 2000)
 
-        val tsStart = dateFormat.format(new Date(0))
-        val tsEnd = dateFormat.format(new Date(4000))
+        val tsStart = dateFormat.format(new Date(currentTime + 0))
+        val tsEnd = dateFormat.format(new Date(currentTime + 4000))
 
         val readDf = cdcRead(
-          new TablePath(tempDir.getAbsolutePath),
-          StartingTimestamp(tsStart), EndingTimestamp(tsEnd))
+          new TableName(tableName), StartingTimestamp(tsStart), EndingTimestamp(tsEnd))
         checkCDCAnswer(
-          DeltaLog.forTable(spark, tempDir),
+          DeltaLog.forTable(spark, TableIdentifier(tableName)),
           readDf,
           spark.range(30)
             .withColumn("_change_type", lit("insert"))
@@ -842,17 +886,17 @@ abstract class DeltaCDCSuiteBase
     withSQLConf(
       DeltaConfigs.CHANGE_DATA_FEED.defaultTablePropertyKey -> "true",
       DeltaSQLConf.DYNAMIC_PARTITION_OVERWRITE_ENABLED.key -> "true") {
-      withTempDir { tempDir =>
-        def data: DataFrame = spark.read.format("delta").load(tempDir.toString)
+      withTempTable(createTable = false) { tableName =>
+        def data: DataFrame = spark.read.format("delta").table(tableName)
 
         Seq(("a", "x"), ("b", "y"), ("c", "x")).toDF("value", "part")
           .write
           .format("delta")
           .partitionBy("part")
           .mode("append")
-          .save(tempDir.getCanonicalPath)
+          .saveAsTable(tableName)
         checkAnswer(
-          cdcRead(new TablePath(tempDir.getCanonicalPath), StartingVersion("0"), EndingVersion("0"))
+          cdcRead(new TableName(tableName), StartingVersion("0"), EndingVersion("0"))
             .drop(CDC_COMMIT_TIMESTAMP),
           Row("a", "x", "insert", 0) :: Row("b", "y", "insert", 0) ::
             Row("c", "x", "insert", 0) :: Nil
@@ -865,11 +909,11 @@ abstract class DeltaCDCSuiteBase
           .partitionBy("part")
           .mode("overwrite")
           .option(DeltaOptions.PARTITION_OVERWRITE_MODE_OPTION, "dynamic")
-          .save(tempDir.getCanonicalPath)
+          .saveAsTable(tableName)
         checkDatasetUnorderly(data.select("value", "part").as[(String, String)],
           ("a", "x"), ("b", "y"), ("c", "x"), ("d", "z"))
         checkAnswer(
-          cdcRead(new TablePath(tempDir.getCanonicalPath), StartingVersion("1"), EndingVersion("1"))
+          cdcRead(new TableName(tableName), StartingVersion("1"), EndingVersion("1"))
             .drop(CDC_COMMIT_TIMESTAMP),
           Row("d", "z", "insert", 1) :: Nil
         )
@@ -881,15 +925,102 @@ abstract class DeltaCDCSuiteBase
           .partitionBy("part")
           .mode("overwrite")
           .option(DeltaOptions.PARTITION_OVERWRITE_MODE_OPTION, "dynamic")
-          .save(tempDir.getCanonicalPath)
+          .saveAsTable(tableName)
         checkDatasetUnorderly(data.select("value", "part").as[(String, String)],
           ("a", "x"), ("b", "y"), ("d", "z"), ("e", "x"))
         checkAnswer(
-          cdcRead(new TablePath(tempDir.getCanonicalPath), StartingVersion("2"), EndingVersion("2"))
+          cdcRead(new TableName(tableName), StartingVersion("2"), EndingVersion("2"))
             .drop(CDC_COMMIT_TIMESTAMP),
           Row("a", "x", "delete", 2) :: Row("c", "x", "delete", 2) ::
             Row("a", "x", "insert", 2) :: Row("e", "x", "insert", 2) :: Nil
         )
+      }
+    }
+  }
+}
+
+trait CDFNondeterministicFilterTests extends QueryTest with DeltaSQLTestUtils with CDCTestMixin {
+
+  private val cdfFilterTestNumRows: Int = 1000
+
+  private def withCDFForFilterTest(f: DataFrame => Unit): Unit = {
+    val tableName = "cdf_filter_test"
+    withTable(tableName) {
+      spark.range(cdfFilterTestNumRows / 2).coalesce(1)
+        .write.format("delta").saveAsTable(tableName)
+      spark.range(cdfFilterTestNumRows / 2, cdfFilterTestNumRows).coalesce(1)
+        .write.format("delta").mode("append").saveAsTable(tableName)
+      f(readCDF(spark, tableName, startVersion = 0L, endVersion = 1L))
+    }
+  }
+
+  for ((caseName, keepRow, expectedRowCount) <- Seq[(String, Long => Boolean, Int)](
+      ("all rows", _ => true, cdfFilterTestNumRows),
+      ("no rows", _ => false, 0),
+      ("even ids", id => id % 2 == 0, cdfFilterTestNumRows / 2))) {
+    test(s"CDF evaluates a nondeterministic predicate once - $caseName") {
+      withCDFForFilterTest { cdf =>
+        val calls = spark.sparkContext.longAccumulator("cdfPredicateCalls")
+        val predicate =
+          udf((id: Long) => {
+            calls.add(1L)
+            keepRow(id)
+          }).asNondeterministic()
+
+        // checkAnswer executes additional actions, so collect once before checking the calls.
+        // Leave id out of the output to check it is retained for the residual predicate.
+        val rows = cdf.filter(predicate(col("id"))).select("_change_type").collect().toSeq
+        assert(rows === Seq.fill(expectedRowCount)(Row("insert")))
+        assert(calls.value === cdfFilterTestNumRows.toLong)
+      }
+    }
+  }
+
+  test("CDF preserves legacy predicate evaluation when the fix is disabled") {
+    withSQLConf(
+      DeltaSQLConf.DELTA_CDF_SKIP_NONDETERMINISTIC_FILTER_PUSHDOWN.key -> "false",
+      DeltaSQLConf.DELTA_CHANGELOG_V2_ENABLED.key -> "true") {
+      withCDFForFilterTest { cdf =>
+        val calls = spark.sparkContext.longAccumulator("cdfPredicateCalls")
+        val predicate =
+          udf((_: Long) => {
+            calls.add(1L)
+            true
+          }).asNondeterministic()
+        val rows = cdf.filter(predicate(col("id"))).select("id").collect().toSeq
+
+        assert(rows.sortBy(_.getLong(0)) ===
+          (0L until cdfFilterTestNumRows.toLong).map(id => Row(id)))
+        assert(calls.value === cdfFilterTestNumRows.toLong * 2)
+      }
+    }
+  }
+
+  test("CDF combines deterministic filters with a nondeterministic predicate") {
+    withCDFForFilterTest { cdf =>
+      val calls = spark.sparkContext.longAccumulator("cdfPredicateCalls")
+      val predicate =
+        udf((_: Long) => {
+          calls.add(1L)
+          true
+        }).asNondeterministic()
+      val rows = cdf.filter(
+        col("id") < lit(250L) && col("_commit_version") === lit(0L) && predicate(col("id")))
+        .select("id", "_change_type", "_commit_version").collect().toSeq
+
+      assert(rows.sortBy(_.getLong(0)) === (0L until 250L).map(id => Row(id, "insert", 0L)))
+      assert(calls.value === 250L)
+    }
+  }
+
+  for (useDisjunction <- Seq(false, true)) {
+    test(s"CDF applies a random filter once - disjunction=$useDisjunction") {
+      withCDFForFilterTest { cdf =>
+        val sample = rand(42L) < lit(0.5)
+        val predicate = if (useDisjunction) col("id") < lit(0L) || sample else sample
+        val rows = cdf.filter(predicate).select("id").collect().toSeq
+        assert(rows.size > 400 && rows.size < 600,
+          s"Expected a 50% sample of $cdfFilterTestNumRows rows, got ${rows.size}")
       }
     }
   }
@@ -1058,18 +1189,22 @@ class DeltaCDCScalaSuite extends DeltaCDCSuiteBase {
   }
 
   test("non-monotonic timestamps") {
-    withTempDir { dir =>
-      val path = dir.getAbsolutePath
-      val deltaLog = DeltaLog.forTable(spark, path)
+    withTempTable(createTable = false) { tableName =>
+      var deltaLog: DeltaLog = null
+      val currentTime = System.currentTimeMillis() - 5.days.toMillis
       (0 to 3).foreach { i =>
-        spark.range(i * 10, (i + 1) * 10).write.format("delta").mode("append").save(path)
+        spark.range(i * 10, (i + 1) * 10).write.format("delta").mode("append")
+          .saveAsTable(tableName)
+        if (i == 0) {
+          deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
+        }
         val file = new File(FileNames.unsafeDeltaFile(deltaLog.logPath, i).toUri)
-        file.setLastModified(300 - i)
+        file.setLastModified(currentTime + 300 - i)
       }
 
       checkCDCAnswer(
         deltaLog,
-        cdcRead(new TablePath(path), StartingVersion("0"), EndingVersion("3")),
+        cdcRead(new TableName(tableName), StartingVersion("0"), EndingVersion("3")),
         spark.range(0, 40)
           .withColumn("_change_type", lit("insert"))
           .withColumn("_commit_version", floor(col("id") / 10)))
@@ -1077,13 +1212,12 @@ class DeltaCDCScalaSuite extends DeltaCDCSuiteBase {
   }
 
   test("Repeated delete") {
-    withTempDir { dir =>
-      val path = dir.getAbsolutePath
-      val deltaLog = DeltaLog.forTable(spark, path)
-      spark.range(0, 5, 1, numPartitions = 1).write.format("delta").save(path)
-      sql(s"DELETE FROM delta.`$path` WHERE id = 3") // Version 1
-      sql(s"DELETE FROM delta.`$path` WHERE id = 4") // Version 2
-      sql(s"DELETE FROM delta.`$path` WHERE id IN (0, 1, 2)") // Version 3, remove the whole file
+    withTempTable(createTable = false) { tableName =>
+      spark.range(0, 5, 1, numPartitions = 1).write.format("delta").saveAsTable(tableName)
+      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
+      sql(s"DELETE FROM $tableName WHERE id = 3") // Version 1
+      sql(s"DELETE FROM $tableName WHERE id = 4") // Version 2
+      sql(s"DELETE FROM $tableName WHERE id IN (0, 1, 2)") // Version 3, remove the whole file
 
       val allChanges: Map[Int, Seq[Row]] = Map(
         1 -> (Row(3, "delete", 1) :: Nil),
@@ -1095,9 +1229,7 @@ class DeltaCDCScalaSuite extends DeltaCDCSuiteBase {
         checkCDCAnswer(
           deltaLog,
           cdcRead(
-            new TablePath(path),
-            StartingVersion(start.toString),
-            EndingVersion(end.toString)),
+            new TableName(tableName), StartingVersion(start.toString), EndingVersion(end.toString)),
          (start to end).flatMap(v => allChanges(v)))
       }
     }
@@ -1141,7 +1273,145 @@ class DeltaCDCScalaWithDeletionVectorsSuite extends DeltaCDCScalaSuite
   }
 }
 
-class DeltaCDCScalaSuiteWithCoordinatedCommitsBatch10 extends DeltaCDCScalaSuite
-    with CoordinatedCommitsBaseSuite {
-  override def coordinatedCommitsBackfillBatchSize: Option[Int] = Some(10)
+class DeltaCDCScalaWithCatalogOwnedBatch1Suite extends DeltaCDCScalaSuite {
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(1)
 }
+
+class DeltaCDCScalaWithCatalogOwnedBatch2Suite extends DeltaCDCScalaSuite {
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
+}
+
+class DeltaCDCScalaWithCatalogOwnedBatch100Suite extends DeltaCDCScalaSuite {
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(100)
+}
+
+/**
+ * Routes [[DeltaCDCSuiteBase.cdcRead]] through the V2 changelog SQL surface
+ * (`<table> CHANGES FROM ...` -> TableCatalog.loadChangelog -> DeltaV2ChangelogScan /
+ * DeltaV2ChangelogBatch), so the existing DeltaCDCScalaSuite / DeltaCDCSQLSuite test bodies
+ * validate the V2 changelog read path. Sister of [[ChangelogV2CDCUtilMixin]], which does the same
+ * for the computeCDC() entry point used by the generated Merge/Delete/Update CDC suites.
+ *
+ * STRICT mode is scoped to the read only. Path-based reads register the path as a named
+ * (unmanaged) table so resolution goes through the configured V2 spark_catalog (returns a
+ * DeltaV2Table); a bare `delta.`path`` would resolve to a V1 DeltaTableV2 and be rejected by
+ * ChangelogSupport.
+ */
+trait ChangelogV2CdcReadMixin extends DeltaCDCSuiteBase with ChangelogSyntaxSupportedShim {
+
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+    .set(DeltaSQLConf.DELTA_CHANGELOG_V2_ENABLED.key, "true")
+    // The V2 changelog read path requires row tracking (DELTA_CHANGELOG_REQUIRES_ROW_TRACKING).
+    .set(DeltaConfigs.ROW_TRACKING_ENABLED.defaultTablePropertyKey, "true")
+
+  // Tests that do not apply to the V2 changelog read path:
+  //  - V1-specific error semantics (they intercept V1 error codes that the V2 path does not raise)
+  //  - rollback flag evaluation counts, which apply only to V1 CDF scans
+  //  - mixed timestamp/version boundaries (the V2 CHANGES grammar only allows VERSION..VERSION or
+  //    TIMESTAMP..TIMESTAMP)
+  //  - timestamp -> version resolution, unsupported on the JVM kernel backend today:
+  //    getActiveCommitAtTimestamp requires a JvmSnapshot and the drop-in SnapshotImpl is not
+  //    unwrapped. TODO: re-enable the timestamp families once the kernel history SPI supports
+  //    the drop-in snapshot.
+  //  - open-ended reads: V1 resolves the missing end bound lazily at execution time, the V2 path
+  //    resolves it eagerly at analysis time, so versions written after the DataFrame is built are
+  //    not observed.
+  //  - protocol assertions: the V2 path requires row tracking (see sparkConf above), which adds the
+  //    rowTracking and domainMetadata table features the V1 test does not expect.
+  protected def excludedV2Exact: Set[String] = Set(
+    "An error should be thrown when CDC is not enabled",
+    "CDF preserves legacy predicate evaluation when the fix is disabled",
+    "aggregating non-numeric cdc data columns",
+    "changes - end timestamp exceeding latest commit timestamp",
+    "changes - only start is a timestamp",
+    "changes - only start is a timestamp - inclusive behavior",
+    "changes - start and end are timestamps",
+    "changes - start timestamp exceeding latest commit timestamp",
+    "end timestamp < start timestamp",
+    "ending version not specified resolves to latest at execution time",
+    "non-monotonic timestamps",
+    "protocol version",
+    "resolve expression for timestamp function",
+    "table schema changed after dataframe with ending not specified",
+    "table schema changed after dataframe with ending specified"
+  )
+
+  // Whole test families excluded by name prefix (every member is V1-specific or timestamp-based).
+  protected def excludedV2Prefixes: Seq[String] = Seq(
+    "range boundary cannot be null",
+    "CDF timestamp format",
+    "version from timestamp",
+    "CDC read respects timezone and DST",
+    "CDC read's commit timestamps are correct"
+  )
+
+  // Filter by name in a test() override and ignore() the matches; everything else runs. The V2
+  // changelog read path uses the `SELECT ... CHANGES` clause, which only the Spark 4.2 parser
+  // supports; supportsChangelogSyntax is a compile-time shim (true on spark-4.2+, false on
+  // spark-4.1) so tests cancel on older versions.
+  override protected def test(testName: String, testTags: org.scalatest.Tag*)(testFun: => Any)(
+      implicit pos: org.scalactic.source.Position): Unit = {
+    if (excludedV2Exact.contains(testName) || excludedV2Prefixes.exists(testName.startsWith)) {
+      ignore(testName + " (excluded on the V2 changelog read path)", testTags: _*)(testFun)
+    } else {
+      super.test(testName, testTags: _*) {
+        assume(supportsChangelogSyntax, "The SELECT ... CHANGES clause requires Spark 4.2 or newer")
+        testFun
+      }
+    }
+  }
+
+  override def cdcRead(
+      tblId: TblId,
+      start: Boundary,
+      end: Boundary,
+      schemaMode: Option[DeltaBatchCDFSchemaMode] = Some(BatchCDFSchemaLegacy),
+      readerOptions: Map[String, String] = Map.empty): DataFrame = {
+
+    // Set the batch CDF schema mode using SQL conf if we specified it, mirroring the V1 overrides.
+    if (schemaMode.isDefined) {
+      var result: DataFrame = null
+      withSQLConf(DeltaSQLConf.DELTA_CDF_DEFAULT_SCHEMA_MODE_FOR_COLUMN_MAPPING_TABLE.key ->
+        schemaMode.get.name) {
+        result = cdcRead(tblId, start, end, None, readerOptions)
+      }
+      return result
+    }
+
+    val startClause: String = start match {
+      case sv: StartingVersion => s"FROM VERSION ${sv.value}"
+      case st: StartingTimestamp => s"FROM TIMESTAMP '${st.value}'"
+      case Unbounded =>
+        // changesClause requires a starting boundary; unbounded start is streaming-only.
+        throw new UnsupportedOperationException(
+          "V2 changelog batch read requires a starting boundary")
+    }
+    val endClause: String = end match {
+      case ev: EndingVersion => s"TO VERSION ${ev.value}"
+      case et: EndingTimestamp => s"TO TIMESTAMP '${et.value}'"
+      case Unbounded => ""
+    }
+
+    withSQLConf(DeltaSQLConf.V2_ENABLE_MODE.key -> "STRICT") {
+      tblId match {
+        case _: TableName =>
+          spark.sql(s"SELECT * FROM ${tblId.id} CHANGES $startClause $endClause")
+            .drop("_metadata")
+        case _: TablePath =>
+          val tempName = s"v2cdc_temp_${System.nanoTime()}"
+          spark.sql(s"CREATE TABLE $tempName USING delta LOCATION '${tblId.id}'")
+          try {
+            spark.sql(s"SELECT * FROM $tempName CHANGES $startClause $endClause")
+              .drop("_metadata")
+          } finally {
+            spark.sql(s"DROP TABLE IF EXISTS $tempName")
+          }
+        case _ =>
+          throw new IllegalArgumentException("No table name or path provided")
+      }
+    }
+  }
+}
+
+class DeltaCDCScalaChangelogV2Suite extends DeltaCDCScalaSuite with ChangelogV2CdcReadMixin

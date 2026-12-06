@@ -18,10 +18,12 @@ package org.apache.spark.sql.delta.constraints
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.delta.{DeltaErrors, DeltaIllegalStateException}
+import org.apache.spark.sql.delta.{AllowedUserProvidedExpressions, DeltaErrors}
+import org.apache.spark.sql.delta.DeltaIllegalStateException
 import org.apache.spark.sql.delta.constraints.Constraints.{Check, NotNull}
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.SchemaUtils
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.AnalysisHelper
 
 import org.apache.spark.rdd.RDD
@@ -90,8 +92,9 @@ case class DeltaInvariantCheckerExec(
     val newInvariantsPlan = optimizer.ComputeCurrentTime(invariantsFakePlan)
     val constraintsWithFixedTime = newInvariantsPlan.expressions.toArray
 
+    val childOutput = child.output
     child.execute().mapPartitionsInternal { rows =>
-      val assertions = UnsafeProjection.create(constraintsWithFixedTime, child.output)
+      val assertions = UnsafeProjection.create(constraintsWithFixedTime, childOutput)
       rows.map { row =>
         assertions(row)
         row
@@ -118,10 +121,13 @@ object DeltaInvariantCheckerExec extends DeltaLogging {
   }
 
   // Specialized optimizer to run necessary rules so that the check expressions can be evaluated.
-  object DeltaInvariantCheckerOptimizer
-      extends RuleExecutor[LogicalPlan]
-      with DeltaInvariantCheckerOptimizerShims {
-    final override protected def batches = DELTA_INVARIANT_CHECKER_OPTIMIZER_BATCHES
+  object DeltaInvariantCheckerOptimizer extends RuleExecutor[LogicalPlan] {
+    import org.apache.spark.sql.catalyst.optimizer.{ReplaceExpressions, RewriteWithExpression}
+
+    final override protected def batches = Seq(
+      Batch("Finish Analysis", Once, ReplaceExpressions),
+      Batch("Rewrite With expression", Once, RewriteWithExpression)
+    )
   }
 
   /** Build the extractor for a particular column. */
@@ -179,8 +185,31 @@ object DeltaInvariantCheckerExec extends DeltaLogging {
 
           val attributesExtracted = expr.transformUp {
             case a: UnresolvedAttribute =>
-              val ex = buildExtractor(output, a.nameParts).getOrElse(Literal(null))
-              columnExtractors(a.name) = ex
+              var resolvedAsFunction = false
+              val ex = buildExtractor(output, a.nameParts).getOrElse {
+                val resolveParenlessFunctions = spark.sessionState.conf.getConf(
+                  DeltaSQLConf.CHECK_CONSTRAINTS_RESOLVE_PARENLESS_FUNCTIONS)
+                if (resolveParenlessFunctions) {
+                  // Match the analyzer's fallback for a name that matches no column, but only
+                  // resolve functions that CHECK constraints allow the checker to evaluate.
+                  val function = LiteralFunctionResolution.resolve(a.nameParts).collect {
+                    case Alias(f, _) if isAllowedInCheckConstraint(f) => f
+                  }
+                  resolvedAsFunction = function.isDefined
+                  recordDeltaEvent(
+                    null,
+                    "delta.checkConstraints.resolveParenlessFunction",
+                    data = Map(
+                      "resolvedAsFunction" -> resolvedAsFunction))
+                  function.getOrElse(Literal(null))
+                } else {
+                  Literal(null)
+                }
+              }
+              // Functions are not columns to report in a constraint violation.
+              if (!resolvedAsFunction) {
+                columnExtractors(a.name) = ex
+              }
               ex
           }
 
@@ -199,23 +228,32 @@ object DeltaInvariantCheckerExec extends DeltaLogging {
           // Cap the maximum length when logging an unresolved expression to avoid issues. This is a
           // CHECK constraint expression and should be relatively simple.
           val MAX_OUTPUT_LENGTH = 10 * 1024
-          deltaAssert(
-            resolvedExpr.resolved,
-            name = "invariant.unresolvedExpression",
-            msg = s"CHECK constraint child expression was not properly resolved",
-            data = Map(
-              "name" -> name,
-              "checkExpr" -> expr.treeString.take(MAX_OUTPUT_LENGTH),
-              "attributesExtracted" -> attributesExtracted.treeString.take(MAX_OUTPUT_LENGTH),
-              "analyzedLogicalPlan" -> analyzedLogicalPlan.treeString.take(MAX_OUTPUT_LENGTH),
-              "optimizedLogicalPlan" -> optimizedLogicalPlan.treeString.take(MAX_OUTPUT_LENGTH),
-              "resolvedExpr" -> resolvedExpr.treeString.take(MAX_OUTPUT_LENGTH)
+          if (!resolvedExpr.resolved) {
+            // If the plan is not resolved, check the plan so that a user-facing exception is
+            // thrown.
+            spark.sessionState.analyzer.checkAnalysis(wrappedPlan)
+            deltaAssert(
+              check = false,
+              name = "invariant.unresolvedExpression",
+              msg = s"CHECK constraint child expression was not properly resolved",
+              data = Map(
+                "name" -> name,
+                "checkExpr" -> expr.treeString.take(MAX_OUTPUT_LENGTH),
+                "attributesExtracted" -> attributesExtracted.treeString.take(MAX_OUTPUT_LENGTH),
+                "analyzedLogicalPlan" -> analyzedLogicalPlan.treeString.take(MAX_OUTPUT_LENGTH),
+                "optimizedLogicalPlan" -> optimizedLogicalPlan.treeString.take(MAX_OUTPUT_LENGTH),
+                "resolvedExpr" -> resolvedExpr.treeString.take(MAX_OUTPUT_LENGTH)
+              )
             )
-          )
+          }
           resolvedExpr
       }
 
       CheckDeltaInvariant(executableExpr, columnExtractors.toSeq, constraint)
     }
   }
+
+  private def isAllowedInCheckConstraint(function: Expression): Boolean =
+    AllowedUserProvidedExpressions.expressions.contains(function.getClass) ||
+      AllowedUserProvidedExpressions.checkConstraintExpressions.contains(function.getClass)
 }

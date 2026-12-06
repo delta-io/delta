@@ -39,7 +39,6 @@ public class IcebergWriterCompatV3MetadataValidatorAndUpdater
    *
    * <ul>
    *   <li>No change in enablement (true to true or false to false)
-   *   <li>Enabling but only on a new table (false to true)
    * </ul>
    *
    * The changes that we do not support and for which we throw an {@link KernelException} are
@@ -50,9 +49,9 @@ public class IcebergWriterCompatV3MetadataValidatorAndUpdater
    * </ul>
    */
   public static void validateIcebergWriterCompatV3Change(
-      Map<String, String> oldConfig, Map<String, String> newConfig, boolean isNewTable) {
+      Map<String, String> oldConfig, Map<String, String> newConfig) {
     blockConfigChangeOnExistingTable(
-        TableConfig.ICEBERG_WRITER_COMPAT_V3_ENABLED, oldConfig, newConfig, isNewTable);
+        TableConfig.ICEBERG_WRITER_COMPAT_V3_ENABLED, oldConfig, newConfig);
   }
 
   /**
@@ -65,10 +64,17 @@ public class IcebergWriterCompatV3MetadataValidatorAndUpdater
    *     requirements
    */
   public static Optional<Metadata> validateAndUpdateIcebergWriterCompatV3Metadata(
-      boolean isCreatingNewTable, Metadata newMetadata, Protocol newProtocol) {
+      boolean isCreatingNewTable,
+      Metadata newMetadata,
+      Protocol newProtocol,
+      Optional<Protocol> prevProtocol) {
     return INSTANCE.validateAndUpdateMetadata(
         new IcebergCompatInputContext(
-            INSTANCE.compatFeatureName(), isCreatingNewTable, newMetadata, newProtocol));
+            INSTANCE.compatFeatureName(),
+            isCreatingNewTable,
+            newMetadata,
+            newProtocol,
+            prevProtocol));
   }
 
   /// //////////////////////////////////////////////////////////////////////////////
@@ -91,12 +97,13 @@ public class IcebergWriterCompatV3MetadataValidatorAndUpdater
                       .validateAndUpdateIcebergCompatV3Metadata(
                           inputContext.isCreatingNewTable,
                           inputContext.newMetadata,
-                          inputContext.newProtocol));
+                          inputContext.newProtocol,
+                          inputContext.prevProtocol));
 
   /**
    * Current set of allowed table features for Iceberg writer compat V3. This combines the common
-   * features with V3-specific features including variant support, deletion vectors, and row
-   * tracking.
+   * features, v1-specific features with V3-specific features including variant support, deletion
+   * vectors, and row tracking.
    */
   private static Set<TableFeature> ALLOWED_TABLE_FEATURES =
       Stream.concat(
@@ -106,10 +113,21 @@ public class IcebergWriterCompatV3MetadataValidatorAndUpdater
                   ICEBERG_WRITER_COMPAT_V3,
                   DELETION_VECTORS_RW_FEATURE,
                   VARIANT_RW_FEATURE,
+                  VARIANT_SHREDDING_RW_FEATURE,
                   VARIANT_SHREDDING_PREVIEW_RW_FEATURE,
                   VARIANT_RW_PREVIEW_FEATURE,
-                  ROW_TRACKING_W_FEATURE))
-          .collect(toSet());
+                  ALLOW_COLUMN_DEFAULTS_W_FEATURE,
+                  GEOSPATIAL_RW_FEATURE,
+                  // Also allow writerV1 features for backward compatibility.
+                  //
+                  // Note: We already enforce that these features cannot be enabled
+                  // through the CHECK_ONLY_ICEBERG_COMPAT_V3_ENABLED validation in
+                  // IcebergCompatV3MetadataValidatorAndUpdater. This ensures that
+                  // writerV1-related configs remain disabled even though the features
+                  // are listed here for protocol compatibility.
+                  ICEBERG_COMPAT_V2_W_FEATURE,
+                  ICEBERG_WRITER_COMPAT_V1))
+          .collect(toSet());;
 
   @Override
   String compatFeatureName() {

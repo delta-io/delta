@@ -15,7 +15,6 @@
  */
 package io.delta.kernel.internal.checksum;
 
-import static io.delta.kernel.internal.util.FileNames.*;
 import static io.delta.kernel.internal.util.Utils.singletonCloseableIterator;
 
 import io.delta.kernel.data.ColumnarBatch;
@@ -40,13 +39,13 @@ public class ChecksumReader {
    * @return Optional {@link CRCInfo} containing the information included in the checksum file, such
    *     as protocol, metadata.
    */
-  public static Optional<CRCInfo> getCRCInfo(Engine engine, FileStatus checkSumFile) {
+  public static Optional<CRCInfo> tryReadChecksumFile(Engine engine, FileStatus checkSumFile) {
     try (CloseableIterator<ColumnarBatch> iter =
         engine
             .getJsonHandler()
             .readJsonFiles(
                 singletonCloseableIterator(checkSumFile),
-                CRCInfo.CRC_FILE_SCHEMA,
+                CRCInfo.CRC_FILE_READ_SCHEMA,
                 Optional.empty())) {
       // We do this instead of iterating through the rows or using `getSingularRow` so we
       // can use the existing fromColumnVector methods in Protocol, Metadata, Format etc

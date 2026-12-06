@@ -21,7 +21,13 @@ import static java.lang.String.format;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit.MICROS;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.decimalType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.timestampType;
-import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.*;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BOOLEAN;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.DOUBLE;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 import static org.apache.parquet.schema.Types.primitive;
@@ -32,6 +38,7 @@ import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
+import org.apache.parquet.column.schema.EdgeInterpolationAlgorithm;
 import org.apache.parquet.schema.*;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
 import org.apache.parquet.schema.Type.Repetition;
@@ -87,10 +94,15 @@ class ParquetSchemaUtils {
    *
    * @param groupType Parquet group type coming from the file schema.
    * @param field Sub field given as Delta Kernel's {@link StructField}
-   * @return {@link Type} of the Parquet field. Returns {@code null}, if not found.
+   * @return {@link Type} of the Parquet field. Returns {@code null}, if not found or if {@code
+   *     field} is VOID.
    */
   static Type findSubFieldType(
       GroupType groupType, StructField field, Map<Integer, Type> parquetFieldIdToTypeMap) {
+    if (field.getDataType() instanceof VoidType) {
+      // VOID columns are read as nulls even if a file stores a column with the same name or id.
+      return null;
+    }
 
     // First search by the field id. If not found, search by case-sensitive name. Finally
     // by the case-insensitive name.
@@ -185,10 +197,118 @@ class ParquetSchemaUtils {
     if (type instanceof GroupType && deltaType instanceof StructType) {
       GroupType groupType = (GroupType) type;
       StructType structType = (StructType) deltaType;
-      return groupType.withNewFields(pruneFields(groupType, structType));
+      List<Type> prunedFields = pruneFields(groupType, structType);
+      if (prunedFields.isEmpty() && groupType.getFieldCount() > 0) {
+        // None of the requested fields are in the file (e.g. they are all VOID or were added
+        // later). Parquet does not support empty groups, and without any column we cannot tell a
+        // null struct from a non-null struct. Keep one column from the file so the struct's
+        // null state is still read; its values are ignored by the reader.
+        prunedFields = Collections.singletonList(firstLeafOnlyType(groupType.getType(0)));
+      }
+      return groupType.withNewFields(prunedFields);
+    } else if (type instanceof GroupType && deltaType instanceof ArrayType) {
+      GroupType arrayGroupType = (GroupType) type;
+      ArrayType deltaArrayType = (ArrayType) deltaType;
+      // For standard 3-level arrays, extract the element type and recursively prune it
+      Type elementType = validateAndGetThreeLevelParquetArrayElementType(arrayGroupType);
+      Type listField = arrayGroupType.getType(0);
+      GroupType listGroup = (GroupType) listField;
+
+      GroupType newListGroup =
+          listGroup.withNewFields(
+              Collections.singletonList(prunedType(elementType, deltaArrayType.getElementType())));
+      return arrayGroupType.withNewFields(Collections.singletonList(newListGroup));
     } else {
+      // TODO: prune map key and value types. Until then, a struct inside a map is read with its
+      // full file group, and the reader discards the values of the stored fields that are not read.
       return type;
     }
+  }
+
+  /**
+   * Returns the given type pruned down to its first leaf column, following the first field of plain
+   * groups. Annotated groups (e.g. lists and maps) are returned unchanged to keep a valid
+   * structure.
+   */
+  private static Type firstLeafOnlyType(Type type) {
+    if (type.isPrimitive()
+        || type.getLogicalTypeAnnotation() != null
+        || type.asGroupType().getFieldCount() == 0) {
+      return type;
+    }
+    GroupType groupType = type.asGroupType();
+    return groupType.withNewFields(
+        Collections.singletonList(firstLeafOnlyType(groupType.getType(0))));
+  }
+
+  /**
+   * Validates and extracts the element type from a 3-level Parquet array type.
+   *
+   * <p>According to Parquet specification, all arrays (including primitive arrays) should use the
+   * standard 3-level structure:
+   *
+   * <pre>
+   * optional group array_field (LIST) {
+   *   repeated group list {
+   *     optional <element-type> element;
+   *   }
+   * }
+   * </pre>
+   *
+   * Examples: - For array of int:
+   *
+   * <pre>
+   * optional group array_field (LIST) {
+   *   repeated group list {
+   *     optional int32 element;
+   *   }
+   * }
+   * </pre>
+   *
+   * - For array of struct{x:int, y:string};:
+   *
+   * <pre>
+   * optional group array_field (LIST) {
+   *   repeated group list {
+   *     optional group element {
+   *       optional int32 x;
+   *       optional binary y (STRING);
+   *     }
+   *   }
+   * }
+   * </pre>
+   *
+   * @param arrayGroupType The group type of the array, which must be a LIST.
+   * @return The Parquet type of the array element.
+   * @throws IllegalArgumentException if the structure doesn't follow 3-level format.
+   */
+  public static Type validateAndGetThreeLevelParquetArrayElementType(GroupType arrayGroupType) {
+    checkArgument(
+        arrayGroupType.getFieldCount() == 1,
+        "In Parquet's 3-level structure, group type must only contain one sub field: %s",
+        arrayGroupType);
+
+    Type listField = arrayGroupType.getType(0);
+    checkArgument(
+        listField.isRepetition(Type.Repetition.REPEATED),
+        "Array list field must be repeated: %s",
+        listField);
+
+    // Ensure this is a proper 3-level structure
+    checkArgument(
+        listField instanceof GroupType,
+        "Expected 3-level array structure with repeated group, but got: %s",
+        listField);
+
+    // array_field.list
+    GroupType listGroup = (GroupType) listField;
+    checkArgument(
+        listGroup.getFieldCount() == 1,
+        "Array list group must have exactly one element: %s",
+        listGroup);
+
+    // array_field.list.element
+    return listGroup.getType(0);
   }
 
   /**
@@ -253,6 +373,20 @@ class ParquetSchemaUtils {
       type = primitive(BINARY, repetition).as(LogicalTypeAnnotation.stringType()).named(name);
     } else if (dataType instanceof BinaryType) {
       type = primitive(BINARY, repetition).named(name);
+    } else if (dataType instanceof GeometryType) {
+      GeometryType geomType = (GeometryType) dataType;
+      type =
+          primitive(BINARY, repetition)
+              .as(LogicalTypeAnnotation.geometryType(geomType.getCRS()))
+              .named(name);
+    } else if (dataType instanceof GeographyType) {
+      GeographyType geogType = (GeographyType) dataType;
+      type =
+          primitive(BINARY, repetition)
+              .as(
+                  LogicalTypeAnnotation.geographyType(
+                      geogType.getCRS(), toEdgeInterpolationAlgorithm(geogType.getAlgorithm())))
+              .named(name);
     } else if (dataType instanceof DateType) {
       type = primitive(INT32, repetition).as(LogicalTypeAnnotation.dateType()).named(name);
     } else if (dataType instanceof TimestampType) {
@@ -479,5 +613,22 @@ class ParquetSchemaUtils {
       }
       return fieldIdOpt;
     };
+  }
+
+  private static EdgeInterpolationAlgorithm toEdgeInterpolationAlgorithm(String algorithm) {
+    switch (algorithm.toLowerCase(java.util.Locale.ROOT)) {
+      case "spherical":
+        return EdgeInterpolationAlgorithm.SPHERICAL;
+      case "vincenty":
+        return EdgeInterpolationAlgorithm.VINCENTY;
+      case "thomas":
+        return EdgeInterpolationAlgorithm.THOMAS;
+      case "andoyer":
+        return EdgeInterpolationAlgorithm.ANDOYER;
+      case "karney":
+        return EdgeInterpolationAlgorithm.KARNEY;
+      default:
+        throw new IllegalArgumentException("Unknown edge interpolation algorithm: " + algorithm);
+    }
   }
 }

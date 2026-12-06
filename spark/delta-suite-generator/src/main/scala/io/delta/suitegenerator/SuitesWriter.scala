@@ -61,10 +61,6 @@ object SuitesWriter {
   private lazy val PACKAGE_NAME =
     ModularSuiteGenerator.GENERATED_PACKAGE.parse[Term].get.asInstanceOf[Term.Ref]
 
-  private val IMPORT_PACKAGES = List(
-    importer"org.apache.spark.sql.delta._"
-  )
-
   private lazy val SRC_HEADERS =
     s"""/*
        |${LEGAL_HEADER.linesWithSeparators.map(" *" + _).mkString}
@@ -95,14 +91,27 @@ class SuitesWriter(val outputDir: Path) {
 
   protected val allFiles: ListBuffer[Path] = ListBuffer.empty[Path]
 
-  def writeGeneratedSuitesOfGroup(suites: List[TestSuite], group: String): Unit = {
-    val src = SRC_HEADERS +
-      source"""package $PACKAGE_NAME
-               import ..$IMPORT_PACKAGES
-               ..${suites.map(_.classDefinition)}"""
-    val srcFile = outputDir.resolve(group + ".scala")
-    val formattedSrc = Scalafmt.format(src, SCALAFMT_CONFIG).get
-    writeFile(srcFile, formattedSrc)
+  def writeGeneratedSuitesOfGroup(suites: List[TestSuite], testGroup: TestGroup): Unit = {
+    suites
+      // Group by parent class: first item of the extends clause (last item of class def)
+      .groupBy(suite => suite.classDefinition.children.last.children.head.text)
+      .foreach { case (baseSuite, suites) =>
+        val groupPackage = testGroup.packageName.parse[Term].get.asInstanceOf[Term.Name]
+        val src = SRC_HEADERS + "// scalastyle:off line.size.limit\n" +
+          source"""package $PACKAGE_NAME.$groupPackage
+                   import ..${testGroup.imports}
+                   ..${suites.sortBy(_.name).map(_.classDefinition)}"""
+        val srcDir = outputDir.resolve(testGroup.packageName)
+        if (!Files.exists(srcDir)) {
+          Files.createDirectory(srcDir)
+        }
+        val srcFile = outputDir.resolve(s"${testGroup.packageName}/$baseSuite.scala")
+        val formattedSrc = Scalafmt.format(src, SCALAFMT_CONFIG).get
+        writeFile(srcFile, formattedSrc)
+      }
+    // scalastyle:off println
+    println(s"Wrote ${suites.size} generated suites from ${testGroup.packageName} group.")
+    // scalastyle:on println
   }
 
   protected def writeFile(file: Path, content: String): Unit = {
@@ -111,7 +120,7 @@ class SuitesWriter(val outputDir: Path) {
   }
 
   def conclude(): Unit = {
-    val additionalFiles = Files.list(outputDir)
+    val additionalFiles = Files.walk(outputDir)
       .iterator()
       .asScala
       .filterNot(allFiles.contains)

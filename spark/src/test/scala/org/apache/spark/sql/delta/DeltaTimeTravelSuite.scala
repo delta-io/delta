@@ -28,11 +28,12 @@ import scala.language.implicitConversions
 import org.apache.spark.sql.delta.DeltaHistoryManager.BufferingLogDeletionIterator
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, SingleAction}
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
-import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames, JsonUtils}
+import org.apache.spark.sql.delta.util.{DateTimeUtils, DeltaCommitFileProvider, FileNames,
+  JsonUtils, TimestampFormatter}
 import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.sql.{functions, AnalysisException, QueryTest, Row}
@@ -44,9 +45,9 @@ class DeltaTimeTravelSuite extends QueryTest
   with SharedSparkSession
   with DeltaSQLTestUtils
   with DeltaSQLCommandTest
-  with CatalogOwnedTestBaseSuite {
+  with CatalogManagedTestBaseSuite {
 
-  import testImplicits._
+  import deltaImplicits._
 
   private val timeFormatter = new SimpleDateFormat("yyyyMMddHHmmssSSS")
 
@@ -72,7 +73,7 @@ class DeltaTimeTravelSuite extends QueryTest
 
   /** Generate commits with the given timestamp in millis. */
   private def generateCommitsCheap(deltaLog: DeltaLog, clock: ManualClock, commits: Long*): Unit = {
-    var startVersion = deltaLog.snapshot.version + 1
+    var startVersion = deltaLog.unsafeVolatileSnapshot.version + 1
     commits.foreach { ts =>
       val action =
         createTestAddFile(encodedPath = startVersion.toString, modificationTime = startVersion)
@@ -85,15 +86,27 @@ class DeltaTimeTravelSuite extends QueryTest
 
   /** Generate commits with the given timestamp in millis. */
   private def generateCommits(location: String, commits: Long*): Unit = {
-    val deltaLog = DeltaLog.forTable(spark, location)
-    var startVersion = deltaLog.snapshot.version + 1
+    var deltaLog = DeltaLog.forTable(spark, dataPath = location)
+    var startVersion = deltaLog.unsafeVolatileSnapshot.version + 1
     commits.foreach { ts =>
       val rangeStart = startVersion * 10
       val rangeEnd = rangeStart + 10
       spark.range(rangeStart, rangeEnd).write.format("delta").mode("append").save(location)
-      val filePath = DeltaCommitFileProvider(deltaLog.update()).deltaFile(startVersion)
-      if (isICTEnabledForNewTablesCatalogOwned) {
+      // Construct a new delta log here before calling `DeltaCommitFileProvider` to get the commit
+      // file path. This is b/c [[Snapshot.logSegment.deltas]] will *not* be automatically updated
+      // after triggering backfill.
+      // We will then overwrite the commit timestamp for unbackilled commits even if we have already
+      // backfilled them. This leads to the failure in certain UT where we manually modify/overwrite
+      // the commit timestamps.
+      // To correctly update the deltas in [[LogSegment]], we construct a fresh delta log.
+      DeltaLog.clearCache()
+      deltaLog = DeltaLog.forTable(spark, dataPath = location)
+      val filePath = DeltaCommitFileProvider
+        .apply(snapshot = deltaLog.unsafeVolatileSnapshot)
+        .deltaFile(version = startVersion)
+      if (isICTEnabledForNewTablesCatalogManaged) {
         InCommitTimestampTestUtils.overwriteICTInDeltaFile(deltaLog, filePath, Some(ts))
+        InCommitTimestampTestUtils.overwriteICTInCrc(deltaLog, startVersion, Some(ts))
       } else {
         val file = new File(filePath.toUri)
         file.setLastModified(ts)
@@ -121,6 +134,12 @@ class DeltaTimeTravelSuite extends QueryTest
       .map(i => s"$i")
   }
 
+  /** Table-setup SQL hook. V2-force subclasses override it to run setup on the V1 connector. */
+  protected def setupSql(sqlText: String): Unit = spark.sql(sqlText)
+
+  /** Table-setup action hook. V2-force subclasses override it to run setup on the V1 connector. */
+  protected def runSetup[T](f: => T): T = f
+
   private def historyTest(testName: String)(f: (DeltaLog, ManualClock) => Unit): Unit = {
     testQuietly(testName) {
       val clock = new ManualClock()
@@ -129,6 +148,12 @@ class DeltaTimeTravelSuite extends QueryTest
   }
 
   historyTest("getCommits should monotonize timestamps") { (deltaLog, clock) =>
+    if (catalogManagedDefaultCreationEnabledInTests) {
+      // This is fine for CC tables since ICT should've been enabled from the beginning.
+      // Hence, we should *never* call [[DeltaHistoryManager.getCommitsWithNonIctTimestamps]].
+      cancel("This test is not compatible with CC since ICT should've been enabled from the " +
+        "beginning for CC tables.")
+    }
     val start = 1540415658000L
     // Make the commits out of order
     generateCommitsCheap(deltaLog,
@@ -155,7 +180,7 @@ class DeltaTimeTravelSuite extends QueryTest
 
   historyTest("describe history timestamps are adjusted according to file timestamp") {
       (deltaLog, clock) =>
-    if (isICTEnabledForNewTablesCatalogOwned) {
+    if (isICTEnabledForNewTablesCatalogManaged) {
       // File timestamp adjustment is not needed when ICT is enabled.
       cancel("This test is not compatible with InCommitTimestamps.")
     }
@@ -191,7 +216,21 @@ class DeltaTimeTravelSuite extends QueryTest
     val e = intercept[AnalysisException] {
       history.getActiveCommitAtTime(start + 15.seconds, false).version
     }
-    assert(e.getMessage.contains("recreatable"))
+    if (catalogManagedDefaultCreationEnabledInTests &&
+        // Since we are creating a table w/ three initial commits, the table would have
+        // unbackfilled commits if the backfill batch size is greater or equal to three.
+        // See [[generateCommitsCheap]] for details.
+        catalogManagedCoordinatorBackfillBatchSize.exists(_ >= 3)) {
+      // We throw an "incorrect" exception for CC tables if there exist any unbackfilled commits
+      // and the backfilled commits have been manually deleted. E.g., the 0.json we are deleting
+      // in this UT.
+      //
+      // Please see the comment in [[DeltaHistoryManager.getEarliestRecreatableCommit]] for the
+      // detailed rationale.
+      assert(e.getMessage.contains("[DELTA_NO_COMMITS_FOUND]"))
+    } else {
+      assert(e.getMessage.contains("recreatable"))
+    }
   }
 
   historyTest("resolving commits should return commit before timestamp") { (deltaLog, clock) =>
@@ -219,7 +258,7 @@ class DeltaTimeTravelSuite extends QueryTest
         sqlState = "42816",
         parameters = Map(
           "providedTimestamp" -> "2018-10-24 17:34:18.0",
-          "tableName" -> "2018-10-24 17:14:18.0",
+          "lastCommitTimestamp" -> "2018-10-24 17:14:18.0",
           "maximumTimestamp" -> "2018-10-24 17:14:18")
       )
       assert(history.getActiveCommitAtTime(start + 180.minutes, true).version === 9)
@@ -457,7 +496,7 @@ class DeltaTimeTravelSuite extends QueryTest
   test("as of timestamp in between commits should use commit before timestamp") {
     withTempDir { dir =>
       val tblLoc = dir.getCanonicalPath
-      val start = 1540415658000L
+      val start = System.currentTimeMillis() - 5.days.toMillis
       generateCommits(tblLoc, start, start + 20.minutes, start + 40.minutes)
 
       val tablePathUri = identifierWithTimestamp(tblLoc, start + 10.minutes)
@@ -466,8 +505,9 @@ class DeltaTimeTravelSuite extends QueryTest
       checkAnswer(df1.groupBy().count(), Row(10L))
 
       // 2 minutes after start
-      val df2 = spark.read.format("delta").option("timestampAsOf", "2018-10-24 14:16:18")
-        .load(tblLoc)
+      val timeTwoMinutesAfterStart = new Timestamp(start + 2.minutes)
+      val df2 = spark.read.format("delta")
+        .option("timestampAsOf", timeTwoMinutesAfterStart.toString).load(tblLoc)
 
       checkAnswer(df2.groupBy().count(), Row(10L))
     }
@@ -476,7 +516,7 @@ class DeltaTimeTravelSuite extends QueryTest
   test("as of timestamp on exact timestamp") {
     withTempDir { dir =>
       val tblLoc = dir.getCanonicalPath
-      val start = 1540415658000L
+      val start = System.currentTimeMillis() - 5.days.toMillis
       generateCommits(tblLoc, start, start + 20.minutes)
 
       // Simulate getting the timestamp directly from Spark SQL
@@ -539,7 +579,7 @@ class DeltaTimeTravelSuite extends QueryTest
         sqlState = "42816",
         parameters = Map(
           "providedTimestamp" -> "2018-10-24 14:24:18.0",
-          "tableName" -> "2018-10-24 14:14:18.0",
+          "lastCommitTimestamp" -> "2018-10-24 14:14:18.0",
           "maximumTimestamp" -> "2018-10-24 14:14:18")
       )
 
@@ -553,7 +593,7 @@ class DeltaTimeTravelSuite extends QueryTest
         sqlState = "42816",
         parameters = Map(
           "providedTimestamp" -> "2018-10-24 14:24:18.0",
-          "tableName" -> "2018-10-24 14:14:18.0",
+          "lastCommitTimestamp" -> "2018-10-24 14:14:18.0",
           "maximumTimestamp" -> "2018-10-24 14:14:18")
       )
 
@@ -568,7 +608,7 @@ class DeltaTimeTravelSuite extends QueryTest
   test("as of with versions") {
     withTempDir { dir =>
       val tblLoc = dir.getCanonicalPath
-      val start = 1540415658000L
+      val start = System.currentTimeMillis() - 5.days.toMillis
       generateCommits(tblLoc, start, start + 20.minutes, start + 40.minutes)
 
       val df = spark.read.format("delta").load(identifierWithVersion(tblLoc, 0))
@@ -594,19 +634,33 @@ class DeltaTimeTravelSuite extends QueryTest
       val e2 = intercept[AnalysisException] {
         spark.read.format("delta").option("versionAsOf", 0).load(tblLoc).collect()
       }
-      assert(e2.getMessage.contains("recreatable"))
+      if (catalogManagedDefaultCreationEnabledInTests &&
+          // Since we are creating a table w/ three initial commits, the table would have
+          // unbackfilled commits if the backfill batch size is greater or equal to three.
+          // See [[generateCommits]] for details.
+          catalogManagedCoordinatorBackfillBatchSize.exists(_ >= 3)) {
+        // We throw an "incorrect" exception for CC tables if there exist any unbackfilled commits
+        // and the backfilled commits have been manually deleted. E.g., the 0.json we are deleting
+        // in this UT.
+        //
+        // Please see the comment in [[DeltaHistoryManager.getEarliestRecreatableCommit]] for the
+        // detailed rationale.
+        assert(e2.getMessage.contains("[DELTA_NO_COMMITS_FOUND]"))
+      } else {
+        assert(e2.getMessage.contains("recreatable"))
+      }
     }
   }
 
   test("time travelling with adjusted timestamps") {
-    if (isICTEnabledForNewTablesCatalogOwned) {
+    if (isICTEnabledForNewTablesCatalogManaged) {
       // ICT Timestamps are always monotonically increasing. Therefore,
       // this test is not needed when ICT is enabled.
       cancel("This test is not compatible with InCommitTimestamps.")
     }
     withTempDir { dir =>
       val tblLoc = dir.getCanonicalPath
-      val start = 1540415658000L
+      val start = System.currentTimeMillis() - 5.days.toMillis
       generateCommits(tblLoc, start, start - 5.seconds, start + 3.minutes)
 
       val ts = getSparkFormattedTimestamps(
@@ -708,8 +762,10 @@ class DeltaTimeTravelSuite extends QueryTest
     withDatabase("testDb") {
       sql("CREATE DATABASE testDb")
       withTable("tbl") {
-        spark.range(10).write.format("delta").saveAsTable("testDb.tbl")
-        val ts = sql("DESCRIBE HISTORY testDb.tbl").select("timestamp").head().getTimestamp(0)
+        val ts = runSetup {
+          spark.range(10).write.format("delta").saveAsTable("testDb.tbl")
+          sql("DESCRIBE HISTORY testDb.tbl").select("timestamp").head().getTimestamp(0)
+        }
 
         sql(s"SELECT * FROM testDb.tbl TIMESTAMP AS OF " +
           s"coalesce(CAST ('$ts' AS TIMESTAMP), current_date())")
@@ -761,7 +817,7 @@ class DeltaTimeTravelSuite extends QueryTest
   test("time travel support in SQL") {
     withTempDir { dir =>
       val tblLoc = dir.getCanonicalPath
-      val start = 1540415658000L
+      val start = System.currentTimeMillis() - 5.days.toMillis
       generateCommits(tblLoc, start, start + 20.minutes)
       val tableName = "testTable"
 
@@ -779,19 +835,26 @@ class DeltaTimeTravelSuite extends QueryTest
         val ex = intercept[VersionNotFoundException] {
           spark.sql(s"SELECT * from $tableName FOR VERSION AS OF 2")
         }
-        assert(ex.getMessage contains
-          "Cannot time travel Delta table to version 2. Available versions: [0, 1]")
+        checkError(
+          ex,
+          "DELTA_VERSION_NOT_FOUND",
+          sqlState = "22003",
+          parameters = Map("userVersion" -> "2", "earliest" -> "0", "latest" -> "1"))
+
+        val timeAtVersion0 = new Timestamp(start).toString
+        val timeAtVersion1 = new Timestamp(start + 20.minutes).toString
+        val timeAfterVersion2 = new Timestamp(start + 6.hours).toString
 
         checkAnswer(
-          spark.sql(s"SELECT * from $tableName FOR TIMESTAMP AS OF '2018-10-24 14:14:18'"),
+          spark.sql(s"SELECT * from $tableName FOR TIMESTAMP AS OF '$timeAtVersion0'"),
           spark.read.option("versionAsOf", 0).format("delta").load(tblLoc))
 
         checkAnswer(
-          spark.sql(s"SELECT * from $tableName TIMESTAMP AS OF '2018-10-24 14:34:18'"),
+          spark.sql(s"SELECT * from $tableName TIMESTAMP AS OF '$timeAtVersion1'"),
           spark.read.option("versionAsOf", 1).format("delta").load(tblLoc))
 
         val ex2 = intercept[DeltaErrors.TemporallyUnstableInputException] {
-          spark.sql(s"SELECT * from $tableName FOR TIMESTAMP AS OF '2018-10-24 20:14:18'")
+          spark.sql(s"SELECT * from $tableName FOR TIMESTAMP AS OF '$timeAfterVersion2'")
         }
 
         checkError(
@@ -799,9 +862,9 @@ class DeltaTimeTravelSuite extends QueryTest
           "DELTA_TIMESTAMP_GREATER_THAN_COMMIT",
           sqlState = "42816",
           parameters = Map(
-            "providedTimestamp" -> "2018-10-24 20:14:18.0",
-            "tableName" -> "2018-10-24 14:34:18.0",
-            "maximumTimestamp" -> "2018-10-24 14:34:18")
+            "providedTimestamp" -> s"$timeAfterVersion2",
+            "lastCommitTimestamp" -> s"$timeAtVersion1",
+            "maximumTimestamp" -> s"${timeAtVersion1.replaceFirst("\\.\\d+$", "")}") // exclude ms
         )
       }
     }
@@ -811,8 +874,8 @@ class DeltaTimeTravelSuite extends QueryTest
   test("SPARK-41154: Correct relation caching for queries with time travel spec") {
     val tblName = "tab"
     withTable(tblName) {
-      sql(s"CREATE TABLE $tblName USING DELTA AS SELECT 1 as c")
-      sql(s"INSERT INTO $tblName SELECT 2 as c")
+      setupSql(s"CREATE TABLE $tblName USING DELTA AS SELECT 1 as c")
+      setupSql(s"INSERT INTO $tblName SELECT 2 as c")
       checkAnswer(
         sql(s"""
           |SELECT * FROM $tblName VERSION AS OF '0'
@@ -826,7 +889,7 @@ class DeltaTimeTravelSuite extends QueryTest
   test("Dataframe-based time travel works with different timestamp precisions") {
     val tblName = "test_tab"
     withTable(tblName) {
-      sql(s"CREATE TABLE spark_catalog.default.$tblName (a int) USING DELTA")
+      setupSql(s"CREATE TABLE spark_catalog.default.$tblName (a int) USING DELTA")
       // Ensure that the current timestamp is different from the one in the table.
       Thread.sleep(1000)
       // Microsecond precision timestamp.
@@ -839,7 +902,7 @@ class DeltaTimeTravelSuite extends QueryTest
       val sdf = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss")
       val current_time_seconds = sdf.format(new java.sql.Timestamp(System.currentTimeMillis()))
 
-      sql(s"INSERT INTO spark_catalog.default.$tblName VALUES (1)")
+      setupSql(s"INSERT INTO spark_catalog.default.$tblName VALUES (1)")
       checkAnswer(spark.read.option("timestampAsOf", current_time_micros)
         .table(s"spark_catalog.default.$tblName"), Seq.empty)
       checkAnswer(spark.read.option("timestampAsOf", current_time_millis.toString)
@@ -848,8 +911,143 @@ class DeltaTimeTravelSuite extends QueryTest
         .table(s"spark_catalog.default.$tblName"), Seq.empty)
     }
   }
+
+  // Helper to generate a unique test table, commits, and timestamps for time travel blocking tests
+  def withTestTable(testBody: (String, String, String) => Unit): Unit = {
+    withTempDir { dir =>
+      val tblLoc = dir.getCanonicalPath
+      val tableName = "testTable"
+      withTable(tableName) {
+        // create six versions spaced 1 day apart
+        val start = System.currentTimeMillis() - 10.days.toMillis
+        generateCommits(
+          tblLoc,
+          start, // v0
+          start + 0.5.days, // v1
+          start + 1.days, // v2
+          start + 2.days, // v3
+          start + 2.5.days, // v4
+          start + 4.days, // v5
+          start + 5.days  // v6
+        )
+        // timestamps for v4 and v6
+        val t4 = new Timestamp(start + 2.5.days.toMillis).toString
+        val t6 = new Timestamp(start + 5.days.toMillis).toString
+
+        spark.sql(s"CREATE TABLE $tableName(id LONG) USING delta LOCATION '$tblLoc'")
+        spark.sql(s"ALTER TABLE $tableName" +
+          s" SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
+
+        testBody(tableName, t4, t6)
+      }
+    }
+  }
+
+  // Helper to assert whether a given SQL should or should not throw the retention exception
+  def assertBlocked(sql: String, shouldThrow: Boolean): Unit = {
+    val msg = "Cannot time travel beyond delta.deletedFileRetentionDuration"
+    if (shouldThrow) {
+      val ex = intercept[Exception]( spark.sql(sql) )
+      assert(ex.getMessage.contains(msg))
+    } else {
+      spark.sql(sql)  // must succeed
+    }
+  }
+
+  // 1) SELECT ... AS OF
+  test("Block time travel beyond deletedFileRetention") {
+    withTestTable { (tbl, t4, t6) =>
+      Seq(
+        s"SELECT * FROM $tbl VERSION AS OF 2" -> true,
+        s"SELECT * FROM $tbl TIMESTAMP AS OF '$t4'" -> true,
+        s"SELECT * FROM $tbl VERSION AS OF 5" -> false,
+        s"SELECT * FROM $tbl TIMESTAMP AS OF '$t6'" -> false
+      ).foreach { case (sql, fail) => assertBlocked(sql, fail) }
+
+      spark.sql(s"ALTER TABLE $tbl " +
+        s"SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 0 HOURS')")
+      // Even after lowering retention to zero, a simple select * should still work
+      // which references the latest version
+      assertBlocked(s"SELECT * FROM $tbl", false)
+      // After setting it to zero, any time travel will fail
+      Seq(
+        s"SELECT * FROM $tbl VERSION AS OF 5" -> true,
+        s"SELECT * FROM $tbl TIMESTAMP AS OF '$t6'" -> true
+      ).foreach { case (sql, fail) => assertBlocked(sql, fail) }
+    }
+  }
+
+  // 2) SELECT ... CHANGES AS OF
+  test("Block CDC beyond deletedFileRetention") {
+    withTestTable { (tbl, t4, t6) =>
+      Seq(
+        s"SELECT * FROM table_changes('$tbl', 2)" -> true,
+        s"SELECT * FROM table_changes('$tbl', '$t4')" -> true,
+        s"SELECT * FROM table_changes('$tbl', 5)" -> false,
+        s"SELECT * FROM table_changes('$tbl', '$t6')" -> false
+      ).foreach { case (sql, fail) => assertBlocked(sql, fail) }
+
+      spark.sql(s"ALTER TABLE $tbl " +
+        s"SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 0 HOURS')")
+      // After setting it to zero, any previous version will fail
+      Seq(
+        s"SELECT * FROM table_changes('$tbl', 5)" -> true,
+        s"SELECT * FROM table_changes('$tbl', '$t6')" -> true
+      ).foreach { case (sql, fail) => assertBlocked(sql, fail) }
+    }
+  }
+
+  // 3) RESTORE ... AS OF
+  test("Block restore table beyond deletedFileRetention") {
+    withTestTable { (tbl, t4, t6) =>
+      Seq(
+        s"RESTORE TABLE $tbl TO VERSION AS OF 2" -> true,
+        s"RESTORE TABLE $tbl TO TIMESTAMP AS OF '$t4'" -> true,
+        s"RESTORE TABLE $tbl TO VERSION AS OF 5" -> false,
+        s"RESTORE TABLE $tbl TO TIMESTAMP AS OF '$t6'" -> false
+      ).foreach { case (sql, fail) => assertBlocked(sql, fail) }
+
+      spark.sql(s"ALTER TABLE $tbl" +
+        s" SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 0 HOURS')")
+      // After setting it to zero, any previous version will fail
+      Seq(
+        s"RESTORE TABLE $tbl TO VERSION AS OF 5" -> true,
+        s"RESTORE TABLE $tbl TO TIMESTAMP AS OF '$t6'" -> true
+      ).foreach { case (sql, fail) => assertBlocked(sql, fail) }
+    }
+  }
+
+  // 4) CLONE ... AS OF
+  test("Block clone table beyond deletedFileRetention") {
+    withTestTable { (tbl, t4, t6) =>
+      val targets = Seq("targetTable1", "targetTable2", "targetTable3")
+
+      Seq(
+        s"CREATE TABLE ${targets(0)} SHALLOW CLONE $tbl VERSION AS OF 2" -> true,
+        s"CREATE TABLE ${targets(0)} SHALLOW CLONE $tbl TIMESTAMP AS OF '$t4'" -> true,
+        s"CREATE TABLE ${targets(0)} SHALLOW CLONE $tbl VERSION AS OF 5" -> false,
+        s"CREATE TABLE ${targets(1)} SHALLOW CLONE $tbl TIMESTAMP AS OF '$t6'" -> false
+      ).foreach { case (sql, fail) => assertBlocked(sql, fail) }
+
+      spark.sql(s"ALTER TABLE $tbl" +
+        s" SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 0 HOURS')")
+      // After setting it to zero, any previous version will fail
+      Seq(
+        s"CREATE TABLE ${targets(0)} SHALLOW CLONE $tbl VERSION AS OF 5" -> true,
+        s"CREATE TABLE ${targets(0)} SHALLOW CLONE $tbl TIMESTAMP AS OF '$t6'" -> true
+      ).foreach { case (sql, fail) => assertBlocked(sql, fail) }
+    }
+  }
 }
 
 class DeltaTimeTravelWithCatalogOwnedBatch1Suite extends DeltaTimeTravelSuite {
   override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(1)
+}
+
+class DeltaTimeTravelWithCatalogOwnedBatch2Suite extends DeltaTimeTravelSuite {
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
+}
+
+class DeltaTimeTravelWithCatalogOwnedBatch100Suite extends DeltaTimeTravelSuite {
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(100)
 }

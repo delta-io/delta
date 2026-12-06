@@ -19,23 +19,29 @@ package org.apache.spark.sql.delta.files
 import scala.collection.mutable.ListBuffer
 
 import org.apache.spark.sql.delta._
+import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.constraints.{Constraint, Constraints, DeltaInvariantCheckerExec}
+import org.apache.spark.sql.delta.expressions.EncodeNestedVariantAsZ85String
 import org.apache.spark.sql.delta.hooks.AutoCompact
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.perf.DeltaOptimizedWriterExec
 import org.apache.spark.sql.delta.schema._
+import org.apache.spark.sql.delta.shims.VariantShreddingShims
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.sources.DeltaSQLConf.DELTA_COLLECT_STATS_USING_TABLE_SCHEMA
 import org.apache.spark.sql.delta.stats.{
   DeltaJobStatisticsTracker,
-  StatisticsCollection
+  StatisticsCollection,
+  StatsCollectionUtils
 }
+import org.apache.spark.sql.delta.util.TableParquetVersionOption
+import org.apache.spark.sql.delta.util.Utils
 import org.apache.spark.sql.util.ScalaExtensions._
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
@@ -56,19 +62,27 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
 
   protected var hasWritten = false
 
-  private[delta] val deltaDataSubdir =
-    if (spark.sessionState.conf.getConf(DeltaSQLConf.WRITE_DATA_FILES_TO_SUBDIR)) {
-      Some("data")
-    } else None
+  private[delta] val deltaDataSubdir = TransactionalWrite.deltaDataSubdir(spark.sessionState.conf)
 
-  protected def getCommitter(outputPath: Path): DelayedCommitProtocol =
-    new DelayedCommitProtocol("delta", outputPath.toString, None, deltaDataSubdir)
+  // It's okay to make this a lazy val. Once this is read, the metadata will be marked as read
+  // and can't be changed again within the transaction, otherwise it will throw an exception.
+  private lazy val randomizeFilePrefixes =
+    DeltaConfigs.RANDOMIZE_FILE_PREFIXES.fromMetaData(metadata)
+  private lazy val randomPrefixLength = DeltaConfigs.RANDOM_PREFIX_LENGTH.fromMetaData(metadata)
+
+  protected def getCommitter(outputPath: Path): DelayedCommitProtocol = {
+    // We force the use of random prefixes in column mapping modes.
+    // Note that here we need to use the txn metadata instead of the snapshot's metadata
+    val prefixLengthOpt = Utils.getRandomPrefixLengthOpt(
+      randomizeFilePrefixes, metadata.columnMappingMode, randomPrefixLength)
+    new DelayedCommitProtocol("delta", outputPath.toString, prefixLengthOpt, deltaDataSubdir)
+  }
 
   /** Makes the output attributes nullable, so that we don't write unreadable parquet files. */
   protected def makeOutputNullable(output: Seq[Attribute]): Seq[Attribute] = {
     output.map {
       case ref: AttributeReference =>
-        val nullableDataType = SchemaUtils.typeAsNullable(ref.dataType)
+        val nullableDataType = SchemaUtils.typeAsFullyNullable(ref.dataType)
         ref.copy(dataType = nullableDataType, nullable = true)(ref.exprId, ref.qualifier)
       case attr => attr.withNullability(true)
     }
@@ -116,7 +130,7 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
 
     // Validate that write columns for Row IDs have the correct name.
     RowId.throwIfMaterializedRowIdColumnNameIsInvalid(
-      normalizedData, metadata, protocol, deltaLog.tableId)
+      normalizedData, metadata, protocol, deltaLog.unsafeVolatileTableId)
 
     val nullAsDefault = options.isDefined &&
       options.get.options.contains(ColumnWithDefaultExprUtils.USE_NULL_AS_DEFAULT_DELTA_OPTION)
@@ -314,7 +328,8 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
       statsDataSchema: Seq[Attribute],
       statsCollection: StatisticsCollection): (Expression, Seq[Attribute]) = {
     val resolvedPlan = DataFrameUtils.ofRows(spark, LocalRelation(statsDataSchema))
-      .select(to_json(statsCollection.statsCollector))
+      .select(to_json(Column(
+        EncodeNestedVariantAsZ85String(statsCollection.statsCollector.expr))))
       .queryExecution.analyzed
 
     // We have to use the new attributes with regenerated attribute IDs, because the Analyzer
@@ -355,9 +370,12 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
           }
         }
         override def outputAttributeSchema: StructType = outputStatsCollectionSchema.toStructType
+        override def outputUsesPhysicalNames: Boolean = true
         override val spark: SparkSession = data.sparkSession
         override val statsColumnSpec = StatisticsCollection.configuredDeltaStatsColumnSpec(metadata)
         override val protocol: Protocol = newProtocol.getOrElse(snapshot.protocol)
+        override def getDataSkippingStringPrefixLength: Int =
+          StatsCollectionUtils.getDataSkippingStringPrefixLength(spark, metadata)
       }
       val (statsColExpr, newOutputStatsCollectionSchema) =
         getStatsColExpr(outputStatsCollectionSchema, statsCollection)
@@ -415,6 +433,7 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
 
     val constraints =
       Constraints.getAll(metadata, spark) ++ generatedColumnConstraints ++ additionalConstraints
+    Constraints.validateCheckConstraints(spark, constraints, deltaLog, metadata.schema)
 
     val identityTrackerOpt = IdentityColumn.createIdentityColumnStatsTracker(
       spark,
@@ -454,17 +473,28 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
       }
 
       // Iceberg spec requires partition columns in data files
-      val writePartitionColumns = IcebergCompat.isAnyEnabled(metadata)
+      val writePartitionColumns = IcebergCompat.isAnyEnabled(metadata) ||
+        protocol.isFeatureSupported(MaterializePartitionColumnsTableFeature) ||
+        DeltaConfigs.WRITE_PARTITION_COLUMNS_TO_PARQUET.fromMetaData(metadata).getOrElse(true)
       // Retain only a minimal selection of Spark writer options to avoid any potential
       // compatibility issues
-      val options = (writeOptions match {
+      val filteredOptions = (writeOptions match {
         case None => Map.empty[String, String]
         case Some(writeOptions) =>
           writeOptions.options.filterKeys { key =>
             key.equalsIgnoreCase(DeltaOptions.MAX_RECORDS_PER_FILE) ||
-              key.equalsIgnoreCase(DeltaOptions.COMPRESSION)
+              key.equalsIgnoreCase(DeltaOptions.COMPRESSION) ||
+              key.equalsIgnoreCase(DeltaOptions.PARQUET_VERSION) ||
+              key.equalsIgnoreCase(DeltaOptions.PARQUET_OUTPUT_TIMESTAMP_TYPE)
           }.toMap
       }) + (DeltaOptions.WRITE_PARTITION_COLUMNS -> writePartitionColumns.toString)
+      val options = filteredOptions ++
+        VariantShreddingShims.getVariantInferShreddingSchemaOptions(
+          DeltaConfigs.ENABLE_VARIANT_SHREDDING.fromMetaData(metadata)) ++
+        TableParquetVersionOption.getWriterOptions(
+          spark = spark,
+          writerOptions = filteredOptions,
+          tableProperties = metadata.configuration)
 
       try {
         DeltaFileFormatWriter.write(
@@ -487,6 +517,8 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
         case InnerInvariantViolationException(violationException) =>
           // Pull an InvariantViolationException up to the top level if it was the root cause.
           throw violationException
+        case e if EmptySchemaWriteException.isEmptySchemaWriteException(e) =>
+          EmptySchemaWriteException.throwEmptySchemaWriteException(e, metadata)
       }
       statsTrackers.foreach {
         case tracker: BasicWriteJobStatsTracker =>
@@ -552,6 +584,9 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
 }
 
 object TransactionalWrite {
+  private[delta] def deltaDataSubdir(conf: SQLConf): Option[String] =
+    if (conf.getConf(DeltaSQLConf.WRITE_DATA_FILES_TO_SUBDIR)) Some("data") else None
+
   def shouldOptimizeWrite(metadata: Metadata, sessionConf: SQLConf): Boolean = {
     sessionConf.getConf(DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED)
       .orElse(DeltaConfigs.OPTIMIZE_WRITE.fromMetaData(metadata))

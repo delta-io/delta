@@ -20,7 +20,6 @@ import java.io.File
 
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.commands.optimize.OptimizeMetrics
-import org.apache.spark.sql.delta.deletionvectors.PersistentDVEnabled
 import org.apache.spark.sql.delta.hooks.AutoCompact
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
@@ -74,11 +73,11 @@ trait RowTrackingCompactionTestsBase
       val deltaLog = DeltaLog.forTable(spark, dir)
       val snapshot = deltaLog.update()
       val materializedRowIdColName = MaterializedRowId.getMaterializedColumnNameOrThrow(
-        snapshot.protocol, snapshot.metadata, deltaLog.tableId)
+        snapshot.protocol, snapshot.metadata, deltaLog.unsafeVolatileTableId)
       df = df.withMaterializedRowIdColumn(materializedRowIdColName, col("value"))
       val materializedRowCommitVersionColName =
         MaterializedRowCommitVersion.getMaterializedColumnNameOrThrow(
-          snapshot.protocol, snapshot.metadata, deltaLog.tableId)
+          snapshot.protocol, snapshot.metadata, deltaLog.unsafeVolatileTableId)
       df = df.withMaterializedRowCommitVersionColumn(
         materializedRowCommitVersionColName, col("value"))
     }

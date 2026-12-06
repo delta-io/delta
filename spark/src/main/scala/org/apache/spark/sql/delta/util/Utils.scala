@@ -18,10 +18,13 @@ package org.apache.spark.sql.delta.util
 
 import scala.util.Random
 
-import org.apache.spark.sql.delta.DeltaConfigs
+import org.apache.spark.sql.delta.{DeltaColumnMappingMode, DeltaConfigs, DeltaLog, NoMapping}
 import org.apache.spark.sql.delta.actions.Metadata
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.{functions, Column, Dataset}
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.ElementAt
 
 /**
@@ -46,9 +49,56 @@ object Utils {
     }
   }
 
+  /**
+   * Returns the length of the random prefix directory under which new data files of a Delta
+   * table are written, or None to write them without one. Callers use it to decide the
+   * directory prefix of the new data files they write.
+   *
+   * Unlike [[getRandomPrefixLength]], which only honors `delta.randomizeFilePrefixes`, this
+   * method also forces a random prefix when column mapping is enabled.
+   */
+  private[delta] def getRandomPrefixLengthOpt(metadata: Metadata): Option[Int] = {
+    getRandomPrefixLengthOpt(
+      randomizeFilePrefixes = DeltaConfigs.RANDOMIZE_FILE_PREFIXES.fromMetaData(metadata),
+      columnMappingMode = metadata.columnMappingMode,
+      randomPrefixLength = DeltaConfigs.RANDOM_PREFIX_LENGTH.fromMetaData(metadata))
+  }
+
+  /**
+   * Same as `getRandomPrefixLengthOpt(metadata)`, for callers that have already read the table
+   * properties. `columnMappingMode` is evaluated only when `randomizeFilePrefixes` is false, and
+   * `randomPrefixLength` only when a random prefix is used.
+   */
+  private[delta] def getRandomPrefixLengthOpt(
+      randomizeFilePrefixes: Boolean,
+      columnMappingMode: => DeltaColumnMappingMode,
+      randomPrefixLength: => Int): Option[Int] = {
+    if (randomizeFilePrefixes || columnMappingMode != NoMapping) {
+      Some(randomPrefixLength)
+    } else {
+      None
+    }
+  }
+
   /** Generates a string created of `randomPrefixLength` alphanumeric characters. */
   def getRandomPrefix(numChars: Int): String = {
     Random.alphanumeric.take(numChars).mkString
+  }
+
+  /**
+   * Construct a delta log from either the catalog table or a path.
+   *
+   * If catalogTableOpt is defined, use it to construct the delta log; otherwise, fall back to use
+   * path-based delta log construction.
+   */
+  def getDeltaLogFromTableOrPath(
+      sparkSession: SparkSession,
+      catalogTableOpt: Option[CatalogTable],
+      path: Path,
+      options: Map[String, String] = Map.empty): DeltaLog = {
+    catalogTableOpt
+      .map(catalogTable => DeltaLog.forTable(sparkSession, catalogTable, options))
+      .getOrElse(DeltaLog.forTable(sparkSession, path, options))
   }
 
   /**

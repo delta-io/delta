@@ -17,29 +17,48 @@
 package org.apache.spark.sql.delta.actions
 
 // scalastyle:off import.ordering.noEmptyLine
+import java.io.StringWriter
 import java.net.URI
 import java.sql.Timestamp
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+import scala.annotation.meta.getter
 import scala.annotation.tailrec
 import scala.collection.JavaConverters._
 import scala.collection.mutable
+import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
+import com.databricks.spark.util.TagDefinition
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.ClassicColumnConversions._
+import org.apache.spark.sql.delta.amt.{AMTPassthrough, AMTUtils}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
+import org.apache.spark.sql.delta.metering.{DeltaLogging, DeltaLoggingProvider}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.util.{DeltaFileOperations, JsonUtils, Utils => DeltaUtils}
+import org.apache.spark.sql.delta.stats.{DeltaStatistics, StatsTightness}
+import org.apache.spark.sql.delta.stats.DeltaStatistics.{TIGHT_BOUNDS, TIGHT_STATS}
+import org.apache.spark.sql.delta.util.{DeltaEncoder, DeltaFileOperations, JsonUtils, Utils => DeltaUtils}
 import org.apache.spark.sql.delta.util.FileNames
+import org.apache.spark.sql.delta.util.PartitionUtils
 import com.fasterxml.jackson.annotation._
 import com.fasterxml.jackson.annotation.JsonInclude.Include
-import com.fasterxml.jackson.core.JsonGenerator
+import com.fasterxml.jackson.core.{JsonGenerator, JsonParser, JsonToken}
 import com.fasterxml.jackson.databind._
 import com.fasterxml.jackson.databind.annotation.{JsonDeserialize, JsonSerialize}
 import com.fasterxml.jackson.databind.node.ObjectNode
-import io.delta.storage.commit.actions.{AbstractCommitInfo, AbstractMetadata, AbstractProtocol}
+import io.delta.storage.commit.actions.{
+  AbstractCommitInfo => StorageAbstractCommitInfo,
+  AbstractDomainMetadata => StorageAbstractDomainMetadata,
+  AbstractMetadata => StorageAbstractMetadata,
+  AbstractProtocol => StorageAbstractProtocol
+}
+import org.apache.spark.sql.delta.v2.interop.{
+  AbstractCommitInfo => SparkAbstractCommitInfo,
+  AbstractMetadata => SparkAbstractMetadata,
+  AbstractProtocol => SparkAbstractProtocol
+}
 import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.internal.Logging
@@ -48,10 +67,11 @@ import org.apache.spark.sql.{Column, Encoder, SparkSession}
 import org.apache.spark.sql.catalyst.ScalaReflection
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.apache.spark.util.Utils
 
-object Action {
+object Action extends DeltaLogging {
   /**
    * The maximum version of the protocol that this version of Delta understands by default.
    *
@@ -60,6 +80,24 @@ object Action {
   private[actions] val readerVersion = TableFeatureProtocolUtils.TABLE_FEATURES_MIN_READER_VERSION
   private[actions] val writerVersion = TableFeatureProtocolUtils.TABLE_FEATURES_MIN_WRITER_VERSION
   private[actions] val protocolVersion: Protocol = Protocol(readerVersion, writerVersion)
+
+  // We can't extend the [[Action]] class itself since it affects serialization.
+  // Instead, we add a wrapper here as a helper method for logging.
+  override def recordDeltaEvent(
+      provider: DeltaLoggingProvider,
+      opType: String,
+      tags: Map[TagDefinition, String] = Map.empty,
+      data: AnyRef = null,
+      path: Option[Path] = None): Unit = {
+    super.recordDeltaEvent(provider, opType, tags, data, path)
+  }
+
+  override def recordDeltaEventOncePerTable(
+      provider: DeltaLoggingProvider,
+      opType: String,
+      data: => AnyRef = null): Unit = {
+    super.recordDeltaEventOncePerTable(provider, opType, data)
+  }
 
   /**
    * The maximum protocol version we are currently allowed to use, with or without all recognized
@@ -73,6 +111,45 @@ object Action {
       protocolVersion.withFeatures(featuresToAdd)
     } else {
       protocolVersion
+    }
+  }
+
+  /**
+   * Normalizes partition values to typed Literals. This method is serializable and does not
+   * require SparkSession, so it can be used inside UDFs for parallel processing.
+   *
+   * @param rawPartitionValues Map of partition column names to their string values.
+   * @param partitionSchema Schema defining the data types for each partition column.
+   * @param timeZoneId The Spark session time zone ID. This should ALWAYS be the session timezone
+   *                   to ensure consistent parsing between read and write paths.
+   * @param parseToTypedLiterals Whether to parse partition values to their actual types.
+   *                             When false, verbatim value from the log action is returned in a
+   *                             String Literal.
+   * @param failOnParsingError If true, throw the exception if parsing fails.
+   *                           If false, return the raw partition values as string Literals.
+   * @return Map of partition column names to their literal values.
+   */
+  def normalizePartitionValues(
+      rawPartitionValues: Map[String, String],
+      partitionSchema: StructType,
+      timeZoneId: String,
+      parseToTypedLiterals: Boolean,
+      failOnParsingError: Boolean): Map[String, Literal] = {
+    def parseToStringLiterals = rawPartitionValues.map { case (k, v) => (k, Literal(v)) }
+    if (parseToTypedLiterals) {
+      try {
+        PartitionUtils.parsePartitionValues(
+          rawPartitionValues, partitionSchema, timeZoneId, validatePartitionColumns = true)
+      } catch {
+        case NonFatal(e) =>
+          if (failOnParsingError) {
+            throw e
+          } else {
+            parseToStringLiterals
+          }
+      }
+    } else {
+      parseToStringLiterals
     }
   }
 
@@ -106,6 +183,41 @@ object Action {
 
   lazy val logSchema = ExpressionEncoder[SingleAction]().schema
   lazy val addFileSchema = logSchema("add").dataType.asInstanceOf[StructType]
+
+  /**
+   * Same as [[logSchema]], but with a user-specified add.stats_parsed column. This is useful for
+   * reading parquet checkpoint files that provide add.stats_parsed instead of add.stats.
+   */
+  def logSchemaWithAddStatsParsed(statsParsed: StructField): StructType = {
+    val logAddSchema = logSchema("add").dataType.asInstanceOf[StructType]
+    val fields = logSchema.map { f =>
+      if (f.name == "add") f.copy(dataType = logAddSchema.add(statsParsed)) else f
+    }
+    StructType(fields)
+  }
+
+  /**
+   * Returns the tag value corresponding to a given `key`.
+   * This method throws [[DeltaErrors.tagCouldNotBeParsedException]] exception
+   * if the value is not a valid json or if it cannot be parsed to type `T`.
+   *
+   * @param key key for which we want the extra attribute value
+   * @tparam T value type
+   * @return None if the given key is not present, else returns the corresponding value of type `T`
+   *         from the stored json version of the value for the given key.
+   */
+  def getDeserializedValueForTag[T: Manifest](
+      tags: Map[String, String],
+      key: String): Option[T] = {
+    Option(tags).flatMap(_.get(key)).map { serializedValue =>
+      try {
+        JsonUtils.fromJson[T](serializedValue)
+      } catch {
+        case NonFatal(e) =>
+          throw DeltaErrors.tagCouldNotBeParsedException(key, tags, e)
+      }
+    }
+  }
 }
 
 /**
@@ -116,6 +228,11 @@ object Action {
 sealed trait Action {
   def wrap: SingleAction
   def json: String = JsonUtils.toJson(wrap)
+}
+
+/** An action that can be included in an AMT [[Checkpoint]]. */
+sealed trait AMTCheckpointAction {
+  def wrapAsAMTCheckpointSingleAction: AMTCheckpointSingleAction
 }
 
 /**
@@ -138,7 +255,9 @@ case class Protocol private (
     @JsonInclude(Include.NON_ABSENT)
     writerFeatures: Option[Set[String]])
   extends Action
-  with AbstractProtocol
+  with AMTCheckpointAction
+  with SparkAbstractProtocol
+  with StorageAbstractProtocol
   with TableFeatureSupport {
   // Correctness check
   // Reader and writer versions must match the status of reader and writer features
@@ -156,6 +275,9 @@ case class Protocol private (
   }
 
   override def wrap: SingleAction = SingleAction(protocol = this)
+
+  override def wrapAsAMTCheckpointSingleAction: AMTCheckpointSingleAction =
+    AMTCheckpointSingleAction(protocol = this)
 
   /**
    * Return a reader-friendly string representation of this Protocol.
@@ -179,6 +301,19 @@ case class Protocol private (
     }
   }
 
+  /**
+   * Return a map that contains the protocol versions and supported features of this Protocol.
+   */
+  @JsonIgnore
+  private[delta] lazy val fieldsForLogging: Map[String, Any] = {
+    Map(
+      "minReaderVersion" -> minReaderVersion, // Number
+      "minWriterVersion" -> minWriterVersion, // Number
+      "supportedFeatures" ->
+        implicitlyAndExplicitlySupportedFeatures.map(_.name).toSeq.sorted // Array[String]
+    )
+  }
+
   override def toString: String = s"Protocol($simpleString)"
 
   override def getMinReaderVersion: Int = minReaderVersion
@@ -190,7 +325,7 @@ case class Protocol private (
   override def getWriterFeatures: java.util.Set[String] = writerFeatures.map(_.asJava).orNull
 }
 
-object Protocol {
+object Protocol extends DeltaLogging {
   import TableFeatureProtocolUtils._
 
   val MIN_READER_VERSION_PROP = "delta.minReaderVersion"
@@ -553,6 +688,100 @@ object Protocol {
       }
     }
   }
+
+  /**
+   * Asserts that the client is up to date with the protocol and allowed to read the table that is
+   * using the given `protocol`.
+   */
+  private[delta] def protocolRead(
+      spark: SparkSession,
+      protocol: Protocol,
+      tablePath: String,
+      loggingProvider: DeltaLoggingProvider): Unit = {
+    protocolCheck(spark, protocol, "read", tablePath, loggingProvider)
+  }
+
+
+  /**
+   * Asserts the highest protocol supported by this client is not less than what required by the
+   * table for performing read or write operations. This ensures the client to support a
+   * greater-or-equal protocol versions and recognizes/supports all features enabled by the table.
+   *
+   * The operation type to be checked is passed as a string in `readOrWrite`. Valid values are
+   * `read` and `write`.
+   */
+  private[delta] def protocolCheck(
+      spark: SparkSession,
+      tableProtocol: Protocol,
+      readOrWrite: String,
+      tablePath: String,
+      loggingProvider: DeltaLoggingProvider): Unit = {
+    val unsupportedTestFeatures =
+      if (spark.conf.get(DeltaSQLConf.UNSUPPORTED_TESTING_FEATURES_ENABLED)) {
+        TableFeature.testUnsupportedFeatures.toSeq
+      } else {
+        Seq.empty
+      }
+
+    val clientSupportedProtocol =
+      Action.supportedProtocolVersion(featuresToExclude = unsupportedTestFeatures)
+    // Depending on the operation, pull related protocol versions out of Protocol objects.
+    // `getEnabledFeatures` is a pointer to pull reader/writer features out of a Protocol.
+    val (clientSupportedVersions, tableRequiredVersion, getEnabledFeatures) = readOrWrite match {
+      case "read" => (
+        Action.supportedReaderVersionNumbers,
+        tableProtocol.minReaderVersion,
+        (f: Protocol) => f.readerFeatureNames)
+      case "write" => (
+        Action.supportedWriterVersionNumbers,
+        tableProtocol.minWriterVersion,
+        (f: Protocol) => f.writerFeatureNames)
+      case _ =>
+        throw new IllegalArgumentException("Table operation must be either `read` or `write`.")
+    }
+
+    // Check is complete when both the protocol version and all referenced features are supported.
+    val clientSupportedFeatureNames = getEnabledFeatures(clientSupportedProtocol)
+    val tableEnabledFeatureNames = getEnabledFeatures(tableProtocol)
+    if (tableEnabledFeatureNames.subsetOf(clientSupportedFeatureNames) &&
+      clientSupportedVersions.contains(tableRequiredVersion)) {
+      return
+    }
+
+    // Otherwise, either the protocol version, or few features referenced by the table, is
+    // unsupported.
+    val clientUnsupportedFeatureNames =
+      tableEnabledFeatureNames.diff(clientSupportedFeatureNames)
+    // Prepare event log constants and the appropriate error message handler.
+    val (opType, versionKey, unsupportedFeaturesException) = readOrWrite match {
+      case "read" => (
+          "delta.protocol.failure.read",
+          "minReaderVersion",
+          DeltaErrors.unsupportedReaderTableFeaturesInTableException _)
+      case "write" => (
+          "delta.protocol.failure.write",
+          "minWriterVersion",
+          DeltaErrors.unsupportedWriterTableFeaturesInTableException _)
+    }
+    recordDeltaEvent(
+      loggingProvider,
+      opType,
+      data = Map(
+        "clientVersion" -> clientSupportedVersions.max,
+        versionKey -> tableRequiredVersion,
+        "clientFeatures" -> clientSupportedFeatureNames.mkString(","),
+        "clientUnsupportedFeatures" -> clientUnsupportedFeatureNames.mkString(",")))
+    if (!clientSupportedVersions.contains(tableRequiredVersion)) {
+      throw new InvalidProtocolVersionException(
+        tablePath,
+        tableProtocol.minReaderVersion,
+        tableProtocol.minWriterVersion,
+        Action.supportedReaderVersionNumbers.toSeq,
+        Action.supportedWriterVersionNumbers.toSeq)
+    } else {
+      throw unsupportedFeaturesException(tablePath, clientUnsupportedFeatureNames)
+    }
+  }
 }
 
 /**
@@ -563,8 +792,10 @@ case class SetTransaction(
     appId: String,
     version: Long,
     @JsonDeserialize(contentAs = classOf[java.lang.Long])
-    lastUpdated: Option[Long]) extends Action {
+    lastUpdated: Option[Long]) extends Action with AMTCheckpointAction {
   override def wrap: SingleAction = SingleAction(txn = this)
+  override def wrapAsAMTCheckpointSingleAction: AMTCheckpointSingleAction =
+    AMTCheckpointSingleAction(txn = this)
 }
 
 /**
@@ -580,8 +811,18 @@ case class SetTransaction(
 case class DomainMetadata(
     domain: String,
     configuration: String,
-    removed: Boolean) extends Action {
+    removed: Boolean)
+  extends Action
+  with AMTCheckpointAction
+  with StorageAbstractDomainMetadata {
+
   override def wrap: SingleAction = SingleAction(domainMetadata = this)
+  override def wrapAsAMTCheckpointSingleAction: AMTCheckpointSingleAction =
+    AMTCheckpointSingleAction(domainMetadata = this)
+
+  override def getDomain: String = domain
+  override def getConfiguration: String = configuration
+  override def isRemoved: Boolean = removed
 }
 
 /** Actions pertaining to the addition and removal of files. */
@@ -624,11 +865,82 @@ sealed trait FileAction extends Action {
   def getTag(tagName: String): Option[String] = Option(tags).flatMap(_.get(tagName))
 
 
+  /**
+   * Return partition values as literals, optionally parsed to their actual data types.
+   * When `parseToTypedLiterals` is true, partition values are parsed to their actual
+   * types for comparison purposes. When false, they are returned as string literals,
+   * using verbatim value written in the action.
+   *
+   * @param deltaLog Identifies the table for logging events, which are recorded once per table
+   *                 and opType. May be null if unavailable, in which case no events are recorded.
+   * @param errorOpType Prefix for logging event opTypes.
+   * @param errorData Extra fields to include in logging events.
+   * @return Map of partition column names to literals.
+   */
+  private[delta] def normalizedPartitionValues(
+      spark: SparkSession,
+      partitionSchema: StructType,
+      parseToTypedLiterals: Boolean,
+      deltaLog: DeltaLog,
+      errorOpType: String,
+      errorData: => Map[String, Any]): Map[String, Literal] = {
+    val timeZone = spark.sessionState.conf.sessionLocalTimeZone
+
+    try {
+      val partitionValueLiterals = Action.normalizePartitionValues(
+        partitionValues,
+        partitionSchema,
+        timeZone,
+        parseToTypedLiterals && partitionSchema.nonEmpty,
+        failOnParsingError = true)
+
+      if (parseToTypedLiterals && partitionSchema.nonEmpty) {
+        val stringNormalizedPartitionValues = partitionValueLiterals.map {
+          case (k, v) => (k, PartitionUtils.literalToNormalizedString(
+            v,
+            Some(timeZone),
+            useUtcNormalizedTimestamp = true))
+        }
+        if (stringNormalizedPartitionValues != partitionValues) {
+          Action.recordDeltaEventOncePerTable(
+            deltaLog,
+            opType = errorOpType + ".unnormalizedValuesExist",
+            data = errorData
+          )
+        }
+      }
+      partitionValueLiterals
+    } catch {
+      case NonFatal(e) =>
+        val opTypeSuffix = PartitionUtils.classifyPartitionValueParsingError(e)
+        Action.recordDeltaEventOncePerTable(
+          deltaLog,
+          opType = errorOpType + ".partitionValueParsingError" + opTypeSuffix,
+          data = errorData ++ Map(
+            "exceptionMessage" -> e.getMessage,
+            "timeZone" -> timeZone
+          )
+        )
+        if (spark.conf.get(DeltaSQLConf.DELTA_FAIL_ON_PARTITION_VALUE_PARSING_ERROR)) {
+          throw e
+        }
+        partitionValues.map { case (k, v) => (k, Literal(v)) }
+    }
+  }
+
   /** Returns the [[SparkPath]] for this file action. */
   def sparkPath: SparkPath = SparkPath.fromUrlString(path)
 
   /** Returns the [[Path]] for this file action (not URL-encoded). */
   def toPath: Path = sparkPath.toPath
+
+  /** Returns the absolute [[Path]] for this file action (not URL-encoded). */
+  def absolutePath(snapshot: SnapshotDescriptor): Path = {
+    // dataPath is not URL-encoded.
+    val dataPath: Path = snapshot.dataPath
+    // this.path is a URL-encoded String, that is either the relative or absolute path.
+    DeltaFileOperations.absolutePath(dataPath.toString, path)
+  }
 
   /** Returns the absolute [[Path]] for this file action (not URL-encoded). */
   def absolutePath(deltaLog: DeltaLog): Path = {
@@ -639,9 +951,69 @@ sealed trait FileAction extends Action {
   }
 }
 
+object FileAction {
+  /** The path unique tuple in delta log actions: (parquet file, deletion vector id). */
+  final case class UniqueFileActionTuple private (fileURI: URI, deletionVectorId: Option[String])
+
+  /**
+   * Whether deletion vectors should be reconciled by their normalized object identity for the
+   * given table (see [[DeletionVectorDescriptor.uniqueId]]).
+   *
+   * @param metadata the table metadata.
+   * @param protocol the table protocol.
+   */
+  def useDeletionVectorObjectIdentity(
+      metadata: Metadata,
+      protocol: Protocol,
+      spark: SparkSession): Boolean =
+    AMTUtils.amtSupported(protocol, isPreviewCompatible = true) ||
+      spark.conf.get(DeltaSQLConf.DELETION_VECTORS_USE_OBJECT_IDENTITY_FOR_NON_AMT)
+
+  /**
+   * The same as the `(metadata, protocol, spark)` overload, for the metadata and protocol of
+   * `snapshot`.
+   *
+   * @param snapshot the table snapshot.
+   */
+  def useDeletionVectorObjectIdentity(
+      snapshot: SnapshotDescriptor,
+      spark: SparkSession): Boolean =
+    useDeletionVectorObjectIdentity(snapshot.metadata, snapshot.protocol, spark)
+
+  /**
+   * The unique tuple `(parquet file, deletion vector id)` of a file action, as a method on
+   * [[AddFile]] / [[RemoveFile]]. See [[DeletionVectorDescriptor.uniqueId]] for the
+   * `useObjectIdentity` semantics.
+   */
+  implicit class FileActionUniqueTupleOps(val action: FileAction) {
+    def toUniqueFileActionTuple(
+        tableRoot: Path,
+        useObjectIdentity: Boolean): UniqueFileActionTuple =
+      UniqueFileActionTuple(
+        action.pathAsUri,
+        Option(action.deletionVector).map(_.uniqueId(tableRoot, useObjectIdentity)))
+  }
+
+  /**
+   * Whether `action` is an [[AddFile]] or a [[RemoveFile]], the file actions an AMT manifest
+   * commit reads from its tree rather than from its log file.
+   */
+  private[delta] def isAddOrRemove(action: Action): Boolean = action match {
+    case _: AddFile | _: RemoveFile => true
+    case _ => false
+  }
+}
+
+/**
+ * The fields [[HasNumRecords]] reads from a file's stats JSON. `tightBounds` and `tightStats` are
+ * the two tightness flags. `tightBounds` doesn't cover timestamp bounds, which may be truncated
+ * to milliseconds. `tightStats`, which only `adaptiveMetadata-dev` tables have, covers them too,
+ * and its files keep timestamp bounds exact. See [[StatsTightness]].
+ */
 case class ParsedStatsFields(
   numLogicalRecords: Option[Long],
-  tightBounds: Option[Boolean])
+  tightBounds: Option[Boolean],
+  tightStats: Option[Boolean])
 
 /**
  * Common trait for AddFile and RemoveFile actions providing methods for the computation of
@@ -656,15 +1028,17 @@ trait HasNumRecords {
   protected lazy val parsedStatsFields: Option[ParsedStatsFields] = Option(stats).collect {
     case stats if stats.nonEmpty =>
       val node = new ObjectMapper().readTree(stats)
-      val numLogicalRecords = if (node.has("numRecords")) {
-        Some(node.get("numRecords")).filterNot(_.isNull).map(_.asLong())
+      val numLogicalRecords = if (node.has(DeltaStatistics.NUM_RECORDS)) {
+        Some(node.get(DeltaStatistics.NUM_RECORDS)).filterNot(_.isNull).map(_.asLong())
           .map(_ - numDeletedRecords)
       } else None
-      val tightBounds = if (node.has("tightBounds")) {
-        Some(node.get("tightBounds")).filterNot(_.isNull).map(_.asBoolean())
-      } else None
+      def booleanField(name: String): Option[Boolean] =
+        Option(node.get(name)).filterNot(_.isNull).map(_.asBoolean())
 
-      ParsedStatsFields(numLogicalRecords, tightBounds)
+      ParsedStatsFields(
+        numLogicalRecords,
+        booleanField(DeltaStatistics.TIGHT_BOUNDS),
+        booleanField(DeltaStatistics.TIGHT_STATS))
   }
 
   /** Returns the number of logical records, which do not include those marked as deleted. */
@@ -698,10 +1072,31 @@ trait HasNumRecords {
   @JsonIgnore
   def deletedToPhysicalRecordsRatio: Option[Double] = logicalToPhysicalRecordsRatio.map(1.0d - _)
 
-  /** Returns whether the statistics are tight or wide. */
+  /**
+   * Returns whether the statistics are tight or wide: the effective tight-bounds flag, which falls
+   * back to `tightStats` for a file that has only that flag. The fallback is safe because
+   * `tightStats` is the stricter flag: `tightStats = true` implies tight bounds, and
+   * `tightStats = false` makes the file read as wide, which is always correct. See
+   * [[StatsTightness]].
+   */
   @JsonIgnore
   @transient
-  lazy val tightBounds: Option[Boolean] = parsedStatsFields.flatMap(_.tightBounds)
+  lazy val tightBounds: Option[Boolean] =
+    parsedStatsFields.flatMap(fields => fields.tightBounds.orElse(fields.tightStats))
+
+  /** Returns the file's `tightStats` flag, if present. See [[StatsTightness]]. */
+  @JsonIgnore
+  def tightStats: Option[Boolean] = parsedStatsFields.flatMap(_.tightStats)
+}
+
+/**
+ * File identity for replay. The key must match the file's AddFile representation.
+ * Reading the key must not decode partition values or content stats.
+ */
+trait AddFileLike {
+  def toUniqueFileActionTuple(
+      tableRoot: Path,
+      useObjectIdentity: Boolean): FileAction.UniqueFileActionTuple
 }
 
 /**
@@ -714,6 +1109,11 @@ trait HasNumRecords {
 case class AddFile(
     override val path: String,
     @JsonInclude(JsonInclude.Include.ALWAYS)
+    /**
+     * [[partitionValues]] can be a raw and not normalized string. This is critical for a certain
+     * data types such as timestamps. Use [[normalizedPartitionValues]] instead if you want a
+     * normalized value.
+     */
     partitionValues: Map[String, String],
     size: Long,
     modificationTime: Long,
@@ -725,13 +1125,31 @@ case class AddFile(
     baseRowId: Option[Long] = None,
     @JsonDeserialize(contentAs = classOf[java.lang.Long])
     defaultRowCommitVersion: Option[Long] = None,
-    clusteringProvider: Option[String] = None
-) extends FileAction with HasNumRecords {
+    clusteringProvider: Option[String] = None,
+    backReference: Option[BackReference] = None,
+    amtPassthrough: Option[AMTPassthrough] = None,
+    @JsonDeserialize(contentAs = classOf[java.lang.Long])
+    snapshotId: Option[Long] = None,
+    @JsonDeserialize(contentAs = classOf[java.lang.Long])
+    modifiedSnapshotId: Option[Long] = None
+) extends FileAction with AddFileLike with HasNumRecords {
   require(path.nonEmpty)
 
   override def wrap: SingleAction = SingleAction(add = this)
 
+  override def toUniqueFileActionTuple(
+      tableRoot: Path,
+      useObjectIdentity: Boolean): FileAction.UniqueFileActionTuple =
+    new FileAction.FileActionUniqueTupleOps(this)
+      .toUniqueFileActionTuple(tableRoot, useObjectIdentity)
+
   def remove: RemoveFile = removeWithTimestamp()
+
+  /**
+   * Returns the file sequence number, currently euquals to [[defaultRowCommitVersion]].
+   */
+  @JsonIgnore
+  def effectiveFileSequenceNumber: Option[Long] = defaultRowCommitVersion
 
   def removeWithTimestamp(
       timestamp: Long = System.currentTimeMillis(),
@@ -745,7 +1163,11 @@ case class AddFile(
       deletionVector = deletionVector,
       baseRowId = baseRowId,
       defaultRowCommitVersion = defaultRowCommitVersion,
-      stats = stats
+      stats = stats,
+      backReference = backReference,
+      // Set snapshotId to None so OptimisticTransaction stamps it during commit.
+      snapshotId = None,
+      modifiedSnapshotId = modifiedSnapshotId
     )
     // scalastyle:on
   }
@@ -772,8 +1194,13 @@ case class AddFile(
       case Some(_) => deletionVector.copy(maxRowIndex = None)
       case _ => deletionVector
     }
-    var addFileWithNewDv =
-      this.copy(deletionVector = dvDescriptorWithoutMaxRowIndex, dataChange = dataChange)
+    var addFileWithNewDv = this.copy(
+      deletionVector = dvDescriptorWithoutMaxRowIndex,
+      dataChange = dataChange,
+      backReference = None,
+      // Reset modifiedSnapshotId to None, so that it is stamped back to the current
+      // txn's snapshot id by OptimisticTransaction.
+      modifiedSnapshotId = None)
     if (updateStats) {
       addFileWithNewDv = addFileWithNewDv.withoutTightBoundStats
     }
@@ -788,29 +1215,169 @@ case class AddFile(
   }
 
   /**
-   * Return the unique id of the deletion vector, if present, or `None` if there's no DV.
+   * Return the legacy unique id of the deletion vector, if present, or `None` if there's no DV.
    *
-   * The unique id differentiates DVs, even if there are multiple in the same file
+   * The legacy unique id differentiates DVs, even if there are multiple in the same file
    * or the DV is stored inline.
    */
   @JsonIgnore
-  def getDeletionVectorUniqueId: Option[String] = Option(deletionVector).map(_.uniqueId)
+  def getLegacyDeletionVectorUniqueId: Option[String] =
+    Option(deletionVector).map(_.legacyUniqueId)
 
-  /** Update stats to have tightBounds = false, if file has any stats. */
+  /**
+   * Return the unique id of the deletion vector, if present, or `None` if there's no DV.
+   *
+   * This overload allows callers to use object identity for comparisons. Prefer this
+   * if possible. See document of [[DeletionVectorDescriptor.uniqueId]] for more details.
+   */
+  @JsonIgnore
+  def getDeletionVectorUniqueId(
+      tableRoot: Path,
+      useObjectIdentity: Boolean): Option[String] = {
+    Option(deletionVector).map(_.uniqueId(tableRoot, useObjectIdentity))
+  }
+
+  /**
+   * Update stats to be wide, if file has any tight stats: sets `tightStats` to false if the stats
+   * have it, and `tightBounds` to false if they have it or lack `tightStats`. Stats without
+   * `tightStats` never gain it; see [[StatsTightness]].
+   */
   def withoutTightBoundStats: AddFile = {
     if (stats == null || stats.isEmpty) {
       this
     } else {
-      val node = JsonUtils.mapper.readTree(stats).asInstanceOf[ObjectNode]
-      if (node.has("tightBounds") &&
-          !node.get("tightBounds").asBoolean(true)) {
-        this
+      val precisionConf = DeltaSQLConf.DELTA_STATS_WIDEN_BOUNDS_PRESERVE_NUMERIC_PRECISION_ENABLED
+      val preserveStatsPrecision = SQLConf.get.getConf(precisionConf)
+      if (preserveStatsPrecision) {
+        withoutTightBoundStatsPreservingPrecision
       } else {
-        node.put("tightBounds", false)
-        val newStatsString = JsonUtils.mapper.writer.writeValueAsString(node)
-        this.copy(stats = newStatsString)
+        val node = JsonUtils.mapper.readTree(stats).asInstanceOf[ObjectNode]
+        if (StatsTightness.isTight(node)) {
+          widenTightnessFlags(node)
+          val newStatsString = JsonUtils.mapper.writer.writeValueAsString(node)
+          this.copy(stats = newStatsString)
+        } else {
+          this
+        }
       }
     }
+  }
+
+  /**
+   * Marks the stats wide like [[withoutTightBoundStats]], while preserving numeric precision.
+   * Return `this` if bounds are already wide.
+   */
+  private[delta] def withoutTightBoundStatsPreservingPrecision: AddFile = {
+    val writer = new StringWriter()
+    val factory = JsonUtils.mapper.getFactory
+    // The tightness flags of the stats, which are written last, once widened.
+    val flags = JsonUtils.mapper.createObjectNode()
+    var needsUpdate = false
+    // `tightBounds = false` makes the stats wide whatever `tightStats` says, so the copy can stop.
+    var alreadyWide = false
+    Utils.tryWithResource(factory.createParser(stats)) { parser =>
+      require(parser.nextToken() == JsonToken.START_OBJECT,
+        "Expected file statistics to be a JSON object")
+      Utils.tryWithResource(factory.createGenerator(writer)) { generator =>
+        generator.writeStartObject()
+        while (!alreadyWide && parser.nextToken() != JsonToken.END_OBJECT) {
+          val name = parser.currentName()
+          if (StatsTightness.TIGHTNESS_FLAGS.contains(name)) {
+            parser.nextToken()
+            val value = parser.readValueAsTree[JsonNode]()
+            flags.set[JsonNode](name, value)
+            alreadyWide = name == TIGHT_BOUNDS && !value.isNull && !value.asBoolean(true)
+          } else {
+            // Preserve decimal bounds without rounding through Double.
+            // Copy the field name and its value while preserving numeric precision.
+            generator.copyCurrentEventExact(parser)
+            parser.nextToken()
+            var depth = 0
+            do {
+              val token = parser.currentToken()
+              generator.copyCurrentEventExact(parser)
+              if (token.isStructStart) {
+                depth += 1
+              } else if (token.isStructEnd) {
+                depth -= 1
+              }
+              if (depth > 0) {
+                parser.nextToken()
+              }
+            } while (depth > 0)
+          }
+        }
+        needsUpdate = StatsTightness.isTight(flags)
+        if (needsUpdate) widenTightnessFlags(flags)
+        StatsTightness.TIGHTNESS_FLAGS.foreach { name =>
+          Option(flags.get(name)).foreach { value =>
+            generator.writeFieldName(name)
+            generator.writeTree(value)
+          }
+        }
+        generator.writeEndObject()
+      }
+    }
+    if (needsUpdate) this.copy(stats = writer.toString) else this
+  }
+
+  /**
+   * Sets the tightness flags of the parsed stats JSON `node` wide, in place, as described in
+   * [[withoutTightBoundStats]].
+   */
+  private def widenTightnessFlags(node: ObjectNode): Unit = {
+    val hasTightStats = node.hasNonNull(TIGHT_STATS)
+    if (hasTightStats) node.put(TIGHT_STATS, false)
+    if (node.hasNonNull(TIGHT_BOUNDS) || !hasTightStats) node.put(TIGHT_BOUNDS, false)
+  }
+
+  /**
+   * Return partition values as literals with the correct data type according to the partition
+   * schema. Typed literals are safe for comparison purposes as the value and not the string
+   * format is compared.
+   * @return Map of partition column names to literals with the correct data type.
+   */
+  def normalizedPartitionValues(
+      spark: SparkSession,
+      deltaTxn: OptimisticTransaction): Map[String, Literal] = {
+    normalizedPartitionValues(
+      spark,
+      deltaTxn.metadata.physicalPartitionSchema,
+      parseToTypedLiterals =
+        spark.conf.get(DeltaSQLConf.DELTA_NORMALIZE_PARTITION_VALUES_ON_READ),
+      deltaLog = deltaTxn.deltaLog,
+      errorOpType = "delta.normalizedPartitionValues",
+      errorData = Map(
+        "readSnapshotMetadata" -> deltaTxn.snapshot.metadata,
+        "txnMetadata" -> deltaTxn.metadata,
+        "commitInfo" -> deltaTxn.getCommitInfo,
+        "readSnapshotVersion" -> deltaTxn.snapshot.version)
+    )
+  }
+
+  /**
+   * Return partition values as literals with the correct data type according to the partition
+   * schema. Typed literals are safe for comparison purposes as the value and not the string
+   * format is compared.
+   * @return Map of partition column names to literals with the correct data type.
+   */
+  def normalizedPartitionValues(
+      spark: SparkSession,
+      partitionSchema: StructType,
+      snapshot: Snapshot): Map[String, Literal] = {
+    normalizedPartitionValues(
+      spark,
+      partitionSchema,
+      parseToTypedLiterals =
+        spark.conf.get(DeltaSQLConf.DELTA_NORMALIZE_PARTITION_VALUES_ON_READ),
+      deltaLog = snapshot.deltaLog,
+      errorOpType = "delta.normalizedPartitionValues",
+      errorData = Map(
+        "readSnapshotMetadata" -> snapshot.metadata,
+        "txnMetadata" -> null,
+        "commitInfo" -> null,
+        "readSnapshotVersion" -> snapshot.version)
+    )
   }
 
   // Don't use lazy val because we want to save memory.
@@ -899,13 +1466,37 @@ object AddFile {
 }
 
 /**
+ * A back reference points a file action at the exact location of its source entry inside an
+ * Adaptive Metadata Tree (AMT) leaf manifest.
+ *
+ * @param manifest The AMT leaf manifest that held the source entry, stored exactly like the leaf's
+ *                 tree `location`: a raw (non-URL-encoded) path relative to the table root. This
+ *                 differs from [[AddFile.path]], which is URL-encoded.
+ * @param pos      The 0-based position of the entry within that leaf. This equals the parquet
+ *                 `_metadata.row_index` of the leaf row, which is the same ordinal the MDV bitmap
+ *                 indexes.
+ */
+case class BackReference(
+    manifest: String,
+    pos: Int)
+
+object BackReference {
+
+  final lazy val STRUCT_TYPE: StructType =
+    Action.addFileSchema("backReference").dataType.asInstanceOf[StructType]
+
+  private lazy val _encoder = new DeltaEncoder[BackReference]
+  implicit def encoder: Encoder[BackReference] = _encoder.get
+}
+
+/**
  * Logical removal of a given file from the reservoir. Acts as a tombstone before a file is
  * deleted permanently.
  *
- * Note that for protocol compatibility reasons, the fields `partitionValues`, `size`, and `tags`
- * are only present when the extendedFileMetadata flag is true. New writers should generally be
- * setting this flag, but old writers (and FSCK) won't, so readers must check this flag before
- * attempting to consume those values.
+ * Note that for protocol compatibility reasons, the fields `partitionValues` and `size` are only
+ * present when the extendedFileMetadata flag is true. New writers should generally be setting this
+ * flag, but old writers (and FSCK) won't, so readers must check this flag before attempting to
+ * consume those values.
  *
  * Since old tables would not have `extendedFileMetadata` and `size` field, we should make them
  * nullable by setting their type Option.
@@ -928,7 +1519,12 @@ case class RemoveFile(
     baseRowId: Option[Long] = None,
     @JsonDeserialize(contentAs = classOf[java.lang.Long])
     defaultRowCommitVersion: Option[Long] = None,
-    override val stats: String = null
+    override val stats: String = null,
+    backReference: Option[BackReference] = None,
+    @JsonDeserialize(contentAs = classOf[java.lang.Long])
+    snapshotId: Option[Long] = None,
+    @JsonDeserialize(contentAs = classOf[java.lang.Long])
+    modifiedSnapshotId: Option[Long] = None
 ) extends FileAction with HasNumRecords {
   override def wrap: SingleAction = SingleAction(remove = this)
 
@@ -936,13 +1532,27 @@ case class RemoveFile(
   val delTimestamp: Long = deletionTimestamp.getOrElse(0L)
 
   /**
-   * Return the unique id of the deletion vector, if present, or `None` if there's no DV.
+   * Return the legacy unique id of the deletion vector, if present, or `None` if there's no DV.
    *
-   * The unique id differentiates DVs, even if there are multiple in the same file
+   * The legacy unique id differentiates DVs, even if there are multiple in the same file
    * or the DV is stored inline.
    */
   @JsonIgnore
-  def getDeletionVectorUniqueId: Option[String] = Option(deletionVector).map(_.uniqueId)
+  def getLegacyDeletionVectorUniqueId: Option[String] =
+    Option(deletionVector).map(_.legacyUniqueId)
+
+  /**
+   * Return the unique id of the deletion vector, if present, or `None` if there's no DV.
+   *
+   * This overload allows callers to use object identity for comparisons. Prefer this
+   * if possible. See document of [[DeletionVectorDescriptor.uniqueId]] for more details.
+   */
+  @JsonIgnore
+  def getDeletionVectorUniqueId(
+      tableRoot: Path,
+      useObjectIdentity: Boolean): Option[String] = {
+    Option(deletionVector).map(_.uniqueId(tableRoot, useObjectIdentity))
+  }
 
   /**
    * Create a copy with the new tag. `extendedFileMetadata` is copied unchanged.
@@ -961,7 +1571,8 @@ case class RemoveFile(
 
   /** Only for testing. */
   @JsonIgnore
-  private [delta] def isDVTombstone: Boolean = DeletionVectorDescriptor.isDeletionVectorPath(new Path(path))
+  private [delta] def isDVTombstone: Boolean =
+    DeletionVectorDescriptor.isSparkImplDeletionVectorPath(new Path(path))
 
 }
 // scalastyle:on
@@ -973,15 +1584,15 @@ case class RemoveFile(
  *
  * [[path]] is URL-encoded.
  */
+@JsonIgnoreProperties(Array("stats"))
 case class AddCDCFile(
     override val path: String,
     @JsonInclude(JsonInclude.Include.ALWAYS)
     partitionValues: Map[String, String],
     size: Long,
-    override val tags: Map[String, String] = null) extends FileAction {
+    override val tags: Map[String, String] = null,
+    override val stats: String = null) extends FileAction with HasNumRecords {
   override val dataChange = false
-  @JsonIgnore
-  override val stats: String = null
   @JsonIgnore
   override val deletionVector: DeletionVectorDescriptor = null
 
@@ -992,9 +1603,6 @@ case class AddCDCFile(
 
   @JsonIgnore
   override def estLogicalFileSize: Option[Long] = None
-
-  @JsonIgnore
-  override def numLogicalRecords: Option[Long] = None
 }
 
 case class Format(
@@ -1017,11 +1625,33 @@ case class Metadata(
     partitionColumns: Seq[String] = Nil,
     configuration: Map[String, String] = Map.empty,
     @JsonDeserialize(contentAs = classOf[java.lang.Long])
-    createdTime: Option[Long] = None) extends Action with AbstractMetadata {
+    createdTime: Option[Long] = None)
+  extends Action
+  with AMTCheckpointAction
+  with SparkAbstractMetadata
+  with StorageAbstractMetadata {
 
   // The `schema` and `partitionSchema` methods should be vals or lazy vals, NOT
   // defs, because parsing StructTypes from JSON is extremely expensive and has
   // caused perf. problems here in the past:
+
+  /**
+   * Compare this metadata with other.
+   * Returns a set of field names that differ between the two metadata objects.
+   * Returns an empty set when there are no differences.
+   */
+  def diffFieldNames(other: Metadata): Set[String] = {
+    import scala.reflect.runtime.universe._
+
+    // In scala 2.13, we can directly use productElementName(n: Int) along with productArity.
+    val fieldNames = typeOf[Metadata].members.sorted.collect {
+      case m: MethodSymbol if m.isCaseAccessor => m.name.toString
+    }
+    // It relies on the fact that members.sorted outputs fields in declaration order.
+    fieldNames.zipWithIndex.collect {
+      case (name, i) if this.productElement(i) != other.productElement(i) => name
+    }.toSet
+  }
 
   /**
    * Column mapping mode for this table
@@ -1045,8 +1675,7 @@ case class Metadata(
 
   /** Returns the partitionSchema as a [[StructType]] */
   @JsonIgnore
-  lazy val partitionSchema: StructType =
-    new StructType(partitionColumns.map(c => schema(c)).toArray)
+  override lazy val partitionSchema: StructType = super.partitionSchema
 
   /** Partition value keys in the AddFile map. */
   @JsonIgnore
@@ -1092,6 +1721,9 @@ case class Metadata(
 
   override def wrap: SingleAction = SingleAction(metaData = this)
 
+  override def wrapAsAMTCheckpointSingleAction: AMTCheckpointSingleAction =
+    AMTCheckpointSingleAction(metaData = this)
+
   override def getId: String = id
 
   override def getName: String = name
@@ -1136,9 +1768,11 @@ trait CommitMarker {
  *                          epoch in milliseconds when the commit write was started. This should
  *                          only be set when the feature inCommitTimestamps is enabled.
  * @param isBlindAppend Whether this commit has blindly appended without caring about existing files
+ * @param dataChange Whether this commit changes the data of the table logically.
  * @param engineInfo The information for the engine that makes the commit.
  *                   If a commit is made by Delta Lake 1.1.0 or above, it will be
  *                   `Apache-Spark/x.y.z Delta-Lake/x.y.z`.
+ * @param lastManifestCommit Info of the last AMT manifest commit up to this version.
  */
 case class CommitInfo(
     // The commit version should be left unfilled during commit(). When reading a delta file, we can
@@ -1152,6 +1786,7 @@ case class CommitInfo(
     userName: Option[String],
     operation: String,
     @JsonSerialize(using = classOf[JsonMapSerializer])
+    @JsonDeserialize(using = classOf[JsonMapDeserializer])
     operationParameters: Map[String, String],
     job: Option[JobInfo],
     notebook: Option[NotebookInfo],
@@ -1160,11 +1795,14 @@ case class CommitInfo(
     readVersion: Option[Long],
     isolationLevel: Option[String],
     isBlindAppend: Option[Boolean],
+    dataChange: Option[Boolean],
     operationMetrics: Option[Map[String, String]],
     userMetadata: Option[String],
     tags: Option[Map[String, String]],
     engineInfo: Option[String],
-    txnId: Option[String]) extends Action with CommitMarker with AbstractCommitInfo {
+    txnId: Option[String],
+    lastManifestCommit: Option[LastManifestCommit])
+  extends Action with CommitMarker with SparkAbstractCommitInfo with StorageAbstractCommitInfo {
   override def wrap: SingleAction = SingleAction(commitInfo = this)
 
   override def withTimestamp(timestamp: Long): CommitInfo = {
@@ -1184,6 +1822,26 @@ case class CommitInfo(
   override def getTimestamp: Long = timestamp.getTime
   @JsonIgnore
   override def getVersion: Long = version.get
+
+  /**
+   * Whether this is the CommitInfo of an AMT manifest commit whose tree describes the commit's own
+   * version.
+   *
+   * @param commitVersion the version of the commit this CommitInfo belongs to.
+   */
+  @JsonIgnore
+  def isAMTInlineManifestCommit(commitVersion: Long): Boolean =
+    lastManifestCommit.contains(
+      LastManifestCommit(version = commitVersion, contentRootVersion = commitVersion))
+
+  /**
+   * The commit-level `dataChange`, which must be present for AMT tables.
+   */
+  @JsonIgnore
+  def getDataChangeOrThrow: Boolean =
+    dataChange.getOrElse(throw new IllegalStateException(
+      s"Commit ${version.map(_.toString).getOrElse("unknown")} does not have a dataChange flag " +
+        "in its CommitInfo."))
 
 }
 
@@ -1220,8 +1878,65 @@ object NotebookInfo {
 object CommitInfo {
   def empty(version: Option[Long] = None): CommitInfo = {
     CommitInfo(version, None, null, None, None, null, null, None, None,
-      None, None, None, None, None, None, None, None, None)
+      None, None, None, None, None, None, None, None, None, None, None)
   }
+
+  /**
+   * Derives the commit-level `dataChange` summary stored in [[CommitInfo.dataChange]] from the
+   * actions of a commit: a commit changes data if and only if at least one of its file actions
+   * does.
+   */
+  def dataChangeFromActions(actions: Iterable[Action]): Boolean = actions.exists {
+    case f: FileAction => f.dataChange
+    case _ => false
+  }
+
+  /**
+   * Returns the commit-level `dataChange` to write to [[CommitInfo]]. AMT tables always write the
+   * value. Non-AMT tables write it only while the kill switch is enabled.
+   */
+  private[delta] def dataChangeForCommitInfo(
+      dataChange: Boolean,
+      metadata: Metadata,
+      protocol: Protocol,
+      spark: SparkSession): Option[Boolean] = {
+    if (AMTUtils.amtEnabled(metadata, protocol, isPreviewCompatible = true) ||
+        spark.conf.get(DeltaSQLConf.DELTA_COMMIT_INFO_DATA_CHANGE_WRITE_FOR_NON_AMT_ENABLED)) {
+      Some(dataChange)
+    } else {
+      None
+    }
+  }
+
+  private[delta] def dataChangeForCommitInfo(
+      actions: Iterable[Action],
+      metadata: Metadata,
+      protocol: Protocol,
+      spark: SparkSession): Option[Boolean] = {
+    dataChangeForCommitInfo(dataChangeFromActions(actions), metadata, protocol, spark)
+  }
+
+  def useCommitInfoForDataChangeEnabled: Boolean =
+    SQLConf.get.getConf(DeltaSQLConf.DELTA_COMMIT_INFO_DATA_CHANGE_READ_ENABLED)
+
+  /**
+   * The commit-level `dataChange` value. `None` when it has to fall back to
+   * inspecting the commit's file actions itself.
+   */
+  def commitChangedData(commitInfo: Option[CommitInfo]): Option[Boolean] = {
+    if (!useCommitInfoForDataChangeEnabled) None else commitInfo.flatMap(_.dataChange)
+  }
+
+  /**
+   * A predicate telling whether a file action of the commit changes data:
+   * taken from the commit-level summary when the commit records one, and from the action
+   * itself otherwise.
+   */
+  def fileActionChangesData(commitInfo: Option[CommitInfo]): FileAction => Boolean =
+    commitChangedData(commitInfo) match {
+      case Some(commitChangesData) => _ => commitChangesData
+      case None => _.dataChange
+    }
 
   // scalastyle:off argcount
 
@@ -1234,12 +1949,28 @@ object CommitInfo {
       readVersion: Option[Long],
       isolationLevel: Option[String],
       isBlindAppend: Option[Boolean],
+      dataChange: Option[Boolean],
       operationMetrics: Option[Map[String, String]],
       userMetadata: Option[String],
       tags: Option[Map[String, String]],
-      txnId: Option[String]): CommitInfo = {
-    apply(None, time, operation, inCommitTimestamp, operationParameters, commandContext,
-      readVersion, isolationLevel, isBlindAppend, operationMetrics, userMetadata, tags, txnId)
+      txnId: Option[String],
+      lastManifestCommit: Option[LastManifestCommit]): CommitInfo = {
+    apply(
+      version = None,
+      time,
+      operation,
+      inCommitTimestamp,
+      operationParameters,
+      commandContext,
+      readVersion,
+      isolationLevel,
+      isBlindAppend,
+      dataChange,
+      operationMetrics,
+      userMetadata,
+      tags,
+      txnId,
+      lastManifestCommit)
   }
 
   def apply(
@@ -1252,10 +1983,12 @@ object CommitInfo {
       readVersion: Option[Long],
       isolationLevel: Option[String],
       isBlindAppend: Option[Boolean],
+      dataChange: Option[Boolean],
       operationMetrics: Option[Map[String, String]],
       userMetadata: Option[String],
       tags: Option[Map[String, String]],
-      txnId: Option[String]): CommitInfo = {
+      txnId: Option[String],
+      lastManifestCommit: Option[LastManifestCommit]): CommitInfo = {
 
     val getUserName = commandContext.get("user").flatMap {
       case "unknown" => None
@@ -1276,11 +2009,13 @@ object CommitInfo {
       readVersion,
       isolationLevel,
       isBlindAppend,
+      dataChange,
       operationMetrics,
       userMetadata,
       tags,
       getEngineInfo,
-      txnId)
+      txnId,
+      lastManifestCommit)
   }
   // scalastyle:on argcount
 
@@ -1301,10 +2036,302 @@ object CommitInfo {
     }
   }
 
+  /**
+   * Returns the legacy value of operation parameters after deserialization.
+   * See [[CommitInfoOperationParametersOnly]] and [[JsonMapDeserializer]] for more
+   * details about how operation parameter deserialization was broken before. These
+   * legacy values are the same as the original broken version.
+   */
+  def getLegacyPostDeserializationOperationParameters(
+      operationParameters: Map[String, String]): Map[String, String] = {
+    // Use JsonMapSerializer to serialize the operation parameters
+    val serializedOperationParameters =
+      JsonUtils.toJson(CommitInfoOperationParametersOnly(operationParameters))
+    // Instead of using JsonMapDeserializer,
+    // we can use JsonUtils.fromJson to deserialize the operation parameters
+    JsonUtils.fromJson[CommitInfoOperationParametersOnly](serializedOperationParameters)
+      .operationParameters
+  }
+
 }
 
 /** A trait to represent actions which can only be part of Checkpoint */
 sealed trait CheckpointOnlyAction extends Action
+
+/**
+ * Pointer to an Iceberg v4 root manifest produced by an AMT commit.
+ *
+ * @param path        root manifest path, relative to the table root.
+ * @param sizeInBytes size of the root manifest file in bytes.
+ * @param version     table version this root reflects. Must be `<=` the enclosing
+ *                    [[Checkpoint.version]]; equal in a manifest commit, and less
+ *                    or equal in a standalone checkpoint (the gap is covered by
+ *                    inline file actions).
+ * @param tags        additional metadata about the AMT. See [[ContentRoot.Tags]] for known keys.
+ */
+case class ContentRoot(
+    path: String,
+    sizeInBytes: Long,
+    version: Long,
+    tags: Map[String, String] = null) extends AMTCheckpointAction {
+
+  override def wrapAsAMTCheckpointSingleAction: AMTCheckpointSingleAction =
+    AMTCheckpointSingleAction(contentRoot = this)
+
+  private def tag(key: ContentRoot.Tags.KeyType): Option[String] =
+    Option(tags).flatMap(_.get(key.name))
+
+  /** Whether this manifest tree was built incrementally, if recorded. */
+  def isIncremental: Option[Boolean] = tag(ContentRoot.Tags.IS_INCREMENTAL).map(_.toBoolean)
+
+  /** Number of leaf manifests in this tree, if recorded; `0` means a root-only tree. */
+  def numLeaves: Option[Long] = tag(ContentRoot.Tags.NUM_LEAVES).map(_.toLong)
+
+  /** Number of entries in the root manifest, if recorded. */
+  def numRootEntries: Option[Long] = tag(ContentRoot.Tags.NUM_ROOT_ENTRIES).map(_.toLong)
+
+  /** The version of the most recent full (non-incremental) manifest rewrite, if recorded. */
+  def lastManifestCommitWithFullRewrite: Option[Long] =
+    tag(ContentRoot.Tags.LAST_MANIFEST_COMMIT_WITH_FULL_REWRITE).map(_.toLong)
+
+  /** Absolute [[Path]] to the root manifest, resolving `path` against `tableRoot`. */
+  @JsonIgnore
+  def getAbsolutePath(tableRoot: Path): Path =
+    AMTUtils.absolutePathForManifestFile(tableRoot, path)
+
+  /** The root manifest as a Hadoop [[FileStatus]] carrying its path and size. */
+  @JsonIgnore
+  def toFileStatus(tableRoot: Path): FileStatus = {
+    new FileStatus(
+      /* length = */ sizeInBytes,
+      /* isdir = */ false,
+      /* block_replication = */ 0,
+      /* blocksize = */ 1L,
+      // modificationTime is not tracked on the ContentRoot, so report 0.
+      /* modification_time = */ 0L,
+      getAbsolutePath(tableRoot))
+  }
+}
+
+object ContentRoot {
+
+  def apply(
+      path: String,
+      sizeInBytes: Long,
+      version: Long,
+      isIncremental: Boolean,
+      lastManifestCommitWithFullRewrite: Long,
+      numLeaves: Long): ContentRoot = {
+    ContentRoot(
+      path = path,
+      sizeInBytes = sizeInBytes,
+      version = version,
+      tags = Map(
+        Tags.IS_INCREMENTAL.name -> isIncremental.toString,
+        Tags.LAST_MANIFEST_COMMIT_WITH_FULL_REWRITE.name ->
+          lastManifestCommitWithFullRewrite.toString,
+        Tags.NUM_LEAVES.name -> numLeaves.toString
+      )
+    )
+  }
+
+  def apply(
+      path: String,
+      sizeInBytes: Long,
+      version: Long,
+      isIncremental: Boolean,
+      lastManifestCommitWithFullRewrite: Long,
+      numLeaves: Long,
+      numRootEntries: Long): ContentRoot = {
+    val contentRoot = apply(
+      path,
+      sizeInBytes,
+      version,
+      isIncremental,
+      lastManifestCommitWithFullRewrite,
+      numLeaves)
+    contentRoot.copy(tags = contentRoot.tags +
+      (Tags.NUM_ROOT_ENTRIES.name -> numRootEntries.toString))
+  }
+
+  object Tags {
+    sealed abstract class KeyType(val name: String)
+
+    /** Whether the tree was built incrementally (`"true"`/`"false"`). */
+    object IS_INCREMENTAL extends KeyType("isIncremental")
+    /** The version of the most recent full (non-incremental) manifest rewrite. */
+    object LAST_MANIFEST_COMMIT_WITH_FULL_REWRITE
+      extends KeyType("lastManifestCommitWithFullRewrite")
+    /** Number of leaf manifests in the tree; `0` means a root-only tree. */
+    object NUM_LEAVES extends KeyType("numLeaves")
+    /** Number of entries in the root manifest. */
+    object NUM_ROOT_ENTRIES extends KeyType("numRootEntries")
+  }
+}
+
+/**
+ * Closed set of values for the `type` field on [[SidecarFile]] under `adaptiveMetadata-preview`.
+ * feature. Tells a reader which slice of the checkpoint's non-content metadata a sidecar
+ * carries.
+ *
+ * Implemented as String constants because the value flows through Spark's case-class encoder
+ * (via [[SingleAction]] -> [[SidecarFile]]), and Spark cannot derive an encoder for a sealed
+ * Scala ADT. Validation belongs to whichever code paths consume the field.
+ */
+object SidecarType {
+  object Type {
+    val DomainMetadata: String = "domainMetadata"
+    val Txn: String = "txn"
+  }
+
+  /** All valid [[SidecarType]] values. */
+  val all: Set[String] = Set(Type.DomainMetadata, Type.Txn)
+
+  /** Returns the given name iff it is a known [[SidecarType]] value; throws otherwise. */
+  def validate(name: String): String = {
+    require(all.contains(name), s"Unknown sidecar type: $name")
+    name
+  }
+}
+
+/**
+ * Top-level Delta action emitted by a commit which also writes AMT.
+ * Contains the actions needed to reconstruct the table at the version recorded by
+ * [[CheckpointMetadata]]: the content root, protocol, metadata, domain metadata, transaction
+ * identifiers, and sidecar references. Entries can appear in any order.
+ *
+ * Exactly one [[CheckpointMetadata]], [[ContentRoot]], [[Protocol]], and [[Metadata]] must be
+ * present. The checkpoint version may lag the enclosing commit, and the content root version
+ * must be less than or equal to the checkpoint version.
+ *
+ * For domain metadata and transaction identifiers, the data can be carried inline, in
+ * sidecars, or split across both (e.g., small changes inline with the bulk in a sidecar).
+ * A given entry must not be duplicated across inline and sidecar.
+ *
+ * @param actions wrapped actions comprising this checkpoint.
+ */
+@JsonDeserialize(using = classOf[Checkpoint.Deserializer])
+case class Checkpoint(
+    // The AMT RFC requires a bare action array. JsonValue on the getter makes Jackson serialize
+    // this array directly, without an {"actions": ...} wrapper.
+    @(JsonValue @getter)
+    actions: Seq[AMTCheckpointSingleAction]) extends Action {
+
+  require(actions != null, "Checkpoint actions must not be null.")
+  require(actions.forall(_ != null), "Checkpoint actions must not contain null entries.")
+
+  @JsonIgnore
+  private val unwrappedActions: Seq[AMTCheckpointAction] = actions.map(_.unwrap)
+
+  @JsonIgnore
+  val checkpointMetadata: CheckpointMetadata = getRequiredAction[CheckpointMetadata]
+
+  /**
+   * Version at which this checkpoint is valid. May belong to a previous commit (the checkpoint
+   * can lag the enclosing commit).
+   */
+  @JsonIgnore
+  def version: Long = checkpointMetadata.version
+
+  /**
+   * Pointer to the Iceberg v4 root manifest. `contentRoot.version` is the table version the tree
+   * reflects.
+   */
+  @JsonIgnore
+  val contentRoot: ContentRoot = getRequiredAction[ContentRoot]
+
+  /** Protocol snapshot at `version`. Must be non null. */
+  @JsonIgnore
+  val protocol: Protocol = getRequiredAction[Protocol]
+
+  /** Metadata snapshot at `version`. Must be non null. */
+  @JsonIgnore
+  val metaData: Metadata = getRequiredAction[Metadata]
+
+  /**
+   * All [[DomainMetadata]] entries carried inline. An empty list means there are no domain
+   * metadata entries inline (they may still be carried via sidecars).
+   */
+  @JsonIgnore
+  lazy val domainMetadata: Seq[DomainMetadata] = unwrappedActions.collect {
+    case action: DomainMetadata => action
+  }
+
+  /**
+   * Transaction identifiers carried inline. An empty list means there are no transaction
+   * identifiers inline (they may still be carried via sidecars).
+   */
+  @JsonIgnore
+  lazy val txns: Seq[SetTransaction] = unwrappedActions.collect {
+    case action: SetTransaction => action
+  }
+
+  /**
+   * Sidecars that carry the long tail of non-content metadata (transaction ids, domain metadata,
+   * ...). Empty when all non-content metadata is inline.
+   */
+  @JsonIgnore
+  lazy val sidecars: Seq[SidecarFile] = unwrappedActions.collect {
+    case action: SidecarFile => action
+  }
+
+  // AMT checkpoint sidecars must always declare their type.
+  require(sidecars.forall(_.`type`.isDefined),
+    "All sidecars in a Checkpoint must have a type.")
+  require(
+    contentRoot.version <= version,
+    s"contentRoot.version (${contentRoot.version}) must be <= checkpoint version ($version).")
+
+  override def wrap: SingleAction = SingleAction(checkpoint = actions)
+
+  private def getRequiredAction[T <: AMTCheckpointAction : ClassTag]: T = {
+    // ClassTag makes this pattern check T's runtime class instead of its erased upper bound.
+    val matchedActions = unwrappedActions.collect { case action: T => action }
+    lazy val actionName = implicitly[ClassTag[T]].runtimeClass.getSimpleName
+    require(matchedActions.size == 1,
+      s"A Checkpoint must contain exactly one $actionName action, found ${matchedActions.size}.")
+    matchedActions.head
+  }
+}
+
+object Checkpoint {
+  /** Builds a checkpoint from its individual fields. */
+  def apply(
+      version: Long,
+      contentRoot: ContentRoot,
+      protocol: Protocol,
+      metaData: Metadata,
+      domainMetadata: Seq[DomainMetadata],
+      txns: Seq[SetTransaction],
+      sidecars: Seq[SidecarFile]): Checkpoint = {
+    val flattenedActions = Seq(CheckpointMetadata(version), contentRoot, protocol, metaData) ++
+      domainMetadata ++ txns ++ sidecars
+    fromActions(flattenedActions)
+  }
+
+  /** Wraps the actions comprising a checkpoint, preserving their order. */
+  def fromActions(actions: Seq[AMTCheckpointAction]): Checkpoint =
+    Checkpoint(actions.map(_.wrapAsAMTCheckpointSingleAction))
+
+  /** Reads the bare action array used when a Checkpoint is serialized directly. */
+  class Deserializer extends JsonDeserializer[Checkpoint] {
+    override def deserialize(p: JsonParser, ctxt: DeserializationContext): Checkpoint = {
+      val actions = ctxt.readValue(p, classOf[Array[AMTCheckpointSingleAction]])
+      Checkpoint(actions.toSeq)
+    }
+  }
+}
+
+/**
+ * Info of last AMT manifest commit. Persisted in every [[CommitInfo]] and [[VersionChecksum]]
+ * as the source-of-truth of the last manifest commit up to the current commit version.
+ *
+ * @param version version of the manifest commit
+ * @param contentRootVersion version of the content root recorded in the manifest commit
+ */
+case class LastManifestCommit(
+    version: Long,
+    contentRootVersion: Long)
 
 /**
  * An [[Action]] containing the information about a sidecar file.
@@ -1320,10 +2347,20 @@ case class SidecarFile(
     path: String,
     sizeInBytes: Long,
     modificationTime: Long,
-    tags: Map[String, String] = null)
-  extends CheckpointOnlyAction {
+    tags: Map[String, String] = null,
+    // Applicable only for AMT checkpoint sidecars.
+    // Sidecars corresponding to V2Checkpoints do not have concept of type.
+    @JsonInclude(Include.NON_ABSENT)
+    `type`: Option[String] = None)
+  extends CheckpointOnlyAction with AMTCheckpointAction {
+
+  // Either no type is supplied, or it must be one of the known [[SidecarType]] values.
+  `type`.foreach(SidecarType.validate)
 
   override def wrap: SingleAction = SingleAction(sidecar = this)
+
+  override def wrapAsAMTCheckpointSingleAction: AMTCheckpointSingleAction =
+    AMTCheckpointSingleAction(sidecar = this)
 
   def toFileStatus(logPath: Path): FileStatus = {
     val partFilePath = new Path(FileNames.sidecarDirPath(logPath), path)
@@ -1342,7 +2379,8 @@ object SidecarFile {
 }
 
 /**
- * Holds information about the Delta Checkpoint. This action will only be part of checkpoints.
+ * Holds information about the Delta Checkpoint. This action will only be part of checkpoints,
+ * including an AMT [[Checkpoint]]
  *
  * @param version version of the checkpoint
  * @param tags    attributes of the checkpoint, defaults to null (which is semantically same as an
@@ -1352,11 +2390,67 @@ object SidecarFile {
 case class CheckpointMetadata(
     version: Long,
     tags: Map[String, String] = null)
-  extends CheckpointOnlyAction {
+  extends CheckpointOnlyAction with AMTCheckpointAction {
 
   override def wrap: SingleAction = SingleAction(checkpointMetadata = this)
+
+  override def wrapAsAMTCheckpointSingleAction: AMTCheckpointSingleAction =
+    AMTCheckpointSingleAction(checkpointMetadata = this)
+
+  import CheckpointMetadata.Tags
+
+  /** Number of actions in the [[SidecarFile]]s */
+  @JsonIgnore
+  def sidecarNumActions: Option[Long] =
+    Action.getDeserializedValueForTag[Long](tags, Tags.SIDECAR_NUM_ACTIONS.name)
+
+  /** Size in bytes across all part files */
+  @JsonIgnore
+  def sidecarSizeInBytes: Option[Long] =
+    Action.getDeserializedValueForTag[Long](tags, Tags.SIDECAR_SIZE_IN_BYTES.name)
+
+  /** Number of add file actions in the underlying checkpoint */
+  @JsonIgnore
+  def numOfAddFiles: Option[Long] =
+    Action.getDeserializedValueForTag[Long](tags, Tags.NUM_OF_ADD_FILES.name)
+
+  /** Schema of the [[SidecarFile]]s stored in the checkpoint */
+  @JsonIgnore
+  def sidecarFileSchema: Option[StructType] = {
+    Option(tags)
+      .flatMap(_.get(Tags.SIDECAR_FILE_SCHEMA.name))
+      .map(DataType.fromJson(_).asInstanceOf[StructType])
+  }
 }
 
+object CheckpointMetadata {
+
+  def apply(
+      version: Long,
+      sidecarNumActions: Long,
+      sidecarSizeInBytes: Long,
+      numOfAddFiles: Long,
+      sidecarFileSchemaOpt: Option[StructType]): CheckpointMetadata = {
+    val tagMapWithSchema = sidecarFileSchemaOpt.map(Tags.SIDECAR_FILE_SCHEMA.name -> _.json)
+    CheckpointMetadata(
+      version = version,
+      tags = Map(
+        Tags.SIDECAR_NUM_ACTIONS.name -> sidecarNumActions.toString,
+        Tags.SIDECAR_SIZE_IN_BYTES.name -> sidecarSizeInBytes.toString,
+        Tags.NUM_OF_ADD_FILES.name -> numOfAddFiles.toString
+      ) ++ tagMapWithSchema
+    )
+  }
+
+  object Tags {
+    sealed abstract class KeyType(val name: String)
+
+    object SIDECAR_NUM_ACTIONS extends KeyType("sidecarNumActions")
+    object SIDECAR_SIZE_IN_BYTES extends KeyType("sidecarSizeInBytes")
+    object NUM_OF_ADD_FILES extends KeyType("numOfAddFiles")
+    object SIDECAR_FILE_SCHEMA extends KeyType("sidecarFileSchema")
+  }
+}
 
 /** A serialization helper to create a common action envelope. */
 case class SingleAction(
@@ -1369,7 +2463,10 @@ case class SingleAction(
     checkpointMetadata: CheckpointMetadata = null,
     sidecar: SidecarFile = null,
     domainMetadata: DomainMetadata = null,
-    commitInfo: CommitInfo = null) {
+    commitInfo: CommitInfo = null,
+    // Use a Seq so Spark infers the action array required by the AMT RFC. Spark ignores JsonValue;
+    // using Checkpoint here would infer a struct with an extra "actions" field.
+    checkpoint: Seq[AMTCheckpointSingleAction] = null) {
 
   def unwrap: Action = {
     if (add != null) {
@@ -1392,6 +2489,8 @@ case class SingleAction(
       domainMetadata
     } else if (commitInfo != null) {
       commitInfo
+    } else if (checkpoint != null) {
+      Checkpoint(checkpoint)
     } else {
       null
     }
@@ -1415,6 +2514,38 @@ object SingleAction extends Logging {
     Column(Literal(null, ScalaReflection.schemaFor[Metadata].dataType))
 }
 
+/** A serialization helper for a single action within an AMT [[Checkpoint]]. */
+case class AMTCheckpointSingleAction(
+    checkpointMetadata: CheckpointMetadata = null,
+    contentRoot: ContentRoot = null,
+    protocol: Protocol = null,
+    metaData: Metadata = null,
+    domainMetadata: DomainMetadata = null,
+    txn: SetTransaction = null,
+    sidecar: SidecarFile = null) {
+
+  /** Returns the enclosed action, or null when no recognized action is present. */
+  def unwrap: AMTCheckpointAction = {
+    if (checkpointMetadata != null) {
+      checkpointMetadata
+    } else if (contentRoot != null) {
+      contentRoot
+    } else if (protocol != null) {
+      protocol
+    } else if (metaData != null) {
+      metaData
+    } else if (domainMetadata != null) {
+      domainMetadata
+    } else if (txn != null) {
+      txn
+    } else if (sidecar != null) {
+      sidecar
+    } else {
+      null
+    }
+  }
+}
+
 /** Serializes Maps containing JSON strings without extra escaping. */
 class JsonMapSerializer extends JsonSerializer[Map[String, String]] {
   def serialize(
@@ -1434,3 +2565,83 @@ class JsonMapSerializer extends JsonSerializer[Map[String, String]] {
     jgen.writeEndObject()
   }
 }
+
+/**
+ * This is effectively performs an inverse of [[JsonMapSerializer]].
+ *
+ * The in-memory representation of operation params of any Delta Operation can be
+ * a combination of json encoded strings, simple strings, or primitives single-encoded
+ * as strings. i.e. the values can be any of "abc", "123", "true", "1.0", "\"true\"",
+ * "\"1.0\"" or more complex json encoded strings.
+ * Due to how [[JsonMapSerializer]] strips one level of encoding for these values
+ * during serialization, these can end up being written out in this form:
+ * "123" -> 123
+ * "true" -> true
+ * "1.0" -> 1.0
+ * "\"true\"" -> "true"
+ * "\"1.0\"" -> "1.0"
+ * Since operationParameters is a Map[String, String], during the deserialization phase, the
+ * deserializer intelligently converts primitive types from above to simple strings.
+ * i.e.
+ * "123" -> 123 -> "123"
+ * "true" -> true -> "true"
+ * "1.0" -> 1.0 -> "1.0"
+ * "\"true\"" -> "true" -> "true"
+ * "\"1.0\"" -> "1.0" -> "1.0"
+ * Since we stripped one level of encoding during serialization, we need to add it back to
+ * get closer to the original in-memory representation.
+ * i.e.
+ * "123" -> 123 -> "123" -> "\"123\""
+ * "true" -> true -> "true" -> "\"true\""
+ * "1.0" -> 1.0 -> "1.0" -> "\"1.0\""
+ * "\"true\"" -> "true" -> "true" -> "\"true\""
+ * "\"1.0\"" -> "1.0" -> "1.0" -> "\"1.0\""
+ * Note how values that were single-encoded as strings originally are now double-encoded as
+ * strings.
+ * (i.e. "true" -> true -> "true" -> "\"true\""). This is because the deserializer converted
+ * the primitive values to strings as well as retained simple strings as strings. In this process,
+ * we lost some information about the original values. To fix this, we first deserialize the
+ * values as a java.util.HashMap[String, Any] i.e.:
+ * "123" -> 123 -> 123 (type: Integer)
+ * "true" -> true -> true (type: Boolean)
+ * "1.0" -> 1.0 -> 1.0 (type: Double)
+ * "\"true\"" -> "true" -> "true" (type: String)
+ * "\"1.0\"" -> "1.0" -> "1.0" (type: String)
+ * and then JsonEncode them once to get the original in-memory representation. i.e.
+ * "123" -> 123 -> 123 -> "123"
+ * "true" -> true -> true -> "true"
+ * "1.0" -> 1.0 -> 1.0 -> "1.0"
+ * "\"true\"" -> "true" -> "true" -> "\"true\""
+ * "\"1.0\"" -> "1.0" -> "1.0" -> "\"1.0\""
+ */
+class JsonMapDeserializer extends JsonDeserializer[Map[String, String]] {
+  def deserialize(jp: JsonParser, ctxt: DeserializationContext): Map[String, String] = {
+    // First read the map as a Map[String, Any]. Then use JsonUtils.toJson to convert
+    // the values to JSON strings.
+    val map = ctxt.readValue(jp, classOf[Map[String, Any]])
+    map.mapValues(JsonUtils.toJson(_)).toMap
+  }
+}
+
+/**
+ * This class is only used by [[CommitInfo.getLegacyPostDeserializationOperationParameters]]
+ * to regenerate legacy operation parameters.
+ * The legacy deserialization of operationParameters goes as follows.
+ *   - The in-memory representation of a Delta operation's parameters was a (String -> Any) map.
+ *   - When setting the operation parameters in a [[CommitInfo]], the map is transformed into
+ *     (String -> JsonEncodedString(Any)).
+ *   - A [[CommitInfo]] is serialized with a `JsonMapSerializer`, which wrote the values as raw
+ *     strings.
+ *   - However, the deserialization process used a default deserializer that was not an inverse of
+ *     JsonMapSerializer. The default deserializer automatically decoded JSON strings into their
+ *     inferred types, and then cast the values to strings. This meant the output of the
+ *     deserialization process was a (String -> String(Any)).
+ *   - Note that String() and JsonEncodedString() are not the same. For example, if the original
+ *     value was a string "abc", then String("abc") is still "abc", but JsonEncodedString("abc") is
+ *     "\"abc\"". In the new deserializer, we have changed it so that the deserialization process to
+ *     recover the input of the serialization process, i.e. (String -> JsonEncodedString(Any)).
+ */
+case class CommitInfoOperationParametersOnly(
+  @JsonSerialize(using = classOf[JsonMapSerializer])
+  operationParameters: Map[String, String]
+)

@@ -50,6 +50,14 @@ public class TableFeatures {
    */
   public static String SET_TABLE_FEATURE_SUPPORTED_PREFIX = "delta.feature.";
 
+  /**
+   * Configuration value to turn on support for a table feature when used with {@link
+   * #SET_TABLE_FEATURE_SUPPORTED_PREFIX}.
+   *
+   * <p>Example: {@code "delta.feature.myFeature" -> "supported"}
+   */
+  public static String SET_TABLE_FEATURE_SUPPORTED_VALUE = "supported";
+
   /////////////////////////////////////////////////////////////////////////////////
   /// START: Define the {@link TableFeature}s                                   ///
   /// If feature instance variable ends with                                    ///
@@ -74,20 +82,12 @@ public class TableFeatures {
     }
   }
 
-  // TODO: [delta-io/delta#4763] Support `catalogManaged` when the RFC is formally accepted into the
-  //       protocol.
-
-  public static final TableFeature CATALOG_MANAGED_R_W_FEATURE_PREVIEW =
-      new CatalogManagedFeatureBase("catalogOwned-preview");
+  public static final TableFeature CATALOG_MANAGED_RW_FEATURE =
+      new CatalogManagedFeatureBase("catalogManaged");
 
   private static class CatalogManagedFeatureBase extends TableFeature.ReaderWriterFeature {
     CatalogManagedFeatureBase(String featureName) {
       super(featureName, /* minReaderVersion = */ 3, /* minWriterVersion = */ 7);
-    }
-
-    @Override
-    public boolean hasKernelWriteSupport(Metadata metadata) {
-      return false;
     }
 
     @Override
@@ -143,8 +143,10 @@ public class TableFeatures {
 
     @Override
     public boolean hasKernelWriteSupport(Metadata metadata) {
-      // writable if change data feed is disabled
-      return !TableConfig.CHANGE_DATA_FEED_ENABLED.fromMetadata(metadata);
+      // Kernel now supports writes to CDF-enabled tables with restrictions.
+      // Validation is performed at commit time to check for unsupported mixed operations
+      // (add+remove with dataChange=true) which would require CDC file generation.
+      return true;
     }
 
     @Override
@@ -203,6 +205,20 @@ public class TableFeatures {
     }
   }
 
+  public static final TableFeature GEOSPATIAL_RW_FEATURE = new GeoSpatialTableFeature();
+
+  private static class GeoSpatialTableFeature extends TableFeature.ReaderWriterFeature
+      implements FeatureAutoEnabledByMetadata {
+    GeoSpatialTableFeature() {
+      super("geospatial", /* minReaderVersion = */ 3, /* minWriterVersion = */ 7);
+    }
+
+    @Override
+    public boolean metadataRequiresFeatureToBeEnabled(Protocol protocol, Metadata metadata) {
+      return hasGeospatial(metadata);
+    }
+  }
+
   /* ---- Start: variantType ---- */
   // Base class for variantType and variantType-preview features. Both features are same in terms
   // of behavior and given the feature is graduated, we will enable the `variantType` by default
@@ -213,11 +229,6 @@ public class TableFeatures {
   private static class VariantTypeTableFeatureBase extends TableFeature.ReaderWriterFeature {
     VariantTypeTableFeatureBase(String featureName) {
       super(featureName, /* minReaderVersion = */ 3, /* minWriterVersion = */ 7);
-    }
-
-    @Override
-    public boolean hasKernelWriteSupport(Metadata metadata) {
-      return false; // TODO: yet to be implemented in Kernel
     }
   }
 
@@ -243,27 +254,53 @@ public class TableFeatures {
       new VariantTypeTableFeatureBase("variantType-preview");
   /* ---- End: variantType ---- */
 
-  /* ---- Start: variantShredding-preview ---- */
-  public static final TableFeature VARIANT_SHREDDING_PREVIEW_RW_FEATURE =
-      new VariantShreddingPreviewFeature();
+  /* ---- Start: variantShredding ---- */
+  // Base class for variantShredding and variantShredding-preview features. Both features have
+  // identical behavior.
+  //
+  // - When `delta.enableVariantShredding` is set to true, the preview feature
+  //   (`variantShredding-preview`) is automatically enabled unless the table already has
+  //   `variantShredding` in its protocol.
+  // - The GA feature (`variantShredding`) is never auto-enabled via metadata. To use it on a
+  //   new table, users must explicitly set `delta.feature.variantShredding=supported`.
+  private static class VariantShreddingTableFeatureBase extends TableFeature.ReaderWriterFeature {
+    VariantShreddingTableFeatureBase(String featureName) {
+      super(featureName, /* minReaderVersion = */ 3, /* minWriterVersion = */ 7);
+    }
 
-  private static class VariantShreddingPreviewFeature extends TableFeature.ReaderWriterFeature
+    @Override
+    public Set<TableFeature> requiredFeatures() {
+      return new HashSet<>(Arrays.asList(TableFeatures.VARIANT_RW_FEATURE));
+    }
+  }
+
+  private static class VariantShreddingTableFeature extends VariantShreddingTableFeatureBase {
+    VariantShreddingTableFeature() {
+      super("variantShredding");
+    }
+  }
+
+  private static class VariantShreddingPreviewTableFeature extends VariantShreddingTableFeatureBase
       implements FeatureAutoEnabledByMetadata {
-    VariantShreddingPreviewFeature() {
-      super("variantShredding-preview", /* minReaderVersion = */ 3, /* minWriterVersion = */ 7);
+    VariantShreddingPreviewTableFeature() {
+      super("variantShredding-preview");
     }
 
     @Override
     public boolean metadataRequiresFeatureToBeEnabled(Protocol protocol, Metadata metadata) {
-      return TableConfig.VARIANT_SHREDDING_ENABLED.fromMetadata(metadata);
-    }
-
-    @Override
-    public boolean hasKernelWriteSupport(Metadata metadata) {
-      return false; // TODO: yet to be implemented in Kernel
+      return TableConfig.VARIANT_SHREDDING_ENABLED.fromMetadata(metadata)
+          &&
+          // Don't automatically enable the preview feature if the GA feature is already
+          // supported, so the protocol of a table that opted into GA is left unchanged.
+          !protocol.supportsFeature(VARIANT_SHREDDING_RW_FEATURE);
     }
   }
-  /* ---- End: variantShredding-preview ---- */
+
+  public static final TableFeature VARIANT_SHREDDING_RW_FEATURE =
+      new VariantShreddingTableFeature();
+  public static final TableFeature VARIANT_SHREDDING_PREVIEW_RW_FEATURE =
+      new VariantShreddingPreviewTableFeature();
+  /* ---- End: variantShredding ---- */
 
   public static final TableFeature DOMAIN_METADATA_W_FEATURE = new DomainMetadataFeature();
 
@@ -454,6 +491,28 @@ public class TableFeatures {
     }
   }
 
+  public static final TableFeature CHECKPOINT_PROTECTION_W_FEATURE =
+      new CheckpointProtectionTableFeature();
+
+  private static class CheckpointProtectionTableFeature extends TableFeature.WriterFeature {
+    CheckpointProtectionTableFeature() {
+      super("checkpointProtection", /* minWriterVersion = */ 7);
+    }
+  }
+
+  /**
+   * Support reading / metadata writes on tables with the feature. Don't support writing new data
+   * rows with default values. Don't allow updating the types of columns with default values.
+   */
+  public static final TableFeature ALLOW_COLUMN_DEFAULTS_W_FEATURE =
+      new AllowColumnDefaultsTableFeature();
+
+  private static class AllowColumnDefaultsTableFeature extends TableFeature.WriterFeature {
+    AllowColumnDefaultsTableFeature() {
+      super("allowColumnDefaults", /* minWriterVersion = */ 7);
+    }
+  }
+
   public static final TableFeature ICEBERG_WRITER_COMPAT_V1 = new IcebergWriterCompatV1();
 
   private static class IcebergWriterCompatV1 extends TableFeature.WriterFeature
@@ -490,6 +549,43 @@ public class TableFeatures {
     }
   }
 
+  public static final TableFeature MATERIALIZE_PARTITION_COLUMNS_W_FEATURE =
+      new MaterializePartitionColumnsFeature();
+
+  private static class MaterializePartitionColumnsFeature extends TableFeature.WriterFeature {
+    MaterializePartitionColumnsFeature() {
+      super("materializePartitionColumns", /* minWriterVersion = */ 7);
+    }
+  }
+
+  /** This feature was replaced with its stable version, `collations`. */
+  public static final TableFeature COLLATIONS_PREVIEW_W_FEATURE = new CollationsPreview();
+
+  private static class CollationsPreview extends TableFeature.WriterFeature {
+    CollationsPreview() {
+      super("collations-preview", /* minWriterVersion = */ 7);
+    }
+  }
+
+  /** The stable collation feature. */
+  public static final TableFeature COLLATIONS_W_FEATURE = new Collations();
+
+  private static class Collations extends TableFeature.WriterFeature
+      implements FeatureAutoEnabledByMetadata {
+    Collations() {
+      super("collations", /* minWriterVersion = */ 7);
+    }
+
+    @Override
+    public boolean metadataRequiresFeatureToBeEnabled(Protocol protocol, Metadata metadata) {
+      return hasCollatedColumn(metadata.getSchema())
+          &&
+          // Don't automatically enable the stable feature if the preview feature is already
+          // supported, to avoid breaking old clients that only support the preview feature.
+          !protocol.supportsFeature(COLLATIONS_PREVIEW_W_FEATURE);
+    }
+  }
+
   /////////////////////////////////////////////////////////////////////////////////
   /// END: Define the {@link TableFeature}s                                     ///
   /////////////////////////////////////////////////////////////////////////////////
@@ -506,8 +602,10 @@ public class TableFeatures {
   public static final List<TableFeature> TABLE_FEATURES =
       Collections.unmodifiableList(
           Arrays.asList(
+              ALLOW_COLUMN_DEFAULTS_W_FEATURE,
               APPEND_ONLY_W_FEATURE,
-              CATALOG_MANAGED_R_W_FEATURE_PREVIEW,
+              CATALOG_MANAGED_RW_FEATURE,
+              CHECKPOINT_PROTECTION_W_FEATURE,
               CHECKPOINT_V2_RW_FEATURE,
               CHANGE_DATA_FEED_W_FEATURE,
               CLUSTERING_W_FEATURE,
@@ -521,6 +619,7 @@ public class TableFeatures {
               IDENTITY_COLUMNS_W_FEATURE,
               IN_COMMIT_TIMESTAMP_W_FEATURE,
               INVARIANTS_W_FEATURE,
+              MATERIALIZE_PARTITION_COLUMNS_W_FEATURE,
               ROW_TRACKING_W_FEATURE,
               TIMESTAMP_NTZ_RW_FEATURE,
               TYPE_WIDENING_RW_PREVIEW_FEATURE,
@@ -528,9 +627,13 @@ public class TableFeatures {
               VACUUM_PROTOCOL_CHECK_RW_FEATURE,
               VARIANT_RW_FEATURE,
               VARIANT_RW_PREVIEW_FEATURE,
+              VARIANT_SHREDDING_RW_FEATURE,
               VARIANT_SHREDDING_PREVIEW_RW_FEATURE,
               ICEBERG_WRITER_COMPAT_V1,
-              ICEBERG_WRITER_COMPAT_V3));
+              ICEBERG_WRITER_COMPAT_V3,
+              COLLATIONS_PREVIEW_W_FEATURE,
+              COLLATIONS_W_FEATURE,
+              GEOSPATIAL_RW_FEATURE));
 
   public static final Map<String, TableFeature> TABLE_FEATURE_MAP =
       Collections.unmodifiableMap(
@@ -613,6 +716,17 @@ public class TableFeatures {
   }
 
   /**
+   * Checks if a table feature is being manually supported through user property {@code
+   * delta.feature.<featureName>=supported}.
+   */
+  public static boolean isPropertiesManuallySupportingTableFeature(
+      Map<String, String> userProperties, TableFeature tableFeature) {
+    final String featurePropKey = SET_TABLE_FEATURE_SUPPORTED_PREFIX + tableFeature.featureName();
+    final String propertyValue = userProperties.get(featurePropKey); // will be null if not found
+    return SET_TABLE_FEATURE_SUPPORTED_VALUE.equals(propertyValue);
+  }
+
+  /**
    * Extracts features overrides from Metadata properties and returns an updated metadata if any
    * overrides are present.
    *
@@ -636,7 +750,7 @@ public class TableFeatures {
 
         TableFeature feature = getTableFeature(featureName);
         features.add(feature);
-        if (!entry.getValue().equals("supported")) {
+        if (!entry.getValue().equals(SET_TABLE_FEATURE_SUPPORTED_VALUE)) {
           throw DeltaErrors.invalidConfigurationValueException(
               entry.getKey(),
               entry.getValue(),
@@ -660,7 +774,8 @@ public class TableFeatures {
   /** Utility method to check if the table with given protocol is readable by the Kernel. */
   public static void validateKernelCanReadTheTable(Protocol protocol, String tablePath) {
     if (protocol.getMinReaderVersion() > TABLE_FEATURES_MIN_READER_VERSION) {
-      throw DeltaErrors.unsupportedReaderProtocol(tablePath, protocol.getMinReaderVersion());
+      throw DeltaErrors.unsupportedReaderProtocol(
+          tablePath, protocol.getMinReaderVersion(), protocol.getMinWriterVersion());
     }
 
     Set<TableFeature> unsupportedFeatures =
@@ -684,7 +799,8 @@ public class TableFeatures {
     validateKernelCanReadTheTable(protocol, tablePath);
 
     if (protocol.getMinWriterVersion() > TABLE_FEATURES_MIN_WRITER_VERSION) {
-      throw unsupportedWriterProtocol(tablePath, protocol.getMinWriterVersion());
+      throw unsupportedWriterProtocol(
+          tablePath, protocol.getMinReaderVersion(), protocol.getMinWriterVersion());
     }
 
     Set<TableFeature> unsupportedFeatures =
@@ -703,7 +819,7 @@ public class TableFeatures {
   /////////////////////////////
 
   public static boolean isCatalogManagedSupported(Protocol protocol) {
-    return protocol.supportsFeature(CATALOG_MANAGED_R_W_FEATURE_PREVIEW);
+    return protocol.supportsFeature(CATALOG_MANAGED_RW_FEATURE);
   }
 
   public static boolean isRowTrackingSupported(Protocol protocol) {
@@ -817,11 +933,34 @@ public class TableFeatures {
     }
   }
 
+  public static boolean hasGeospatial(Metadata metadata) {
+    return new SchemaIterable(metadata.getSchema())
+        .stream()
+            .anyMatch(
+                element ->
+                    element.getField().getDataType() instanceof GeometryType
+                        || element.getField().getDataType() instanceof GeographyType);
+  }
+
   /**
    * Check if the table schema has a column of type. Caution: works only for the primitive types.
    */
   private static boolean hasTypeColumn(StructType tableSchema, DataType type) {
     return new SchemaIterable(tableSchema)
         .stream().anyMatch(element -> element.getField().getDataType().equals(type));
+  }
+
+  /**
+   * Check if the table schema has any string column with a non-default (non-UTF8_BINARY) collation.
+   */
+  static boolean hasCollatedColumn(StructType tableSchema) {
+    return new SchemaIterable(tableSchema)
+        .stream()
+            .anyMatch(
+                element -> {
+                  DataType dataType = element.getField().getDataType();
+                  return dataType instanceof StringType
+                      && !((StringType) dataType).isUTF8BinaryCollated();
+                });
   }
 }

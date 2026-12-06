@@ -19,7 +19,7 @@ package org.apache.spark.sql.delta
 import java.io.File
 
 // scalastyle:off import.ordering.noEmptyLine
-import org.apache.spark.sql.delta.coordinatedcommits.CoordinatedCommitsBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.redirect.{
   DropRedirectInProgress,
   EnableRedirectInProgress,
@@ -48,7 +48,7 @@ import org.apache.spark.sql.test.SharedSparkSession
 class TableRedirectSuite extends QueryTest
   with SharedSparkSession
   with DeltaSQLCommandTest
-  with CoordinatedCommitsBaseSuite
+  with CatalogManagedTestBaseSuite
   with DeltaCheckpointTestUtils
   with DeltaSQLTestUtils {
 
@@ -240,9 +240,9 @@ class TableRedirectSuite extends QueryTest
             NoRedirectRule(
               appName = None,
               allowedOperations = Set(
-                DeltaOperations.Write(SaveMode.Append).name,
-                DeltaOperations.Delete(Seq.empty).name,
-                DeltaOperations.Update(None).name
+                DeltaOperations.OP_WRITE,
+                DeltaOperations.OP_DELETE,
+                DeltaOperations.OP_UPDATE
               )
             )
           )

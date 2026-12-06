@@ -22,25 +22,37 @@ import scala.collection.immutable.Seq
 
 import io.delta.kernel.{Operation, Table, Transaction, TransactionCommitResult}
 import io.delta.kernel.data.Row
+import io.delta.kernel.defaults.utils.{AbstractWriteUtils, WriteUtils, WriteUtilsWithV2Builders}
 import io.delta.kernel.engine.Engine
 import io.delta.kernel.exceptions.KernelException
 import io.delta.kernel.expressions.Column
 import io.delta.kernel.internal.{SnapshotImpl, TableConfig}
 import io.delta.kernel.internal.actions.DomainMetadata
 import io.delta.kernel.internal.clustering.ClusteringMetadataDomain
+import io.delta.kernel.internal.tablefeatures.TableFeatures.GEOSPATIAL_RW_FEATURE
 import io.delta.kernel.internal.util.{ColumnMapping, ColumnMappingSuiteBase}
-import io.delta.kernel.types.{ArrayType, DecimalType, FieldMetadata, IntegerType, LongType, MapType, StringType, StructType, TypeChange}
+import io.delta.kernel.types.{ArrayType, CollationIdentifier, DataType, DecimalType, FieldMetadata, GeographyType, GeometryType, IntegerType, LongType, MapType, StringType, StructType, TypeChange}
 import io.delta.kernel.utils.CloseableIterable
 import io.delta.kernel.utils.CloseableIterable.emptyIterable
 
+import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.prop.TableDrivenPropertyChecks.forAll
 import org.scalatest.prop.Tables
+
+class DeltaTableSchemaEvolutionTransactionBuilderV1Suite extends DeltaTableSchemaEvolutionSuiteBase
+    with WriteUtils {}
+
+class DeltaTableSchemaEvolutionTransactionBuilderV2Suite extends DeltaTableSchemaEvolutionSuiteBase
+    with WriteUtilsWithV2Builders {}
 
 /**
  * ToDo: Clean this up by moving some common schemas to fixtures and abstracting
  * the setup/run schema evolution/assert loop
  */
-class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with ColumnMappingSuiteBase {
+trait DeltaTableSchemaEvolutionSuiteBase extends AnyFunSuite with AbstractWriteUtils
+    with ColumnMappingSuiteBase {
+
+  val utf8Lcase = CollationIdentifier.fromString("SPARK.UTF8_LCASE")
 
   test("Add nullable column succeeds and correctly updates maxFieldId") {
     withTempDirAndEngine { (tablePath, engine) =>
@@ -68,23 +80,25 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           fieldMetadataForColumn(3, "b"))
         .add("c", IntegerType.INTEGER, true, currentSchema.get("c").getMetadata)
+        .add("f", new StringType(utf8Lcase), true, fieldMetadataForColumn(6, "f"))
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val structType = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(structType.get("a"), 1)
+      assertColumnMapping(structType.get("f"), 6, "f")
+      val updatedFType = structType.get("f").getDataType.asInstanceOf[StringType]
+      assert(updatedFType.getCollationIdentifier == utf8Lcase)
 
       val innerStruct = structType.get("b").getDataType.asInstanceOf[StructType]
       assertColumnMapping(innerStruct.get("d"), 4, "d")
       assertColumnMapping(innerStruct.get("e"), 5, "e")
       assertColumnMapping(structType.get("c"), 2)
-      assert(getMaxFieldId(engine, tablePath) == 5)
+      assert(getMaxFieldId(engine, tablePath) == 6)
     }
   }
 
-  test("Drop column succeeds") {
+  test("Change collation of existing STRING field succeeds") {
     withTempDirAndEngine { (tablePath, engine) =>
       val table = Table.forPath(engine, tablePath)
       val initialSchema = new StructType()
@@ -98,19 +112,158 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
         tableProperties = Map(
           TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
           TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val currentSchema = table.getLatestSnapshot(engine).getSchema
+      val newSchema = new StructType()
+        .add("a", new StringType(utf8Lcase), true, currentSchema.get("a").getMetadata)
+        .add("c", IntegerType.INTEGER, true, currentSchema.get("c").getMetadata)
+
+      updateTableMetadata(engine, tablePath, newSchema)
+
+      val updatedSchema = table.getLatestSnapshot(engine).getSchema
+      val updatedAType = updatedSchema.get("a").getDataType.asInstanceOf[StringType]
+      assert(updatedAType.getCollationIdentifier == utf8Lcase)
+      // Ensure no type changes recorded for a pure collation change
+      assert(updatedSchema.get("a").getTypeChanges.isEmpty)
+    }
+  }
+
+  test("Add new STRING column with non-default collation succeeds") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val initialSchema = new StructType()
+        .add("a", StringType.STRING, true)
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val currentSchema = table.getLatestSnapshot(engine).getSchema
+      val newSchema = new StructType()
+        .add("a", StringType.STRING, true, currentSchema.get("a").getMetadata)
+        .add("b", new StringType(utf8Lcase), true, fieldMetadataForColumn(3, "b"))
+
+      updateTableMetadata(engine, tablePath, newSchema)
+
+      val updatedSchema = table.getLatestSnapshot(engine).getSchema
+      assertColumnMapping(updatedSchema.get("a"), 1)
+      assertColumnMapping(updatedSchema.get("b"), 3, "b")
+      val updatedBType = updatedSchema.get("b").getDataType.asInstanceOf[StringType]
+      assert(updatedBType.getCollationIdentifier == utf8Lcase)
+    }
+  }
+
+  test("Change nested STRING collation inside struct succeeds") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val initialSchema = new StructType()
+        .add(
+          "b",
+          new StructType()
+            .add("d", StringType.STRING, true, fieldMetadataForColumn(3, "d")),
+          true,
+          fieldMetadataForColumn(2, "b"))
+        .add("a", StringType.STRING, true, fieldMetadataForColumn(1, "a"))
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val currentSchema = table.getLatestSnapshot(engine).getSchema
+      val innerStruct = currentSchema.get("b").getDataType.asInstanceOf[StructType]
+
+      val newSchema = new StructType()
+        .add("a", StringType.STRING, true, currentSchema.get("a").getMetadata)
+        .add(
+          "b",
+          new StructType()
+            .add("d", new StringType(utf8Lcase), true, innerStruct.get("d").getMetadata),
+          true,
+          currentSchema.get("b").getMetadata)
+
+      updateTableMetadata(engine, tablePath, newSchema)
+
+      val updatedSchema = table.getLatestSnapshot(engine).getSchema
+      val updatedInnerStruct = updatedSchema.get("b").getDataType.asInstanceOf[StructType]
+      val updatedDType = updatedInnerStruct.get("d").getDataType.asInstanceOf[StringType]
+      assert(updatedDType.getCollationIdentifier == utf8Lcase)
+      // Ensure IDs/physical names preserved
+      assertColumnMapping(updatedInnerStruct.get("d"), 3, "d")
+    }
+  }
+
+  test("Change collation of STRING partition column succeeds") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val initialSchema = new StructType()
+        .add("partition1", StringType.STRING, true)
+        .add("data", StringType.STRING, true)
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        partCols = Seq("partition1"),
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val currentSchema = table.getLatestSnapshot(engine).getSchema
+      val newSchema = new StructType()
+        .add(
+          "partition1",
+          new StringType(utf8Lcase),
+          true,
+          currentSchema.get("partition1").getMetadata)
+        .add("data", StringType.STRING, true, currentSchema.get("data").getMetadata)
+
+      updateTableMetadata(engine, tablePath, newSchema)
+
+      val updatedSchema = table.getLatestSnapshot(engine).getSchema
+      val updatedPartitionType =
+        updatedSchema.get("partition1").getDataType.asInstanceOf[StringType]
+      assert(updatedPartitionType.getCollationIdentifier == utf8Lcase)
+      // Verify ordering preserved and no unintended changes
+      val topLevelFields = updatedSchema.fieldNames().asScala
+      assert(topLevelFields == Array("partition1", "data").toSeq)
+    }
+  }
+
+  test("Drop column succeeds") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val initialSchema = new StructType()
+        .add("a", StringType.STRING, true)
+        .add("c", IntegerType.INTEGER, true)
+        .add("d", new StringType(utf8Lcase), true)
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
       assertColumnMapping(table.getLatestSnapshot(engine).getSchema.get("c"), 2)
+      assertColumnMapping(table.getLatestSnapshot(engine).getSchema.get("d"), 3)
 
       val currentSchema = table.getLatestSnapshot(engine).getSchema()
       val newSchema = new StructType()
         .add("a", StringType.STRING, true, currentSchema.get("a").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val structType = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(structType.get("a"), 1)
-      assert(getMaxFieldId(engine, tablePath) == 2)
+      assert(getMaxFieldId(engine, tablePath) == 3)
     }
   }
 
@@ -126,6 +279,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
             .add("e", IntegerType.INTEGER, true),
           true)
         .add("c", IntegerType.INTEGER, true)
+        .add("s", new StringType(utf8Lcase), true)
 
       createEmptyTable(
         engine,
@@ -148,10 +302,9 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           currentSchema.get("b").getMetadata)
         .add("renamed-c", IntegerType.INTEGER, true, currentSchema.get("c").getMetadata)
+        .add("renamed-s", new StringType(utf8Lcase), true, currentSchema.get("s").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val updatedSchema = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(updatedSchema.get("a"), 1)
@@ -160,6 +313,9 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
       assertColumnMapping(updatedInnerStruct.get("renamed-d"), 3)
       assertColumnMapping(updatedInnerStruct.get("e"), 4)
       assertColumnMapping(updatedSchema.get("renamed-c"), 5)
+      assertColumnMapping(updatedSchema.get("renamed-s"), 6)
+      val renamedSType = updatedSchema.get("renamed-s").getDataType.asInstanceOf[StringType]
+      assert(renamedSType.getCollationIdentifier == utf8Lcase)
     }
   }
 
@@ -172,7 +328,8 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           "b",
           new StructType()
             .add("d", IntegerType.INTEGER, true)
-            .add("e", IntegerType.INTEGER, true),
+            .add("e", IntegerType.INTEGER, true)
+            .add("s", new StringType(utf8Lcase), true),
           true)
         .add("c", IntegerType.INTEGER, true)
 
@@ -193,14 +350,13 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
         .add(
           "b",
           new StructType()
+            .add("s", new StringType(utf8Lcase), true, innerStruct.get("s").getMetadata)
             .add("e", IntegerType.INTEGER, true, innerStruct.get("e").getMetadata)
             .add("d", IntegerType.INTEGER, true, innerStruct.get("d").getMetadata),
           true,
           currentSchema.get("b").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val updatedSchema = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(updatedSchema.get("a"), 1)
@@ -208,13 +364,16 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
       val updatedInnerStruct = updatedSchema.get("b").getDataType.asInstanceOf[StructType]
       assertColumnMapping(updatedInnerStruct.get("d"), 3)
       assertColumnMapping(updatedInnerStruct.get("e"), 4)
-      assertColumnMapping(updatedSchema.get("c"), 5)
+      assertColumnMapping(updatedInnerStruct.get("s"), 5)
+      val nestedSType = updatedInnerStruct.get("s").getDataType.asInstanceOf[StringType]
+      assert(nestedSType.getCollationIdentifier == utf8Lcase)
+      assertColumnMapping(updatedSchema.get("c"), 6)
 
       // Verify the top level and nested field reordering is maintained
       val topLevelFields = updatedSchema.fieldNames().asScala
       assert(topLevelFields == Array("a", "c", "b").toSeq)
       val innerFields = updatedInnerStruct.fieldNames().asScala
-      assert(innerFields == Array("e", "d").toSeq)
+      assert(innerFields == Array("s", "e", "d").toSeq)
     }
   }
 
@@ -246,9 +405,48 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           fieldMetadataForMapColumn(4, "map", "map", 5, 6))
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
+
+      val structType = table.getLatestSnapshot(engine).getSchema
+      assertColumnMapping(structType.get("a"), 1)
+      assertColumnMapping(structType.get("arr"), 2, "arr")
+      assertColumnMapping(structType.get("map"), 4, "map")
+      assert(structType.get("arr").getMetadata.get(ColumnMapping.COLUMN_MAPPING_NESTED_IDS_KEY)
+        == FieldMetadata.builder().putLong("arr.element", 3).build())
+      assert(structType.get("map").getMetadata.get(ColumnMapping.COLUMN_MAPPING_NESTED_IDS_KEY)
+        == FieldMetadata.builder().putLong("map.key", 5).putLong("map.value", 6).build())
+    }
+  }
+
+  test("Updating schema with adding an array and map type with collated strings") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val initialSchema = new StructType()
+        .add("a", IntegerType.INTEGER, true)
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val currentSchema = table.getLatestSnapshot(engine).getSchema
+      val newSchema = new StructType()
+        .add("a", IntegerType.INTEGER, true, currentSchema.get("a").getMetadata)
+        .add(
+          "arr",
+          new ArrayType(new StringType(utf8Lcase), false),
+          true,
+          fieldMetadataForArrayColumn(2, "arr", "arr", 3))
+        .add(
+          "map",
+          new MapType(StringType.STRING, new StringType(utf8Lcase), false),
+          true,
+          fieldMetadataForMapColumn(4, "map", "map", 5, 6))
+
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val structType = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(structType.get("a"), 1)
@@ -292,9 +490,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           fieldMetadataForMapColumn(4, "map", "map", 5, 6))
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val latestSnapshot = table.getLatestSnapshot(engine).asInstanceOf[SnapshotImpl]
       val structType = latestSnapshot.getSchema
@@ -354,9 +550,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           currentSchema.get("map").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val structType = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(structType.get("a"), 1)
@@ -410,9 +604,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           currentSchema.get("map").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val structType = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(structType.get("a"), 1)
@@ -450,15 +642,48 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           currentSchema.get("clustering-col").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, expectedSchema)
-        .build(engine)
-        .commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, expectedSchema)
 
       val snapshot = table.getLatestSnapshot(engine).asInstanceOf[SnapshotImpl]
       val actualSchema = snapshot.getSchema
 
       assert(expectedSchema == actualSchema)
+    }
+  }
+
+  test("Renaming collated clustering columns") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val initialSchema = new StructType()
+        .add("clustering-col", new StringType(utf8Lcase), true)
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        clusteringColsOpt = Some(List(new Column("clustering-col"))),
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val currentSchema = table.getLatestSnapshot(engine).getSchema
+      val expectedSchema = new StructType()
+        .add(
+          "renamed-clustering-col",
+          new StringType(utf8Lcase),
+          true,
+          currentSchema.get("clustering-col").getMetadata)
+
+      updateTableMetadata(engine, tablePath, expectedSchema)
+
+      val snapshot = table.getLatestSnapshot(engine).asInstanceOf[SnapshotImpl]
+      val actualSchema = snapshot.getSchema
+
+      assert(expectedSchema == actualSchema)
+
+      val renamedType =
+        actualSchema.get("renamed-clustering-col").getDataType.asInstanceOf[StringType]
+      assert(renamedType.getCollationIdentifier == utf8Lcase)
     }
   }
 
@@ -509,9 +734,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           currentSchema.get("map").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val structType = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(structType.get("a"), 1)
@@ -563,9 +786,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           currentSchema.get("map").getMetadata)
         .add("a", IntegerType.INTEGER, true, currentSchema.get("a").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val structType = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(structType.get("a"), 1)
@@ -615,9 +836,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           currentSchema.get("map").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val structType = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(structType.get("a"), 1)
@@ -671,9 +890,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           currentSchema.get("map").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val structType = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(structType.get("a"), 1)
@@ -718,9 +935,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           fieldMetadataForColumn(3, "b"))
         .add("c", IntegerType.INTEGER, true, currentSchema.get("c").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val structType = table.getLatestSnapshot(engine).getSchema
       assertColumnMapping(structType.get("a"), 1)
@@ -762,9 +977,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
               FieldMetadata.builder().putLong("array_of_arrays.element", 2L)
                 .putLong("array_of_arrays.element.element", 3L).build()).build())
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
 
       val updatedSchema = table.getLatestSnapshot(engine).getSchema()
 
@@ -800,6 +1013,8 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
           true,
           fieldMetadataForColumn(3, "b"))
         .add("c", IntegerType.INTEGER, true, currentSchema.get("c").getMetadata)
+        // Add a new collated STRING field
+        .add("s", new StringType(utf8Lcase), true, fieldMetadataForColumn(6, "s"))
 
       assertSchemaEvolutionFails[IllegalArgumentException](
         table,
@@ -818,6 +1033,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
       val initialSchema = new StructType()
         .add("a", StringType.STRING, true)
         .add("c", IntegerType.INTEGER, true)
+        .add("s", new StringType(utf8Lcase), true)
 
       createEmptyTable(engine, tablePath, initialSchema, tableProperties = Map.empty)
 
@@ -846,13 +1062,14 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
       val initialSchema = new StructType()
         .add("partition1", StringType.STRING, true)
         .add("partition2", IntegerType.INTEGER, true)
+        .add("partition3", new StringType(utf8Lcase), true)
         .add("data", StringType.STRING, true)
 
       createEmptyTable(
         engine,
         tablePath,
         initialSchema,
-        partCols = Seq("partition1", "partition2"),
+        partCols = Seq("partition1", "partition2", "partition3"),
         tableProperties = Map(
           TableConfig.COLUMN_MAPPING_MODE.getKey -> "name",
           TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
@@ -860,17 +1077,22 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
       val currentSchema = table.getLatestSnapshot(engine).getSchema
       val newSchema = new StructType()
         .add("partition2", IntegerType.INTEGER, true, currentSchema.get("partition2").getMetadata)
+        .add(
+          "partition3",
+          new StringType(utf8Lcase),
+          true,
+          currentSchema.get("partition3").getMetadata)
         .add("partition1", StringType.STRING, true, currentSchema.get("partition1").getMetadata)
         .add("data", StringType.STRING, true, currentSchema.get("data").getMetadata)
 
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(engine, tablePath, newSchema)
       val updatedSchema = table.getLatestSnapshot(engine).getSchema
 
       // Verify the ordering is expected
       val topLevelFields = updatedSchema.fieldNames().asScala
-      assert(topLevelFields == Array("partition2", "partition1", "data").toSeq)
+      assert(topLevelFields == Array("partition2", "partition3", "partition1", "data").toSeq)
+      val p3Type = updatedSchema.get("partition3").getDataType.asInstanceOf[StringType]
+      assert(p3Type.getCollationIdentifier == utf8Lcase)
     }
   }
 
@@ -934,6 +1156,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
             .add("e", IntegerType.INTEGER, true, fieldMetadataForColumn(5, "e")),
           true,
           fieldMetadataForColumn(3, "b"))
+        .add("s", new StringType(utf8Lcase), true, fieldMetadataForColumn(6, "s"))
         .add("c", IntegerType.INTEGER, true, currentSchema.get("c").getMetadata)
 
       assertSchemaEvolutionFails[KernelException](
@@ -1039,6 +1262,41 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
     }
   }
 
+  test("Cannot drop a collated partition column") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val initialSchema = new StructType()
+        .add("a", StringType.STRING, true)
+        .add("p", new StringType(utf8Lcase), true)
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        partCols = Seq("p"),
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val currentSchema = table.getLatestSnapshot(engine).getSchema
+      val newSchema = new StructType()
+        .add("a", StringType.STRING, true, currentSchema.get("a").getMetadata)
+        .add(
+          "b",
+          new StructType()
+            .add("d", IntegerType.INTEGER, true, fieldMetadataForColumn(4, "d"))
+            .add("e", IntegerType.INTEGER, true, fieldMetadataForColumn(5, "e")),
+          true,
+          fieldMetadataForColumn(3, "b"))
+
+      assertSchemaEvolutionFails[IllegalArgumentException](
+        table,
+        engine,
+        newSchema,
+        "Partition column p not found in the schema")
+    }
+  }
+
   test("Cannot rename a partition column") {
     withTempDirAndEngine { (tablePath, engine) =>
       val table = Table.forPath(engine, tablePath)
@@ -1065,6 +1323,40 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
         engine,
         newSchema,
         "Partition column c not found in the schema")
+    }
+  }
+
+  test("Cannot rename a collated partition column") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val initialSchema = new StructType()
+        .add("a", StringType.STRING, true)
+        .add("p", new StringType(utf8Lcase), true)
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        partCols = Seq("p"),
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val currentSchema = table.getLatestSnapshot(engine).getSchema
+      val newSchema = new StructType()
+        .add(
+          "a",
+          StringType.STRING,
+          true,
+          currentSchema.get("a").getMetadata
+        ) // currentSchema.get("p").getMetadata
+        .add("q", new StringType(utf8Lcase), true, currentSchema.get("p").getMetadata)
+
+      assertSchemaEvolutionFails[IllegalArgumentException](
+        table,
+        engine,
+        newSchema,
+        "Partition column p not found in the schema")
     }
   }
 
@@ -1335,14 +1627,11 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
       val newSchema = new StructType()
         .add("d", StringType.STRING, true)
 
-      val txn = table.createTransactionBuilder(
+      updateTableMetadata(
         engine,
-        testEngineInfo,
-        Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .withClusteringColumns(engine, List(new Column("d")).asJava)
-        .build(engine)
-      txn.commit(engine, emptyIterable())
+        tablePath,
+        newSchema,
+        clusteringColsOpt = Some(List(new Column("d"))))
 
       val snapshot = table.getLatestSnapshot(engine)
       val structType = snapshot.getSchema
@@ -1357,6 +1646,156 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
         false)
 
       verifyClusteringDomainMetadata(snapshot.asInstanceOf[SnapshotImpl], expectedDomainMetadata)
+    }
+  }
+
+  test("Cannot move field from nested struct to top-level") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val nestedSchema = new StructType()
+        .add("nestedCol1", StringType.STRING, fieldMetadataForColumn(1, "col-1"))
+        .add("nestedCol2", StringType.STRING, fieldMetadataForColumn(2, "col-2"))
+      val initialSchema = new StructType()
+        .add("topCol1", nestedSchema, fieldMetadataForColumn(3, "col-3"))
+        .add("topCol2", IntegerType.INTEGER, fieldMetadataForColumn(4, "col-4"))
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val newNestedSchema = new StructType()
+        .add("nestedCol1", StringType.STRING, fieldMetadataForColumn(1, "col-1"))
+      val newSchema = new StructType()
+        .add("topCol1", newNestedSchema, fieldMetadataForColumn(3, "col-3"))
+        .add("topCol2", IntegerType.INTEGER, fieldMetadataForColumn(4, "col-4"))
+        .add("nestedCol2", StringType.STRING, fieldMetadataForColumn(2, "col-2"))
+
+      assertSchemaEvolutionFails[KernelException](
+        table,
+        engine,
+        newSchema,
+        "Cannot move fields between different levels of nesting")
+    }
+  }
+
+  test("Cannot move field between sibling structs") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val struct1 = new StructType()
+        .add("field1", StringType.STRING, fieldMetadataForColumn(1, "col-1"))
+        .add("field2", IntegerType.INTEGER, fieldMetadataForColumn(2, "col-2"))
+      val struct2 = new StructType()
+        .add("field3", StringType.STRING, fieldMetadataForColumn(3, "col-3"))
+      val initialSchema = new StructType()
+        .add("struct1", struct1, fieldMetadataForColumn(4, "col-4"))
+        .add("struct2", struct2, fieldMetadataForColumn(5, "col-5"))
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val newStruct1 = new StructType()
+        .add("field2", IntegerType.INTEGER, fieldMetadataForColumn(2, "col-2"))
+      val newStruct2 = new StructType()
+        .add("field1", StringType.STRING, fieldMetadataForColumn(1, "col-1"))
+        .add("field3", StringType.STRING, fieldMetadataForColumn(3, "col-3"))
+      val newSchema = new StructType()
+        .add("struct1", newStruct1, fieldMetadataForColumn(4, "col-4"))
+        .add("struct2", newStruct2, fieldMetadataForColumn(5, "col-5"))
+
+      assertSchemaEvolutionFails[KernelException](
+        table,
+        engine,
+        newSchema,
+        "Cannot move fields between different levels of nesting")
+    }
+  }
+
+  test("Cannot move field from array element to top-level") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val arrayElementStruct = new StructType()
+        .add("elemField1", IntegerType.INTEGER, fieldMetadataForColumn(1, "col-1"))
+        .add("elemField2", StringType.STRING, fieldMetadataForColumn(2, "col-2"))
+      val initialSchema = new StructType()
+        .add(
+          "arrayCol",
+          new ArrayType(arrayElementStruct, true),
+          fieldMetadataForColumn(3, "col-3"))
+        .add("topField", IntegerType.INTEGER, fieldMetadataForColumn(4, "col-4"))
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val newArrayElementStruct = new StructType()
+        .add("elemField2", StringType.STRING, fieldMetadataForColumn(2, "col-2"))
+      val newSchema = new StructType()
+        .add(
+          "arrayCol",
+          new ArrayType(newArrayElementStruct, true),
+          fieldMetadataForColumn(3, "col-3"))
+        .add("topField", IntegerType.INTEGER, fieldMetadataForColumn(4, "col-4"))
+        .add("elemField1", IntegerType.INTEGER, fieldMetadataForColumn(1, "col-1"))
+
+      assertSchemaEvolutionFails[KernelException](
+        table,
+        engine,
+        newSchema,
+        "Cannot move fields between different levels of nesting")
+    }
+  }
+
+  test("Cannot move field from map value to map key") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val mapKeyStruct = new StructType()
+        .add("keyField1", StringType.STRING, fieldMetadataForColumn(1, "col-1"))
+      val mapValueStruct = new StructType()
+        .add("valueField1", IntegerType.INTEGER, fieldMetadataForColumn(2, "col-2"))
+        .add("valueField2", StringType.STRING, fieldMetadataForColumn(3, "col-3"))
+      val initialSchema = new StructType()
+        .add(
+          "mapCol",
+          new MapType(mapKeyStruct, mapValueStruct, true),
+          fieldMetadataForColumn(4, "col-4"))
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        tableProperties = Map(
+          TableConfig.COLUMN_MAPPING_MODE.getKey -> "id",
+          TableConfig.ICEBERG_COMPAT_V2_ENABLED.getKey -> "true"))
+
+      val newMapKeyStruct = new StructType()
+        .add("keyField1", StringType.STRING, fieldMetadataForColumn(1, "col-1"))
+        .add("valueField1", IntegerType.INTEGER, fieldMetadataForColumn(2, "col-2"))
+      val newMapValueStruct = new StructType()
+        .add("valueField2", StringType.STRING, fieldMetadataForColumn(3, "col-3"))
+      val newSchema = new StructType()
+        .add(
+          "mapCol",
+          new MapType(newMapKeyStruct, newMapValueStruct, true),
+          fieldMetadataForColumn(4, "col-4"))
+
+      assertSchemaEvolutionFails[KernelException](
+        table,
+        engine,
+        newSchema,
+        "Cannot move fields between different levels of nesting")
     }
   }
 
@@ -1435,9 +1874,7 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
 
           if (shouldSucceed) {
             // This should succeed because conditions allow type widening
-            table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-              .withSchema(engine, newSchema)
-              .build(engine).commit(engine, emptyIterable())
+            updateTableMetadata(engine, tablePath, newSchema)
 
             val updatedSchema = table.getLatestSnapshot(engine).getSchema
             assert(updatedSchema.get("id").getDataType == newType)
@@ -1446,9 +1883,10 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
 
             // Do an unrelated schema change. And ensure type change and type changes
             // are still present.
-            table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-              .withSchema(engine, newSchema.add("newField", StringType.STRING, true))
-              .build(engine).commit(engine, emptyIterable())
+            updateTableMetadata(
+              engine,
+              tablePath,
+              newSchema.add("newField", StringType.STRING, true))
 
             val lastSchema = table.getLatestSnapshot(engine).getSchema
             assert(lastSchema.get("id").getDataType == newType)
@@ -1510,10 +1948,11 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
       expectedMessageContained: String,
       tableProperties: Map[String, String] = Map.empty): Unit = {
     val e = intercept[Exception] {
-      table.createTransactionBuilder(engine, testEngineInfo, Operation.MANUAL_UPDATE)
-        .withSchema(engine, newSchema)
-        .withTableProperties(engine, tableProperties.asJava)
-        .build(engine).commit(engine, emptyIterable())
+      updateTableMetadata(
+        engine,
+        table.getPath(engine),
+        newSchema,
+        tableProperties = tableProperties)
     }
 
     assert(e.isInstanceOf[T])
@@ -1525,4 +1964,135 @@ class DeltaTableSchemaEvolutionSuite extends DeltaTableWriteSuiteBase with Colum
       .fromMetadata(getMetadata(engine, tablePath))
   }
 
+  // Adding a geo column auto-enables GEOSPATIAL_RW_FEATURE and bumps protocol to (3, 7).
+  Seq(
+    ("geometry", GeometryType.ofDefault()),
+    ("geometry custom CRS", GeometryType.ofCRS("EPSG:4326")),
+    ("geography", GeographyType.ofDefault()),
+    ("geography custom algorithm", new GeographyType("OGC:CRS84", "vincenty")))
+    .foreach { case (label, geoType) =>
+      test(s"adding $label column auto-enables geospatial feature and upgrades protocol") {
+        withTempDirAndEngine { (tablePath, engine) =>
+          val table = Table.forPath(engine, tablePath)
+          val initialSchema = new StructType()
+            .add("id", IntegerType.INTEGER, true)
+            .add("name", StringType.STRING, true)
+
+          createEmptyTable(
+            engine,
+            tablePath,
+            initialSchema,
+            tableProperties = Map(TableConfig.COLUMN_MAPPING_MODE.getKey -> "id"))
+
+          val before = table.getLatestSnapshot(engine).asInstanceOf[SnapshotImpl]
+          val featuresBefore = before.getProtocol.getImplicitlyAndExplicitlySupportedFeatures
+          assert(
+            !featuresBefore.contains(GEOSPATIAL_RW_FEATURE),
+            s"geospatial should not be present before, got: $featuresBefore")
+
+          val currentSchema = before.getSchema
+          val newSchema = new StructType()
+            .add("id", IntegerType.INTEGER, true, currentSchema.get("id").getMetadata)
+            .add("name", StringType.STRING, true, currentSchema.get("name").getMetadata)
+            .add("geo", geoType, true, fieldMetadataForColumn(3, "geo"))
+
+          updateTableMetadata(engine, tablePath, newSchema)
+
+          val after = table.getLatestSnapshot(engine).asInstanceOf[SnapshotImpl]
+          assert(after.getSchema.get("geo").getDataType == geoType)
+
+          val featuresAfter = after.getProtocol.getImplicitlyAndExplicitlySupportedFeatures
+          assert(
+            featuresAfter.contains(GEOSPATIAL_RW_FEATURE),
+            s"geospatial should be present after, got: $featuresAfter")
+          assert(after.getProtocol.getMinReaderVersion == 3)
+          assert(after.getProtocol.getMinWriterVersion == 7)
+        }
+      }
+    }
+
+  test("adding a geometry column inside a struct also auto-enables geospatial") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val table = Table.forPath(engine, tablePath)
+      val initialSchema = new StructType()
+        .add("id", IntegerType.INTEGER, true)
+        .add(
+          "info",
+          new StructType().add("name", StringType.STRING, true),
+          true)
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        initialSchema,
+        tableProperties = Map(TableConfig.COLUMN_MAPPING_MODE.getKey -> "id"))
+
+      val before = table.getLatestSnapshot(engine).asInstanceOf[SnapshotImpl]
+      val currentSchema = before.getSchema
+      val currentInner = currentSchema.get("info").getDataType.asInstanceOf[StructType]
+      val maxIdBefore = getMaxFieldId(engine, tablePath)
+
+      val newSchema = new StructType()
+        .add("id", IntegerType.INTEGER, true, currentSchema.get("id").getMetadata)
+        .add(
+          "info",
+          new StructType()
+            .add("name", StringType.STRING, true, currentInner.get("name").getMetadata)
+            .add(
+              "geom",
+              GeometryType.ofDefault(),
+              true,
+              fieldMetadataForColumn(maxIdBefore + 1, "geom")),
+          true,
+          currentSchema.get("info").getMetadata)
+
+      updateTableMetadata(engine, tablePath, newSchema)
+
+      val after = table.getLatestSnapshot(engine).asInstanceOf[SnapshotImpl]
+      val features = after.getProtocol.getImplicitlyAndExplicitlySupportedFeatures
+      assert(
+        features.contains(GEOSPATIAL_RW_FEATURE),
+        s"geospatial should be present, got: $features")
+      assert(after.getProtocol.getMinReaderVersion == 3)
+      assert(after.getProtocol.getMinWriterVersion == 7)
+    }
+  }
+
+  // CRS / algorithm changes are not in TypeWideningChecker, so schema evolution rejects them.
+  Seq(
+    (
+      "change geometry CRS",
+      GeometryType.ofCRS("OGC:CRS84").asInstanceOf[DataType],
+      GeometryType.ofCRS("EPSG:4326").asInstanceOf[DataType]),
+    (
+      "change geography algorithm",
+      new GeographyType("OGC:CRS84", "spherical").asInstanceOf[DataType],
+      new GeographyType("OGC:CRS84", "vincenty").asInstanceOf[DataType]))
+    .foreach { case (label, fromType, toType) =>
+      test(s"$label is rejected by schema evolution") {
+        withTempDirAndEngine { (tablePath, engine) =>
+          val table = Table.forPath(engine, tablePath)
+          val initialSchema = new StructType()
+            .add("id", IntegerType.INTEGER, true)
+            .add("geo", fromType, true)
+
+          createEmptyTable(
+            engine,
+            tablePath,
+            initialSchema,
+            tableProperties = Map(TableConfig.COLUMN_MAPPING_MODE.getKey -> "id"))
+
+          val currentSchema = table.getLatestSnapshot(engine).getSchema
+          val newSchema = new StructType()
+            .add("id", IntegerType.INTEGER, true, currentSchema.get("id").getMetadata)
+            .add("geo", toType, true, currentSchema.get("geo").getMetadata)
+
+          assertSchemaEvolutionFails[KernelException](
+            table,
+            engine,
+            newSchema,
+            "Cannot change the type of existing field")
+        }
+      }
+    }
 }

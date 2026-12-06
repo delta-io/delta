@@ -31,6 +31,7 @@ import org.apache.spark.sql.delta.schema.SchemaMergingUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
+import org.apache.spark.sql.delta.v2.interop.AbstractMetadata
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.ParquetFileReader
@@ -103,7 +104,7 @@ class DeltaColumnMappingSuite extends QueryTest
   with GivenWhenThen
   with DeltaColumnMappingSuiteUtils {
 
-  import testImplicits._
+  import deltaImplicits._
 
   protected def withId(id: Long): Metadata =
     new MetadataBuilder()
@@ -639,6 +640,57 @@ class DeltaColumnMappingSuite extends QueryTest
     }
   }
 
+  test("hasNoColumnMappingSchemaChanges accepts non-Metadata AbstractMetadata inputs") {
+    // Anonymous AbstractMetadata impls (not the V1 Metadata action) prove the API actually
+    // relies on the abstract surface. Especially exercises the NoMapping -> NameMapping upgrade
+    // branch, which synthesizes a fresh AbstractMetadata internally and reads back from it.
+    def mkAbstractMetadata(
+        sch: StructType,
+        mode: DeltaColumnMappingMode,
+        conf: Map[String, String] = Map.empty): AbstractMetadata = new AbstractMetadata {
+      override def id: String = "tid"
+      override def name: String = ""
+      override def description: String = ""
+      override def schema: StructType = sch
+      override def partitionColumns: Seq[String] = Seq.empty
+      override def configuration: Map[String, String] = conf
+      override def columnMappingMode: DeltaColumnMappingMode = mode
+    }
+
+    val baseSchema = new StructType().add("a", IntegerType).add("b", IntegerType)
+    val oldNoMapping = mkAbstractMetadata(baseSchema, NoMapping)
+
+    // Upgrade with no other change: synthesized post-upgrade schema uses logical names as
+    // physical names, matching what we pass for `new` -> read-compatible.
+    val newNameMappingSameSchema = mkAbstractMetadata(
+      DeltaColumnMapping.setPhysicalNames(
+        baseSchema, Map(Seq("a") -> "a", Seq("b") -> "b")),
+      NameMapping)
+    assert(DeltaColumnMapping.hasNoColumnMappingSchemaChanges(
+      newNameMappingSameSchema, oldNoMapping))
+
+    // Upgrade + drop: detected as a non-additive change.
+    val newNameMappingDropped = mkAbstractMetadata(
+      DeltaColumnMapping.setPhysicalNames(
+        new StructType().add("a", IntegerType), Map(Seq("a") -> "a")),
+      NameMapping)
+    assert(!DeltaColumnMapping.hasNoColumnMappingSchemaChanges(
+      newNameMappingDropped, oldNoMapping))
+
+    // Upgrade + rename (renamed column's physical name diverges from its logical name).
+    val newNameMappingRenamed = mkAbstractMetadata(
+      DeltaColumnMapping.setPhysicalNames(
+        new StructType().add("c", IntegerType).add("b", IntegerType),
+        Map(Seq("c") -> "a", Seq("b") -> "b")),
+      NameMapping)
+    assert(!DeltaColumnMapping.hasNoColumnMappingSchemaChanges(
+      newNameMappingRenamed, oldNoMapping))
+
+    // Downgrade NameMapping -> NoMapping is prohibited.
+    assert(!DeltaColumnMapping.hasNoColumnMappingSchemaChanges(
+      oldNoMapping, newNameMappingSameSchema))
+  }
+
   testColumnMapping("create table through raw schema API should " +
     "auto bump the version and retain input metadata") { mode =>
 
@@ -726,28 +778,34 @@ class DeltaColumnMappingSuite extends QueryTest
   }
 
   testColumnMapping("update column mapped table invalid max id property is blocked") { mode =>
-    withTable("t1") {
-      createTableWithSQLAPI(
-        "t1",
-        Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> mode),
-        withColumnIds = true
-      )
+    withSQLConf(DeltaSQLConf.DELTA_COLUMN_MAPPING_CHECK_MAX_COLUMN_ID.key -> "true") {
+      withTable("t1") {
+        createTableWithSQLAPI(
+          "t1",
+          Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> mode),
+          withColumnIds = true
+        )
 
-      val log = DeltaLog.forTable(spark, TableIdentifier("t1"))
-      // Get rid of max column id prop
-      assert {
-        intercept[DeltaAnalysisException] {
+        val log = DeltaLog.forTable(spark, TableIdentifier("t1"))
+        val originalMetadata = log.update().metadata
+        // Get rid of max column id prop
+        val missingMaxId = intercept[DeltaAnalysisException] {
           log.withNewTransaction { txn =>
             val existingMetadata = log.update().metadata
             txn.commit(existingMetadata.copy(configuration =
               existingMetadata.configuration - DeltaConfigs.COLUMN_MAPPING_MAX_ID.key) :: Nil,
               DeltaOperations.ManualUpdate)
           }
-        }.getErrorClass == "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET"
-      }
-      // Use an invalid max column id prop
-      assert {
-        intercept[DeltaAnalysisException] {
+        }
+        checkError(
+          exception = missingMaxId,
+          condition = "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET",
+          sqlState = "42703",
+          parameters = Map("prop" -> DeltaConfigs.COLUMN_MAPPING_MAX_ID.key))
+        assert(log.update().metadata === originalMetadata)
+
+        // Use an invalid max column id prop
+        val tooSmallMaxId = intercept[DeltaAnalysisException] {
           log.withNewTransaction { txn =>
             val existingMetadata = log.update().metadata
             txn.commit(existingMetadata.copy(configuration =
@@ -757,7 +815,16 @@ class DeltaColumnMappingSuite extends QueryTest
               )) :: Nil,
               DeltaOperations.ManualUpdate)
           }
-        }.getErrorClass == "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET_CORRECTLY"
+        }
+        checkError(
+          exception = tooSmallMaxId,
+          condition = "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET_CORRECTLY",
+          sqlState = "42703",
+          parameters = Map(
+            "prop" -> DeltaConfigs.COLUMN_MAPPING_MAX_ID.key,
+            "tableMax" -> "1",
+            "fieldMax" -> "2"))
+        assert(log.update().metadata === originalMetadata)
       }
     }
   }
@@ -1048,7 +1115,7 @@ class DeltaColumnMappingSuite extends QueryTest
 
   testColumnMapping(s"try modifying restricted max id property should fail") { mode =>
     withTable("t1") {
-      val e = intercept[UnsupportedOperationException] {
+      val e = intercept[DeltaUnsupportedOperationException] {
         createTableWithSQLAPI(
           "t1",
           Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> mode,
@@ -1056,8 +1123,11 @@ class DeltaColumnMappingSuite extends QueryTest
           withColumnIds = true,
           nested = true)
       }
-      assert(e.getMessage.contains(s"The Delta table configuration " +
-        s"${DeltaConfigs.COLUMN_MAPPING_MAX_ID.key} cannot be specified by the user"))
+      checkError(
+        exception = e,
+        condition = "DELTA_CANNOT_MODIFY_TABLE_PROPERTY",
+        sqlState = "42939",
+        parameters = Map("prop" -> DeltaConfigs.COLUMN_MAPPING_MAX_ID.key))
     }
 
     withTable("t1") {
@@ -1067,16 +1137,19 @@ class DeltaColumnMappingSuite extends QueryTest
           withColumnIds = true,
           nested = true)
 
-      val e2 = intercept[UnsupportedOperationException] {
+      val e2 = intercept[DeltaUnsupportedOperationException] {
         alterTableWithProps("t1", Map(DeltaConfigs.COLUMN_MAPPING_MAX_ID.key -> "100"))
       }
 
-      assert(e2.getMessage.contains(s"The Delta table configuration " +
-        s"${DeltaConfigs.COLUMN_MAPPING_MAX_ID.key} cannot be specified by the user"))
+      checkError(
+        exception = e2,
+        condition = "DELTA_CANNOT_MODIFY_TABLE_PROPERTY",
+        sqlState = "42939",
+        parameters = Map("prop" -> DeltaConfigs.COLUMN_MAPPING_MAX_ID.key))
     }
 
     withTable("t1") {
-      val e = intercept[UnsupportedOperationException] {
+      val e = intercept[DeltaUnsupportedOperationException] {
         createTableWithDataFrameAPI(
           "t1",
           Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> mode,
@@ -1084,8 +1157,11 @@ class DeltaColumnMappingSuite extends QueryTest
           withColumnIds = true,
           nested = true)
       }
-      assert(e.getMessage.contains(s"The Delta table configuration " +
-        s"${DeltaConfigs.COLUMN_MAPPING_MAX_ID.key} cannot be specified by the user"))
+      checkError(
+        exception = e,
+        condition = "DELTA_CANNOT_MODIFY_TABLE_PROPERTY",
+        sqlState = "42939",
+        parameters = Map("prop" -> DeltaConfigs.COLUMN_MAPPING_MAX_ID.key))
     }
   }
 
@@ -1413,9 +1489,14 @@ class DeltaColumnMappingSuite extends QueryTest
       // case 1: currentSchema compared with itself
       var currentMetadata = getMetadata()
       var newMetadata = getMetadata()
+      def isBothCMEnabled: Boolean =
+        newMetadata.columnMappingMode != NoMapping &&
+          currentMetadata.columnMappingMode != NoMapping
       assert(
-        !isDropColumnOperation(newMetadata, currentMetadata) &&
-          !isRenameColumnOperation(newMetadata, currentMetadata)
+        !isDropColumnOperation(
+          newMetadata.schema, currentMetadata.schema, isBothCMEnabled) &&
+          !isRenameColumnOperation(
+            newMetadata.schema, currentMetadata.schema, isBothCMEnabled)
       )
 
       // case 2: add a top-level column
@@ -1423,8 +1504,10 @@ class DeltaColumnMappingSuite extends QueryTest
       currentMetadata = newMetadata
       newMetadata = getMetadata()
       assert(
-        !isDropColumnOperation(newMetadata, currentMetadata) &&
-          !isRenameColumnOperation(newMetadata, currentMetadata)
+        !isDropColumnOperation(
+          newMetadata.schema, currentMetadata.schema, isBothCMEnabled) &&
+          !isRenameColumnOperation(
+            newMetadata.schema, currentMetadata.schema, isBothCMEnabled)
       )
 
       // case 3: add a nested column
@@ -1432,8 +1515,10 @@ class DeltaColumnMappingSuite extends QueryTest
       currentMetadata = newMetadata
       newMetadata = getMetadata()
       assert(
-        !isDropColumnOperation(newMetadata, currentMetadata) &&
-          !isRenameColumnOperation(newMetadata, currentMetadata)
+        !isDropColumnOperation(
+          newMetadata.schema, currentMetadata.schema, isBothCMEnabled) &&
+          !isRenameColumnOperation(
+            newMetadata.schema, currentMetadata.schema, isBothCMEnabled)
       )
 
       // case 4: drop a top-level column
@@ -1441,8 +1526,10 @@ class DeltaColumnMappingSuite extends QueryTest
       currentMetadata = newMetadata
       newMetadata = getMetadata()
       assert(
-        isDropColumnOperation(newMetadata, currentMetadata) &&
-          !isRenameColumnOperation(newMetadata, currentMetadata)
+        isDropColumnOperation(
+          newMetadata.schema, currentMetadata.schema, isBothCMEnabled) &&
+          !isRenameColumnOperation(
+            newMetadata.schema, currentMetadata.schema, isBothCMEnabled)
       )
 
       // case 5: drop a nested column
@@ -1450,8 +1537,10 @@ class DeltaColumnMappingSuite extends QueryTest
       currentMetadata = newMetadata
       newMetadata = getMetadata()
       assert(
-        isDropColumnOperation(newMetadata, currentMetadata) &&
-          !isRenameColumnOperation(newMetadata, currentMetadata)
+        isDropColumnOperation(
+          newMetadata.schema, currentMetadata.schema, isBothCMEnabled) &&
+          !isRenameColumnOperation(
+            newMetadata.schema, currentMetadata.schema, isBothCMEnabled)
       )
 
       // case 6: rename a top-level column
@@ -1459,8 +1548,10 @@ class DeltaColumnMappingSuite extends QueryTest
       currentMetadata = newMetadata
       newMetadata = getMetadata()
       assert(
-        !isDropColumnOperation(newMetadata, currentMetadata) &&
-          isRenameColumnOperation(newMetadata, currentMetadata)
+        !isDropColumnOperation(
+          newMetadata.schema, currentMetadata.schema, isBothCMEnabled) &&
+          isRenameColumnOperation(
+            newMetadata.schema, currentMetadata.schema, isBothCMEnabled)
       )
 
       // case 7: rename a nested column
@@ -1468,8 +1559,10 @@ class DeltaColumnMappingSuite extends QueryTest
       currentMetadata = newMetadata
       newMetadata = getMetadata()
       assert(
-        !isDropColumnOperation(newMetadata, currentMetadata) &&
-          isRenameColumnOperation(newMetadata, currentMetadata)
+        !isDropColumnOperation(
+          newMetadata.schema, currentMetadata.schema, isBothCMEnabled) &&
+          isRenameColumnOperation(
+            newMetadata.schema, currentMetadata.schema, isBothCMEnabled)
       )
     }
   }
@@ -2207,9 +2300,38 @@ class DeltaColumnMappingSuite extends QueryTest
           option("delta.columnMapping.mode", null).save(tempPath.toString)
       }
       val supportedModes = DeltaColumnMapping.supportedModes.map(_.name).toSeq.mkString(", ")
-      assert(ex.getErrorClass === "DELTA_MODE_NOT_SUPPORTED")
-      assert(ex.getMessage.contains("Specified mode 'null' is not supported. " +
-        s"Supported modes are: $supportedModes"))
+      checkError(
+        exception = ex,
+        condition = "DELTA_MODE_NOT_SUPPORTED",
+        sqlState = "0AKDC",
+        parameters = Map("mode" -> null, "supportedModes" -> supportedModes))
+    }
+  }
+
+  test("column-mapping removal is blocked for a catalog-managed table") {
+    withSQLConf(DeltaSQLConf.ALLOW_COLUMN_MAPPING_REMOVAL.key -> "true") {
+      withCatalogManagedTable() { tableName =>
+        spark.sql(
+          s"ALTER TABLE $tableName SET TBLPROPERTIES " +
+            s"('${DeltaConfigs.COLUMN_MAPPING_MODE.key}' = 'name')")
+        spark.sql(s"INSERT INTO $tableName VALUES (1)")
+        val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
+        val snapshotBefore = deltaLog.update()
+
+        checkError(
+          intercept[DeltaUnsupportedOperationException] {
+            spark.sql(
+              s"ALTER TABLE $tableName SET TBLPROPERTIES " +
+                s"('${DeltaConfigs.COLUMN_MAPPING_MODE.key}' = 'none')")
+          },
+          "DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION",
+          parameters = Map("operation" -> "DATA_REORGANIZATION"))
+
+        val snapshotAfter = deltaLog.update()
+        assert(snapshotAfter.version === snapshotBefore.version)
+        assert(snapshotAfter.metadata === snapshotBefore.metadata)
+        assert(snapshotAfter.allFiles.collect().toSet === snapshotBefore.allFiles.collect().toSet)
+      }
     }
   }
 

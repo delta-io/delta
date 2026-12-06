@@ -18,8 +18,14 @@ package org.apache.spark.sql.delta.columnmapping
 
 import java.util.concurrent.TimeUnit
 
-import org.apache.spark.sql.delta._
+import org.apache.spark.sql.delta.ColumnMappingTableFeature
+import org.apache.spark.sql.delta.DeltaAnalysisException
+import org.apache.spark.sql.delta.DeltaColumnMappingUnsupportedException
+import org.apache.spark.sql.delta.DeltaConfigs
 import org.apache.spark.sql.delta.DeltaConfigs._
+import org.apache.spark.sql.delta.DeltaErrors
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.DeltaTableFeatureException
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.sources.DeltaSQLConf._
@@ -73,10 +79,12 @@ class DropColumnMappingFeatureSuite extends RemoveColumnMappingSuiteUtils {
   }
 
   test("invalid column names") {
-    val invalidColName1 = colName("col1")
-    val invalidColName2 = colName("col2")
+    val invalidColName1 = "col1()"
+    val invalidColName2 = "col2{}"
+    val validColName = "col3"
     sql(
-      s"""CREATE TABLE $testTableName (a INT, `$invalidColName1` INT, `$invalidColName2` INT)
+      s"""CREATE TABLE $testTableName (a INT, `$invalidColName1` INT, `$invalidColName2` INT,
+         |`$validColName` INT)
          |USING delta
          |TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
          |""".stripMargin)
@@ -86,8 +94,7 @@ class DropColumnMappingFeatureSuite extends RemoveColumnMappingSuiteUtils {
     }
     checkError(e,
       "DELTA_INVALID_COLUMN_NAMES_WHEN_REMOVING_COLUMN_MAPPING",
-      parameters = Map("invalidColumnNames" ->
-        "col1 with special chars ,;{}()\n\t=, col2 with special chars ,;{}()\n\t="))
+      parameters = Map("invalidColumnNames" -> s"$invalidColName1, $invalidColName2"))
   }
 
   test("drop column mapping from a table without table feature") {
@@ -159,44 +166,48 @@ class DropColumnMappingFeatureSuite extends RemoveColumnMappingSuiteUtils {
   }
 
   def testDroppingColumnMapping(): Unit = {
-    // Verify the input data is as expected.
-    val originalData = spark.table(tableName = testTableName).select(logicalColumnName).collect()
-    // Add a schema comment and verify it is preserved after the rewrite.
-    val comment = "test comment"
-    sql(s"ALTER TABLE $testTableName ALTER COLUMN $logicalColumnName COMMENT '$comment'")
+    withSQLConf(
+      "spark.databricks.delta.vacuum.enforceDeletedFileAndLogRetentionDurationCompatibility" ->
+        "false") {
+      // Verify the input data is as expected.
+      val originalData = spark.table(tableName = testTableName).collect()
+      // Add a schema comment and verify it is preserved after the rewrite.
+      val comment = "test comment"
+      sql(s"ALTER TABLE $testTableName ALTER COLUMN $logicalColumnName COMMENT '$comment'")
 
-    val table = DeltaTableV2(spark, TableIdentifier(tableName = testTableName), "")
-    val originalSnapshot = table.initialSnapshot
+      val table = DeltaTableV2(spark, TableIdentifier(tableName = testTableName), "")
+      val originalSnapshot = table.initialSnapshot
 
-    assert(originalSnapshot.schema.head.getComment().get == comment,
-      "Renamed column should preserve comment.")
-    val originalFiles = getFiles(originalSnapshot)
-    val startingVersion = originalSnapshot.version
+      assert(originalSnapshot.schema.head.getComment().get == comment,
+        "Renamed column should preserve comment.")
+      val originalFiles = getFiles(originalSnapshot)
+      val startingVersion = originalSnapshot.version
 
-    val e = intercept[DeltaTableFeatureException] {
-      dropColumnMappingTableFeature()
+      val e = intercept[DeltaTableFeatureException] {
+        dropColumnMappingTableFeature()
+      }
+      checkError(
+        e,
+        "DELTA_FEATURE_DROP_WAIT_FOR_RETENTION_PERIOD",
+        parameters = Map(
+          "feature" -> "columnMapping",
+          "logRetentionPeriodKey" -> "delta.logRetentionDuration",
+          "logRetentionPeriod" -> "30 days",
+          "truncateHistoryLogRetentionPeriod" -> "24 hours")
+      )
+
+      verifyRewrite(
+        unsetTableProperty = true,
+        table,
+        originalFiles,
+        startingVersion,
+        originalData = originalData,
+        droppedFeature = true)
+      // Verify the schema comment is preserved after the rewrite.
+      assert(deltaLog.update().schema.head.getComment().get == comment,
+        "Should preserve the schema comment.")
+      verifyDropFeatureTruncateHistory()
     }
-    checkError(
-      e,
-      "DELTA_FEATURE_DROP_WAIT_FOR_RETENTION_PERIOD",
-      parameters = Map(
-        "feature" -> "columnMapping",
-        "logRetentionPeriodKey" -> "delta.logRetentionDuration",
-        "logRetentionPeriod" -> "30 days",
-        "truncateHistoryLogRetentionPeriod" -> "24 hours")
-    )
-
-    verifyRewrite(
-      unsetTableProperty = true,
-      table,
-      originalFiles,
-      startingVersion,
-      originalData = originalData,
-      droppedFeature = true)
-    // Verify the schema comment is preserved after the rewrite.
-    assert(deltaLog.update().schema.head.getComment().get == comment,
-      "Should preserve the schema comment.")
-    verifyDropFeatureTruncateHistory()
   }
 
   protected def verifyDropFeatureTruncateHistory() = {

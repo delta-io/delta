@@ -22,21 +22,55 @@ import java.util.UUID
 import org.apache.spark.sql.delta.DeltaOperations.Truncate
 import org.apache.spark.sql.delta.actions.{Action, AddFile, DeletionVectorDescriptor, RemoveFile}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
-import org.apache.spark.sql.delta.commands.AlterTableDropFeatureDeltaCommand
+import org.apache.spark.sql.delta.commands.{AlterTableDropFeatureDeltaCommand, DeletionVectorUtils}
 import org.apache.spark.sql.delta.deletionvectors.{RoaringBitmapArray, RoaringBitmapArrayFormat}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.dv.DeletionVectorStore
-import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
+import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
+import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.util.PathWithFileSystem
 import org.apache.commons.io.FileUtils
 import org.apache.hadoop.fs.Path
 
+import org.apache.spark.SparkConf
+import org.apache.spark.internal.config.ConfigEntry
 import org.apache.spark.sql.{DataFrame, QueryTest, RuntimeConfig, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.functions.{col, lit}
-import org.apache.spark.sql.test.SharedSparkSession
+
+trait MergePersistentDVDisabled extends DeltaSQLCommandTest {
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS.key, "false")
+}
+
+trait PersistentDVDisabled extends DeltaSQLCommandTest {
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set(DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey, "false")
+}
+
+trait PersistentDVEnabled extends DeletionVectorsTestUtils {
+  override protected def beforeAll(): Unit = {
+    super.beforeAll()
+    enableDeletionVectorsInNewTables(spark.conf)
+  }
+}
+
+trait PredicatePushdownDisabled extends DeltaSQLCommandTest {
+  override protected def beforeAll(): Unit = {
+    super.beforeAll()
+    spark.conf.set(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX.key, "false")
+  }
+}
+
+trait PredicatePushdownEnabled extends DeltaSQLCommandTest {
+  override protected def beforeAll(): Unit = {
+    super.beforeAll()
+    spark.conf.set(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX.key, "true")
+  }
+}
 
 /** Collection of test utilities related with persistent Deletion Vectors. */
-trait DeletionVectorsTestUtils extends QueryTest with SharedSparkSession with DeltaSQLTestUtils {
+trait DeletionVectorsTestUtils extends QueryTest with DeltaSQLCommandTest with DeltaSQLTestUtils {
 
   def enableDeletionVectors(
       spark: SparkSession,
@@ -61,6 +95,30 @@ trait DeletionVectorsTestUtils extends QueryTest with SharedSparkSession with De
   def enableDeletionVectorsForAllSupportedOperations(spark: SparkSession): Unit =
     enableDeletionVectors(spark, delete = true, update = true)
 
+  def deletionVectorsEnabledInCommand(
+      sparkSession: SparkSession,
+      deltaLog: DeltaLog,
+      dmlConfig: ConfigEntry[Boolean]): Boolean =
+    DeletionVectorUtils.deletionVectorsWritable(deltaLog.update()) &&
+      sparkSession.sessionState.conf.getConf(dmlConfig)
+
+  /** Whether persistent Deletion Vectors are enabled in MERGE command. */
+  def deletionVectorsEnabledInMerge(spark: SparkSession, deltaLog: DeltaLog): Boolean = {
+    deletionVectorsEnabledInCommand(spark, deltaLog,
+      DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS)
+  }
+
+  /** Whether persistent Deletion Vectors are enabled in UPDATE command. */
+  def deletionVectorsEnabledInUpdate(spark: SparkSession, deltaLog: DeltaLog): Boolean =
+    deletionVectorsEnabledInCommand(spark, deltaLog,
+      DeltaSQLConf.UPDATE_USE_PERSISTENT_DELETION_VECTORS)
+
+  /** Whether persistent Deletion Vectors are enabled in DELETE command. */
+  def deletionVectorsEnabledInDelete(spark: SparkSession, deltaLog: DeltaLog): Boolean = {
+    deletionVectorsEnabledInCommand(
+      spark, deltaLog, DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS)
+  }
+
   def testWithDVs(testName: String, testTags: org.scalatest.Tag*)(thunk: => Unit): Unit = {
     test(testName, testTags : _*) {
       withDeletionVectorsEnabled() {
@@ -72,7 +130,7 @@ trait DeletionVectorsTestUtils extends QueryTest with SharedSparkSession with De
   /** Run a thunk with Deletion Vectors enabled/disabled. */
   def withDeletionVectorsEnabled(enabled: Boolean = true)(thunk: => Unit): Unit = {
     val enabledStr = enabled.toString
-    withSQLConf(
+    withConf(
       DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> enabledStr,
       DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> enabledStr,
       DeltaSQLConf.UPDATE_USE_PERSISTENT_DELETION_VECTORS.key -> enabledStr,
@@ -95,26 +153,47 @@ trait DeletionVectorsTestUtils extends QueryTest with SharedSparkSession with De
       dataDF: DataFrame,
       partitionBy: Seq[String] = Seq.empty,
       enableDVs: Boolean = true,
-      conf: Seq[(String, String)] = Nil)
+      conf: Seq[(String, String)] = Nil,
+      createNameBasedTable: Boolean = false)
       (fn: (() => io.delta.tables.DeltaTable, DeltaLog) => Unit): Unit = {
-    withTempPath { path =>
-      val tablePath = new Path(path.getAbsolutePath)
-      withSQLConf(conf: _*) {
-        dataDF.write
+    def createTable(tableNameOpt: Option[String], tablePathOpt: Option[Path]): Unit = {
+      assert((tableNameOpt.isDefined && tablePathOpt.isEmpty) ||
+        (tableNameOpt.isEmpty && tablePathOpt.isDefined))
+      withConf(conf: _*) {
+        val df = dataDF.write
           .option(DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.key, enableDVs.toString)
           .partitionBy(partitionBy: _*)
           .format("delta")
-          .save(tablePath.toString)
+        (tableNameOpt, tablePathOpt) match {
+          case (Some(tableName), None) => df.saveAsTable(tableName)
+          case (None, Some(tablePath)) => df.save(tablePath.toString)
+        }
       }
       // DeltaTable hangs on to the DataFrame it is created with for the entire object lifetime.
       // That means subsequent `targetTable.toDF` calls will return the same snapshot.
       // The DV tests are generally written assuming `targetTable.toDF` would return a new snapshot.
-      // So create a function here instead of a n instance, so `targetTable().toDF`
+      // So create a function here instead of an instance, so `targetTable().toDF`
       // will actually provide a new snapshot.
-      val targetTable =
-        () => io.delta.tables.DeltaTable.forPath(tablePath.toString)
-      val targetLog = DeltaLog.forTable(spark, tablePath)
+      val targetTable = (tableNameOpt, tablePathOpt) match {
+        case (Some(tableName), None) => () => io.delta.tables.DeltaTable.forName(tableName)
+        case (None, Some(tablePath)) => () => io.delta.tables.DeltaTable.forPath(tablePath.toString)
+      }
+
+      val targetLog = (tableNameOpt, tablePathOpt) match {
+        case (Some(tableName), None) => DeltaLog.forTable(spark, TableIdentifier(tableName))
+        case (None, Some(tablePath)) => DeltaLog.forTable(spark, tablePath)
+      }
       fn(targetTable, targetLog)
+    }
+    if (createNameBasedTable) {
+      withTempTable(createTable = false) { tableName =>
+        createTable(tableNameOpt = Some(tableName), tablePathOpt = None)
+      }
+    } else {
+      withTempPath { path =>
+        val tablePath = new Path(path.getAbsolutePath)
+        createTable(tableNameOpt = None, tablePathOpt = Some(tablePath))
+      }
     }
   }
 
@@ -169,10 +248,14 @@ trait DeletionVectorsTestUtils extends QueryTest with SharedSparkSession with De
   def enableDeletionVectorsInNewTables(conf: RuntimeConfig): Unit =
     conf.set(DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey, "true")
 
-  /** Enable persistent Deletion Vectors in a Delta table. */
+  /** Enable persistent Deletion Vectors in a Delta table with table path. */
   def enableDeletionVectorsInTable(tablePath: Path, enable: Boolean): Unit =
+    enableDeletionVectorsInTable(tableName = s"delta.`$tablePath`", enable)
+
+  /** Enable persistent Deletion Vectors in a Delta table with table name. */
+  def enableDeletionVectorsInTable(tableName: String, enable: Boolean): Unit =
     spark.sql(
-      s"""ALTER TABLE delta.`$tablePath`
+      s"""ALTER TABLE $tableName
          |SET TBLPROPERTIES ('${DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.key}' = '$enable')
          |""".stripMargin)
 
@@ -298,7 +381,7 @@ trait DeletionVectorsTestUtils extends QueryTest with SharedSparkSession with De
     withDVWriter(log, dvFileId) { writer =>
       filesWithDVs.flatMap { case (currentFile, dv) =>
         val range = writer.write(serializeRoaringBitmapArrayWithDefaultFormat(dv))
-        val dvData = DeletionVectorDescriptor.onDiskWithRelativePath(
+        val dvData = DeletionVectorDescriptor.onDiskWithUuidRelativePath(
           id = dvFileId,
           sizeInBytes = range.length,
           cardinality = dv.cardinality,
@@ -322,7 +405,7 @@ trait DeletionVectorsTestUtils extends QueryTest with SharedSparkSession with De
     var numFiles: Option[Int] = None
     // This is needed to make the manual commit work correctly, since we are not actually
     // running a command that produces metrics.
-    withSQLConf(DeltaSQLConf.DELTA_HISTORY_METRICS_ENABLED.key -> "false") {
+    withConf(DeltaSQLConf.DELTA_HISTORY_METRICS_ENABLED.key -> "false") {
       val txn = log.startTransaction()
       val allAddFiles = txn.snapshot.allFiles.collect()
       numFiles = Some(allAddFiles.length)
@@ -373,11 +456,74 @@ trait DeletionVectorsTestUtils extends QueryTest with SharedSparkSession with De
     val dvFileId = UUID.randomUUID()
     withDVWriter(log, dvFileId) { writer =>
       val range = writer.write(serializeRoaringBitmapArrayWithDefaultFormat(bitmapArray))
-      DeletionVectorDescriptor.onDiskWithRelativePath(
+      DeletionVectorDescriptor.onDiskWithUuidRelativePath(
         id = dvFileId,
         sizeInBytes = range.length,
         cardinality = bitmapArray.cardinality,
         offset = Some(range.offset))
     }
+  }
+
+  val addedDvsFilePrefix = "test-copy-of"
+
+  /**
+   * Adds DVs to a Delta table by copying each Parquet file and adding DVs that shard the rows
+   * between the two files. When `toAllFiles` is false, DV will be added to only one random file.
+   */
+  def addDeletionVectorsToTableLog(log: DeltaLog, toAllFiles: Boolean = true): Unit = {
+    import java.nio.file.{Files, Paths}
+
+    val txn = log.startTransaction()
+
+    val dataPath = log.dataPath.toUri.getPath
+    var actions = Seq.empty[Action]
+    val filesToBeAdded =
+      if (toAllFiles) txn.snapshot.allFiles.collect()
+      else txn.snapshot.allFiles.take(1)
+    for (origFile <- filesToBeAdded if origFile.deletionVector == null) {
+      assert(origFile.numLogicalRecords.isDefined)
+
+      val oldRelPath = origFile.toPath
+      val newFileName = s"$addedDvsFilePrefix-${oldRelPath.getName}"
+      val newFileRelPath = new Path(oldRelPath.getParent, newFileName)
+
+      val oldFileAbsPath = Paths.get(dataPath, oldRelPath.toString)
+      val newFileAbsPath = Paths.get(dataPath, newFileRelPath.toString)
+      Files.copy(oldFileAbsPath, newFileAbsPath)
+
+      val newFileDv = new RoaringBitmapArray()
+      val oldFileDv = new RoaringBitmapArray()
+      for (i <- 0 until origFile.numLogicalRecords.get.toInt) {
+        if (i % 2 == 0) {
+          oldFileDv.add(i)
+        } else {
+          newFileDv.add(i)
+        }
+      }
+
+      actions ++= writeFileWithDV(log, origFile, oldFileDv)
+
+      val modTime = new File(newFileAbsPath.toString).lastModified()
+      val newFile = origFile.copy(
+        modificationTime = modTime,
+        path = newFileRelPath.toUri.toString)
+      val newFileWithDV :: _ = writeFileWithDV(log, newFile, newFileDv)
+      actions = actions :+ newFileWithDV
+    }
+
+    val dummyOp = DeltaOperations.Truncate()
+    txn.commit(actions, dummyOp)
+  }
+
+  /** Add DVs to all files, or to only one random file when `toAllFiles` is false. */
+  def addDeletionVectorsToTable(tableName: String, toAllFiles: Boolean = true): Unit = {
+    val deltaLog =
+      if (tableName.startsWith("delta.`")) {
+        DeltaLog.forTable(spark, tableName.stripPrefix("delta.`").stripSuffix("`"))
+      } else {
+        DeltaLog.forTable(spark, TableIdentifier(tableName))
+      }
+
+    addDeletionVectorsToTableLog(deltaLog, toAllFiles)
   }
 }

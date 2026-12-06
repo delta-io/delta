@@ -24,6 +24,7 @@ import scala.collection.mutable.ArrayBuffer
 import org.apache.spark.sql.delta.DeltaHistoryManager.BufferingLogDeletionIterator
 import org.apache.spark.sql.delta.TruncationGranularity.{DAY, HOUR, MINUTE, TruncationGranularity}
 import org.apache.spark.sql.delta.actions.{Action, Metadata}
+import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -33,6 +34,7 @@ import org.apache.commons.lang3.time.DateUtils
 import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
 
 import org.apache.spark.internal.MDC
+import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.functions.{col, isnull, lit, not, when}
 
 private[delta] object TruncationGranularity extends Enumeration {
@@ -62,25 +64,57 @@ trait MetadataCleanup extends DeltaLogging {
     DeltaConfigs.getMilliSeconds(interval)
   }
 
-  override def doLogCleanup(snapshotToCleanup: Snapshot): Unit = {
-    if (enableExpiredLogCleanup(snapshot.metadata)) {
-      cleanUpExpiredLogs(snapshotToCleanup)
+  override def doLogCleanup(
+      snapshotToCleanup: Snapshot,
+      catalogTableOpt: Option[CatalogTable]): Unit = {
+    if (enableExpiredLogCleanup(unsafeVolatileSnapshot.metadata)) {
+      try {
+        DeltaErrors.checkCatalogManagedTableOperationAllowed(
+          CatalogManagedTableMaintenanceOperation.METADATA_CLEANUP,
+          snapshotToCleanup,
+          catalogTableOpt)
+      } catch {
+        case _: DeltaUnsupportedOperationException => return
+      }
+      cleanUpExpiredLogs(snapshotToCleanup, catalogTableOpt)
     }
+  }
+
+  /**
+   * Returns whether metadata cleanup must be skipped because `snapshotToCleanup` belongs to an AMT
+   * table. Metadata cleanup only knows classic and V2 checkpoints, so on an AMT table it can pick
+   * a cleanup boundary that no AMT checkpoint backs and try to write a non-AMT checkpoint there.
+   */
+  protected def shouldSkipMetadataCleanupForAMT(snapshotToCleanup: Snapshot): Boolean = {
+    val skip = AMTUtils.amtSupported(snapshotToCleanup.protocol, isPreviewCompatible = true)
+    if (skip) {
+      logInfo(log"Skipping metadata cleanup for AMT table " +
+        log"${MDC(DeltaLogKeys.PATH, dataPath)}")
+    }
+    skip
   }
 
   /** Clean up expired delta and checkpoint logs. Exposed for testing. */
   private[delta] def cleanUpExpiredLogs(
       snapshotToCleanup: Snapshot,
+      catalogTableOpt: Option[CatalogTable] = None,
       deltaRetentionMillisOpt: Option[Long] = None,
       cutoffTruncationGranularity: TruncationGranularity = DAY): Unit = {
+    if (shouldSkipMetadataCleanupForAMT(snapshotToCleanup)) return
+    DeltaErrors.checkCatalogManagedTableOperationAllowed(
+      CatalogManagedTableMaintenanceOperation.METADATA_CLEANUP,
+      snapshotToCleanup,
+      catalogTableOpt)
+
     recordDeltaOperation(this, "delta.log.cleanup") {
       val retentionMillis =
-        deltaRetentionMillisOpt.getOrElse(deltaRetentionMillis(snapshot.metadata))
+        deltaRetentionMillisOpt.getOrElse(deltaRetentionMillis(unsafeVolatileSnapshot.metadata))
       val fileCutOffTime =
         truncateDate(clock.getTimeMillis() - retentionMillis, cutoffTruncationGranularity).getTime
       val formattedDate = fileCutOffTime.toGMTString
-      logInfo(log"Starting the deletion of log files older than " +
-        log"${MDC(DeltaLogKeys.DATE, formattedDate)}")
+      logInfo(
+        log"[tableId=${MDC(DeltaLogKeys.TABLE_ID, truncatedUnsafeVolatileTableId)}] " +
+        log"Starting the deletion of log files older than ${MDC(DeltaLogKeys.DATE, formattedDate)}")
 
       if (!metadataCleanupAllowed(snapshotToCleanup, fileCutOffTime.getTime)) {
         logInfo("Metadata cleanup was skipped due to not satisfying the requirements " +
@@ -142,7 +176,8 @@ trait MetadataCleanup extends DeltaLogging {
           sidecarDeletionMetrics)
         logInfo(log"Sidecar deletion metrics: ${MDC(DeltaLogKeys.METRICS, sidecarDeletionMetrics)}")
       }
-      logInfo(log"Deleted ${MDC(DeltaLogKeys.NUM_FILES, numDeleted.toLong)} log files and " +
+      logInfo(log"[tableId=${MDC(DeltaLogKeys.TABLE_ID, truncatedUnsafeVolatileTableId)}] " +
+        log"Deleted ${MDC(DeltaLogKeys.NUM_FILES, numDeleted.toLong)} log files and " +
         log"${MDC(DeltaLogKeys.NUM_FILES2, numDeletedUnbackfilled.toLong)} unbackfilled commit " +
         log"files older than ${MDC(DeltaLogKeys.DATE, formattedDate)}")
     }
@@ -193,7 +228,7 @@ trait MetadataCleanup extends DeltaLogging {
    * protocol we skip the cleanup.
    */
   private def metadataCleanupAllowed(
-      snapshot: Snapshot,
+      snapshot: SnapshotDescriptor,
       fileCutOffTime: Long): Boolean = {
     def expandVersionRange(currentRange: VersionRange, versionToCover: Long): VersionRange =
       versionRange(currentRange.start.min(versionToCover), currentRange.end.max(versionToCover))
@@ -327,18 +362,18 @@ trait MetadataCleanup extends DeltaLogging {
       metrics: V2CompatCheckpointMetrics): Unit = {
     // Do nothing if this table does not use V2 Checkpoints, or has no checkpoints at all.
     if (!CheckpointProvider.isV2CheckpointEnabled(snapshotToCleanup)) return
-    if (snapshotToCleanup.checkpointProvider.isEmpty) return
+    val checkpointProvider = snapshotToCleanup.checkpointProvider
+    if (checkpointProvider.isEmpty) return
 
     val startTimeMs = System.currentTimeMillis()
     val hadoopConf = newDeltaHadoopConf()
-    val checkpointInstance =
-      CheckpointInstance(snapshotToCleanup.checkpointProvider.topLevelFiles.head.getPath)
+    val checkpointInstance = CheckpointInstance(checkpointProvider.topLevelFiles.head.getPath)
     // The current checkpoint provider is already using a checkpoint with the naming
     // scheme of classic checkpoints. There is no need to create a compatibility checkpoint
     // in this case.
     if (checkpointInstance.format != CheckpointInstance.Format.V2) return
 
-    val checkpointVersion = snapshotToCleanup.checkpointProvider.version
+    val checkpointVersion = checkpointProvider.version
     val checkpoints = listFrom(checkpointVersion)
       .takeWhile(file => FileNames.getFileVersionOpt(file.getPath).exists(_ <= checkpointVersion))
       .collect {
@@ -353,17 +388,8 @@ trait MetadataCleanup extends DeltaLogging {
       return
     }
 
-    // topLevelFileIndex must be non-empty when topLevelFiles are present
-    val shallowCopyDf =
-      loadIndex(snapshotToCleanup.checkpointProvider.topLevelFileIndex.get, Action.logSchema)
-    val finalPath =
-      FileNames.checkpointFileSingular(snapshotToCleanup.deltaLog.logPath, checkpointVersion)
-    Checkpoints.createCheckpointV2ParquetFile(
-      spark,
-      shallowCopyDf,
-      finalPath,
-      hadoopConf,
-      useRename = false)
+    checkpointProvider.createCompatibilityCheckpoint(
+      spark, self, snapshotToCleanup.logPath, hadoopConf)
     metrics.v2CheckpointCompatLogicTimeTakenMs = System.currentTimeMillis() - startTimeMs
     metrics.checkpointVersion = checkpointVersion
   }
@@ -375,6 +401,10 @@ trait MetadataCleanup extends DeltaLogging {
       metrics: SidecarDeletionMetrics): Unit = {
     val startTimeMs = System.currentTimeMillis()
     // If v2 checkpoints are not enabled on the table, we don't need to attempt the sidecar cleanup.
+    // AMT checkpoints also keep their non-content (txn and domain metadata) sidecars in this
+    // directory, referenced only from the AMT Checkpoint action that this listing does not read.
+    // This cleanup is safe for them only because V2 checkpoints and AMT cannot both be enabled
+    // on a table; any change to that rule must teach this cleanup about AMT sidecars first.
     if (!CheckpointProvider.isV2CheckpointEnabled(snapshotToCleanup)) return
 
     val hadoopConf = newDeltaHadoopConf()
@@ -436,10 +466,13 @@ trait MetadataCleanup extends DeltaLogging {
       .collect { case file if file.getModificationTime < retentionTimestamp => file.getPath }
       .filterNot(path => activeSidecarFiles.contains(path.getName))
     val sidecarDeletionStartTimeMs = System.currentTimeMillis()
-    logInfo(log"Starting the deletion of unreferenced sidecar files")
+    logInfo(
+      log"[tableId=${MDC(DeltaLogKeys.TABLE_ID, truncatedUnsafeVolatileTableId)}] " +
+      log"Starting the deletion of unreferenced sidecar files")
     val count = deleteMultiple(fs, sidecarFilesToDelete)
 
-    logInfo(log"Deleted ${MDC(DeltaLogKeys.COUNT, count)} sidecar files")
+    logInfo(log"[tableId=${MDC(DeltaLogKeys.TABLE_ID, truncatedUnsafeVolatileTableId)}] Deleted " +
+      log"${MDC(DeltaLogKeys.COUNT, count)} sidecar files")
     metrics.numSidecarFilesDeleted = count
     val endTimeMs = System.currentTimeMillis()
     metrics.identifyAndDeleteSidecarsTimeTakenMs =
@@ -507,15 +540,23 @@ trait MetadataCleanup extends DeltaLogging {
       getLatestCompleteCheckpointFromList(instances).isDefined
     }
 
+    // Iterate logs files in ascending order to find the earliest reliable checkpoint, for the same
+    // version, checkpoint is always processed before commit so that we can identify the candidate
+    // checkpoint first and then verify commits since the candidate's version (inclusive)
     store.listFrom(listingPrefix(logPath, 0L), hadoopConf)
       .map(_.getPath)
       .foreach {
-        case CheckpointFile(f, checkpointVersion) if earliestCheckpointVersionOpt.isEmpty =>
-          if (!currentCheckpointVersionOpt.contains(checkpointVersion)) {
-            // If it's a different checkpoint, clear the existing one.
-            currentCheckpointFiles.clear()
-          }
-          currentCheckpointFiles += f
+        case CheckpointFile(f, checkpointVersion)
+          // Invalidate the candidate if we observe missing commits before the current checkpoint.
+          // the incoming commit will invalidate the candidate as well, but then we miss the current
+          // checkpoint, which is also a valid candidate.
+          if earliestCheckpointVersionOpt.isEmpty || checkpointVersion > prevCommitVersion + 1 =>
+            earliestCheckpointVersionOpt = None
+            if (!currentCheckpointVersionOpt.contains(checkpointVersion)) {
+              // If it's a different checkpoint, clear the existing one.
+              currentCheckpointFiles.clear()
+            }
+            currentCheckpointFiles += f
         case DeltaFile(_, deltaVersion) =>
           if (earliestCheckpointVersionOpt.isEmpty && isCurrentCheckpointComplete) {
             // We have found a complete checkpoint, but we should not stop here. If a future

@@ -21,17 +21,19 @@ import java.util.UUID
 import org.apache.spark.sql.delta.DeltaOperations.ManualUpdate
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.actions.TableFeatureProtocolUtils.{TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION}
+import org.apache.spark.sql.delta.amt.AMTPassthrough
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
+import com.fasterxml.jackson.databind.annotation.JsonSerialize
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.sql.QueryTest
+import org.apache.spark.sql.{QueryTest, SaveMode}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{ArrayType, StructType}
 import org.apache.spark.util.Utils
 
 // scalastyle:off: removeFile
@@ -102,6 +104,96 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
     assert(action2.json === json2.replaceAll("\\s", ""))
   }
 
+  test("AddFile - backReference json serialization/deserialization") {
+    val withBackRef = AddFile(
+      path = "a",
+      partitionValues = Map.empty,
+      size = 1,
+      modificationTime = 2,
+      dataChange = false,
+      backReference = Some(BackReference(manifest = "metadata/leaf-1.parquet", pos = 7)))
+    assert(withBackRef.json.contains("\"backReference\":{\"manifest\":" +
+      "\"metadata/leaf-1.parquet\",\"pos\":7}"))
+    assert(Action.fromJson(withBackRef.json) === withBackRef)
+
+    // Absent (default None) -> omitted from the serialized action.
+    val withoutBackRef = AddFile("a", Map.empty, 1, 2, dataChange = false)
+    assert(!withoutBackRef.json.contains("backReference"))
+    assert(Action.fromJson(withoutBackRef.json).asInstanceOf[AddFile].backReference.isEmpty)
+  }
+
+  test("RemoveFile - backReference json serialization/deserialization") {
+    val withBackRef = RemoveFile(
+      path = "a",
+      deletionTimestamp = Some(1L),
+      backReference = Some(BackReference(manifest = "metadata/leaf-2.parquet", pos = 3)))
+    assert(withBackRef.json.contains("\"backReference\":{\"manifest\":" +
+      "\"metadata/leaf-2.parquet\",\"pos\":3}"))
+    assert(Action.fromJson(withBackRef.json) === withBackRef)
+
+    val withoutBackRef = RemoveFile("a", Some(1L))
+    assert(!withoutBackRef.json.contains("backReference"))
+    assert(Action.fromJson(withoutBackRef.json).asInstanceOf[RemoveFile].backReference.isEmpty)
+  }
+
+  test("AddFile back reference propagates to removeWithTimestamp and copy") {
+    val backRef = Some(BackReference(manifest = "metadata/leaf-3.parquet", pos = 11))
+    val add = AddFile("a", Map.empty, 1, 2, dataChange = true, backReference = backRef)
+    // removeWithTimestamp -> tombstone inherits the back reference.
+    assert(add.removeWithTimestamp().backReference == backRef)
+    // copy (the mechanism the superseding AddFile of removeRows relies on) preserves it.
+    assert(add.copy(dataChange = false).backReference == backRef)
+  }
+
+  test("AddFile - amtPassthrough json serialization/deserialization") {
+    val withPassthrough = AddFile(
+      path = "a",
+      partitionValues = Map.empty,
+      size = 1,
+      modificationTime = 2,
+      dataChange = false,
+      amtPassthrough = Some(AMTPassthrough(spec_id = Some(7))))
+    assert(withPassthrough.json.contains("\"amtPassthrough\":{\"spec_id\":7}"))
+    assert(Action.fromJson(withPassthrough.json) === withPassthrough)
+
+    // Absent (default None) -> omitted from the serialized action.
+    val withoutPassthrough = AddFile("a", Map.empty, 1, 2, dataChange = false)
+    assert(!withoutPassthrough.json.contains("amtPassthrough"))
+    assert(Action.fromJson(withoutPassthrough.json).asInstanceOf[AddFile].amtPassthrough.isEmpty)
+
+    // A present-but-empty passthrough keeps the struct, with its own field omitted.
+    val emptyPassthrough = AddFile(
+      "a", Map.empty, 1, 2, dataChange = false, amtPassthrough = Some(AMTPassthrough()))
+    assert(emptyPassthrough.json.contains("\"amtPassthrough\":{}"))
+    assert(Action.fromJson(emptyPassthrough.json) === emptyPassthrough)
+  }
+
+  test("AddFile snapshot IDs serialize and transition to RemoveFile") {
+    val passthrough = Some(AMTPassthrough(spec_id = Some(7)))
+    val add = AddFile(
+      "a",
+      Map.empty,
+      1,
+      2,
+      dataChange = true,
+      amtPassthrough = passthrough,
+      snapshotId = Some(11L),
+      modifiedSnapshotId = Some(12L))
+    assert(add.json.contains("\"snapshotId\":11"))
+    assert(add.json.contains("\"modifiedSnapshotId\":12"))
+    assert(Action.fromJson(add.json) === add)
+
+    // copy (the mechanism the superseding AddFile of removeRows relies on) preserves it.
+    val copied = add.copy(dataChange = false)
+    assert(copied.snapshotId.contains(11L))
+    assert(copied.modifiedSnapshotId.contains(12L))
+    val remove = add.removeWithTimestamp()
+    assert(!remove.json.contains("amtPassthrough"))
+    assert(remove.snapshotId.isEmpty)
+    assert(remove.modifiedSnapshotId.contains(12L))
+    assert(Action.fromJson(remove.json) === remove)
+  }
+
   // This is the same test as "removefile" in OSS, but due to a Jackson library upgrade the behavior
   // has diverged between Spark 3.1 and Spark 3.2.
   // We don't believe this is a practical issue because all extant versions of Delta explicitly
@@ -148,17 +240,21 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
       readVersion = Some(23),
       isolationLevel = Some("SnapshotIsolation"),
       isBlindAppend = Some(true),
+      dataChange = None,
       operationMetrics = Some(Map("m1" -> "v1", "m2" -> "v2")),
       userMetadata = Some("123"),
       tags = None,
-      txnId = None).copy(engineInfo = None)
+      txnId = None,
+      lastManifestCommit = Some(LastManifestCommit(version = 43, contentRootVersion = 41))
+    ).copy(engineInfo = None)
 
     // json of commit info actions without tag or engineInfo field
     val json1 =
       """{"commitInfo":{"inCommitTimestamp":123,"timestamp":123,"operation":"CONVERT",""" +
         """"operationParameters":{},"readVersion":23,""" +
         """"isolationLevel":"SnapshotIsolation","isBlindAppend":true,""" +
-        """"operationMetrics":{"m1":"v1","m2":"v2"},"userMetadata":"123"}}""".stripMargin
+        """"operationMetrics":{"m1":"v1","m2":"v2"},"userMetadata":"123",""" +
+        """"lastManifestCommit":{"version":43,"contentRootVersion":41}}}""".stripMargin
     assert(Action.fromJson(json1) === expectedCommitInfo)
   }
 
@@ -171,17 +267,21 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
       readVersion = Some(23),
       isolationLevel = Some("SnapshotIsolation"),
       isBlindAppend = Some(true),
+      dataChange = None,
       operationMetrics = Some(Map("m1" -> "v1", "m2" -> "v2")),
       userMetadata = Some("123"),
       tags = None,
-      txnId = None).copy(engineInfo = None)
+      txnId = None,
+      lastManifestCommit = Some(LastManifestCommit(version = 43, contentRootVersion = 41))
+    ).copy(engineInfo = None)
 
     // json of commit info actions without tag or engineInfo field
     val json1 =
       """{"commitInfo":{"timestamp":123,"operation":"CONVERT",""" +
         """"operationParameters":{},"readVersion":23,""" +
         """"isolationLevel":"SnapshotIsolation","isBlindAppend":true,""" +
-        """"operationMetrics":{"m1":"v1","m2":"v2"},"userMetadata":"123"}}""".stripMargin
+        """"operationMetrics":{"m1":"v1","m2":"v2"},"userMetadata":"123",""" +
+        """"lastManifestCommit":{"version":43,"contentRootVersion":41}}}""".stripMargin
     assert(Action.fromJson(json1) === expectedCommitInfo)
   }
 
@@ -211,6 +311,130 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
         """"operationMetrics":{"m1":"v1","m2":"v2"},"userMetadata":"123"}}""".stripMargin
     val ictOpt: Option[Long] = Action.fromJson(json1).asInstanceOf[CommitInfo].inCommitTimestamp
     assert(ictOpt.isEmpty)
+  }
+
+  test("round trip of operation parameters: primitive types in operation parameters") {
+    val rawOperationParameters: Map[String, Any] = Map(
+      "catalogTable" -> "t1",
+      "numFiles" -> 23L,
+      "partitionedBy" -> JsonUtils.toJson(Seq("a", false)),
+      "sourceFormat" -> "parquet",
+      "collectStats" -> false,
+      "k1" -> null,
+      "" -> null)
+    val operationParameters = rawOperationParameters.mapValues(JsonUtils.toJson(_)).toMap
+
+    val expectedOperationParameters = Map(
+      "catalogTable" -> "\"t1\"",
+      "numFiles" -> "23",
+      "partitionedBy" -> "\"[\\\"a\\\",false]\"",
+      "sourceFormat" -> "\"parquet\"",
+      "collectStats" -> "false",
+      "k1" -> "null",
+      "" -> "null")
+
+    assert(operationParameters === expectedOperationParameters)
+
+    val expectedLegacyOperationParameters = Map(
+      "catalogTable" -> "t1",
+      "numFiles" -> "23",
+      "partitionedBy" -> "[\"a\",false]",
+      "sourceFormat" -> "parquet",
+      "collectStats" -> "false",
+      "k1" -> null,
+      "" -> null)
+
+    val commitInfo = CommitInfo.empty().withTimestamp(1)
+      .copy(operationParameters = operationParameters)
+
+    // Try a couple rounds of round trips.
+    val roundTrippedCommitInfo1 = JsonUtils.fromJson[CommitInfo](JsonUtils.toJson(commitInfo))
+    assert(roundTrippedCommitInfo1.operationParameters === expectedOperationParameters)
+    assert(CommitInfo.getLegacyPostDeserializationOperationParameters(
+      roundTrippedCommitInfo1.operationParameters) === expectedLegacyOperationParameters)
+
+    val roundTrippedCommitInfo2 =
+      JsonUtils.fromJson[CommitInfo](JsonUtils.toJson(roundTrippedCommitInfo1))
+    assert(roundTrippedCommitInfo2.operationParameters === expectedOperationParameters)
+    assert(CommitInfo.getLegacyPostDeserializationOperationParameters(
+      roundTrippedCommitInfo2.operationParameters) === expectedLegacyOperationParameters)
+  }
+
+  test("round trip of operation parameters: non-primitive types in operation parameters") {
+    val rawOperationParameters: Map[String, Any] = Map(
+      "k1" -> Seq(1, 2),
+      "k2" -> Map("a" -> "x", "b" -> 1, "c" -> TestObject("f1", -1, None), "d" -> Seq(3, "e")),
+      "k3" -> Seq.empty,
+      "k4" -> TestObject("field1", 99, Some(Seq("v1", "v2"))))
+    val operationParameters = rawOperationParameters.mapValues(JsonUtils.toJson(_)).toMap
+
+    val expectedOperationParameters = Map(
+      "k1" -> "[1,2]",
+      "k2" -> "{\"a\":\"x\",\"b\":1,\"c\":{\"field1\":\"f1\",\"field2\":-1},\"d\":[3,\"e\"]}",
+      "k3" -> "[]",
+      "k4" -> "{\"field1\":\"field1\",\"field2\":99,\"field3\":[\"v1\",\"v2\"]}")
+
+    assert(operationParameters === expectedOperationParameters)
+
+    val expectedLegacyOperationParameters = Map(
+      "k1" -> "[1,2]",
+      "k2" -> "{\"a\":\"x\",\"b\":1,\"c\":{\"field1\":\"f1\",\"field2\":-1},\"d\":[3,\"e\"]}",
+      "k3" -> "[]",
+      "k4" -> "{\"field1\":\"field1\",\"field2\":99,\"field3\":[\"v1\",\"v2\"]}")
+
+    val commitInfo = CommitInfo.empty().withTimestamp(1)
+      .copy(operationParameters = operationParameters)
+
+    // Try a couple rounds of round trips.
+    val roundTrippedCommitInfo1 = JsonUtils.fromJson[CommitInfo](JsonUtils.toJson(commitInfo))
+    assert(roundTrippedCommitInfo1.operationParameters === expectedOperationParameters)
+    intercept[com.fasterxml.jackson.databind.exc.MismatchedInputException] {
+      // Non-primitive type values are not supported with legacy deserialization.
+      // Note that this is not a quirk specific to getLegacyPostDeserializationOperationParameters
+      // but rather a quirk of the legacy deserialization.
+      CommitInfo.getLegacyPostDeserializationOperationParameters(
+        roundTrippedCommitInfo1.operationParameters)
+    }
+
+    val roundTrippedCommitInfo2 =
+      JsonUtils.fromJson[CommitInfo](JsonUtils.toJson(roundTrippedCommitInfo1))
+    assert(roundTrippedCommitInfo2.operationParameters === expectedOperationParameters)
+  }
+
+  test("getLegacyPostDeserializationOperationParameters is same as reading operation parameters  " +
+      "without custom deserialize") {
+    val rawOperationParameters: Map[String, Any] = Map(
+      "catalogTable" -> "t1",
+      "numFiles" -> 23L,
+      "partitionedBy" -> "[\"a\",\"b\"]",
+      "sourceFormat" -> "parquet",
+      "collectStats" -> false,
+      "k1" -> JsonUtils.toJson(Seq(1, 2)),
+      "k2" -> JsonUtils.toJson(Map("a" -> "x", "b" -> 1, "c" -> Seq(3, "e"))),
+      "k3" -> null,
+      "k4" -> JsonUtils.toJson(Seq.empty),
+      "" -> null)
+    val operationParameters = rawOperationParameters.mapValues(JsonUtils.toJson(_)).toMap
+
+    val commitInfo = CommitInfo
+      .empty()
+      .withTimestamp(1)
+      .copy(operationParameters = operationParameters)
+
+    val testRawDeserialization = TestRawDeserialization(
+      operationParameters = commitInfo.operationParameters)
+    val expectedLegacyOperationParameters = JsonUtils.fromJson[TestRawDeserialization](
+      JsonUtils.toJson(testRawDeserialization)).operationParameters
+
+    // Try a couple rounds of round trips.
+    val roundTrippedCommitInfo1 = JsonUtils.fromJson[CommitInfo](JsonUtils.toJson(commitInfo))
+    assert(CommitInfo.getLegacyPostDeserializationOperationParameters(
+      roundTrippedCommitInfo1.operationParameters) === expectedLegacyOperationParameters)
+
+    val roundTrippedCommitInfo2 =
+      JsonUtils.fromJson[CommitInfo](JsonUtils.toJson(roundTrippedCommitInfo1))
+    assert(CommitInfo.getLegacyPostDeserializationOperationParameters(
+      roundTrippedCommitInfo2.operationParameters) === expectedLegacyOperationParameters)
   }
 
   testActionSerDe(
@@ -322,7 +546,7 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
       """"extendedFileMetadata":true,"partitionValues":{"x":"2"},"size":10}}""")
 
   private def deletionVectorWithRelativePath: DeletionVectorDescriptor =
-    DeletionVectorDescriptor.onDiskWithRelativePath(
+    DeletionVectorDescriptor.onDiskWithUuidRelativePath(
       id = UUID.randomUUID(),
       randomPrefix = "a1",
       sizeInBytes = 10,
@@ -508,6 +732,69 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
     }
   }
 
+  test("Checkpoint - Spark log schema stores an array of action structs") {
+    val elementSchema = Action.logSchema("checkpoint").dataType match {
+      case ArrayType(schema: StructType, _) => schema
+      case other => fail(s"Expected an array of checkpoint action structs, found $other")
+    }
+    // Compare Spark's inferred array element schema with AMTCheckpointSingleAction's fields.
+    // Keep the expected names explicit to catch accidental changes to the schema.
+    assert(elementSchema.fieldNames.toSeq === Seq(
+      "checkpointMetadata",
+      "contentRoot",
+      "protocol",
+      "metaData",
+      "domainMetadata",
+      "txn",
+      "sidecar"))
+    assert(elementSchema.fields.forall(_.dataType.isInstanceOf[StructType]))
+  }
+
+  // Snapshot replay can decode trailing commit JSON with Spark and call `SingleAction.unwrap`.
+  // A deferred Checkpoint must pass validation before replay ignores its pointer.
+  // Spark ignores Jackson's annotations and custom deserializer, so Jackson round-trip tests
+  // do not cover this path or guarantee that required sidecar types survive decoding.
+  Seq(false, true).foreach { withSidecars =>
+    test(s"Checkpoint - Spark decodes the action array with sidecars=$withSidecars") {
+      import deltaImplicits._
+
+      val sidecars = if (withSidecars) {
+        Seq(
+          SidecarFile(
+            path = "domain-metadata.parquet",
+            sizeInBytes = 100L,
+            modificationTime = 0L,
+            `type` = Some(SidecarType.Type.DomainMetadata)),
+          SidecarFile(
+            path = "transactions.parquet",
+            sizeInBytes = 2048L,
+            modificationTime = 0L,
+            `type` = Some(SidecarType.Type.Txn)))
+      } else {
+        Seq.empty
+      }
+      val checkpoint = Checkpoint(
+        version = 1L,
+        contentRoot = ContentRoot("metadata/root.parquet", sizeInBytes = 4096L, version = 1L),
+        protocol = Protocol(minReaderVersion = 3, minWriterVersion = 7),
+        metaData = Metadata(id = "metadata-id"),
+        domainMetadata = Seq(
+          DomainMetadata("domain-1", "{}", removed = false),
+          DomainMetadata("domain-2", "{}", removed = false)),
+        txns = Seq(
+          SetTransaction("app-1", 7L, Some(100L)),
+          SetTransaction("app-2", 8L, None)),
+        sidecars = sidecars)
+      val decoded = spark.read.schema(Action.logSchema)
+        .option("mode", "FAILFAST")
+        .json(Seq(checkpoint.json).toDS())
+        .as[SingleAction](SingleAction.encoder)
+        .collect().toSeq
+      assert(decoded === Seq(checkpoint.wrap))
+      assert(decoded.map(_.unwrap) === Seq(checkpoint))
+    }
+  }
+
   testActionSerDe(
     "AddCDCFile (without tags) - json serialization/deserialization",
     AddCDCFile("part=p1/f1", partitionValues = Map("x" -> "2"), size = 10),
@@ -578,10 +865,12 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
       readVersion = Some(23),
       isolationLevel = Some("SnapshotIsolation"),
       isBlindAppend = Some(true),
+      dataChange = None,
       operationMetrics = Some(Map("m1" -> "v1", "m2" -> "v2")),
       userMetadata = Some("123"),
       tags = Some(Map("k1" -> "v1")),
-      txnId = Some("123")
+      txnId = Some("123"),
+      lastManifestCommit = Some(LastManifestCommit(version = 43, contentRootVersion = 41))
     ).copy(engineInfo = None)
 
     testActionSerDe(
@@ -592,7 +881,8 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
           """"operationParameters":{},"clusterId":"23","readVersion":23,""" +
           """"isolationLevel":"SnapshotIsolation","isBlindAppend":true,""" +
           """"operationMetrics":{"m1":"v1","m2":"v2"},"userMetadata":"123",""" +
-          """"tags":{"k1":"v1"},"txnId":"123"}}""".stripMargin)
+          """"tags":{"k1":"v1"},"txnId":"123",""" +
+          """"lastManifestCommit":{"version":43,"contentRootVersion":41}}}""".stripMargin)
 
     test("CommitInfo (with operationParameters) - json serialization/deserialization") {
       val operation = DeltaOperations.Convert(
@@ -610,7 +900,8 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
             """"sourceFormat":"parquet","collectStats":false},"clusterId":"23","readVersion"""" +
             """:23,"isolationLevel":"SnapshotIsolation","isBlindAppend":true,""" +
             """"operationMetrics":{"m1":"v1","m2":"v2"},""" +
-            """"userMetadata":"123","tags":{"k1":"v1"},"txnId":"123"}}"""
+            """"userMetadata":"123","tags":{"k1":"v1"},"txnId":"123",""" +
+            """"lastManifestCommit":{"version":43,"contentRootVersion":41}}}"""
         } else {
           """{"commitInfo":{"inCommitTimestamp":123,""" +
             """"timestamp":123,"operation":"CONVERT","operationParameters"""" +
@@ -618,14 +909,12 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
             """"sourceFormat":"parquet","collectStats":false},"clusterId":"23","readVersion""" +
             """":23,"isolationLevel":"SnapshotIsolation","isBlindAppend":true,""" +
             """"operationMetrics":{"m1":"v1","m2":"v2"},""" +
-            """"userMetadata":"123","tags":{"k1":"v1"},"txnId":"123"}}"""
+            """"userMetadata":"123","tags":{"k1":"v1"},"txnId":"123",""" +
+            """"lastManifestCommit":{"version":43,"contentRootVersion":41}}}"""
         }
       assert(commitInfo1.json == expectedCommitInfoJson1)
       val newCommitInfo1 = Action.fromJson(expectedCommitInfoJson1).asInstanceOf[CommitInfo]
-      // TODO: operationParameters serialization/deserialization is broken as it uses a custom
-      //  serializer but a default deserializer and needs to be fixed.
-      assert(newCommitInfo1.copy(operationParameters = Map.empty) ==
-        commitInfo.copy(operationParameters = Map.empty))
+      assert(newCommitInfo1 == commitInfo1)
     }
 
     testActionSerDe(
@@ -637,7 +926,100 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
           """"isolationLevel":"SnapshotIsolation","isBlindAppend":true,""" +
           """"operationMetrics":{"m1":"v1","m2":"v2"},"userMetadata":"123",""" +
           """"tags":{"k1":"v1"},"engineInfo":"Apache-Spark/3.1.1 Delta-Lake/10.1.0",""" +
-          """"txnId":"123"}}""".stripMargin)
+          """"txnId":"123",""" +
+          """"lastManifestCommit":{"version":43,"contentRootVersion":41}}}""".stripMargin)
+  }
+
+  test("CommitInfo operationParameters deserialization with primitive types") {
+    // Test edge cases described in JsonMapDeserializer for primitive values
+    // This test verifies that the custom deserializer correctly handles mixed primitive types
+    // in operationParameters: strings, numbers, booleans, and null values
+    val operationParameters = Map(
+      "stringValue" -> "\"simpleString\"",
+      "numberValue" -> "123",
+      "booleanValue" -> "true",
+      "floatValue" -> "45.67",
+      "jsonEncodedString" -> "\"\\\"quoted string\\\"\""
+    )
+
+    val commitInfo = CommitInfo(
+      time = 1234567890L,
+      operation = "WRITE",
+      operationParameters = operationParameters,
+      commandContext = Map("clusterId" -> "test-cluster"),
+      readVersion = Some(5),
+      isolationLevel = Some("WriteSerializable"),
+      isBlindAppend = Some(false),
+      dataChange = None,
+      operationMetrics = Some(Map("numFiles" -> "10")),
+      userMetadata = Some("test metadata"),
+      tags = Some(Map("source" -> "test")),
+      txnId = Some("txn-123"),
+      lastManifestCommit = Some(LastManifestCommit(version = 43, contentRootVersion = 41))
+    )
+
+    // Serialize and deserialize to test the JsonMapDeserializer
+    val serialized = commitInfo.json
+    val deserialized = Action.fromJson(serialized).asInstanceOf[CommitInfo]
+
+    // Verify that operationParameters are correctly preserved after round-trip
+    assert(deserialized.operationParameters == operationParameters)
+    assert(deserialized.operation == "WRITE")
+    assert(deserialized.readVersion == Some(5))
+
+    // Test that getLegacyPostDeserializationOperationParameters works correctly
+    val legacyParams = CommitInfo.getLegacyPostDeserializationOperationParameters(
+      deserialized.operationParameters)
+    assert(legacyParams.nonEmpty)
+  }
+
+  test("CommitInfo operationParameters deserialization with complex operation") {
+    // Test with actual DeltaOperation parameters to verify real-world usage
+    // This focuses on the edge case where operation parameters contain JSON-encoded values
+    val operation = DeltaOperations.Write(
+      mode = SaveMode.Append,
+      partitionBy = Some(Seq("year", "month")),
+      predicate = Some("id > 100"),
+      userMetadata = Some("batch write operation")
+    )
+
+    val commitInfo = CommitInfo(
+      time = 9876543210L,
+      operation = operation.name,
+      operationParameters = operation.jsonEncodedValues,
+      commandContext = Map("clusterId" -> "prod-cluster"),
+      readVersion = Some(42),
+      isolationLevel = Some("WriteSerializable"),
+      isBlindAppend = Some(true),
+      dataChange = None,
+      operationMetrics = Some(Map("numFiles" -> "25", "numOutputRows" -> "1000")),
+      userMetadata = operation.userMetadata,
+      tags = Some(Map("environment" -> "production", "team" -> "data-eng")),
+      txnId = Some("txn-write-456"),
+      lastManifestCommit = Some(LastManifestCommit(version = 43, contentRootVersion = 41))
+    )
+
+    // Test round-trip serialization/deserialization
+    val serialized = commitInfo.json
+    val deserialized = Action.fromJson(serialized).asInstanceOf[CommitInfo]
+
+    // Verify that complex operationParameters are correctly handled
+    assert(deserialized.operationParameters == operation.jsonEncodedValues)
+    assert(deserialized.operation == operation.name)
+    assert(deserialized.userMetadata == operation.userMetadata)
+
+    // Verify the specific operation parameters that should be preserved
+    val params = deserialized.operationParameters
+    assert(params.contains("mode"))
+    assert(params.contains("partitionBy"))
+    assert(params.contains("predicate"))
+
+    // Test legacy operation parameters for backward compatibility
+    val legacyParams = CommitInfo.getLegacyPostDeserializationOperationParameters(
+      deserialized.operationParameters)
+    // Legacy parameters should be different due to the broken deserialization that the
+    // JsonMapDeserializer fixes
+    assert(legacyParams != deserialized.operationParameters)
   }
 
   private def roundTripCompare(name: String, actions: Action*) = {
@@ -691,3 +1073,14 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
     }
   }
 }
+
+// Both of these are used for CommitInfo serde tests
+case class TestObject(field1: String, field2: Int, field3: Option[Seq[String]])
+
+/**
+ * Test class to deserialize operation parameters without using custom
+ * JsonMapDeserializer.
+ */
+private final case class TestRawDeserialization(
+    @JsonSerialize(using = classOf[JsonMapSerializer])
+    operationParameters: Map[String, String])

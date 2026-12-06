@@ -16,7 +16,6 @@
 
 package org.apache.spark.sql.delta
 
-import java.io.File
 import java.lang.{Integer => JInt}
 
 import scala.language.implicitConversions
@@ -25,32 +24,31 @@ import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions, UsageReco
 import org.apache.spark.sql.delta.commands.MergeIntoCommand
 import org.apache.spark.sql.delta.commands.merge.MergeStats
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
+import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.ScanReportHelper
 import org.apache.spark.sql.delta.util.JsonUtils
 import org.apache.hadoop.fs.Path
+import org.scalactic.source.Position
+import org.scalatest.Tag
 
-import org.apache.spark.QueryContext
+import org.apache.spark.{QueryContext, SparkConf, SparkThrowable}
 import org.apache.spark.sql.{functions, AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeArrayData}
 import org.apache.spark.sql.catalyst.plans.logical.{SubqueryAlias, View}
 import org.apache.spark.sql.execution.adaptive.DisableAdaptiveExecution
 import org.apache.spark.sql.execution.datasources.LogicalRelation
-import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.apache.spark.util.Utils
 
 trait MergeIntoSuiteBaseMixin
     extends QueryTest
-    with SharedSparkSession
+    with DeltaSQLCommandTest
     with DeltaSQLTestUtils
     with ScanReportHelper
     with MergeIntoTestUtils
-    with MergeIntoSchemaEvolutionMixin
-    with MergeIntoSchemaEvolutionAllTests
-    with DeltaExcludedBySparkVersionTestMixinShims {
-  import testImplicits._
+    with MergeIntoSchemaEvolutionMixin {
+  import deltaImplicits._
 
   // Maps expected error classes to actual error classes. Used to handle error classes that are
   // different when running using SQL vs. Scala.
@@ -75,7 +73,7 @@ trait MergeIntoSuiteBaseMixin
       if (result != null) s"$namePrefix - $name" else s"$namePrefix - analysis error - $name"
 
     test(testName) {
-      withSQLConf(confs: _*) {
+      withConf(confs: _*) {
         withJsonData(source, target, targetSchema, sourceSchema) { case (sourceName, targetName) =>
           val fieldNames = spark.table(targetName).schema.fieldNames
           val fieldNamesStr = fieldNames.mkString("`", "`, `", "`")
@@ -158,12 +156,8 @@ trait MergeIntoSuiteBaseMixin
     append(toDF(target), Nil)
     withTempView("source") {
       toDF(source).createOrReplaceTempView("source")
-      thunk("source", s"delta.`$tempPath`")
+      thunk("source", tableSQLIdentifier)
     }
-  }
-
-  protected implicit def strToJsonSeq(str: String): Seq[String] = {
-    str.split("\n").filter(_.trim.length > 0)
   }
 
   protected def insertOnlyMergeFeatureFlagOff(sourceName: String, targetName: String): Unit = {
@@ -209,7 +203,7 @@ trait MergeIntoSuiteBaseMixin
             .withColumn("part2", 'id % 3)
             .createOrReplaceTempView("source")
           // execute merge without repartition
-          withSQLConf(DeltaSQLConf.MERGE_REPARTITION_BEFORE_WRITE.key -> "false") {
+          withConf(DeltaSQLConf.MERGE_REPARTITION_BEFORE_WRITE.key -> "false") {
             executeMerge(
               tgt = s"delta.`$tgt1` as t",
               src = "source src",
@@ -304,12 +298,9 @@ trait MergeIntoSuiteBaseMixin
     events = Log4jUsageLogger.track {
       executeMerge(s"$targetName t", s"$sourceName s", "s.key = t.key", mergeClauses: _*)
     }
-    val deltaPath = if (targetName.startsWith("delta.`")) {
-      targetName.stripPrefix("delta.`").stripSuffix("`")
-    } else targetName
 
     checkAnswer(
-      readDeltaTable(deltaPath),
+      readDeltaTableByIdentifier(targetName),
       result.map { case (k, v) => Row(k, v) })
 
     // Verify merge stats from usage events
@@ -440,16 +431,13 @@ trait MergeIntoSuiteBaseMixin
       mergeClauses: MergeClause*)(
       result: Seq[(Int, Int)]): Unit = {
     Seq(true, false).foreach { isPartitioned =>
-      test(s"$namePrefix - $name - isPartitioned: $isPartitioned ") {
+      test(s"$namePrefix - $name - isPartitioned: $isPartitioned") {
         withKeyValueData(source, target, isPartitioned) { case (sourceName, targetName) =>
-          withSQLConf(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "true") {
+          withConf(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "true") {
             executeMerge(s"$targetName t", s"$sourceName s", mergeOn, mergeClauses: _*)
           }
-          val deltaPath = if (targetName.startsWith("delta.`")) {
-            targetName.stripPrefix("delta.`").stripSuffix("`")
-          } else targetName
           checkAnswer(
-            readDeltaTable(deltaPath),
+            readDeltaTableByIdentifier(targetName),
             result.map { case (k, v) => Row(k, v) })
         }
       }
@@ -470,23 +458,24 @@ trait MergeIntoSuiteBaseMixin
 }
 
 trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
-  import testImplicits._
+  import deltaImplicits._
 
   Seq(true, false).foreach { isPartitioned =>
-    test(s"basic case - merge to Delta table by path, isPartitioned: $isPartitioned") {
+    test(s"basic case - merge to Delta table by path, isPartitioned: $isPartitioned",
+        NameBasedAccessIncompatible) {
       withTable("source") {
         val partitions = if (isPartitioned) "key2" :: Nil else Nil
         append(Seq((2, 2), (1, 4)).toDF("key2", "value"), partitions)
         Seq((1, 1), (0, 3)).toDF("key1", "value").createOrReplaceTempView("source")
 
         executeMerge(
-          target = s"delta.`$tempPath`",
+          target = tableSQLIdentifier,
           source = "source src",
           condition = "src.key1 = key2",
           update = "key2 = 20 + key1, value = 20 + src.value",
           insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
 
-        checkAnswer(readDeltaTable(tempPath),
+        checkAnswer(readDeltaTableByIdentifier(),
           Row(2, 2) :: // No change
             Row(21, 21) :: // Update
             Row(-10, 13) :: // Insert
@@ -497,30 +486,22 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
 
   Seq(true, false).foreach { skippingEnabled =>
     Seq(true, false).foreach { isPartitioned =>
-     test("basic case - merge to Delta table by name, " +
+     test("basic case - merge to Delta table, " +
          s"isPartitioned: $isPartitioned skippingEnabled: $skippingEnabled") {
-        withTable("delta_target", "source") {
-          withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skippingEnabled.toString) {
+        withTable("source") {
+          withConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skippingEnabled.toString) {
             Seq((1, 1), (0, 3), (1, 6)).toDF("key1", "value").createOrReplaceTempView("source")
-            val partitionByClause = if (isPartitioned) "PARTITIONED BY (key2)" else ""
-            sql(
-              s"""
-                |CREATE TABLE delta_target(key2 INT, value INT)
-                |USING delta
-                |OPTIONS('path'='$tempPath')
-                |$partitionByClause
-               """.stripMargin)
-
-            append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+            val partitions = if (isPartitioned) "key2" :: Nil else Nil
+            append(Seq((2, 2), (1, 4)).toDF("key2", "value"), partitions)
 
             executeMerge(
-              target = "delta_target",
+              target = s"$tableSQLIdentifier tgt",
               source = "source src",
-              condition = "src.key1 = key2 AND src.value < delta_target.value",
+              condition = "src.key1 = key2 AND src.value < tgt.value",
               update = "key2 = 20 + key1, value = 20 + src.value",
               insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
 
-            checkAnswer(sql("SELECT key2, value FROM delta_target"),
+            checkAnswer(readDeltaTableByIdentifier(),
               Row(2, 2) :: // No change
                 Row(21, 21) :: // Update
                 Row(-10, 13) :: // Insert
@@ -538,13 +519,13 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
       Seq((1, 1), (0, 3)).toDF("key1", "value").createOrReplaceTempView("source")
 
       executeMerge(
-        target = s"delta.`$tempPath` as trgNew",
+        target = s"$tableSQLIdentifier as trgNew",
         source = "source src",
         condition = "src.key1 = key2",
         update = "key2 = 20 + key2, value = trgNew.value + src.value",
         insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
 
-      checkAnswer(readDeltaTable(tempPath),
+      checkAnswer(readDeltaTableByIdentifier(),
         Row(2, 2) :: // No change
           Row(21, 5) :: // Update
           Row(-10, 13) :: // Insert
@@ -558,13 +539,13 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
       Seq((1, 1), (0, 3)).toDF("key1", "value").createOrReplaceTempView("source")
 
       executeMerge(
-        target = s"delta.`$tempPath` as trgNew",
+        target = s"$tableSQLIdentifier as trgNew",
         source = "source src",
         condition = "src.key1 = key2",
         update = "value = trgNew.value + src.value, key2 = 20 + key2",
         insert = "(value, key2) VALUES (src.value + 10, key1 - 10)")
 
-      checkAnswer(readDeltaTable(tempPath),
+      checkAnswer(readDeltaTableByIdentifier(),
         Row(2, 2) :: // No change
           Row(21, 5) :: // Update
           Row(-10, 13) :: // Insert
@@ -578,13 +559,13 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
       Seq((1, 1), (0, 3)).toDF("key1", "value").createOrReplaceTempView("source")
 
       executeMerge(
-        target = s"delta.`$tempPath` as trgNew",
+        target = s"$tableSQLIdentifier as trgNew",
         source = "source src",
         condition = "src.key1 = key2",
         update = "value = trgNew.value + 3",
         insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
 
-      checkAnswer(readDeltaTable(tempPath),
+      checkAnswer(readDeltaTableByIdentifier(),
         Row(2, 2) :: // No change
           Row(1, 7) :: // Update
           Row(-10, 13) :: // Insert
@@ -598,13 +579,13 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
       Seq((1, 1), (0, 3), (3, 5)).toDF("key1", "value").createOrReplaceTempView("source")
 
       executeMerge(
-        tgt = s"delta.`$tempPath` as trgNew",
+        tgt = s"$tableSQLIdentifier as trgNew",
         src = "source src",
         cond = "src.key1 = key2",
         insert(condition = "key1 = 0", values = "(key2, value) VALUES (src.key1, src.value + 3)"),
         insert(values = "(key2, value) VALUES (src.key1 - 10, src.value + 10)"))
 
-      checkAnswer(readDeltaTable(tempPath),
+      checkAnswer(readDeltaTableByIdentifier(),
         Row(2, 2) :: // No change
           Row(1, 4) :: // No change
           Row(0, 6) :: // Insert
@@ -619,13 +600,13 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
       Seq((1, 1), (0, 3)).toDF("key1", "value").createOrReplaceTempView("source")
 
       executeMerge(
-        tgt = s"delta.`$tempPath` as trgNew",
+        tgt = s"$tableSQLIdentifier as trgNew",
         src = "source src",
         cond = "src.key1 = key2",
         update(condition = "key2 = 5", set = "value = src.value + 3"),
         insert(values = "(key2, value) VALUES (src.key1 - 10, src.value + 10)"))
 
-      checkAnswer(readDeltaTable(tempPath),
+      checkAnswer(readDeltaTableByIdentifier(),
         Row(2, 2) :: // No change
           Row(1, 4) :: // No change
           Row(-10, 13) :: // Insert
@@ -646,18 +627,16 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
           source.toDF("key", "value").createOrReplaceTempView("sourceView")
 
           executeMerge(
-            target = s"delta.`$tempPath` as t",
+            target = s"$tableSQLIdentifier as t",
             source = "sourceView s",
             condition = condition,
             update = "t.value = s.value",
             insert = "(t.key, t.value) VALUES (s.key, s.value)")
 
           checkAnswer(
-            readDeltaTable(tempPath),
+            readDeltaTableByIdentifier(),
             expectedResults.map { r => Row(r._1, r._2) }
           )
-
-          Utils.deleteRecursively(new File(tempPath))
         }
       }
     }
@@ -745,13 +724,13 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
       append(Seq.empty[(Int, Int)].toDF("key2", "value"))
 
       executeMerge(
-        target = s"delta.`$tempPath` as target",
+        target = s"$tableSQLIdentifier as target",
         source = "source src",
         condition = "src.key1 = target.key2",
         update = "key2 = 20 + key1, value = 20 + src.value",
         insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
 
-      checkAnswer(readDeltaTable(tempPath),
+      checkAnswer(readDeltaTableByIdentifier(),
         Row(-5, 15) :: // Insert
           Nil)
     }
@@ -763,13 +742,13 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
       append(Seq.empty[(Int, Int)].toDF("key2", "value"))
 
       executeMerge(
-        target = s"delta.`$tempPath` as target",
+        target = s"$tableSQLIdentifier as target",
         source = "source src",
         condition = "src.key1 = target.key2",
         update = "key2 = 20 + key1, value = 20 + src.value",
         insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
 
-      checkAnswer(readDeltaTable(tempPath), Nil)
+      checkAnswer(readDeltaTableByIdentifier(), Nil)
     }
   }
 
@@ -779,13 +758,13 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
       append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
 
       executeMerge(
-        target = s"delta.`$tempPath` as target",
+        target = s"$tableSQLIdentifier as target",
         source = "source src",
         condition = "src.key1 = target.key2",
         update = "key2 = 20 + key1, value = 20 + src.value",
         insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
 
-      checkAnswer(readDeltaTable(tempPath),
+      checkAnswer(readDeltaTableByIdentifier(),
         Row(21, 25) ::   // Update
           Row(22, 29) :: // Update
           Nil)
@@ -807,7 +786,7 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
         // Local predicates are likely to be pushed down leading empty join conditions
         // and cross-join being used
         withCrossJoinEnabled { executeMerge(
-          target = s"delta.`$tempPath` trg",
+          target = s"$tableSQLIdentifier trg",
           source = "source src",
           condition = condition,
           update = "key2 = src.key1, value = src.value, op = 'update'",
@@ -815,11 +794,9 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
         }
 
         checkAnswer(
-          readDeltaTable(tempPath),
+          readDeltaTableByIdentifier(),
           expectedResults.map { r => Row(r._1, r._2, r._3) }
         )
-
-        Utils.deleteRecursively(new File(tempPath))
       }
     }}
   }
@@ -908,13 +885,13 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
           .createOrReplaceTempView("source")
 
         executeMerge(
-          target = s"delta.`$tempPath`",
+          target = s"$tableSQLIdentifier",
           source = "source src",
           condition = "src.key1 = key2",
           update = "key2 = 20 + key1, value = 20 + src.value",
           insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
 
-        checkAnswer(readDeltaTable(tempPath),
+        checkAnswer(readDeltaTableByIdentifier(),
           Row(2, 2) :: // No change
             Row(21, 21) :: // Update
             Row(-10, 13) :: // Insert
@@ -935,28 +912,26 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
           val partitions = if (isPartitioned) "key" :: Nil else Nil
           append(target.toDF("key", "value"), partitions)
           source.toDF("key", "value").createOrReplaceTempView("sourceView")
-          withSQLConf(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "true") {
+          withConf(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "true") {
             if (insertCondition.isDefined) {
               executeMerge(
-                s"delta.`$tempPath` as t",
+                s"$tableSQLIdentifier as t",
                 "sourceView s",
                 condition,
                 insert("(t.key, t.value) VALUES (s.key, s.value)",
                   condition = insertCondition.get))
             } else {
               executeMerge(
-                s"delta.`$tempPath` as t",
+                s"$tableSQLIdentifier as t",
                 "sourceView s",
                 condition,
                 insert("(t.key, t.value) VALUES (s.key, s.value)"))
             }
           }
           checkAnswer(
-            readDeltaTable(tempPath),
+            readDeltaTableByIdentifier(),
             expectedResults.map { r => Row(r._1, r._2) }
           )
-
-          Utils.deleteRecursively(new File(tempPath))
         }
       }
     }
@@ -997,23 +972,24 @@ trait MergeIntoBasicTests extends MergeIntoSuiteBaseMixin {
 }
 
 trait MergeIntoTempViewsTests extends MergeIntoSuiteBaseMixin with DeltaTestUtilsForTempViews {
-  import testImplicits._
+  import deltaImplicits._
 
   Seq(true, false).foreach { skippingEnabled =>
     Seq(true, false).foreach { partitioned =>
       Seq(true, false).foreach { useSQLView =>
-        test("basic case - merge to view on a Delta table by path, " +
+        test("basic case - merge to view on a Delta table, " +
           s"partitioned: $partitioned skippingEnabled: $skippingEnabled useSqlView: $useSQLView") {
           withTable("delta_target", "source") {
-            withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skippingEnabled.toString) {
+            withConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skippingEnabled.toString) {
               Seq((1, 1), (0, 3), (1, 6)).toDF("key1", "value").createOrReplaceTempView("source")
               val partitions = if (partitioned) "key2" :: Nil else Nil
               append(Seq((2, 2), (1, 4)).toDF("key2", "value"), partitions)
               if (useSQLView) {
                 sql(s"CREATE OR REPLACE TEMP VIEW delta_target AS " +
-                  s"SELECT * FROM delta.`$tempPath` t")
+                  s"SELECT * FROM $tableSQLIdentifier t")
               } else {
-                readDeltaTable(tempPath).createOrReplaceTempView("delta_target")
+                readDeltaTableByIdentifier()
+                  .createOrReplaceTempView("delta_target")
               }
 
               executeMerge(
@@ -1040,7 +1016,7 @@ trait MergeIntoTempViewsTests extends MergeIntoSuiteBaseMixin with DeltaTestUtil
     withTempView("source", "target") {
       Seq((1, 1), (0, 3), (1, 5)).toDF("key1", "value").createOrReplaceTempView("source")
       append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
-      spark.read.format("delta").load(tempPath).filter("value <> 0").createTempView("target")
+      readDeltaTableByIdentifier().filter("value <> 0").createTempView("target")
 
       val e = intercept[AnalysisException] {
         executeMerge(
@@ -1693,6 +1669,73 @@ trait MergeIntoNestedDataTests extends MergeIntoSuiteBaseMixin {
         |{ "key": "B", "value": [{ "a": { "y": 20, "x": [{ "c": 10, "d": 30}, { "c": 3, "d": 40}]}, "b": 2 }]}""".stripMargin)
   // scalastyle:on line.size.limit
 
+  private val nestedArrayByNameConfs = Seq(
+    DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key -> "true",
+    DeltaSQLConf.DELTA_MERGE_PRESERVE_NULL_SOURCE_STRUCTS.key -> "true",
+    DeltaSQLConf.UPDATE_AND_MERGE_CASTING_FOLLOWS_ANSI_ENABLED_FLAG.key -> "false",
+    SQLConf.STORE_ASSIGNMENT_POLICY.key -> "ANSI",
+    DeltaSQLConf.DELTA_SCHEMA_AUTO_MIGRATE.key -> "false")
+
+  for (depth <- Seq(2, 3); star <- BOOLEAN_DOMAIN) {
+    def wrapArray(value: String): String =
+      (0 until depth).foldLeft(value)((v, _) => s"[$v]")
+
+    def schema(element: StructType): StructType = {
+      val array = (0 until depth).foldLeft[DataType](element)((t, _) => ArrayType(t))
+      new StructType().add("key", IntegerType).add("value", array)
+    }
+
+    val value = """{"a":"A","b":"B"}"""
+    val values = Seq("null", "[]", "[null]", "[[]]", wrapArray("null"),
+      wrapArray(s"$value,$value"))
+    // Every value is assigned to an existing row and inserted as a new row.
+    val source = (values ++ values).zipWithIndex.map { case (v, i) =>
+      s"""{"key":$i,"value":$v}"""
+    }.mkString("\n")
+    val target = values.indices.map { i =>
+      s"""{"key":$i,"value":${wrapArray("""{"a":"oldA","b":"oldB"}""")}}"""
+    }.mkString("\n")
+
+    testNestedDataSupport(s"nested arrays resolve structs by name - depth=$depth star=$star")(
+      source = source,
+      target = target,
+      sourceSchema = schema(new StructType().add("b", StringType).add("a", StringType)),
+      targetSchema = schema(new StructType().add("a", StringType).add("b", StringType)),
+      update = if (star) "*" else "value = s.value",
+      insert = if (star) "*" else "(key, value) VALUES (s.key, s.value)",
+      result = source,
+      confs = nestedArrayByNameConfs)
+  }
+
+  for (function <- Seq("array_union", "array_intersect", "array_except",
+      "array_remove", "array_distinct")) {
+    val sourceArray = ArrayType(ArrayType(
+      new StructType().add("a", StringType).add("b", StringType)))
+    val targetArray = ArrayType(ArrayType(
+      new StructType().add("b", IntegerType).add("a", IntegerType)))
+    val expression = function match {
+      case "array_distinct" => "array_distinct(s.value)"
+      case "array_remove" => "array_remove(s.value, s.other[0])"
+      case "array_intersect" => "array_intersect(array(s.value[0]), s.other)"
+      case _ => s"$function(s.value, s.other)"
+    }
+    // Distinct strings become equal after casting, so the operation must follow conversion.
+    val expected = if (Set("array_except", "array_remove").contains(function)) "[]"
+      else """[[{"a":1,"b":2}]]"""
+
+    testNestedDataSupport(s"nested arrays convert operands before $function")(
+      source = """{"key":1,"value":[[{"a":"01","b":"02"}],[{"a":"1","b":"2"}]],
+        |"other":[[{"a":"1","b":"2"}]]}""".stripMargin.replace("\n", ""),
+      target = """{"key":1,"value":[[{"a":9,"b":8}]]}""",
+      sourceSchema = new StructType().add("key", IntegerType)
+        .add("value", sourceArray).add("other", sourceArray),
+      targetSchema = new StructType().add("key", IntegerType).add("value", targetArray),
+      update = s"value = $expression",
+      insert = "(key, value) VALUES (s.key, s.value)",
+      result = s"""{"key":1,"value":$expected}""",
+      confs = nestedArrayByNameConfs)
+  }
+
   // Note that value.b has to be in the right position for this test to avoid throwing an error
   // trying to write its integer value into the value.a struct.
   testNestedDataSupport("update resolution by position with conf")(
@@ -1929,470 +1972,7 @@ trait MergeIntoUnlimitedMergeClausesTests extends MergeIntoSuiteBaseMixin {
     expectedMessageParameters = Map.empty)
 }
 
-trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
-  import testImplicits._
-
-  test("same column names in source and target") {
-    withTable("source") {
-      Seq((1, 5), (2, 9)).toDF("key", "value").createOrReplaceTempView("source")
-      append(Seq((2, 2), (1, 4)).toDF("key", "value"))
-
-      executeMerge(
-        target = s"delta.`$tempPath` as target",
-        source = "source src",
-        condition = "src.key = target.key",
-        update = "target.key = 20 + src.key, target.value = 20 + src.value",
-        insert = "(key, value) VALUES (src.key - 10, src.value + 10)")
-
-      checkAnswer(
-        readDeltaTable(tempPath),
-        Row(21, 25) :: // Update
-          Row(22, 29) :: // Update
-          Nil)
-    }
-  }
-
-  test("Source is a query") {
-    withTable("source") {
-      Seq((1, 6, "a"), (0, 3, "b")).toDF("key1", "value", "others")
-        .createOrReplaceTempView("source")
-      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
-
-      executeMerge(
-        target = s"delta.`$tempPath` as trg",
-        source = "(SELECT key1, value, others FROM source) src",
-        condition = "src.key1 = trg.key2",
-        update = "trg.key2 = 20 + key1, value = 20 + src.value",
-        insert = "(trg.key2, value) VALUES (key1 - 10, src.value + 10)")
-
-      checkAnswer(
-        readDeltaTable(tempPath),
-        Row(2, 2) :: // No change
-          Row(21, 26) :: // Update
-          Row(-10, 13) :: // Insert
-          Nil)
-
-      withCrossJoinEnabled {
-        executeMerge(
-        target = s"delta.`$tempPath` as trg",
-        source = "(SELECT 5 as key1, 5 as value) src",
-        condition = "src.key1 = trg.key2",
-        update = "trg.key2 = 20 + key1, value = 20 + src.value",
-        insert = "(trg.key2, value) VALUES (key1 - 10, src.value + 10)")
-      }
-
-      checkAnswer(readDeltaTable(tempPath),
-        Row(2, 2) ::
-          Row(21, 26) ::
-          Row(-10, 13) ::
-          Row(-5, 15) :: // new row
-          Nil)
-    }
-  }
-
-  test("self merge") {
-    append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
-
-    executeMerge(
-      target = s"delta.`$tempPath` as target",
-      source = s"delta.`$tempPath` as src",
-      condition = "src.key2 = target.key2",
-      update = "key2 = 20 + src.key2, value = 20 + src.value",
-      insert = "(key2, value) VALUES (src.key2 - 10, src.value + 10)")
-
-    checkAnswer(readDeltaTable(tempPath),
-      Row(22, 22) :: // UPDATE
-        Row(21, 24) :: // UPDATE
-        Nil)
-  }
-
-  test("order by + limit in source query #1") {
-    withTable("source") {
-      Seq((1, 6, "a"), (0, 3, "b")).toDF("key1", "value", "others")
-        .createOrReplaceTempView("source")
-      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
-
-      executeMerge(
-        target = s"delta.`$tempPath` as trg",
-        source = "(SELECT key1, value, others FROM source order by key1 limit 1) src",
-        condition = "src.key1 = trg.key2",
-        update = "trg.key2 = 20 + key1, value = 20 + src.value",
-        insert = "(trg.key2, value) VALUES (key1 - 10, src.value + 10)")
-
-      checkAnswer(readDeltaTable(tempPath),
-        Row(1, 4) :: // No change
-          Row(2, 2) :: // No change
-          Row(-10, 13) :: // Insert
-          Nil)
-    }
-  }
-
-  test("order by + limit in source query #2") {
-    withTable("source") {
-      Seq((1, 6, "a"), (0, 3, "b")).toDF("key1", "value", "others")
-        .createOrReplaceTempView("source")
-      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
-
-      executeMerge(
-        target = s"delta.`$tempPath` as trg",
-        source = "(SELECT key1, value, others FROM source order by value DESC limit 1) src",
-        condition = "src.key1 = trg.key2",
-        update = "trg.key2 = 20 + key1, value = 20 + src.value",
-        insert = "(trg.key2, value) VALUES (key1 - 10, src.value + 10)")
-
-      checkAnswer(readDeltaTable(tempPath),
-        Row(2, 2) :: // No change
-          Row(21, 26) :: // UPDATE
-          Nil)
-    }
-  }
-
-  testQuietly("Negative case - more than one source rows match the same target row") {
-    withTable("source") {
-      Seq((1, 1), (0, 3), (1, 5)).toDF("key1", "value").createOrReplaceTempView("source")
-      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
-
-      val e = intercept[Exception] {
-        executeMerge(
-          target = s"delta.`$tempPath` as target",
-          source = "source src",
-          condition = "src.key1 = target.key2",
-          update = "key2 = 20 + key1, value = 20 + src.value",
-          insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
-      }.toString
-
-      val expectedEx = DeltaErrors.multipleSourceRowMatchingTargetRowInMergeException(spark)
-      assert(e.contains(expectedEx.getMessage))
-    }
-  }
-
-  test("More than one target rows match the same source row") {
-    withTable("source") {
-      Seq((1, 5), (2, 9)).toDF("key1", "value").createOrReplaceTempView("source")
-      append(Seq((2, 2), (1, 4)).toDF("key2", "value"), Seq("key2"))
-
-      withCrossJoinEnabled {
-        executeMerge(
-          target = s"delta.`$tempPath` as target",
-          source = "source src",
-          condition = "key1 = 1",
-          update = "key2 = 20 + key1, value = 20 + src.value",
-          insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
-      }
-
-      checkAnswer(readDeltaTable(tempPath),
-        Row(-8, 19) :: // Insert
-          Row(21, 25) :: // Update
-          Row(21, 25) :: // Update
-          Nil)
-    }
-  }
-
-  Seq(true, false).foreach { isPartitioned =>
-    test(s"Merge table using different data types - implicit casting, parts: $isPartitioned") {
-      withTable("source") {
-        Seq((1, "5"), (3, "9"), (3, "a")).toDF("key1", "value").createOrReplaceTempView("source")
-        val partitions = if (isPartitioned) "key2" :: Nil else Nil
-        append(Seq((2, 2), (1, 4)).toDF("key2", "value"), partitions)
-
-        executeMerge(
-          target = s"delta.`$tempPath` as target",
-          source = "source src",
-          condition = "key1 = key2",
-          update = "key2 = 33 + cast(key2 as double), value = '20'",
-          insert = "(key2, value) VALUES ('44', try_cast(src.value as double) + 10)")
-
-        checkAnswer(readDeltaTable(tempPath),
-          Row(44, 19) :: // Insert
-          // NULL is generated when the type casting does not work for some values)
-          Row(44, null) :: // Insert
-          Row(34, 20) :: // Update
-          Row(2, 2) :: // No change
-          Nil)
-      }
-    }
-  }
-
-  test("Negative case - basic syntax analysis") {
-    withTable("source") {
-      Seq((1, 1), (0, 3)).toDF("key1", "value").createOrReplaceTempView("source")
-      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
-
-      // insert expressions have target table reference
-      var e = intercept[AnalysisException] {
-        executeMerge(
-          target = s"delta.`$tempPath` as target",
-          source = "source src",
-          condition = "src.key1 = target.key2",
-          update = "key2 = key1, value = src.value",
-          insert = "(key2, value) VALUES (3, src.value + key2)")
-      }.getMessage
-
-      errorContains(e, "cannot resolve key2")
-
-      // to-update columns have source table reference
-      e = intercept[AnalysisException] {
-        executeMerge(
-          target = s"delta.`$tempPath` as target",
-          source = "source src",
-          condition = "src.key1 = target.key2",
-          update = "key1 = 1, value = 2",
-          insert = "(key2, value) VALUES (3, 4)")
-      }.getMessage
-
-      errorContains(e, "Cannot resolve key1 in UPDATE clause")
-      errorContains(e, "key2") // should show key2 as a valid name in target columns
-
-      // to-insert columns have source table reference
-      e = intercept[AnalysisException] {
-        executeMerge(
-          target = s"delta.`$tempPath` as target",
-          source = "source src",
-          condition = "src.key1 = target.key2",
-          update = "key2 = 1, value = 2",
-          insert = "(key1, value) VALUES (3, 4)")
-      }.getMessage
-
-      errorContains(e, "Cannot resolve key1 in INSERT clause")
-      errorContains(e, "key2") // should contain key2 as a valid name in target columns
-
-      // ambiguous reference
-      e = intercept[AnalysisException] {
-        executeMerge(
-          target = s"delta.`$tempPath` as target",
-          source = "source src",
-          condition = "src.key1 = target.key2",
-          update = "key2 = 1, value = value",
-          insert = "(key2, value) VALUES (3, 4)")
-      }.getMessage
-
-      Seq("value", "is ambiguous", "could be").foreach(x => errorContains(e, x))
-
-      // non-deterministic search condition
-      e = intercept[AnalysisException] {
-        executeMerge(
-          target = s"delta.`$tempPath` as target",
-          source = "source src",
-          condition = "src.key1 = target.key2 and rand() > 0.5",
-          update = "key2 = 1, value = 2",
-          insert = "(key2, value) VALUES (3, 4)")
-      }.getMessage
-
-      errorContains(e, "Non-deterministic functions are not supported in the search condition")
-
-      // aggregate function
-      e = intercept[AnalysisException] {
-        executeMerge(
-          target = s"delta.`$tempPath` as target",
-          source = "source src",
-          condition = "src.key1 = target.key2 and max(target.key2) > 20",
-          update = "key2 = 1, value = 2",
-          insert = "(key2, value) VALUES (3, 4)")
-      }.getMessage
-
-      errorContains(e, "Aggregate functions are not supported in the search condition")
-    }
-  }
-
-  test("Merge should use the same SparkSession consistently") {
-    withTempDir { dir =>
-      withSQLConf(DeltaSQLConf.DELTA_SCHEMA_AUTO_MIGRATE.key -> "false") {
-        val r = dir.getCanonicalPath
-        val sourcePath = s"$r/source"
-        val targetPath = s"$r/target"
-        val numSourceRecords = 20
-        spark.range(numSourceRecords)
-          .withColumn("x", $"id")
-          .withColumn("y", $"id")
-          .write.mode("overwrite").format("delta").save(sourcePath)
-        spark.range(1)
-          .withColumn("x", $"id")
-          .write.mode("overwrite").format("delta").save(targetPath)
-        val spark2 = spark.newSession
-        spark2.conf.set(DeltaSQLConf.DELTA_SCHEMA_AUTO_MIGRATE.key, "true")
-        val target = io.delta.tables.DeltaTable.forPath(spark2, targetPath)
-        val source = spark.read.format("delta").load(sourcePath).alias("s")
-        val merge = target.alias("t")
-          .merge(source, "t.id = s.id")
-          .whenMatched.updateExpr(Map("t.x" -> "t.x + 1"))
-          .whenNotMatched.insertAll()
-          .execute()
-        // The target table should have the same number of rows as the source after the merge
-        assert(spark.read.format("delta").load(targetPath).count() == numSourceRecords)
-      }
-    }
-  }
-
-  testSparkMasterOnly("Variant type") {
-    withTable("source") {
-      // Insert ("0", 0), ("1", 1)
-      val dstDf = sql(
-        """SELECT parse_json(cast(id as string)) v, id i
-        FROM range(2)""")
-      append(dstDf)
-      // Insert ("1", 2), ("2", 3)
-      // The first row will update, the second will insert.
-      sql(
-        s"""SELECT parse_json(cast(id as string)) v, id + 1 i
-              FROM range(1, 3)""").createOrReplaceTempView("source")
-
-      executeMerge(
-        target = s"delta.`$tempPath` as trgNew",
-        source = "source src",
-        condition = "to_json(src.v) = to_json(trgNew.v)",
-        update = "i = 10 + src.i + trgNew.i, v = trgNew.v",
-        insert = """(i, v) VALUES (i + 100, parse_json('"inserted"'))""")
-
-      checkAnswer(readDeltaTable(tempPath).selectExpr("i", "to_json(v)"),
-        Row(0, "0") :: // No change
-          Row(13, "1") :: // Update
-          Row(103, "\"inserted\"") :: // Insert
-          Nil)
-    }
-  }
-
-  // Enable this test in OSS when Spark has the change to report better errors
-  // when MERGE is not supported.
-  ignore("Negative case - non-delta target") {
-    withTable("source", "target") {
-      Seq((1, 1), (0, 3), (1, 5)).toDF("key1", "value").createOrReplaceTempView("source")
-      Seq((1, 1), (0, 3), (1, 5)).toDF("key2", "value").write.saveAsTable("target")
-
-      val e = intercept[AnalysisException] {
-        executeMerge(
-          target = "target",
-          source = "source src",
-          condition = "src.key1 = target.key2",
-          update = "key2 = 20 + key1, value = 20 + src.value",
-          insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
-      }.getMessage
-      assert(e.contains("does not support MERGE") ||
-        // The MERGE Scala API is for Delta only and reports error differently.
-        e.contains("is not a Delta table") ||
-        e.contains("MERGE destination only supports Delta sources"))
-    }
-  }
-
-  test("Negative case - update assignments conflict because " +
-    "same column with different references") {
-    withTable("source") {
-      Seq((1, 1), (0, 3), (1, 5)).toDF("key1", "value").createOrReplaceTempView("source")
-      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
-      val e = intercept[AnalysisException] {
-        executeMerge(
-          target = s"delta.`$tempPath` as t",
-          source = "source s",
-          condition = "s.key1 = t.key2",
-          update = "key2 = key1, t.key2 = key1",
-          insert = "(key2, value) VALUES (3, 4)")
-      }.getMessage
-
-      errorContains(e, "there is a conflict from these set columns")
-    }
-  }
-
-  test("Negative case - MERGE to the child directory") {
-    val df = Seq((1, 1), (0, 3), (1, 5)).toDF("key2", "value")
-    val partitions = "key2" :: Nil
-    append(df, partitions)
-
-    val e = intercept[AnalysisException] {
-      executeMerge(
-        target = s"delta.`$tempPath/key2=1` target",
-        source = "(SELECT 5 as key1, 5 as value) src",
-        condition = "src.key1 = target.key2",
-        update = "key2 = 20 + key1, value = 20 + src.value",
-        insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
-    }.getMessage
-    errorContains(e, "Expect a full scan of Delta sources, but found a partial scan")
-  }
-
-  test(s"special character in path - matched delete") {
-    val source = s"$tempDir/sou rce~"
-    val target = s"$tempDir/tar get>"
-    spark.range(0, 10, 2).write.format("delta").save(source)
-    spark.range(10).write.format("delta").save(target)
-    executeMerge(
-      tgt = s"delta.`$target` t",
-      src = s"delta.`$source` s",
-      cond = "t.id = s.id",
-      clauses = delete())
-    checkAnswer(readDeltaTable(target), Seq(1, 3, 5, 7, 9).toDF("id"))
-  }
-
-  test(s"special character in path - matched update") {
-    val source = s"$tempDir/sou rce("
-    val target = s"$tempDir/tar get*"
-    spark.range(0, 10, 2).write.format("delta").save(source)
-    spark.range(10).write.format("delta").save(target)
-    executeMerge(
-      tgt = s"delta.`$target` t",
-      src = s"delta.`$source` s",
-      cond = "t.id = s.id",
-      clauses = update(set = "id = t.id * 10"))
-    checkAnswer(readDeltaTable(target), Seq(0, 1, 20, 3, 40, 5, 60, 7, 80, 9).toDF("id"))
-  }
-
-  Seq(true, false).foreach { isPartitioned =>
-    test(s"single file, isPartitioned: $isPartitioned") {
-      withTable("source") {
-        val df = spark.range(5).selectExpr("id as key1", "id as key2", "id as col1").repartition(1)
-
-        val partitions = if (isPartitioned) "key1" :: "key2" :: Nil else Nil
-        append(df, partitions)
-
-        df.createOrReplaceTempView("source")
-
-        executeMerge(
-          target = s"delta.`$tempPath` target",
-          source = "(SELECT key1 as srcKey, key2, col1 FROM source where key1 < 3) AS source",
-          condition = "srcKey = target.key1",
-          update = "target.key1 = srcKey - 1000, target.key2 = source.key2 + 1000, " +
-            "target.col1 = source.col1",
-          insert = "(key1, key2, col1) VALUES (srcKey, source.key2, source.col1)")
-
-        checkAnswer(readDeltaTable(tempPath),
-          Row(-998, 1002, 2) :: // Update
-            Row(-999, 1001, 1) :: // Update
-            Row(-1000, 1000, 0) :: // Update
-            Row(4, 4, 4) :: // No change
-            Row(3, 3, 3) :: // No change
-            Nil)
-      }
-    }
-  }
-
-  test("merge into cached table") {
-    // Merge with a cached target only works in the join-based implementation right now
-    withTable("source") {
-      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
-      Seq((1, 1), (0, 3), (3, 3)).toDF("key1", "value").createOrReplaceTempView("source")
-      spark.table(s"delta.`$tempPath`").cache()
-      spark.table(s"delta.`$tempPath`").collect()
-
-      append(Seq((100, 100), (3, 5)).toDF("key2", "value"))
-      // cache is in effect, as the above change is not reflected
-      checkAnswer(spark.table(s"delta.`$tempPath`"),
-        Row(2, 2) :: Row(1, 4) :: Row(100, 100) :: Row(3, 5) :: Nil)
-
-      executeMerge(
-        target = s"delta.`$tempPath` as trgNew",
-        source = "source src",
-        condition = "src.key1 = key2",
-        update = "value = trgNew.value + 3",
-        insert = "(key2, value) VALUES (key1, src.value + 10)")
-
-      checkAnswer(spark.table(s"delta.`$tempPath`"),
-        Row(100, 100) :: // No change (newly inserted record)
-          Row(2, 2) :: // No change
-          Row(1, 7) :: // Update
-          Row(3, 8) :: // Update (on newly inserted record)
-          Row(0, 13) :: // Insert
-          Nil)
-    }
-  }
-
-
+trait MergeIntoAnalysisExceptionTests extends MergeIntoSuiteBaseMixin {
   testMergeAnalysisException("update condition - ambiguous reference")(
     mergeOn = "s.key = t.key",
     update(condition = "key > 1", set = "tgtValue = srcValue"))(
@@ -2493,22 +2073,26 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
       values = "(key, tgtValue) VALUES (s.key, s.srcValue)"))(
     expectedErrorClass = "TABLE_OR_VIEW_NOT_FOUND",
     expectedMessageParameters = Map("relationName" -> "`s`"))
+}
 
+trait MergeIntoExtendedSyntaxTests extends MergeIntoSuiteBaseMixin {
+  import deltaImplicits._
 
-  protected def testMergeErrorOnMultipleMatches(
+  private def testMergeErrorOnMultipleMatches(
       name: String,
-      confs: Seq[(String, String)] = Seq.empty)(
+      confs: Seq[(String, String)] = Seq.empty,
+      testTags: Seq[org.scalatest.Tag] = Seq.empty)(
       source: Seq[(Int, Int)],
       target: Seq[(Int, Int)],
       mergeOn: String,
       mergeClauses: MergeClause*): Unit = {
-    test(s"extended syntax - $name") {
-      withSQLConf(confs: _*) {
+    test(s"extended syntax - $name", testTags: _*) {
+      withConf(confs: _*) {
         withKeyValueData(source, target) { case (sourceName, targetName) =>
           val docURL = "/delta-update.html#upsert-into-a-table-using-merge"
 
           checkError(
-            exception = intercept[DeltaUnsupportedOperationException] {
+            exception = intercept[SparkThrowable] {
               executeMerge(s"$targetName t", s"$sourceName s", mergeOn, mergeClauses: _*)
             },
             "DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE",
@@ -2737,7 +2321,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
 
   // complex merge condition = has target-only and source-only predicates
   testExtendedMerge(
-    "conditional update + conditional delete + conditional insert + complex merge condition ")(
+    "conditional update + conditional delete + conditional insert + complex merge condition")(
     source = (-1, -10) :: (0, 0) :: (1, 10) :: (2, 20) :: (3, 30) :: (4, 40) :: (5, 50) :: Nil,
     target = (-1, -1) :: (1, 1) :: (2, 2) :: (3, 3) :: (5, 5) :: Nil,
     mergeOn = "s.key = t.key AND t.value > 0 AND s.key < 5",
@@ -2766,7 +2350,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
       append(targetData.toDF("key", "value"), Nil)
       sourceData.toDF("key", "value", "extra").createOrReplaceTempView("source")
       executeMerge(
-        s"delta.`$tempPath` t",
+        s"$tableSQLIdentifier t",
         "source s",
         cond = "s.key = t.key",
         update(condition = "s.key < 2", set = "key = s.key, value = s.value + s.extra"),
@@ -2774,7 +2358,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
         insert(condition = "s.key > 1", values = "(key, value) VALUES (s.key, s.value + s.extra)"))
 
       checkAnswer(
-        readDeltaTable(tempPath),
+        readDeltaTableByIdentifier(),
         Seq(
           Row(1, 110),  // (1, 1) updated by condition, but not (2, 2) or (3, 3)
           Row(3, 3),    // neither updated nor deleted as it matched neither condition
@@ -2802,7 +2386,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
         insert(condition = "s.key.x < 'X4'", values = "(key, value) VALUES (s.key, s.value)"))
 
       checkAnswer(
-        readDeltaTable(tempPath),
+        readDeltaTableByIdentifier(),
         spark.read.json(Seq(
           """{ "key": { "x": "X1", "y": 1}, "value" : { "a": 100, "b": "B100" } }""", // updated
           """{ "key": { "x": "X2", "y": 2}, "value" : { "a": 2,   "b": "B2"   } }""", // not updated
@@ -2810,66 +2394,6 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
         ).toDS))
     }
   }
-
-  def testStar(
-      name: String)(
-      source: Seq[String],
-      target: Seq[String],
-      mergeClauses: MergeClause*)(
-      result: Seq[String] = null,
-      errorStrs: Seq[String] = null) {
-
-    require(result == null ^ errorStrs == null, "either set the result or the error strings")
-    val testName =
-      if (result != null) s"star syntax - $name" else s"star syntax - analysis error - $name"
-
-    test(testName) {
-      withJsonData(source, target) { case (sourceName, targetName) =>
-        def execMerge() =
-          executeMerge(s"$targetName t", s"$sourceName s", "s.key = t.key", mergeClauses: _*)
-        if (result != null) {
-          execMerge()
-          val deltaPath = if (targetName.startsWith("delta.`")) {
-            targetName.stripPrefix("delta.`").stripSuffix("`")
-          } else targetName
-          checkAnswer(
-            readDeltaTable(deltaPath),
-            readFromJSON(result))
-        } else {
-          val e = intercept[AnalysisException] { execMerge() }
-          errorStrs.foreach { s => errorContains(e.getMessage, s) }
-        }
-      }
-    }
-  }
-
-  testStar("basic star expansion")(
-    source =
-      """{ "key": "a", "value" : 10 }
-         { "key": "c", "value" : 30 }""",
-    target =
-      """{ "key": "a", "value" : 1 }
-         { "key": "b", "value" : 2 }""",
-    update(set = "*"),
-    insert(values = "*"))(
-    result =
-      """{ "key": "a", "value" : 10 }
-         { "key": "b", "value" : 2   }
-         { "key": "c", "value" : 30 }""")
-
-  testStar("multiples columns and extra columns in source")(
-    source =
-      """{ "key": "a", "value" : 10, "value2" : 100, "value3" : 1000 }
-         { "key": "c", "value" : 30, "value2" : 300, "value3" : 3000 }""",
-    target =
-      """{ "key": "a", "value" : 1, "value2" : 1 }
-         { "key": "b", "value" : 2, "value2" : 2 }""",
-    update(set = "*"),
-    insert(values = "*"))(
-    result =
-      """{ "key": "a", "value" : 10, "value2" : 100 }
-         { "key": "b", "value" : 2,  "value2" : 2  }
-         { "key": "c", "value" : 30, "value2" : 300 }""")
 
   testExtendedMerge("insert only merge")(
     source = (0, 0) :: (1, 10) :: (3, 30) :: Nil,
@@ -2920,9 +2444,563 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
     )
   )
 
+  testMergeErrorOnMultipleMatches(
+    "unconditional insert only merge - multiple matches when feature flag off",
+    confs = Seq(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "false"),
+    testTags = Seq(DSv2Incompatible(
+      "This covers legacy behavior where Delta was too strict. Existing and V2 behavior both " +
+        "are able to detect that the multiple matches aren't problematic and succeed")))(
+    source = (1, 10) :: (1, 100) :: (2, 20) :: Nil,
+    target = (1, 1) :: Nil,
+    mergeOn = "s.key = t.key",
+    insert(values = "(key, value) VALUES (s.key, s.value)"))
+
+  testMergeErrorOnMultipleMatches(
+    "conditional insert only merge - multiple matches when feature flag off",
+    confs = Seq(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "false"),
+    testTags = Seq(DSv2Incompatible(
+      "V2 in-memory MERGE does not raise cardinality violations for insert-only MERGE " +
+        "even when MERGE_INSERT_ONLY_ENABLED=false")))(
+    source = (1, 10) :: (1, 100) :: (2, 20) :: (2, 200) :: Nil,
+    target = (1, 1) :: Nil,
+    mergeOn = "s.key = t.key",
+    insert(condition = "s.value = 20", values = "(key, value) VALUES (s.key, s.value)"))
+}
+
+trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
+  import deltaImplicits._
+
+  test("same column names in source and target") {
+    withTable("source") {
+      Seq((1, 5), (2, 9)).toDF("key", "value").createOrReplaceTempView("source")
+      append(Seq((2, 2), (1, 4)).toDF("key", "value"))
+
+      executeMerge(
+        target = s"$tableSQLIdentifier as target",
+        source = "source src",
+        condition = "src.key = target.key",
+        update = "target.key = 20 + src.key, target.value = 20 + src.value",
+        insert = "(key, value) VALUES (src.key - 10, src.value + 10)")
+
+      checkAnswer(
+        readDeltaTableByIdentifier(),
+        Row(21, 25) :: // Update
+          Row(22, 29) :: // Update
+          Nil)
+    }
+  }
+
+  test("Source is a query") {
+    withTable("source") {
+      Seq((1, 6, "a"), (0, 3, "b")).toDF("key1", "value", "others")
+        .createOrReplaceTempView("source")
+      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+
+      executeMerge(
+        target = s"$tableSQLIdentifier as trg",
+        source = "(SELECT key1, value, others FROM source) src",
+        condition = "src.key1 = trg.key2",
+        update = "trg.key2 = 20 + key1, value = 20 + src.value",
+        insert = "(trg.key2, value) VALUES (key1 - 10, src.value + 10)")
+
+      checkAnswer(
+        readDeltaTableByIdentifier(),
+        Row(2, 2) :: // No change
+          Row(21, 26) :: // Update
+          Row(-10, 13) :: // Insert
+          Nil)
+
+      withCrossJoinEnabled {
+        executeMerge(
+        target = s"$tableSQLIdentifier as trg",
+        source = "(SELECT 5 as key1, 5 as value) src",
+        condition = "src.key1 = trg.key2",
+        update = "trg.key2 = 20 + key1, value = 20 + src.value",
+        insert = "(trg.key2, value) VALUES (key1 - 10, src.value + 10)")
+      }
+
+      checkAnswer(readDeltaTableByIdentifier(),
+        Row(2, 2) ::
+          Row(21, 26) ::
+          Row(-10, 13) ::
+          Row(-5, 15) :: // new row
+          Nil)
+    }
+  }
+
+  test("self merge") {
+    append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+
+    executeMerge(
+      target = s"$tableSQLIdentifier as target",
+      source = s"$tableSQLIdentifier as src",
+      condition = "src.key2 = target.key2",
+      update = "key2 = 20 + src.key2, value = 20 + src.value",
+      insert = "(key2, value) VALUES (src.key2 - 10, src.value + 10)")
+
+    checkAnswer(readDeltaTableByIdentifier(),
+      Row(22, 22) :: // UPDATE
+        Row(21, 24) :: // UPDATE
+        Nil)
+  }
+
+  test("order by + limit in source query #1") {
+    withTable("source") {
+      Seq((1, 6, "a"), (0, 3, "b")).toDF("key1", "value", "others")
+        .createOrReplaceTempView("source")
+      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+
+      executeMerge(
+        target = s"$tableSQLIdentifier as trg",
+        source = "(SELECT key1, value, others FROM source order by key1 limit 1) src",
+        condition = "src.key1 = trg.key2",
+        update = "trg.key2 = 20 + key1, value = 20 + src.value",
+        insert = "(trg.key2, value) VALUES (key1 - 10, src.value + 10)")
+
+      checkAnswer(readDeltaTableByIdentifier(),
+        Row(1, 4) :: // No change
+          Row(2, 2) :: // No change
+          Row(-10, 13) :: // Insert
+          Nil)
+    }
+  }
+
+  test("order by + limit in source query #2") {
+    withTable("source") {
+      Seq((1, 6, "a"), (0, 3, "b")).toDF("key1", "value", "others")
+        .createOrReplaceTempView("source")
+      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+
+      executeMerge(
+        target = s"$tableSQLIdentifier as trg",
+        source = "(SELECT key1, value, others FROM source order by value DESC limit 1) src",
+        condition = "src.key1 = trg.key2",
+        update = "trg.key2 = 20 + key1, value = 20 + src.value",
+        insert = "(trg.key2, value) VALUES (key1 - 10, src.value + 10)")
+
+      checkAnswer(readDeltaTableByIdentifier(),
+        Row(2, 2) :: // No change
+          Row(21, 26) :: // UPDATE
+          Nil)
+    }
+  }
+
+  testQuietly("Negative case - more than one source rows match the same target row") {
+    withTable("source") {
+      Seq((1, 1), (0, 3), (1, 5)).toDF("key1", "value").createOrReplaceTempView("source")
+      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+
+      val e = intercept[Exception] {
+        executeMerge(
+          target = s"$tableSQLIdentifier as target",
+          source = "source src",
+          condition = "src.key1 = target.key2",
+          update = "key2 = 20 + key1, value = 20 + src.value",
+          insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
+      }.toString
+
+      val expectedEx = DeltaErrors.multipleSourceRowMatchingTargetRowInMergeException(spark)
+      assert(e.contains(expectedEx.getMessage))
+    }
+  }
+
+  test("More than one target rows match the same source row") {
+    withTable("source") {
+      Seq((1, 5), (2, 9)).toDF("key1", "value").createOrReplaceTempView("source")
+      append(Seq((2, 2), (1, 4)).toDF("key2", "value"), Seq("key2"))
+
+      withCrossJoinEnabled {
+        executeMerge(
+          target = s"$tableSQLIdentifier as target",
+          source = "source src",
+          condition = "key1 = 1",
+          update = "key2 = 20 + key1, value = 20 + src.value",
+          insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
+      }
+
+      checkAnswer(readDeltaTableByIdentifier(),
+        Row(-8, 19) :: // Insert
+          Row(21, 25) :: // Update
+          Row(21, 25) :: // Update
+          Nil)
+    }
+  }
+
+  Seq(true, false).foreach { isPartitioned =>
+    test(s"Merge table using different data types - implicit casting, parts: $isPartitioned") {
+      withTable("source") {
+        Seq((1, "5"), (3, "9"), (3, "a")).toDF("key1", "value").createOrReplaceTempView("source")
+        val partitions = if (isPartitioned) "key2" :: Nil else Nil
+        append(Seq((2, 2), (1, 4)).toDF("key2", "value"), partitions)
+
+        executeMerge(
+          target = s"$tableSQLIdentifier as target",
+          source = "source src",
+          condition = "key1 = key2",
+          update = "key2 = 33 + cast(key2 as double), value = '20'",
+          insert = "(key2, value) VALUES ('44', try_cast(src.value as double) + 10)")
+
+        checkAnswer(readDeltaTableByIdentifier(),
+          Row(44, 19) :: // Insert
+          // NULL is generated when the type casting does not work for some values)
+          Row(44, null) :: // Insert
+          Row(34, 20) :: // Update
+          Row(2, 2) :: // No change
+          Nil)
+      }
+    }
+  }
+
+  test("Negative case - basic syntax analysis") {
+    withTable("source") {
+      Seq((1, 1), (0, 3)).toDF("key1", "value").createOrReplaceTempView("source")
+      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+
+      // insert expressions have target table reference
+      var e = intercept[AnalysisException] {
+        executeMerge(
+          target = s"$tableSQLIdentifier as target",
+          source = "source src",
+          condition = "src.key1 = target.key2",
+          update = "key2 = key1, value = src.value",
+          insert = "(key2, value) VALUES (3, src.value + key2)")
+      }.getMessage
+
+      errorContains(e, "cannot resolve key2")
+
+      // to-update columns have source table reference
+      e = intercept[AnalysisException] {
+        executeMerge(
+          target = s"$tableSQLIdentifier as target",
+          source = "source src",
+          condition = "src.key1 = target.key2",
+          update = "key1 = 1, value = 2",
+          insert = "(key2, value) VALUES (3, 4)")
+      }.getMessage
+
+      errorContains(e, "Cannot resolve key1 in UPDATE clause")
+      errorContains(e, "key2") // should show key2 as a valid name in target columns
+
+      // to-insert columns have source table reference
+      e = intercept[AnalysisException] {
+        executeMerge(
+          target = s"$tableSQLIdentifier as target",
+          source = "source src",
+          condition = "src.key1 = target.key2",
+          update = "key2 = 1, value = 2",
+          insert = "(key1, value) VALUES (3, 4)")
+      }.getMessage
+
+      errorContains(e, "Cannot resolve key1 in INSERT clause")
+      errorContains(e, "key2") // should contain key2 as a valid name in target columns
+
+      // ambiguous reference
+      e = intercept[AnalysisException] {
+        executeMerge(
+          target = s"$tableSQLIdentifier as target",
+          source = "source src",
+          condition = "src.key1 = target.key2",
+          update = "key2 = 1, value = value",
+          insert = "(key2, value) VALUES (3, 4)")
+      }.getMessage
+
+      Seq("value", "is ambiguous", "could be").foreach(x => errorContains(e, x))
+
+      // non-deterministic search condition
+      e = intercept[AnalysisException] {
+        executeMerge(
+          target = s"$tableSQLIdentifier as target",
+          source = "source src",
+          condition = "src.key1 = target.key2 and rand() > 0.5",
+          update = "key2 = 1, value = 2",
+          insert = "(key2, value) VALUES (3, 4)")
+      }.getMessage
+
+      errorContains(e, "Non-deterministic functions are not supported in the search condition")
+
+      // aggregate function
+      e = intercept[AnalysisException] {
+        executeMerge(
+          target = s"$tableSQLIdentifier as target",
+          source = "source src",
+          condition = "src.key1 = target.key2 and max(target.key2) > 20",
+          update = "key2 = 1, value = 2",
+          insert = "(key2, value) VALUES (3, 4)")
+      }.getMessage
+
+      errorContains(e, "Aggregate functions are not supported in the search condition")
+    }
+  }
+
+  test("Merge should use the same SparkSession consistently", NameBasedAccessIncompatible) {
+    withTempDir { dir =>
+      withConf(DeltaSQLConf.DELTA_SCHEMA_AUTO_MIGRATE.key -> "false") {
+        val r = dir.getCanonicalPath
+        val sourcePath = s"$r/source"
+        val targetPath = s"$r/target"
+        val numSourceRecords = 20
+        spark.range(numSourceRecords)
+          .withColumn("x", $"id")
+          .withColumn("y", $"id")
+          .write.mode("overwrite").format("delta").save(sourcePath)
+        spark.range(1)
+          .withColumn("x", $"id")
+          .write.mode("overwrite").format("delta").save(targetPath)
+        val spark2 = spark.newSession
+        spark2.conf.set(DeltaSQLConf.DELTA_SCHEMA_AUTO_MIGRATE.key, "true")
+        val target = io.delta.tables.DeltaTable.forPath(spark2, targetPath)
+        val source = spark.read.format("delta").load(sourcePath).alias("s")
+        val merge = target.alias("t")
+          .merge(source, "t.id = s.id")
+          .whenMatched.updateExpr(Map("t.x" -> "t.x + 1"))
+          .whenNotMatched.insertAll()
+          .execute()
+        // The target table should have the same number of rows as the source after the merge
+        assert(spark.read.format("delta").load(targetPath).count() == numSourceRecords)
+      }
+    }
+  }
+
+  test("Variant type") {
+    withTable("source") {
+      // Insert ("0", 0), ("1", 1)
+      val dstDf = sql(
+        """SELECT parse_json(cast(id as string)) v, id i
+        FROM range(2)""")
+      append(dstDf)
+      // Insert ("1", 2), ("2", 3)
+      // The first row will update, the second will insert.
+      sql(
+        s"""SELECT parse_json(cast(id as string)) v, id + 1 i
+              FROM range(1, 3)""").createOrReplaceTempView("source")
+
+      executeMerge(
+        target = s"$tableSQLIdentifier as trgNew",
+        source = "source src",
+        condition = "to_json(src.v) = to_json(trgNew.v)",
+        update = "i = 10 + src.i + trgNew.i, v = trgNew.v",
+        insert = """(i, v) VALUES (i + 100, parse_json('"inserted"'))""")
+
+      checkAnswer(readDeltaTableByIdentifier().selectExpr("i", "to_json(v)"),
+        Row(0, "0") :: // No change
+          Row(13, "1") :: // Update
+          Row(103, "\"inserted\"") :: // Insert
+          Nil)
+    }
+  }
+
+  // Enable this test in OSS when Spark has the change to report better errors
+  // when MERGE is not supported.
+  ignore("Negative case - non-delta target") {
+    withTable("source", "target") {
+      Seq((1, 1), (0, 3), (1, 5)).toDF("key1", "value").createOrReplaceTempView("source")
+      Seq((1, 1), (0, 3), (1, 5)).toDF("key2", "value").write.saveAsTable("target")
+
+      val e = intercept[AnalysisException] {
+        executeMerge(
+          target = "target",
+          source = "source src",
+          condition = "src.key1 = target.key2",
+          update = "key2 = 20 + key1, value = 20 + src.value",
+          insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
+      }.getMessage
+      assert(e.contains("does not support MERGE") ||
+        // The MERGE Scala API is for Delta only and reports error differently.
+        e.contains("is not a Delta table") ||
+        e.contains("MERGE destination only supports Delta sources"))
+    }
+  }
+
+  test("Negative case - update assignments conflict because " +
+    "same column with different references") {
+    withTable("source") {
+      Seq((1, 1), (0, 3), (1, 5)).toDF("key1", "value").createOrReplaceTempView("source")
+      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+      val e = intercept[AnalysisException] {
+        executeMerge(
+          target = s"$tableSQLIdentifier as t",
+          source = "source s",
+          condition = "s.key1 = t.key2",
+          update = "key2 = key1, t.key2 = key1",
+          insert = "(key2, value) VALUES (3, 4)")
+      }
+
+      checkError(
+        exception = e,
+        condition = "DELTA_CONFLICT_SET_COLUMN",
+        sqlState = "42701",
+        parameters = Map("columnList" -> "[`key2`, `key2`]"))
+    }
+  }
+
+  test("Negative case - MERGE to the child directory", NameBasedAccessIncompatible) {
+    withTempDir { tempDir =>
+      val tempPath = tempDir.getCanonicalPath
+      val df = Seq((1, 1), (0, 3), (1, 5)).toDF("key2", "value")
+      val partitions = "key2" :: Nil
+      df.write.format("delta").mode("append").partitionBy(partitions: _*).save(tempPath)
+
+      val e = intercept[AnalysisException] {
+        executeMerge(
+          target = s"delta.`$tempPath/key2=1` target",
+          source = "(SELECT 5 as key1, 5 as value) src",
+          condition = "src.key1 = target.key2",
+          update = "key2 = 20 + key1, value = 20 + src.value",
+          insert = "(key2, value) VALUES (key1 - 10, src.value + 10)")
+      }.getMessage
+      errorContains(e, "Expect a full scan of Delta sources, but found a partial scan")
+    }
+  }
+
+  test(s"special character in path - matched delete", NameBasedAccessIncompatible) {
+    withTempDir { tempDir =>
+      val source = s"$tempDir/sou rce~"
+      val target = s"$tempDir/tar get>"
+      spark.range(0, 10, 2).write.format("delta").save(source)
+      spark.range(10).write.format("delta").save(target)
+      executeMerge(
+        tgt = s"delta.`$target` t",
+        src = s"delta.`$source` s",
+        cond = "t.id = s.id",
+        clauses = delete())
+      checkAnswer(readDeltaTableByIdentifier(s"delta.`$target`"), Seq(1, 3, 5, 7, 9).toDF("id"))
+  }
+  }
+
+  test(s"special character in path - matched update", NameBasedAccessIncompatible) {
+    withTempDir { tempDir =>
+      val source = s"$tempDir/sou rce("
+      val target = s"$tempDir/tar get*"
+      spark.range(0, 10, 2).write.format("delta").save(source)
+      spark.range(10).write.format("delta").save(target)
+      executeMerge(
+        tgt = s"delta.`$target` t",
+        src = s"delta.`$source` s",
+        cond = "t.id = s.id",
+        clauses = update(set = "id = t.id * 10"))
+      checkAnswer(readDeltaTableByIdentifier(s"delta.`$target`"),
+        Seq(0, 1, 20, 3, 40, 5, 60, 7, 80, 9).toDF("id"))
+  }
+  }
+
+  Seq(true, false).foreach { isPartitioned =>
+    test(s"single file, isPartitioned: $isPartitioned") {
+      withTable("source") {
+        val df = spark.range(5).selectExpr("id as key1", "id as key2", "id as col1").repartition(1)
+
+        val partitions = if (isPartitioned) "key1" :: "key2" :: Nil else Nil
+        append(df, partitions)
+
+        df.createOrReplaceTempView("source")
+
+        executeMerge(
+          target = s"$tableSQLIdentifier target",
+          source = "(SELECT key1 as srcKey, key2, col1 FROM source where key1 < 3) AS source",
+          condition = "srcKey = target.key1",
+          update = "target.key1 = srcKey - 1000, target.key2 = source.key2 + 1000, " +
+            "target.col1 = source.col1",
+          insert = "(key1, key2, col1) VALUES (srcKey, source.key2, source.col1)")
+
+        checkAnswer(readDeltaTableByIdentifier(),
+          Row(-998, 1002, 2) :: // Update
+            Row(-999, 1001, 1) :: // Update
+            Row(-1000, 1000, 0) :: // Update
+            Row(4, 4, 4) :: // No change
+            Row(3, 3, 3) :: // No change
+            Nil)
+      }
+    }
+  }
+
+  test("merge into cached table") {
+    // Merge with a cached target only works in the join-based implementation right now
+    withTable("source") {
+      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+      Seq((1, 1), (0, 3), (3, 3)).toDF("key1", "value").createOrReplaceTempView("source")
+      spark.table(tableSQLIdentifier).cache()
+      spark.table(tableSQLIdentifier).collect()
+
+      append(Seq((100, 100), (3, 5)).toDF("key2", "value"))
+      // cache is in effect, as the above change is not reflected
+      checkAnswer(spark.table(tableSQLIdentifier),
+        Row(2, 2) :: Row(1, 4) :: Row(100, 100) :: Row(3, 5) :: Nil)
+
+      executeMerge(
+        target = s"$tableSQLIdentifier as trgNew",
+        source = "source src",
+        condition = "src.key1 = key2",
+        update = "value = trgNew.value + 3",
+        insert = "(key2, value) VALUES (key1, src.value + 10)")
+
+      checkAnswer(spark.table(tableSQLIdentifier),
+        Row(100, 100) :: // No change (newly inserted record)
+          Row(2, 2) :: // No change
+          Row(1, 7) :: // Update
+          Row(3, 8) :: // Update (on newly inserted record)
+          Row(0, 13) :: // Insert
+          Nil)
+    }
+  }
+
+  def testStar(
+      name: String)(
+      source: Seq[String],
+      target: Seq[String],
+      mergeClauses: MergeClause*)(
+      result: Seq[String] = null,
+      errorStrs: Seq[String] = null) {
+
+    require(result == null ^ errorStrs == null, "either set the result or the error strings")
+    val testName =
+      if (result != null) s"star syntax - $name" else s"star syntax - analysis error - $name"
+
+    test(testName) {
+      withJsonData(source, target) { case (sourceName, targetName) =>
+        def execMerge() =
+          executeMerge(s"$targetName t", s"$sourceName s", "s.key = t.key", mergeClauses: _*)
+        if (result != null) {
+          execMerge()
+          checkAnswer(
+            readDeltaTableByIdentifier(targetName),
+            readFromJSON(result))
+        } else {
+          val e = intercept[AnalysisException] { execMerge() }
+          errorStrs.foreach { s => errorContains(e.getMessage, s) }
+        }
+      }
+    }
+  }
+
+  testStar("basic star expansion")(
+    source =
+      """{ "key": "a", "value" : 10 }
+         { "key": "c", "value" : 30 }""",
+    target =
+      """{ "key": "a", "value" : 1 }
+         { "key": "b", "value" : 2 }""",
+    update(set = "*"),
+    insert(values = "*"))(
+    result =
+      """{ "key": "a", "value" : 10 }
+         { "key": "b", "value" : 2   }
+         { "key": "c", "value" : 30 }""")
+
+  testStar("multiples columns and extra columns in source")(
+    source =
+      """{ "key": "a", "value" : 10, "value2" : 100, "value3" : 1000 }
+         { "key": "c", "value" : 30, "value2" : 300, "value3" : 3000 }""",
+    target =
+      """{ "key": "a", "value" : 1, "value2" : 1 }
+         { "key": "b", "value" : 2, "value2" : 2 }""",
+    update(set = "*"),
+    insert(values = "*"))(
+    result =
+      """{ "key": "a", "value" : 10, "value2" : 100 }
+         { "key": "b", "value" : 2,  "value2" : 2  }
+         { "key": "c", "value" : 30, "value2" : 300 }""")
 
   test("insert only merge - turn off feature flag") {
-    withSQLConf(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "false") {
+    withConf(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "false") {
       withKeyValueData(
         source = (1, 10) :: (3, 30) :: Nil,
         target = (1, 1) :: Nil
@@ -2931,22 +3009,6 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
       }
     }
   }
-
-  testMergeErrorOnMultipleMatches(
-    "unconditional insert only merge - multiple matches when feature flag off",
-    confs = Seq(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "false"))(
-    source = (1, 10) :: (1, 100) :: (2, 20) :: Nil,
-    target = (1, 1) :: Nil,
-    mergeOn = "s.key = t.key",
-    insert(values = "(key, value) VALUES (s.key, s.value)"))
-
-  testMergeErrorOnMultipleMatches(
-    "conditional insert only merge - multiple matches when feature flag off",
-    confs = Seq(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "false"))(
-    source = (1, 10) :: (1, 100) :: (2, 20) :: (2, 200) :: Nil,
-    target = (1, 1) :: Nil,
-    mergeOn = "s.key = t.key",
-    insert(condition = "s.value = 20", values = "(key, value) VALUES (s.key, s.value)"))
 
   testMergeWithRepartition(
     name = "partition on multiple columns",
@@ -2984,16 +3046,13 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
     Seq(true, false).foreach { matchedOnlyEnabled =>
       Seq(true, false).foreach { isPartitioned =>
         val s = if (matchedOnlyEnabled) "enabled" else "disabled"
-        test(s"matched only merge - $s - $name - isPartitioned: $isPartitioned ") {
+        test(s"matched only merge - $s - $name - isPartitioned: $isPartitioned") {
           withKeyValueData(source, target, isPartitioned) { case (sourceName, targetName) =>
-            withSQLConf(DeltaSQLConf.MERGE_MATCHED_ONLY_ENABLED.key -> s"$matchedOnlyEnabled") {
+            withConf(DeltaSQLConf.MERGE_MATCHED_ONLY_ENABLED.key -> s"$matchedOnlyEnabled") {
               executeMerge(s"$targetName t", s"$sourceName s", mergeOn, mergeClauses: _*)
             }
-            val deltaPath = if (targetName.startsWith("delta.`")) {
-              targetName.stripPrefix("delta.`").stripSuffix("`")
-            } else targetName
             checkAnswer(
-              readDeltaTable(deltaPath),
+              readDeltaTableByIdentifier(targetName),
               result.map { case (k, v) => Row(k, v) })
           }
         }
@@ -3040,25 +3099,23 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
       mergeOn: String,
       result: Seq[(JInt, JInt)]) = {
     Seq(true, false).foreach { isPartitioned =>
-      withSQLConf(DeltaSQLConf.MERGE_MATCHED_ONLY_ENABLED.key -> "true") {
-        test(s"matched only merge - null handling - $name, isPartitioned: $isPartitioned") {
+      test(s"matched only merge - null handling - $name, isPartitioned: $isPartitioned") {
+        withConf(DeltaSQLConf.MERGE_MATCHED_ONLY_ENABLED.key -> "true") {
           withView("sourceView") {
             val partitions = if (isPartitioned) "key" :: Nil else Nil
             append(target.toDF("key", "value"), partitions)
             source.toDF("key", "value").createOrReplaceTempView("sourceView")
 
             executeMerge(
-              tgt = s"delta.`$tempPath` as t",
+              tgt = s"$tableSQLIdentifier as t",
               src = "sourceView s",
               cond = mergeOn,
               update("t.value = s.value"))
 
             checkAnswer(
-              readDeltaTable(tempPath),
+              readDeltaTableByIdentifier(),
               result.map { r => Row(r._1, r._2) }
             )
-
-            Utils.deleteRecursively(new File(tempPath))
           }
         }
       }
@@ -3099,7 +3156,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
           insert = "(key, value) VALUES (s.key, s.value)")
       }.head
 
-      checkAnswer(sql(getDeltaFileStmt(tempPath)),
+      checkAnswer(readDeltaTableByIdentifier(),
         Row(1, 10) ::  // Updated
         Row(2, 2) ::   // File should be skipped
         Nil)
@@ -3120,7 +3177,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
           .write.format("delta").saveAsTable(source)
 
         val scans = getScanReport {
-          withSQLConf(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "true") {
+          withConf(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "true") {
             executeMerge(
               s"$tblName t",
               s"$source s",
@@ -3213,7 +3270,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
       sql(s"""CREATE TABLE $source (id string, new string, old string, date DATE) USING delta""")
       sql(s"""CREATE TABLE $target (id string, old string, date DATE) USING delta""")
 
-      withSQLConf("spark.databricks.delta.schema.autoMerge.enabled" -> "true") {
+      withConf("spark.databricks.delta.schema.autoMerge.enabled" -> "true") {
         executeMerge(
           tgt = s"$target t",
           src = s"$source s",
@@ -3340,7 +3397,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
           deleteNotMatched(condition = "t.key > 5"))
       }
 
-      checkAnswer(sql(getDeltaFileStmt(tempPath)), Seq(
+      checkAnswer(readDeltaTableByIdentifier(targetName), Seq(
         Row(0, 0),   // inserted
         Row(1, 1),   // existed previously
         Row(2, 20),  // updated
@@ -3365,7 +3422,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
       target = (1, 1) :: (2, 2) :: (3, 3) :: Nil,
       isKeyPartitioned = true) { case (sourceName, targetName) =>
 
-      withSQLConf(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "true") {
+      withConf(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED.key -> "true") {
         events = Log4jUsageLogger.track {
           executeMerge(
             tgt = s"$targetName t",
@@ -3375,7 +3432,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
         }
       }
 
-      checkAnswer(sql(getDeltaFileStmt(tempPath)), Seq(
+      checkAnswer(readDeltaTableByIdentifier(targetName), Seq(
         Row(1, 1),  // existed previously
         Row(2, 2),  // existed previously
         Row(3, 3),  // existed previously
@@ -3410,7 +3467,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
           insert(condition = "s.key < 1", values = "(key, value) VALUES (s.key, s.value)"))
       }
 
-      checkAnswer(sql(getDeltaFileStmt(tempPath)), Seq(
+      checkAnswer(readDeltaTableByIdentifier(targetName), Seq(
         Row(0, 0),   // inserted
         Row(1, 1),   // existed previously
         Row(2, 2),   // existed previously
@@ -3453,13 +3510,14 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
       val part4 = "part%4"
 
       for (part <- Seq(part1, part2, part3)) {
-        spark.range(0, 3, 1, 1)
-          .toDF("key")
-          .withColumn("value", functions.lit(part))
-          .write.format("delta")
-          .partitionBy("value")
-          .mode("append")
-          .save(tempPath)
+        writeTable(
+          spark.range(0, 3, 1, 1)
+            .toDF("key")
+            .withColumn("value", functions.lit(part))
+            .write.format("delta")
+            .partitionBy("value")
+            .mode("append"),
+          tableSQLIdentifier)
       }
 
       Seq(
@@ -3470,7 +3528,7 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
       ).toDF("key", "value").createOrReplaceTempView("source")
 
       executeMerge(
-        tgt = s"delta.`$tempPath` t",
+        tgt = s"$tableSQLIdentifier t",
         src = "source s",
         cond = "t.key = s.key AND t.value = s.value",
         delete(condition = s"s.value = '$part2'"),
@@ -3478,11 +3536,108 @@ trait MergeIntoSuiteBaseMiscTests extends MergeIntoSuiteBaseMixin {
         insert("*")
       )
       checkAnswer(
-        readDeltaTable(tempPath),
+        readDeltaTableByIdentifier(),
         Row(-1, part1) :: Row(1, part1) :: Row(2, part1) ::
           Row(2, part2) ::
           Row(-1, part3) :: Row(-1, part3) :: Row(-1, part3) ::
           Row(0, part4) ::
+          Nil)
+    }
+  }
+}
+
+trait MergeIntoNullTypeTests extends MergeIntoSuiteBaseMixin { self: MergeIntoTestUtils =>
+  import deltaImplicits._
+
+  protected override def sparkConf: SparkConf = super.sparkConf
+    .set(DeltaSQLConf.DELTA_CREATE_DATAFRAME_DROP_NULL_COLUMNS.key, "false")
+
+  override protected def test(testName: String, testTags: Tag*)(testFun: => Any)
+      (implicit pos: Position): Unit = {
+    super.test(testName, testTags: _*) {
+      testFun
+    }
+  }
+
+  test("NullType in source non-key column") {
+    withTable("source") {
+      Seq((0, null), (1, null)).toDF("key1", "value").createOrReplaceTempView("source")
+      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+
+      executeMerge(
+        target = s"$tableSQLIdentifier tgt",
+        source = "source src",
+        condition = "src.key1 = key2",
+        update = "key2 = 20 + key1, value = 20",
+        insert = "(key2, value) VALUES (key1 - 10, src.value)")
+
+      checkAnswer(readDeltaTableByIdentifier(),
+        Row(2, 2) :: // No change
+          Row(21, 20) :: // Update
+          Row(-10, null) :: // Insert
+          Nil)
+    }
+  }
+
+  test("NullType in source key column") {
+    withTable("source") {
+      Seq((null, 1), (null, 3), (null, 6)).toDF("key1", "value").createOrReplaceTempView("source")
+      append(Seq((2, 2), (1, 4)).toDF("key2", "value"))
+
+      executeMerge(
+        target = s"$tableSQLIdentifier tgt",
+        source = "source src",
+        condition = "src.key1 = key2",
+        update = "key2 = 20 + key1, value = 20",
+        insert = "(key2, value) VALUES (key1, src.value + 10)")
+
+      checkAnswer(readDeltaTableByIdentifier(),
+        Row(2, 2) :: // No change
+          Row(1, 4) :: // No change
+          Row(null, 11) :: // Insert
+          Row(null, 13) :: // Insert
+          Row(null, 16) :: // Insert
+          Nil)
+    }
+  }
+
+  test("NullType in target key column, no schema changes") {
+    withTable("source") {
+      Seq((1, 1), (0, 3), (1, 6)).toDF("key1", "value").createOrReplaceTempView("source")
+      append(Seq((null, 2), (null, 4)).toDF("key2", "value"))
+
+      executeMerge(
+        target = s"$tableSQLIdentifier tgt",
+        source = "source src",
+        condition = "src.key1 = key2",
+        update = "key2 = null, value = 20 + src.value",
+        insert = "(key2, value) VALUES (null, src.value + 10)")
+
+      checkAnswer(readDeltaTableByIdentifier(),
+        Row(null, 2) :: // No change
+          Row(null, 4) :: // No change
+          Row(null, 11) :: // Insert
+          Row(null, 13) :: // Insert
+          Row(null, 16) :: // Insert
+          Nil)
+    }
+  }
+
+  test("NullType in source key column with nulls in target key column") {
+    withTable("source") {
+      Seq((null, 1)).toDF("key1", "value").createOrReplaceTempView("source")
+      append(Seq.apply[(Integer, Integer)]((null, 2), (1, 4)).toDF("key2", "value"))
+
+      executeMerge(
+        target = s"$tableSQLIdentifier tgt",
+        source = "source src",
+        condition = "src.key1 <=> key2",
+        update = "key2 = 20 + key1, value = 20",
+        insert = "(key2, value) VALUES (key1, src.value + 10)")
+
+      checkAnswer(readDeltaTableByIdentifier(),
+        Row(1, 4) :: // No change
+          Row(null, 20) :: // Update
           Nil)
     }
   }

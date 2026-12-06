@@ -23,7 +23,7 @@ import java.util.UUID
 import com.databricks.spark.util.UsageRecord
 import org.apache.spark.sql.delta.DeltaTestUtils.{collectUsageLogs, createTestAddFile, BOOLEAN_DOMAIN}
 import org.apache.spark.sql.delta.actions.{AddFile, SetTransaction, SingleAction}
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
@@ -38,7 +38,7 @@ class DeltaIncrementalSetTransactionsSuite
   extends QueryTest
     with DeltaSQLCommandTest
     with SharedSparkSession
-    with CatalogOwnedTestBaseSuite {
+    with CatalogManagedTestBaseSuite {
 
   protected override def sparkConf = super.sparkConf
     .set(DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key, "true")
@@ -145,9 +145,11 @@ class DeltaIncrementalSetTransactionsSuite
         withSQLConf(DeltaSQLConf.DELTA_WRITE_SET_TRANSACTIONS_IN_CRC.key -> "true") {
           DeltaLog.clearCache()
           commitSetTxn(deltaLog, "app-1", version = 2, lastUpdated = 2) // 2nd commit
-          // By default, commit doesn't trigger stateReconstruction and so the
-          // incremental CRC won't have setTransactions present until `setTransactions` API is
-          // explicitly invoked before the commit.
+          // Commit doesn't trigger stateReconstruction and so the incremental CRC won't have
+          // setTransactions present until `setTransactions` API is explicitly invoked before the
+          // commit. This also holds for CatalogManaged tables with Row Tracking enabled: the
+          // `domainMetadata` read done by RowId.assignFreshRowIds -> extractHighWatermark is
+          // served from the CRC, so it no longer forces a state reconstruction.
           assert(deltaLog.update().checksumOpt.get.setTransactions.isEmpty) // crc has no set-txn
           assertSetTransactions(deltaLog, expectedTxns = Map("app-1" -> 2), viaCRC = false)
           DeltaLog.clearCache()
@@ -223,14 +225,19 @@ class DeltaIncrementalSetTransactionsSuite
               // Calling `validateChecksum` will pre-load the computeState
               log.update().validateChecksum()
             }
+
+            commitSetTxn(log, "app-1", version = 100, lastUpdated = 1)
             // During 2nd commit, we have following 2 cases:
             // 1. If `computeStatePreloaded` is set, then the Snapshot has already calculated
-            //    computeState and so we have estimate of number of SetTransactions till this point.
-            //    So next commit will trigger incremental computation of [[SetTransaction]].
+            //    computeState, and so we have estimate of number of SetTransactions till this
+            //    point. So next commit will trigger incremental computation of [[SetTransaction]]
             // 2. If `computeStatePreloaded` is not set, then Snapshot doesn't have computeState
             //    pre-computed. So next commit will not trigger incremental computation of
             //    [[SetTransaction]].
-            commitSetTxn(log, "app-1", version = 100, lastUpdated = 1)
+            // Note that commits themselves never pre-compute the state, not even for CatalogManaged
+            // tables with Row Tracking enabled: the `domainMetadata` read performed by
+            // RowId.assignFreshRowIds is served from the CRC instead of forcing a state
+            // reconstruction.
             assert(log.update().checksumOpt.flatMap(_.setTransactions).nonEmpty ===
               computeStatePreloaded)
           }
@@ -407,7 +414,7 @@ class DeltaIncrementalSetTransactionsSuite
 
   /** Drops one [[SetTransaction]] operation from checkpoint - the one with max appId */
   private def dropOneSetTransactionFromCheckpoint(log: DeltaLog): Unit = {
-    import testImplicits._
+    import deltaImplicits._
     val checkpointPath = log.update().checkpointProvider.topLevelFiles.head.getPath
     val checkpointPathStr = checkpointPath.toString
     // Get the checkpoint file format to read and write. Specify format to be compatible
@@ -455,15 +462,18 @@ class DeltaIncrementalSetTransactionsSuite
 
 class DeltaIncrementalSetTransactionsWithCatalogOwnedBatch1Suite
   extends DeltaIncrementalSetTransactionsSuite {
-  override val catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(1)
+
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(1)
 }
 
 class DeltaIncrementalSetTransactionsWithCatalogOwnedBatch2Suite
   extends DeltaIncrementalSetTransactionsSuite {
-  override val catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
+
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
 }
 
 class DeltaIncrementalSetTransactionsWithCatalogOwnedBatch100Suite
   extends DeltaIncrementalSetTransactionsSuite {
-  override val catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(100)
+
+  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(100)
 }

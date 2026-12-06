@@ -50,9 +50,16 @@ class GenerateIcebergCompatActionUtilsSuite extends AnyFunSuite {
       VectorUtils.buildArrayValue(partitionColumns.asJava, StringType.STRING),
       Optional.empty(), /* createdTime */
       VectorUtils.stringStringMapValue(tblProperties.asJava))
+    val protocol = new Protocol(
+      3, // minReaderVersion
+      7, // minWriterVersion to support table features
+      java.util.Collections.emptySet[String](), // readerFeatures
+      java.util.Collections.emptySet[String]() // writerFeatures
+    )
 
     TransactionStateRow.of(
       ColumnMapping.updateColumnMappingMetadataIfNeeded(metadata, true).orElse(metadata),
+      protocol,
       testTablePath,
       maxRetries)
   }
@@ -71,7 +78,8 @@ class GenerateIcebergCompatActionUtilsSuite extends AnyFunSuite {
           txnStateRow,
           dataFileStatus,
           partitionValues,
-          dataChange)
+          dataChange,
+          Optional.empty() /* Pre-parsed physicalSchema if present */ )
       }.getMessage.contains(expectedErrorMessageContains))
     assert(
       intercept[UnsupportedOperationException] {
@@ -79,7 +87,8 @@ class GenerateIcebergCompatActionUtilsSuite extends AnyFunSuite {
           txnStateRow,
           dataFileStatus,
           partitionValues,
-          dataChange)
+          dataChange,
+          Optional.empty() /* Pre-parsed physicalSchema if present */ )
       }.getMessage.contains(expectedErrorMessageContains))
   }
 
@@ -128,22 +137,24 @@ class GenerateIcebergCompatActionUtilsSuite extends AnyFunSuite {
           getTestTransactionStateRow(compatibleTableProperties),
           testDataFileStatusWithoutStatistics,
           Collections.emptyMap(), // partitionValues
-          true // dataChange
+          true, // dataChange
+          Optional.empty() // Pre-parsed physical schema
         )
       }.getMessage.contains("icebergCompatV2 compatibility requires 'numRecords' statistic"))
   }
 
   test("GenerateIcebergCompatActionUtils cannot create remove with dataChange=true " +
     "for append-only table") {
+    val txnStateRow = getTestTransactionStateRow(
+      compatibleTableProperties ++ Map(TableConfig.APPEND_ONLY_ENABLED.getKey -> "true"))
     assert(
       intercept[KernelException] {
         GenerateIcebergCompatActionUtils.generateIcebergCompatWriterV1RemoveAction(
-          getTestTransactionStateRow(
-            compatibleTableProperties ++ Map(TableConfig.APPEND_ONLY_ENABLED.getKey -> "true")),
+          txnStateRow,
           testDataFileStatusWithStatistics,
           Collections.emptyMap(), // partitionValues
-          true // dataChange
-        )
+          true, // dataChange
+          Optional.of(TransactionStateRow.getPhysicalSchema(txnStateRow)))
       }.getMessage.contains("Cannot modify append-only table"))
   }
 
@@ -235,7 +246,8 @@ class GenerateIcebergCompatActionUtilsSuite extends AnyFunSuite {
           txnRow,
           testDataFileStatusWithStatistics,
           Collections.emptyMap(), // partitionValues
-          dataChange),
+          dataChange,
+          Optional.empty() /* Pre-parsed physicalSchema if present */ ),
         expectedPath = "file1.parquet",
         expectedSize = 1000,
         expectedModificationTime = 10,
@@ -261,7 +273,8 @@ class GenerateIcebergCompatActionUtilsSuite extends AnyFunSuite {
               txnRow,
               fileStatus,
               Collections.emptyMap(), // partitionValues
-              dataChange),
+              dataChange,
+              Optional.empty() /* Pre-parsed physicalSchema if present */ ),
             expectedPath = "file1.parquet",
             expectedSize = 1000,
             expectedDeletionTimestamp = 10,
@@ -283,7 +296,8 @@ object GenerateIcebergCompatActionUtilsSuite {
         100,
         Map(new Column("id") -> Literal.ofInt(0)).asJava,
         Map(new Column("id") -> Literal.ofInt(10)).asJava,
-        Map(new Column("id") -> java.lang.Long.valueOf(0)).asJava)))
+        Map(new Column("id") -> java.lang.Long.valueOf(0)).asJava,
+        Optional.empty())))
 
   private val testDataFileStatusWithoutStatistics = new DataFileStatus(
     "/test/table/path/file1.parquet",

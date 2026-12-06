@@ -25,15 +25,14 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
+import org.apache.spark.sql.delta.test.shims.StreamingTestShims.MemoryStream
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql._
-import org.apache.spark.sql.execution.streaming.MemoryStream
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamingQueryException
-import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
 sealed trait SaveOperation {
@@ -51,7 +50,7 @@ case class SaveAsTable(tableName: String) extends SaveOperation {
 }
 
 sealed trait SchemaEnforcementSuiteBase extends QueryTest
-    with SharedSparkSession {
+    with DeltaSQLCommandTest {
   protected def enableAutoMigration(f: => Unit): Unit = {
     withSQLConf(DeltaSQLConf.DELTA_SCHEMA_AUTO_MIGRATE.key -> "true") {
       f
@@ -65,7 +64,7 @@ sealed trait SchemaEnforcementSuiteBase extends QueryTest
   }
 }
 
-sealed trait BatchWriterTest extends SchemaEnforcementSuiteBase with SharedSparkSession {
+sealed trait BatchWriterTest extends SchemaEnforcementSuiteBase with DeltaSQLCommandTest {
 
   def saveOperation: SaveOperation
 
@@ -90,7 +89,7 @@ sealed trait BatchWriterTest extends SchemaEnforcementSuiteBase with SharedSpark
 }
 
 trait AppendSaveModeNullTests extends BatchWriterTest {
-  import testImplicits._
+  import deltaImplicits._
 
   equivalenceTest("JSON ETL workflow, NullType being only data column") {
     enableAutoMigration {
@@ -117,11 +116,19 @@ trait AppendSaveModeNullTests extends BatchWriterTest {
           .add("key", StringType).add("id", IntegerType).add("extra", NullType)
         spark.read.schema(schema1).json(Seq(row1).toDS()).write.append(dir)
 
-        // NullType will be removed during the read
-        checkAnswer(
-          spark.read.format("delta").load(dir.getAbsolutePath),
-          Row("abc", 1) :: Nil
-        )
+        // NullType removal during the read depends on the flag value
+        for (dropNullColumns <- Seq(false, true)) {
+          withSQLConf(
+            DeltaSQLConf.DELTA_CREATE_DATAFRAME_DROP_NULL_COLUMNS.key -> dropNullColumns.toString
+          ) {
+            val expected = if (dropNullColumns) {
+              Row("abc", 1) :: Nil
+            } else {
+              Row("abc", null, 1) :: Nil
+            }
+            checkAnswer(spark.read.format("delta").load(dir.getAbsolutePath), expected)
+          }
+        }
 
         spark.read.schema(schema2).json(Seq(row2).toDS()).write.append(dir)
         spark.read.schema(schema1).json(Seq(row3).toDS()).write.append(dir)
@@ -147,11 +154,13 @@ trait AppendSaveModeNullTests extends BatchWriterTest {
         val mergedSchema = new StructType().add("key", StringType)
           .add("top", new StructType().add("id", IntegerType).add("extra", IntegerType))
         spark.read.schema(schema1).json(Seq(row1).toDS()).write.append(dir)
-        // NullType will be removed during the read
-        checkAnswer(
-          spark.read.format("delta").load(dir.getAbsolutePath),
-          Row("abc", Row(1)) :: Nil
-        )
+        // NullType will not be removed during the read
+        withSQLConf(DeltaSQLConf.DELTA_CREATE_DATAFRAME_DROP_NULL_COLUMNS.key -> "false") {
+          checkAnswer(
+            spark.read.format("delta").load(dir.getAbsolutePath),
+            Row("abc", Row(null, 1)) :: Nil
+          )
+        }
 
         spark.read.schema(schema2).json(Seq(row2).toDS()).write.append(dir)
         assert(spark.read.format("delta").load(dir.getAbsolutePath).schema === mergedSchema)
@@ -177,18 +186,24 @@ trait AppendSaveModeNullTests extends BatchWriterTest {
         val e1 = intercept[AnalysisException] {
           spark.read.schema(schema1).json(Seq(row1).toDS()).write.append(dir)
         }
-        assert(e1.getMessage.contains("NullType"))
+        checkError(e1, "DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE", parameters = Map(
+          "columName" -> "top",
+          "dataType" -> "ArrayType"
+        ))
         val e2 = intercept[AnalysisException] {
           spark.read.schema(schema2).json(Seq(row2).toDS()).write.append(dir)
         }
-        assert(e2.getMessage.contains("NullType"))
+        checkError(e2, "DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE", parameters = Map(
+          "columName" -> "top",
+          "dataType" -> "ArrayType"
+        ))
       }
     }
   }
 }
 
 trait AppendSaveModeTests extends BatchWriterTest {
-  import testImplicits._
+  import deltaImplicits._
 
   equivalenceTest("reject schema changes by default") {
     disableAutoMigration {
@@ -281,15 +296,16 @@ trait AppendSaveModeTests extends BatchWriterTest {
           spark.range(10).withColumn("part", 'id + 1).write.append(dir)
         }
         assert(e.getMessage.contains("schema mismatch detected"))
-        assert(e.getMessage.contains(s"Table ID: ${DeltaLog.forTable(spark, dir).tableId}"))
+        assert(e.getMessage.contains(
+          s"Table ID: ${DeltaLog.forTable(spark, dir).unsafeVolatileTableId}"))
       }
     }
   }
 }
 
-trait AppendOutputModeTests extends SchemaEnforcementSuiteBase with SharedSparkSession
+trait AppendOutputModeTests extends SchemaEnforcementSuiteBase with DeltaSQLCommandTest
   with DeltaSQLTestUtils {
-  import testImplicits._
+  import deltaImplicits._
 
   testQuietly("reject schema changes by default - streaming") {
     withTempDir { dir =>
@@ -448,7 +464,7 @@ trait AppendOutputModeTests extends SchemaEnforcementSuiteBase with SharedSparkS
 }
 
 trait OverwriteSaveModeTests extends BatchWriterTest {
-  import testImplicits._
+  import deltaImplicits._
 
   equivalenceTest("reject schema overwrites by default") {
     disableAutoMigration {
@@ -713,9 +729,9 @@ trait OverwriteSaveModeTests extends BatchWriterTest {
   }
 }
 
-trait CompleteOutputModeTests extends SchemaEnforcementSuiteBase with SharedSparkSession
+trait CompleteOutputModeTests extends SchemaEnforcementSuiteBase with DeltaSQLCommandTest
   with DeltaSQLTestUtils {
-  import testImplicits._
+  import deltaImplicits._
 
   testQuietly("reject complete mode with new schema by default") {
     disableAutoMigration {

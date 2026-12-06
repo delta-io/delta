@@ -59,9 +59,9 @@ object HudiConverter {
 /**
  * This class manages the transformation of delta snapshots into their Hudi equivalent.
  */
-class HudiConverter(spark: SparkSession)
-    extends UniversalFormatConverter(spark)
-    with DeltaLogging {
+class HudiConverter
+  extends UniversalFormatConverter
+  with DeltaLogging {
 
   // Save an atomic reference of the snapshot being converted, and the txn that triggered
   // resulted in the specified snapshot
@@ -83,6 +83,8 @@ class HudiConverter(spark: SparkSession)
    * the existing job completes.
    * Note that if there is another snapshot already queued, the previous snapshot will get
    * removed from the wait queue. Only one snapshot is queued at any point of time.
+   * Exception: if the queued snapshot has a later version, it stays queued and the provided
+   * snapshot is dropped instead.
    *
    */
   override def enqueueSnapshotForConversion(
@@ -92,8 +94,12 @@ class HudiConverter(spark: SparkSession)
       return
     }
     val log = snapshotToConvert.deltaLog
-    // Replace any previously queued snapshot
-    val previouslyQueued = standbyConversion.getAndSet((snapshotToConvert, txn))
+    // Keep the queued snapshot if it has a later version, otherwise replace it. The post-commit
+    // hooks of two commits run out of order, so the snapshot of the older commit can arrive second.
+    val previouslyQueued = standbyConversion.getAndUpdate { queued =>
+      if (queued != null && queued._1.version > snapshotToConvert.version) queued
+      else (snapshotToConvert, txn)
+    }
     asyncThreadLock.synchronized {
       if (!asyncConverterThreadActive) {
         val threadName = HudiConverterHook.ASYNC_HUDI_CONVERTER_THREAD_NAME +
@@ -110,7 +116,7 @@ class HudiConverter(spark: SparkSession)
                     try {
                       logInfo(log"Converting Delta table [path=" +
                         log"${MDC(DeltaLogKeys.PATH, log.logPath)}, " +
-                        log"tableId=${MDC(DeltaLogKeys.TABLE_ID, log.tableId)}, " +
+                        log"tableId=${MDC(DeltaLogKeys.TABLE_ID, log.unsafeVolatileTableId)}, " +
                         log"version=${MDC(DeltaLogKeys.VERSION, snapshotVal.version)}] into Hudi")
                       convertSnapshot(snapshotVal, prevTxn)
                     } catch {
@@ -155,12 +161,13 @@ class HudiConverter(spark: SparkSession)
 
     // If there already was a snapshot waiting to be converted, log that snapshot info.
     if (previouslyQueued != null) {
+      val versions = Seq(snapshotToConvert.version, previouslyQueued._1.version)
       recordDeltaEvent(
         snapshotToConvert.deltaLog,
         "delta.hudi.conversion.async.backlog",
         data = Map(
-          "newVersion" -> snapshotToConvert.version,
-          "replacedVersion" -> previouslyQueued._1.version)
+          "newVersion" -> versions.max,
+          "replacedVersion" -> versions.min)
       )
     }
   }
@@ -219,8 +226,8 @@ class HudiConverter(spark: SparkSession)
     val maxCommitsToConvert =
       spark.sessionState.conf.getConf(DeltaSQLConf.HUDI_MAX_COMMITS_TO_CONVERT)
 
-    // Nth to convert
-    if (lastDeltaVersionConverted.exists(_ == snapshotToConvert.version)) {
+    // Nth to convert. A late post-commit hook can enqueue a snapshot older than the Hudi table.
+    if (lastDeltaVersionConverted.exists(_ >= snapshotToConvert.version)) {
       return None
     }
 
@@ -255,11 +262,12 @@ class HudiConverter(spark: SparkSession)
       case Some(prevSnapshot) =>
         // Read the actions directly from the delta json files.
         // TODO: Run this as a spark job on executors
-        val deltaFiles = DeltaFileProviderUtils.getDeltaFilesInVersionRange(
+        val commits = DeltaFileProviderUtils.getCommitsInVersionRange(
           spark = spark,
           deltaLog = log,
           startVersion = prevSnapshot.version + 1,
-          endVersion = snapshotToConvert.version)
+          endVersion = snapshotToConvert.version,
+          catalogTableOpt = catalogTable)
 
         recordDeltaEvent(
           snapshotToConvert.deltaLog,
@@ -267,18 +275,16 @@ class HudiConverter(spark: SparkSession)
           data = Map(
             "fromVersion" -> (prevSnapshot.version + 1),
             "toVersion" -> snapshotToConvert.version,
-            "numDeltaFiles" -> deltaFiles.length
+            "numDeltaFiles" -> commits.length
           )
         )
 
-        val actionsToConvert = DeltaFileProviderUtils.parallelReadAndParseDeltaFilesAsIterator(
-          log, spark, deltaFiles)
-        actionsToConvert.foreach { actionsIter =>
+        val actionIterators =
+          DeltaFileProviderUtils.parallelReadAndParseDeltaFilesAsIterator(spark, commits)
+        actionIterators.foreach { actionsIter =>
           try {
-            actionsIter.grouped(actionBatchSize).foreach { actionStrs =>
-              runHudiConversionForActions(
-                hudiTxn,
-                actionStrs.map(Action.fromJson))
+            actionsIter.grouped(actionBatchSize).foreach { actions =>
+              runHudiConversionForActions(hudiTxn, actions)
             }
           } finally {
             actionsIter.close()

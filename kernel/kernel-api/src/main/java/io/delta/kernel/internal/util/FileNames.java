@@ -176,6 +176,18 @@ public final class FileNames {
     return multiPartCheckpointPartAndNumParts(new Path(path));
   }
 
+  /////////////////////
+  // Directory paths //
+  /////////////////////
+
+  public static String stagedCommitDirectory(Path logPath) {
+    return new Path(logPath, STAGED_COMMIT_DIRECTORY).toString();
+  }
+
+  public static String sidecarDirectory(Path logPath) {
+    return new Path(logPath, SIDECAR_DIRECTORY).toString();
+  }
+
   ///////////////////////////////////
   // File path and prefix builders //
   ///////////////////////////////////
@@ -183,6 +195,11 @@ public final class FileNames {
   /** Returns the delta (json format) path for a given delta file. */
   public static String deltaFile(Path path, long version) {
     return String.format("%s/%020d.json", path, version);
+  }
+
+  /** Returns the delta (json format) path for a given delta file. */
+  public static String deltaFile(String path, long version) {
+    return deltaFile(new Path(path), version);
   }
 
   public static String stagedCommitFile(Path logPath, long version) {

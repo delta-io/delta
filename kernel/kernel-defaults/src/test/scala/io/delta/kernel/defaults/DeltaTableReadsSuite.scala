@@ -20,21 +20,23 @@ import java.math.BigDecimal
 import java.sql.Date
 import java.time.Instant
 
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters._
 
 import io.delta.golden.GoldenTableUtils.goldenTablePath
 import io.delta.kernel.Table
 import io.delta.kernel.defaults.utils.{AbstractTestUtils, TestRow, TestUtils, TestUtilsWithLegacyKernelAPIs, TestUtilsWithTableManagerAPIs}
-import io.delta.kernel.exceptions.{InvalidTableException, KernelException, TableNotFoundException}
+import io.delta.kernel.exceptions.{InvalidTableException, KernelException, TableNotFoundException, UnsupportedProtocolVersionException}
+import io.delta.kernel.expressions.{Column, Literal, Predicate}
 import io.delta.kernel.internal.TableImpl
 import io.delta.kernel.internal.fs.Path
 import io.delta.kernel.internal.util.{DateTimeConstants, FileNames}
 import io.delta.kernel.internal.util.InternalUtils.daysSinceEpoch
-import io.delta.kernel.types.{LongType, StructType}
+import io.delta.kernel.types.{IntegerType, LongType, StructType, VoidType}
 
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.apache.spark.sql.delta.actions.AddFile
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.shaded.org.apache.commons.io.FileUtils
 import org.apache.spark.sql.functions.col
 import org.scalatest.funsuite.AnyFunSuite
@@ -180,6 +182,112 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
       ISO8601PartitionColTableExpectedResult)
   }
 
+  test(s"end-to-end usage: table with partition column in ISO8601 timestamp format with " +
+    s"partition pruning") {
+    /*
+    str: string         | ts: timestamp (partition col)
+    ------------------------------------------------------------------------
+    2024-01-01 10:00:00 | 2024-01-01T10:00:00.000000Z
+    2024-01-02 12:30:00 | 2024-01-02T12:30:00.000000Z
+     */
+    def row00: TestRow = TestRow(
+      "2024-01-01 10:00:00",
+      1704103200000000L // 2024-01-01 10:00:00 UTC to micros since the epoch
+    )
+    val filter = new Predicate("=", new Column("ts"), Literal.ofTimestamp(1704103200000000L))
+    def ISO8601PartitionColTableExpectedResult: Seq[TestRow] =
+      Seq(row00)
+    checkTable(
+      goldenTablePath("kernel-timestamp-partition-col-ISO8601"),
+      ISO8601PartitionColTableExpectedResult,
+      filter = filter)
+  }
+
+  test(s"end-to-end usage: spark-created table with partition column in ISO8601 timestamp " +
+    s"format with microsecond precision and partition pruning") {
+    // Set timezone to UTC so timestamps are interpreted consistently
+    withTimeZone("UTC") {
+      withTempDir { tempDir =>
+        val tablePath = tempDir.getCanonicalPath
+
+        // Create table with Spark - timestamp partition with microsecond precision
+        // Using spark.databricks.delta.write.utcTimestampPartitionValues=true
+        /*
+        str: string         | ts: timestamp (partition col)
+        ------------------------------------------------------------------------
+        2024-01-01 10:00:00.123456 | 2024-01-01T10:00:00.123456Z
+        2024-01-02 12:30:00.654321 | 2024-01-02T12:30:00.654321Z
+         */
+        withSQLConf("spark.databricks.delta.write.utcTimestampPartitionValues" -> "true") {
+          spark.sql(s"""CREATE TABLE delta.`$tablePath` (
+              str string,
+              ts timestamp
+            ) USING delta PARTITIONED BY (ts)""")
+
+          // Insert data with microsecond precision
+          spark.sql(s"""INSERT INTO delta.`$tablePath` VALUES
+              ('2024-01-01 10:00:00.123456', TIMESTAMP '2024-01-01 10:00:00.123456'),
+              ('2024-01-02 12:30:00.654321', TIMESTAMP '2024-01-02 12:30:00.654321')""")
+        }
+
+        // Verify partition format is ISO8601 by checking the Delta log's partitionValues
+        // (not the physical directory names, which may use a different format)
+        val deltaLog = DeltaLog.forTable(spark, tablePath)
+        val snapshot = deltaLog.update()
+        val addFiles = snapshot.allFiles.collect()
+
+        assert(addFiles.length == 2, s"Expected 2 AddFile entries, but found ${addFiles.length}")
+
+        // Check that partitionValues in the Delta log use ISO8601 format
+        val partitionValues = addFiles.map(_.partitionValues("ts")).toSeq
+        assert(
+          partitionValues.forall(_.contains("T")),
+          s"Expected ISO8601 format with 'T' separator in partitionValues, but found: " +
+            s"${partitionValues.mkString(", ")}")
+
+        // Now verify reading with Kernel
+        def row00: TestRow = TestRow(
+          "2024-01-01 10:00:00.123456",
+          1704103200123456L // 2024-01-01 10:00:00.123456 UTC to micros since the epoch
+        )
+
+        def row11: TestRow = TestRow(
+          "2024-01-02 12:30:00.654321",
+          1704198600654321L // 2024-01-02 12:30:00.654321 UTC to micros since the epoch
+        )
+
+        // Test reading all data
+        checkTable(tablePath, Seq(row00, row11))
+
+        // Test partition pruning
+        val filter = new Predicate(
+          "=",
+          new Column("ts"),
+          Literal.ofTimestamp(1704103200123456L)
+        ) // Only read row00
+        checkTable(
+          tablePath,
+          Seq(row00),
+          filter = filter)
+      }
+    }
+  }
+
+  test("read table with far-future timestamp in stats") {
+    withTempDir { tempDir =>
+      val path = tempDir.getCanonicalPath
+      spark.sql(s"CREATE TABLE delta.`$path` (ts TIMESTAMP) USING DELTA")
+      spark.sql(s"INSERT INTO delta.`$path` VALUES (TIMESTAMP'2020-01-01 00:00:00')")
+      spark.sql(s"INSERT INTO delta.`$path` VALUES (TIMESTAMP'9999-12-31 23:59:59')")
+      val filter = new Predicate("<", new Column("ts"), Literal.ofTimestamp(253402300799000000L))
+      checkTable(
+        path,
+        Seq(TestRow(1577836800000000L)),
+        filter = filter,
+        expectedRemainingFilter = filter)
+    }
+  }
+
   //////////////////////////////////////////////////////////////////////////////////
   // Timestamp_NTZ tests
   //////////////////////////////////////////////////////////////////////////////////
@@ -265,16 +373,13 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
     }
 
     expectTableNotFoundException { () =>
-      tableManager.getResolvedTableAdapterAtLatest(defaultEngine, invalidPath)
+      tableManager.getSnapshotAtLatest(defaultEngine, invalidPath)
     }
     expectTableNotFoundException { () =>
-      tableManager.getResolvedTableAdapterAtVersion(defaultEngine, invalidPath, 1)
+      tableManager.getSnapshotAtVersion(defaultEngine, invalidPath, 1)
     }
-
-    if (tableManager.supportsTimestampResolution) {
-      expectTableNotFoundException { () =>
-        tableManager.getResolvedTableAdapterAtTimestamp(defaultEngine, invalidPath, 1)
-      }
+    expectTableNotFoundException { () =>
+      tableManager.getSnapshotAtTimestamp(defaultEngine, invalidPath, 1)
     }
   }
 
@@ -319,12 +424,13 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
     val path = "file:" + goldenTablePath("data-reader-partition-values")
 
     // for now we don't support timestamp type partition columns so remove from read columns
-    val readCols = getTableManagerAdapter.getResolvedTableAdapterAtLatest(defaultEngine, path)
+    val readCols = getTableManagerAdapter.getSnapshotAtLatest(defaultEngine, path)
       .getSchema()
       .withoutField("as_timestamp")
       .fields()
       .asScala
       .map(_.getName)
+      .toSeq
 
     val expectedAnswer = Seq(0, 1).map { i =>
       TestRow(
@@ -462,6 +568,137 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
         path = path,
         expectedAnswer = expectedAnswer,
         readCols = Seq("ByteType", "decimal", "nested_struct", "array_of_prims", "map_of_prims"))
+    }
+  }
+
+  test("read subfield of array of struct") {
+    withTempDir { path =>
+      withTempTable { tbl =>
+        spark.sql(s"""CREATE TABLE $tbl (
+          id int,
+          array_of_struct array<struct<x: int, y: int>>
+        ) USING delta LOCATION '$path' """)
+        spark.sql(s"""INSERT INTO $tbl VALUES
+        (1, array(struct(2 as x, 3 as y))),
+        (6, array(struct(7 as x, 8 as y))),
+        (11, array(struct(null as x, 8 as y))),
+        (12, array()),
+        (13, null)""")
+
+        // Test reading with pruned schema - only x field from struct
+        val prunedSchema = new io.delta.kernel.types.StructType()
+          .add(
+            "array_of_struct",
+            new io.delta.kernel.types.ArrayType(
+              new io.delta.kernel.types.StructType()
+                .add("x", io.delta.kernel.types.IntegerType.INTEGER),
+              true))
+
+        val result = readSnapshot(
+          latestSnapshot(path.toString),
+          readSchema = prunedSchema)
+
+        val expectedAnswer = Seq(
+          TestRow(Seq(TestRow(2))),
+          TestRow(Seq(TestRow(7))),
+          TestRow(Seq(TestRow(null: Any))),
+          TestRow(Seq()),
+          TestRow(null: Any))
+        checkAnswer(result, expectedAnswer)
+      }
+    }
+  }
+
+  test("read subfield of array of array of struct") {
+    withTempDir { path =>
+      withTempTable { tbl =>
+        spark.sql(s"""CREATE TABLE $tbl (
+          id int,
+          array_of_array_of_struct array<array<struct<x: int, y: int>>>
+        ) USING delta LOCATION '$path' """)
+        spark.sql(s"""INSERT INTO $tbl VALUES
+        (1, array(array(struct(4 as x, 5 as y)))),
+        (6, array(array(struct(9 as x, 10 as y)))),
+        (11, array(array(struct(null as x, 10 as y)))),
+        (12, array(array())),
+        (13, array(null))""")
+
+        val prunedSchema = new io.delta.kernel.types.StructType()
+          .add(
+            "array_of_array_of_struct",
+            new io.delta.kernel.types.ArrayType(
+              new io.delta.kernel.types.ArrayType(
+                new io.delta.kernel.types.StructType()
+                  .add("x", io.delta.kernel.types.IntegerType.INTEGER),
+                true),
+              true))
+
+        val result = readSnapshot(
+          latestSnapshot(path.toString),
+          readSchema = prunedSchema)
+
+        val expectedAnswer = Seq(
+          TestRow(Seq(Seq(TestRow(4)))),
+          TestRow(Seq(Seq(TestRow(9)))),
+          TestRow(Seq(Seq(TestRow(null: Any)))),
+          TestRow(Seq(Seq())),
+          TestRow(Seq(null)))
+        checkAnswer(result, expectedAnswer)
+      }
+    }
+  }
+
+  test("read array of array of int") {
+    withTempDir { path =>
+      withTempTable { tbl =>
+        spark.sql(s"""CREATE TABLE $tbl (
+          id int,
+          array_of_array_of_int array<array<int>>
+        ) USING delta LOCATION '$path' """)
+        spark.sql(s"""INSERT INTO $tbl VALUES
+        (1, array(array(100, 101))),
+        (6, array(array(102, 103))),
+        (11, array(array(null, 104))),
+        (12, array(array())),
+        (13, array(null))""")
+
+        checkTable(
+          path = path.toString,
+          expectedAnswer = Seq(
+            TestRow(Seq(Seq(100, 101))),
+            TestRow(Seq(Seq(102, 103))),
+            TestRow(Seq(Seq(null, 104))),
+            TestRow(Seq(Seq())),
+            TestRow(Seq(null))),
+          readCols = Seq("array_of_array_of_int"))
+      }
+    }
+  }
+
+  test("read array of int") {
+    withTempDir { path =>
+      withTempTable { tbl =>
+        spark.sql(s"""CREATE TABLE $tbl (
+          id int,
+          array_of_int array<int>
+        ) USING delta LOCATION '$path' """)
+        spark.sql(s"""INSERT INTO $tbl VALUES
+        (1, array(200, 201)),
+        (6, array(202, 203)),
+        (11, array(null, 204)),
+        (12, array()),
+        (13, null)""")
+
+        checkTable(
+          path = path.toString,
+          expectedAnswer = Seq(
+            TestRow(Seq(200, 201)),
+            TestRow(Seq(202, 203)),
+            TestRow(Seq(null, 204)),
+            TestRow(Seq()),
+            TestRow(null: Any)),
+          readCols = Seq("array_of_int"))
+      }
     }
   }
 
@@ -689,6 +926,38 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
       expectedAnswer = (0L until 100L).map(TestRow(_)))
   }
 
+  test("read table with stale _last_checkpoint after checkpoint cleanup") {
+    withTempDir { tempDir =>
+      val path = tempDir.getCanonicalPath
+      // Write 15 versions (v0 through v14), each appending 10 rows.
+      // With the default checkpoint interval of 10, a checkpoint is created at v10.
+      (0 to 14).foreach { i =>
+        spark.range(i * 10, i * 10 + 10).write
+          .format("delta")
+          .mode("append")
+          .save(path)
+      }
+
+      val checkpointFile = new File(
+        f"$path/_delta_log/00000000000000000010.checkpoint.parquet")
+      assert(checkpointFile.exists(), "Expected checkpoint at version 10")
+
+      val lastCheckpointFile = new File(path + "/_delta_log/_last_checkpoint")
+      assert(lastCheckpointFile.exists(), "Expected _last_checkpoint file to exist")
+
+      // Delete the checkpoint file, simulating cleanup by vacuum or log retention.
+      // _last_checkpoint still references v10, making it stale.
+      assert(checkpointFile.delete(), "Failed to delete checkpoint file")
+
+      // Kernel should detect the stale _last_checkpoint, fall back to searching for an
+      // earlier valid checkpoint, find none, and reconstruct from delta files at version 0.
+      checkTable(
+        path = path,
+        expectedAnswer = (0L until 150L).map(TestRow(_)),
+        expectedVersion = Some(14))
+    }
+  }
+
   test("error - version not contiguous") {
     val e = intercept[InvalidTableException] {
       latestSnapshot(goldenTablePath("versions-not-contiguous"))
@@ -697,7 +966,7 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
   }
 
   test("table protocol version greater than reader protocol version") {
-    val e = intercept[Exception] {
+    val e = intercept[UnsupportedProtocolVersionException] {
       latestSnapshot(goldenTablePath("deltalog-invalid-protocol-version"))
         .getScanBuilder()
         .build()
@@ -705,15 +974,51 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
     assert(e.getMessage.contains("Unsupported Delta protocol reader version"))
   }
 
-  test("table with void type - throws KernelException") {
+  test("schema parsing is lazy - an unknown type does not block snapshot loading") {
     withTempDir { tempDir =>
       val path = tempDir.getCanonicalPath
-      spark.sql(s"CREATE TABLE delta.`${tempDir.getAbsolutePath}`(x INTEGER, y VOID) USING DELTA")
-      val e = intercept[KernelException] {
-        latestSnapshot(path)
+      val schemaString = """{"type":"struct","fields":[""" +
+        """{"name":"x","type":"integer","nullable":true,"metadata":{}},""" +
+        """{"name":"y","type":"future_test_type","nullable":true,"metadata":{}}]}"""
+      val logDir = new File(tempDir, "_delta_log")
+      logDir.mkdirs()
+      val commit0 = Seq(
+        """{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}""",
+        s"""{"metaData":{"id":"test-id","format":{"provider":"parquet","options":{}},""" +
+          s""""schemaString":${new ObjectMapper().writeValueAsString(schemaString)},""" +
+          """"partitionColumns":[],"configuration":{},"createdTime":0}}""")
+      FileUtils.writeStringToFile(
+        new File(logDir, "00000000000000000000.json"),
+        commit0.mkString("\n"),
+        "UTF-8")
+
+      // Snapshot loading succeeds since schema parsing is lazy
+      val snapshot = latestSnapshot(path)
+      assert(snapshot.getVersion === 0)
+      // Accessing the schema fails because of the unknown type
+      val e = intercept[IllegalArgumentException] {
+        snapshot.getSchema
       }
-      assert(e.getMessage.contains(
-        "Failed to parse the schema. Encountered unsupported Delta data type: VOID"))
+      assert(e.getMessage.contains("future_test_type is not a supported delta data type"))
+    }
+  }
+
+  test("table with void type - void columns are read as nulls") {
+    withTempDir { tempDir =>
+      val path = tempDir.getCanonicalPath
+      spark.sql(s"CREATE TABLE delta.`${tempDir.getAbsolutePath}`" +
+        "(x INTEGER, y VOID, s STRUCT<a: INT, v: VOID>) USING DELTA")
+      val snapshot = latestSnapshot(path)
+      assert(snapshot.getSchema ===
+        new StructType()
+          .add("x", IntegerType.INTEGER)
+          .add("y", VoidType.VOID)
+          .add("s", new StructType().add("a", IntegerType.INTEGER).add("v", VoidType.VOID)))
+      checkTable(path, Seq.empty)
+
+      spark.sql(s"INSERT INTO delta.`$path` SELECT 1, NULL, named_struct('a', 2, 'v', NULL)")
+      checkTable(path, Seq(TestRow(1, null, TestRow(2, null))))
+      checkTable(path, Seq(TestRow.fromSeq(Seq(null))), readCols = Seq("y"))
     }
   }
 
@@ -764,7 +1069,7 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
         expectedVersion = Some(10))
       // Cannot read a version that does not exist
       val e = intercept[RuntimeException] {
-        getTableManagerAdapter.getResolvedTableAdapterAtVersion(defaultEngine, path, 11)
+        getTableManagerAdapter.getSnapshotAtVersion(defaultEngine, path, 11)
       }
       assert(e.getMessage.contains(
         "Cannot load table version 11 as it does not exist. The latest available version is 10"))
@@ -799,7 +1104,7 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
 
       // Cannot read a version that has been truncated
       val e = intercept[RuntimeException] {
-        getTableManagerAdapter.getResolvedTableAdapterAtVersion(defaultEngine, tablePath, 9)
+        getTableManagerAdapter.getSnapshotAtVersion(defaultEngine, tablePath, 9)
       }
       assert(e.getMessage.contains("Cannot load table version 9"))
       // Can read version 10
@@ -868,8 +1173,6 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
   }
 
   test("getSnapshotAtTimestamp: basic end-to-end read") {
-    assume(getTableManagerAdapter.supportsTimestampResolution, "Timestamp queries not supported")
-
     withTempDir { tempDir =>
       val start = 1540415658000L
       val minuteInMilliseconds = 60000L
@@ -926,36 +1229,30 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
   }
 
   test("getSnapshotAtTimestamp: empty _delta_log folder") {
-    assume(getTableManagerAdapter.supportsTimestampResolution, "Timestamp queries not supported")
-
     withTempDir { dir =>
       new File(dir, "_delta_log").mkdirs()
       intercept[TableNotFoundException] {
         getTableManagerAdapter
-          .getResolvedTableAdapterAtTimestamp(defaultEngine, dir.getCanonicalPath, 0L)
+          .getSnapshotAtTimestamp(defaultEngine, dir.getCanonicalPath, 0L)
       }
     }
   }
 
   test("getSnapshotAtTimestamp: empty folder no _delta_log dir") {
-    assume(getTableManagerAdapter.supportsTimestampResolution, "Timestamp queries not supported")
-
     withTempDir { dir =>
       intercept[TableNotFoundException] {
         getTableManagerAdapter
-          .getResolvedTableAdapterAtTimestamp(defaultEngine, dir.getCanonicalPath, 0L)
+          .getSnapshotAtTimestamp(defaultEngine, dir.getCanonicalPath, 0L)
       }
     }
   }
 
   test("getSnapshotAtTimestamp: non-empty folder not a delta table") {
-    assume(getTableManagerAdapter.supportsTimestampResolution, "Timestamp queries not supported")
-
     withTempDir { dir =>
       spark.range(20).write.format("parquet").mode("overwrite").save(dir.getCanonicalPath)
       intercept[TableNotFoundException] {
         getTableManagerAdapter
-          .getResolvedTableAdapterAtTimestamp(defaultEngine, dir.getCanonicalPath, 0L)
+          .getSnapshotAtTimestamp(defaultEngine, dir.getCanonicalPath, 0L)
       }
     }
   }

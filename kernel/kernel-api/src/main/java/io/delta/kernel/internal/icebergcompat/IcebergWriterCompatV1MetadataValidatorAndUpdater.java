@@ -64,11 +64,10 @@ public class IcebergWriterCompatV1MetadataValidatorAndUpdater
 
   /**
    * Validates that any change to property {@link TableConfig#ICEBERG_WRITER_COMPAT_V1_ENABLED} is
-   * valid. Currently, the changes we support are
+   * valid (for existing table). Currently, the changes we support are
    *
    * <ul>
    *   <li>No change in enablement (true to true or false to false)
-   *   <li>Enabling but only on a new table (false to true)
    * </ul>
    *
    * The changes that we do not support and for which we throw an {@link KernelException} are
@@ -79,9 +78,9 @@ public class IcebergWriterCompatV1MetadataValidatorAndUpdater
    * </ul>
    */
   public static void validateIcebergWriterCompatV1Change(
-      Map<String, String> oldConfig, Map<String, String> newConfig, boolean isNewTable) {
+      Map<String, String> oldConfig, Map<String, String> newConfig) {
     blockConfigChangeOnExistingTable(
-        TableConfig.ICEBERG_WRITER_COMPAT_V1_ENABLED, oldConfig, newConfig, isNewTable);
+        TableConfig.ICEBERG_WRITER_COMPAT_V1_ENABLED, oldConfig, newConfig);
   }
 
   /**
@@ -94,10 +93,17 @@ public class IcebergWriterCompatV1MetadataValidatorAndUpdater
    *     requirements
    */
   public static Optional<Metadata> validateAndUpdateIcebergWriterCompatV1Metadata(
-      boolean isCreatingNewTable, Metadata newMetadata, Protocol newProtocol) {
+      boolean isCreatingNewTable,
+      Metadata newMetadata,
+      Protocol newProtocol,
+      Optional<Protocol> prevProtocol) {
     return INSTANCE.validateAndUpdateMetadata(
         new IcebergCompatInputContext(
-            INSTANCE.compatFeatureName(), isCreatingNewTable, newMetadata, newProtocol));
+            INSTANCE.compatFeatureName(),
+            isCreatingNewTable,
+            newMetadata,
+            newProtocol,
+            prevProtocol));
   }
 
   /// //////////////////////////////////////////////////////////////////////////////
@@ -120,7 +126,8 @@ public class IcebergWriterCompatV1MetadataValidatorAndUpdater
                       .validateAndUpdateIcebergCompatV2Metadata(
                           inputContext.isCreatingNewTable,
                           inputContext.newMetadata,
-                          inputContext.newProtocol));
+                          inputContext.newProtocol,
+                          inputContext.prevProtocol));
 
   /**
    * Current set of allowed table features for Iceberg writer compat V1. This combines the common
@@ -161,7 +168,9 @@ public class IcebergWriterCompatV1MetadataValidatorAndUpdater
 
   @Override
   List<IcebergCompatCheck> icebergCompatChecks() {
-    return Stream.concat(Stream.of(createUnsupportedFeaturesCheck(this)), COMMON_CHECKS.stream())
+    return Stream.concat(
+            Stream.of(createUnsupportedFeaturesCheck(this), ROW_TRACKING_INACTIVE_CHECK),
+            COMMON_CHECKS.stream())
         .collect(toList());
   }
 }

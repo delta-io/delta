@@ -21,11 +21,13 @@ import java.io.File
 import scala.collection.JavaConverters._
 
 // scalastyle:off import.ordering.noEmptyLine
+import com.databricks.spark.util.Log4jUsageLogger
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.DeltaTestUtils.BOOLEAN_DOMAIN
 import org.apache.spark.sql.delta.actions._
+import org.apache.spark.sql.delta.commands.{DeltaOptimizeContext, OptimizeExecutor}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.test.{DeltaColumnMappingSelectedTestMixin, DeltaSQLCommandTest}
+import org.apache.spark.sql.delta.test.{DeltaColumnMappingSelectedTestMixin, DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import io.delta.tables.DeltaTable
 
@@ -43,10 +45,11 @@ import org.apache.spark.sql.types.LongType
  */
 trait OptimizeCompactionSuiteBase extends QueryTest
   with SharedSparkSession
+  with DeltaSQLTestUtils
   with DeletionVectorsTestUtils
   with DeltaColumnMappingTestUtils {
 
-  import testImplicits._
+  import deltaImplicits._
 
   def executeOptimizeTable(table: String, condition: Option[String] = None)
   def executeOptimizePath(path: String, condition: Option[String] = None)
@@ -187,7 +190,8 @@ trait OptimizeCompactionSuiteBase extends QueryTest
         spark.range(start = 1, end = 2, step = 1, numPartitions = 1)
             .toDF("id").withColumn(colName = "extra", lit(""))
           .write.format("delta").mode("append").save(path) // v4
-        val smallFiles = addedFiles(deltaLog.getChanges(startVersion = 4).next()._2)
+        val smallFiles = addedFiles(
+          deltaLog.getChanges(startVersion = 4, catalogTableOpt = None).next()._2)
         assert(smallFiles.size == 1)
 
         // Save the data before optimize for comparing it later with optimize
@@ -199,7 +203,7 @@ trait OptimizeCompactionSuiteBase extends QueryTest
         withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_MIN_FILE_SIZE.key -> targetSmallSize.toString) {
           executeOptimizePath(path) // v5
         }
-        val changes = deltaLog.getChanges(startVersion = 5).next()._2
+        val changes = deltaLog.getChanges(startVersion = 5, catalogTableOpt = None).next()._2
 
         // We expect the two files containing more than the threshold rows to be compacted.
         var expectedRemoveFiles = Set(file0.path, file1.path)
@@ -224,56 +228,76 @@ trait OptimizeCompactionSuiteBase extends QueryTest
     actions.filter(_.isInstanceOf[AddFile]).map(_.asInstanceOf[AddFile])
   }
 
-  def appendRowsToDeltaTable(
+  private def appendPartitionFiles(
       path: String,
-      numFiles: Int,
-      numRowsPerFiles: Int,
-      partitionColumns: Option[Seq[String]],
-      partitionValues: Seq[Int]): Unit = {
-    partitionValues.foreach { partition =>
-      (0 until numFiles).foreach { _ =>
-        appendToDeltaTable(
-          (0 until numRowsPerFiles).toDF("value").withColumn("id", lit(partition)),
-          path,
-          partitionColumns)
-      }
+      partitions: Seq[Int],
+      filesPerPartition: Int,
+      rowsPerFile: Int): Unit = {
+    val rows = partitions.flatMap { partition =>
+      (0 until filesPerPartition * rowsPerFile).map(ordinal => (partition, ordinal))
     }
+    // Roll over each file after writing one full copy of its row values.
+    rows.toDF("id", "ordinal")
+      .repartition(1)
+      .sortWithinPartitions("id", "ordinal")
+      .select(($"ordinal" % rowsPerFile).as("value"), $"id")
+      .write
+      .format("delta")
+      .option("maxRecordsPerFile", rowsPerFile)
+      .option(DeltaOptions.OPTIMIZE_WRITE_OPTION, false)
+      .partitionBy("id")
+      .mode("append")
+      .save(path)
   }
 
-  def testOptimizeCompactWithLargeFile(
-      name: String, unCompactablePartitions: Seq[Int], compactablePartitions: Seq[Int]) {
+  private def testOptimizeCompactWithLargeFile(
+      name: String,
+      unCompactablePartitions: Seq[Int],
+      compactablePartitions: Seq[Int]): Unit = {
     test(name) {
       withTempDir { tempDir =>
+        withSQLConf(
+          DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "false",
+          DeltaSQLConf.DELTA_COLLECT_STATS.key -> "true"
+        ) {
           val path = new File(tempDir, "testTable").getCanonicalPath
-          val partitionColumns = Some(Seq("id"))
-          // Create un-compactable partitions.
-          appendRowsToDeltaTable(
-            path, numFiles = 1, numRowsPerFiles = 200, partitionColumns, unCompactablePartitions)
-          // Create compactable partitions with 5 files
-          appendRowsToDeltaTable(
-            path, numFiles = 5, numRowsPerFiles = 10, partitionColumns, compactablePartitions)
+          appendPartitionFiles(
+            path, unCompactablePartitions, filesPerPartition = 1, rowsPerFile = 200)
+          appendPartitionFiles(
+            path, compactablePartitions, filesPerPartition = 5, rowsPerFile = 10)
 
-          val deltaLogBefore = DeltaLog.forTable(spark, path)
-          val txnBefore = deltaLogBefore.startTransaction()
-          val fileListBefore = txnBefore.filterFiles()
-          val versionBefore = deltaLogBefore.snapshot.version
+          val deltaLog = DeltaLog.forTable(spark, path)
+          val snapshotBefore = deltaLog.update()
+          val id = "id".phy(deltaLog)
+          def partitionKey(partition: Int): Map[String, String] = Map(id -> partition.toString)
+          val filesBefore = snapshotBefore.allFiles.collect().toSeq.groupBy(_.partitionValues)
+          val expectedPartitions =
+            (unCompactablePartitions ++ compactablePartitions).map(partitionKey).toSet
+          assert(filesBefore.keySet === expectedPartitions)
+          unCompactablePartitions.foreach { partition =>
+            val files = filesBefore(partitionKey(partition))
+            assert(files.map(_.numPhysicalRecords) === Seq(Some(200L)))
+          }
+          compactablePartitions.foreach { partition =>
+            assert(filesBefore(partitionKey(partition)).map(_.numPhysicalRecords) ===
+              Seq.fill(5)(Some(10L)))
+          }
 
-          val id = "id".phy(deltaLogBefore)
-          unCompactablePartitions.foreach(partId =>
-            assert(fileListBefore.count(_.partitionValues === Map(id -> partId.toString)) == 1))
-          compactablePartitions.foreach(partId =>
-            assert(fileListBefore.count(_.partitionValues === Map(id -> partId.toString)) == 5))
-          // Optimize compact all partitions
           spark.sql(s"OPTIMIZE '$path'")
 
-          val deltaLogAfter = DeltaLog.forTable(spark, path)
-          val txnAfter = deltaLogAfter.startTransaction();
-          val fileListAfter = txnAfter.filterFiles();
-          // All partitions should only contains single file.
-          (unCompactablePartitions ++ compactablePartitions).foreach(partId =>
-            assert(fileListAfter.count(_.partitionValues === Map(id -> partId.toString)) === 1))
-          // version is incremented
-          assert(deltaLogAfter.snapshot.version === versionBefore + 1)
+          val snapshotAfter = deltaLog.update()
+          val filesAfter = snapshotAfter.allFiles.collect().toSeq.groupBy(_.partitionValues)
+          assert(filesAfter.keySet === expectedPartitions)
+          unCompactablePartitions.foreach { partition =>
+            val key = partitionKey(partition)
+            assert(filesAfter(key).map(_.path) === filesBefore(key).map(_.path))
+          }
+          compactablePartitions.foreach { partition =>
+            val files = filesAfter(partitionKey(partition))
+            assert(files.map(_.numPhysicalRecords) === Seq(Some(50L)))
+          }
+          assert(snapshotAfter.version === snapshotBefore.version + 1)
+        }
       }
     }
   }
@@ -636,6 +660,83 @@ trait OptimizeCompactionSuiteBase extends QueryTest
     })
     df.format("delta").mode("append").save(tablePath)
   }
+
+  test("optimize on a catalog managed table should fail") {
+    withCatalogManagedTable() { tableName =>
+      spark.sql(s"INSERT INTO $tableName VALUES (1)")
+      val snapshotBefore = getSnapshot(tableName)
+
+      checkError(
+        intercept[DeltaUnsupportedOperationException] {
+          spark.sql(s"OPTIMIZE $tableName")
+        },
+        "DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION",
+        parameters = Map("operation" -> "DATA_REORGANIZATION")
+      )
+
+      val snapshotAfter = getSnapshot(tableName)
+      assert(snapshotAfter.version === snapshotBefore.version)
+      assert(snapshotAfter.allFiles.collect().toSet === snapshotBefore.allFiles.collect().toSet)
+    }
+  }
+
+  for (enableNormalization <- BOOLEAN_DOMAIN) {
+    test("optimize groups files correctly by normalized partition values, " +
+      s"enableNormalization=$enableNormalization") {
+      withSQLConf(
+        DeltaSQLConf.DELTA_NORMALIZE_PARTITION_VALUES_ON_READ.key ->
+          enableNormalization.toString
+      ) {
+        DeltaTestUtils.withTimeZone("UTC") {
+          withTempDir { tempDir =>
+            val path = tempDir.getAbsolutePath
+            sql(s"CREATE TABLE delta.`$path` (id LONG, ts TIMESTAMP) " +
+              s"USING delta PARTITIONED BY (ts)")
+            // Insert with non-UTC format (2 files)
+            withSQLConf(DeltaSQLConf.UTC_TIMESTAMP_PARTITION_VALUES.key -> "false") {
+              sql(s"INSERT INTO delta.`$path` VALUES (0, '2000-01-01 12:00:00')")
+              sql(s"INSERT INTO delta.`$path` VALUES (1, '2000-01-01 12:00:00')")
+            }
+            // Insert with UTC format (2 files)
+            withSQLConf(DeltaSQLConf.UTC_TIMESTAMP_PARTITION_VALUES.key -> "true") {
+              sql(s"INSERT INTO delta.`$path` VALUES (2, '2000-01-01T12:00:00.000Z')")
+              sql(s"INSERT INTO delta.`$path` VALUES (3, '2000-01-01T12:00:00.000Z')")
+            }
+            val deltaLog = DeltaLog.forTable(spark, path)
+            val snapshot = deltaLog.update()
+            assert(snapshot.allFiles.count() == 4)
+
+            val usageRecords = Log4jUsageLogger.track {
+              new OptimizeExecutor(
+                spark,
+                snapshot,
+                catalogTable = None,
+                partitionPredicate = Seq.empty,
+                zOrderByColumns = Seq.empty,
+                isAutoCompact = false,
+                DeltaOptimizeContext()
+              ).optimize()
+            }
+
+            val filesAfter = deltaLog.update().allFiles.count()
+            if (enableNormalization) {
+              // All 4 files in 1 partition.
+              assert(filesAfter == 1)
+            } else {
+              // non-UTC and UTC formats stay separate partitions.
+              assert(filesAfter == 2)
+            }
+            checkAnswer(spark.read.format("delta").load(path).select("id"),
+              Seq(Row(0), Row(1), Row(2), Row(3)))
+            val numUnnormalizedValuesEvents = usageRecords.count(_.tags.get("opType").contains(
+              "delta.normalizedPartitionValues.unnormalizedValuesExist"))
+            val expectedNumUnnormalizedValuesEvents = if (enableNormalization) 1 else 0
+            assert(numUnnormalizedValuesEvents === expectedNumUnnormalizedValuesEvents)
+          }
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -643,7 +744,7 @@ trait OptimizeCompactionSuiteBase extends QueryTest
  */
 class OptimizeCompactionSQLSuite extends OptimizeCompactionSuiteBase
     with DeltaSQLCommandTest {
-  import testImplicits._
+  import deltaImplicits._
 
   def executeOptimizeTable(table: String, condition: Option[String] = None): Unit = {
     val conditionClause = condition.map(c => s"WHERE $c").getOrElse("")

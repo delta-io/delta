@@ -28,6 +28,7 @@ import scala.math.min
 import scala.util.control.NonFatal
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, FileAction, RemoveFile, SingleAction}
+import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -35,13 +36,13 @@ import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, DeltaFileOperat
 import org.apache.spark.sql.delta.util.DeltaFileOperations.tryDeleteNonRecursive
 import org.apache.spark.sql.delta.util.FileNames._
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize
+import io.delta.exceptions.MetadataChangedException
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.MDC
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{Column, DataFrame, Dataset, Encoder, SparkSession}
-import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.metric.SQLMetrics.createMetric
 import org.apache.spark.sql.functions.{col, count, lit, replace, startswith, substr, sum}
@@ -81,84 +82,6 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
     val FULL = Value("FULL")
   }
 
-  /**
-   * Additional check on retention duration to prevent people from shooting themselves in the foot.
-   */
-  protected def checkRetentionPeriodSafety(
-      spark: SparkSession,
-      retentionMs: Option[Long],
-      configuredRetention: Long): Unit = {
-    require(retentionMs.forall(_ >= 0), "Retention for Vacuum can't be less than 0.")
-    val checkEnabled =
-      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_VACUUM_RETENTION_CHECK_ENABLED)
-    val retentionSafe = retentionMs.forall(_ >= configuredRetention)
-    var configuredRetentionHours = TimeUnit.MILLISECONDS.toHours(configuredRetention)
-    if (TimeUnit.HOURS.toMillis(configuredRetentionHours) < configuredRetention) {
-      configuredRetentionHours += 1
-    }
-    require(!checkEnabled || retentionSafe,
-      s"""Are you sure you would like to vacuum files with such a low retention period? If you have
-        |writers that are currently writing to this table, there is a risk that you may corrupt the
-        |state of your Delta table.
-        |
-        |If you are certain that there are no operations being performed on this table, such as
-        |insert/upsert/delete/optimize, then you may turn off this check by setting:
-        |spark.databricks.delta.retentionDurationCheck.enabled = false
-        |
-        |If you are not sure, please use a value not less than "$configuredRetentionHours hours".
-       """.stripMargin)
-  }
-
-  /**
-   * Helper to compute all valid files based on basePath and Snapshot provided.
-   */
-  private def getValidFilesFromSnapshot(
-      spark: SparkSession,
-      basePath: String,
-      snapshot: Snapshot,
-      retentionMillis: Option[Long],
-      hadoopConf: Broadcast[SerializableConfiguration],
-      clock: Clock,
-      checkAbsolutePathOnly: Boolean): DataFrame = {
-    import org.apache.spark.sql.delta.implicits._
-    require(snapshot.version >= 0, "No state defined for this table. Is this really " +
-      "a Delta table? Refusing to garbage collect.")
-
-    val snapshotTombstoneRetentionMillis = DeltaLog.tombstoneRetentionMillis(snapshot.metadata)
-    checkRetentionPeriodSafety(spark, retentionMillis, snapshotTombstoneRetentionMillis)
-    val deleteBeforeTimestamp = retentionMillis match {
-      case Some(millis) => clock.getTimeMillis() - millis
-      case _ => snapshot.minFileRetentionTimestamp
-    }
-    val relativizeIgnoreError =
-      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_VACUUM_RELATIVIZE_IGNORE_ERROR)
-    val dvDiscoveryDisabled = DeltaUtils.isTesting && spark.sessionState.conf.getConf(
-      DeltaSQLConf.FAST_DROP_FEATURE_DV_DISCOVERY_IN_VACUUM_DISABLED)
-
-    val canonicalizedBasePath = SparkPath.fromPathString(basePath).urlEncoded
-    snapshot.stateDS.mapPartitions { actions =>
-      val reservoirBase = new Path(basePath)
-      val fs = reservoirBase.getFileSystem(hadoopConf.value.value)
-      actions.flatMap {
-        _.unwrap match {
-          // Existing tables may not store canonicalized paths, so we check both the canonicalized
-          // and non-canonicalized paths to ensure we don't accidentally delete wrong files.
-          case fa: FileAction if checkAbsolutePathOnly &&
-            !fa.path.contains(basePath) && !fa.path.contains(canonicalizedBasePath) => Nil
-          case tombstone: RemoveFile if tombstone.delTimestamp < deleteBeforeTimestamp => Nil
-          case fa: FileAction =>
-            getValidRelativePathsAndSubdirs(
-              fa,
-              fs,
-              reservoirBase,
-              relativizeIgnoreError,
-              dvDiscoveryDisabled
-            )
-          case _ => Nil
-        }
-      }
-    }.toDF("path")
-  }
 
   def getFilesFromInventory(
       basePath: String,
@@ -185,9 +108,11 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
       .flatMap {
         row =>
           val path = row.getString(0)
-          if(!DeltaTableUtils.isHiddenDirectory(
-              partitionColumns, path, shouldIcebergMetadataDirBeHidden)
-          ) {
+          // Check every segment of the path, as the filesystem listing does, so that a file in
+          // a hidden directory at any depth (for example `p=1/_hidden/file` or a file under
+          // `metadata/`) is hidden too, not only a path whose first segment is hidden.
+          if (!DeltaTableUtils.isPathHidden(
+              path, partitionColumns, shouldIcebergMetadataDirBeHidden)) {
             Seq(SerializableFileStatus(path,
               row.getLong(1), row.getBoolean(2), row.getLong(3)))
           } else {
@@ -245,22 +170,31 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
       val snapshot = table.update()
       deltaLog.protocolWrite(snapshot.protocol)
 
-      // VACUUM can break clones by removing files that clones still references for managed tables.
-      // Eventually the catalog should track this dependency to avoid breaking clones,
-      // but for now we block running VACUUM on CC tables.
-      if (snapshot.isCatalogOwned) {
-        table.catalogTable.foreach { catalogTable =>
-          assert(
-            catalogTable.tableType == CatalogTableType.MANAGED,
-            s"All Catalog Owned tables should be MANAGED tables, " +
-              s"but found ${catalogTable.tableType} for table ${catalogTable.identifier}."
-          )
-        }
-        throw DeltaErrors.deltaCannotVacuumManagedTable()
-      }
+      DeltaErrors.checkCatalogManagedTableOperationAllowed(
+        CatalogManagedTableMaintenanceOperation.DATA_CLEANUP,
+        snapshot,
+        table.catalogTable)
+
+      // By default, we will do full vacuum unless LITE vacuum conf is set
+      val isLiteVacuumEnabled = spark.sessionState.conf.getConf(DeltaSQLConf.LITE_VACUUM_ENABLED)
+      val defaultType = if (isLiteVacuumEnabled) VacuumType.LITE else VacuumType.FULL
+      val vacuumType = vacuumTypeOpt.map(VacuumType.withName).getOrElse(defaultType)
 
       val snapshotTombstoneRetentionMillis = DeltaLog.tombstoneRetentionMillis(snapshot.metadata)
-      val retentionMillis = retentionHours.map(h => TimeUnit.HOURS.toMillis(math.round(h)))
+      val retentionMillis = retentionHours.flatMap { h =>
+        val retentionArgument = TimeUnit.HOURS.toMillis(math.round(h))
+        // We ignore retention window argument unless the specified value is 0 hours.
+        if (spark.sessionState.conf.getConf(
+          DeltaSQLConf.DELTA_VACUUM_RETENTION_WINDOW_IGNORE_ENABLED) &&
+          retentionArgument != 0L) {
+          logWarning(s"Vacuum with retention threshold other than 0 hours is ignored." +
+            s" Please set ${DeltaConfigs.TOMBSTONE_RETENTION.key} table property to configure" +
+            s" the retention period.")
+          None
+        } else {
+          Some(retentionArgument)
+        }
+      }
       val deleteBeforeTimestamp = retentionMillis match {
         case Some(millis) => clock.getTimeMillis() - millis
         case _ => snapshot.minFileRetentionTimestamp
@@ -280,7 +214,11 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
         .getOrElse(spark.sessionState.conf.numShufflePartitions)
       val startTimeToIdentifyEligibleFiles = System.currentTimeMillis()
 
-      val validFiles =
+      val sourceTombstonesFromCommits = spark.sessionState.conf.getConf(
+        DeltaSQLConf.VACUUM_PROTECTION_SET_TOMBSTONES_FROM_COMMITS_ENABLED)
+
+
+      val validFilesResult =
         getValidFilesFromSnapshot(
           spark,
           basePath,
@@ -288,22 +226,34 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
           retentionMillis,
           hadoopConf,
           clock,
-          checkAbsolutePathOnly = false)
+          ValidFilesConfig(
+            checkAbsolutePathOnly = false,
+            performRetentionSafetyCheck = true,
+            relativizeIgnoreError = None,
+            dvDiscoveryDisabled = None,
+            sourceTombstonesFromCommits = sourceTombstonesFromCommits
+          )
+        )
+
+      val validFiles = validFilesResult.validFiles // Extract DataFrame
 
       val partitionColumns = snapshot.metadata.partitionSchema.fieldNames
       val parallelism = spark.sessionState.conf.parallelPartitionDiscoveryParallelism
-      val shouldIcebergMetadataDirBeHidden = UniversalFormat.icebergEnabled(snapshot.metadata)
-      // By default, we will do full vacuum unless LITE vacuum conf is set
-      val isLiteVacuumEnabled = spark.sessionState.conf.getConf(DeltaSQLConf.LITE_VACUUM_ENABLED)
-      val defaultType = if (isLiteVacuumEnabled) VacuumType.LITE else VacuumType.FULL
-      val vacuumType = vacuumTypeOpt.map(VacuumType.withName).getOrElse(defaultType)
+      val isAdaptiveMetadataTable =
+        AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)
+      val shouldIcebergMetadataDirBeHidden =
+         isAdaptiveMetadataTable || UniversalFormat.icebergEnabled(snapshot.metadata)
       val latestCommitVersionOutsideOfRetentionWindowOpt: Option[Long] =
         if (vacuumType == VacuumType.LITE) {
           try {
             val timestamp = new Timestamp(deleteBeforeTimestamp)
             val commit = new DeltaHistoryManager(deltaLog).getActiveCommitAtTime(
               timestamp, table.catalogTable, canReturnLastCommit = true, mustBeRecreatable = false)
-            Some(commit.version)
+            // A commit that landed after `snapshot` was loaded can be the active commit at the
+            // cutoff (e.g. with a zero retention). The commits to scan are resolved from
+            // `snapshot`, so stop at its version; the same value is persisted as the progress
+            // marker, and the next VACUUM picks up from there.
+            Some(math.min(commit.version, snapshot.version))
           } catch {
             case ex: DeltaErrors.TimestampEarlierThanCommitRetentionException => None
           }
@@ -325,25 +275,15 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
           getFilesFromDeltaLog(spark, snapshot, basePath, hadoopConf,
             latestCommitVersionOutsideOfRetentionWindowOpt)
         case _ =>
-          val files = DeltaFileOperations.recursiveListDirs(
-              spark,
-              Seq(basePath),
-              hadoopConf,
-              hiddenDirNameFilter =
-                DeltaTableUtils.isHiddenDirectory(
-                  partitionColumns, _, shouldIcebergMetadataDirBeHidden
-                ),
-              hiddenFileNameFilter =
-                DeltaTableUtils.isHiddenDirectory(
-                  partitionColumns, _, shouldIcebergMetadataDirBeHidden
-                ),
-              fileListingParallelism = Option(parallelism)
-            )
-            .map { f =>
-              // Below logic will make paths url-encoded
-              val path = pathStringtoUrlEncodedString(f.path)
-              SerializableFileStatus(path, f.length, f.isDir, f.modificationTime)
-            }
+          val files = getFilesFromFilesystem(
+            spark,
+            deltaLog,
+            snapshot,
+            hadoopConf,
+            shouldIcebergMetadataDirBeHidden,
+            applyHiddenFilters = true,
+            parallelism = Option(parallelism)
+          )
           (files, None, None)
           }
       val allFilesAndDirs = allFilesAndDirsWithDuplicates.groupByKey(_.path)
@@ -371,31 +311,9 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
           //   5. We subtract all the valid files and tombstones in our state
           //   6. We filter all paths with a count of 1, which will correspond to files not in the
           //      state, and empty directories. We can safely delete all of these
-          val canonicalizedBasePath = SparkPath.fromPathString(basePath).urlEncoded
-          val diff = allFilesAndDirs
-            .where(col("modificationTime") < deleteBeforeTimestamp || col("isDir"))
-            .mapPartitions { fileStatusIterator =>
-              val reservoirBase = new Path(basePath)
-              val fs = reservoirBase.getFileSystem(hadoopConf.value.value)
-              fileStatusIterator.flatMap { fileStatus =>
-                if (fileStatus.isDir) {
-                  Iterator.single(FileNameAndSize(
-                    relativize(urlEncodedStringToPath(fileStatus.path), fs,
-                      reservoirBase, isDir = true), 0L))
-                } else {
-                  val dirs = getAllSubdirs(canonicalizedBasePath, fileStatus.path, fs)
-                  val dirsWithSlash = dirs.map { p =>
-                    val relativizedPath = relativize(urlEncodedStringToPath(p), fs,
-                      reservoirBase, isDir = true)
-                    FileNameAndSize(relativizedPath, 0L)
-                  }
-                  dirsWithSlash ++ Iterator(
-                    FileNameAndSize(relativize(
-                      urlEncodedStringToPath(fileStatus.path), fs, reservoirBase, isDir = false),
-                      fileStatus.length))
-                }
-              }
-            }.groupBy(col("path")).agg(count(new Column("*")).as("count"),
+          val diff = includeRespectiveDirectoriesWithFilesAndSafetyCheck(
+              allFilesAndDirs, basePath, Some(deleteBeforeTimestamp), hadoopConf)
+            .groupBy(col("path")).agg(count(new Column("*")).as("count"),
               sum("length").as("length"))
             .join(validFiles, Seq("path"), "leftanti")
             .where(col("count") === 1)
@@ -452,8 +370,7 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
           }
           logVacuumStart(
             spark,
-            deltaLog,
-            path,
+            table,
             diffFiles,
             sizeOfDataToDelete,
             retentionMillis,
@@ -465,7 +382,7 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
               hadoopConf, parallelDeleteEnabled, parallelDeletePartitions)
           } catch {
             case t: Throwable =>
-              logVacuumEnd(deltaLog, spark, path, commandMetrics = commandMetrics)
+              logVacuumEnd(spark, table, commandMetrics = commandMetrics)
               throw t
           }
           val timeTakenForDelete = System.currentTimeMillis() - deleteStartTime
@@ -489,9 +406,8 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
             typeOfVacuum = vacuumType.toString)
           recordDeltaEvent(deltaLog, "delta.gc.stats", data = stats)
           logVacuumEnd(
-            deltaLog,
             spark,
-            path,
+            table,
             commandMetrics = commandMetrics,
             Some(filesDeleted),
             Some(dirCounts))
@@ -556,99 +472,28 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
       snapshot.version,
       latestCommitVersionOutsideOfRetentionWindowAsOfLastVacuumOpt
         .map(_ + 1).getOrElse(earliestCommitVersion))
-    val eligibleEndCommitVersion = latestCommitVersionOutsideOfRetentionWindow
+    // The unbackfilled commits in the range are resolved from `snapshot`, so the range must not
+    // reach past it. The caller already bounds the cutoff by the snapshot; this keeps the method
+    // safe on its own.
+    val eligibleEndCommitVersion =
+      math.min(latestCommitVersionOutsideOfRetentionWindow, snapshot.version)
 
     // If there are no additional commit files to look into, then
     // there is nothing to vacuum.
-    if (eligibleStartCommitVersion > latestCommitVersionOutsideOfRetentionWindow) {
+    if (eligibleStartCommitVersion > eligibleEndCommitVersion) {
       return (spark.emptyDataset[SerializableFileStatus], None, None)
     }
 
-    (getFilesFromDeltaLog(spark, deltaLog, basePath, hadoopConf,
-        eligibleStartCommitVersion, eligibleEndCommitVersion),
+    (getFilesFromDeltaLog(spark, snapshot, basePath, hadoopConf,
+        eligibleStartCommitVersion, eligibleEndCommitVersion, relativizeIgnoreError = None),
       Some(eligibleStartCommitVersion),
       Some(eligibleEndCommitVersion)
     )
   }
 
-/**
- * Returns eligible files to be deleted by looking at the delta log given the start and the end
- * commit versions.
- */
-  protected def getFilesFromDeltaLog(
-      spark: SparkSession,
-      deltaLog: DeltaLog,
-      basePath: String,
-      hadoopConf: Broadcast[SerializableConfiguration],
-      eligibleStartCommitVersion: Long,
-      eligibleEndCommitVersion: Long): Dataset[SerializableFileStatus] = {
-    import org.apache.spark.sql.delta.implicits._
-    // When coordinated commits are enabled, commit files could be found in _delta_log directory
-    // as well as in commit directory. We get the delta log files outside of the retention window
-    // from both the places.
-    val prefix = listingPrefix(deltaLog.logPath, eligibleStartCommitVersion)
-    val eligibleDeltaLogFilesFromDeltaLogDirectory =
-      deltaLog.store.listFrom(prefix, deltaLog.newDeltaHadoopConf)
-        .collect { case DeltaFile(f, deltaFileVersion) => (f, deltaFileVersion) }
-        .takeWhile(_._2 <= eligibleEndCommitVersion)
-        .toSeq
-
-    val fs = deltaLog.logPath.getFileSystem(deltaLog.newDeltaHadoopConf())
-    val commitDirPath = FileNames.commitDirPath(deltaLog.logPath)
-    val updatedStartCommitVersion =
-      eligibleDeltaLogFilesFromDeltaLogDirectory.lastOption.map(_._2)
-        .getOrElse(eligibleStartCommitVersion)
-    val eligibleDeltaLogFilesFromCommitDirectory = if (fs.exists(commitDirPath)) {
-      deltaLog.store
-        .listFrom(listingPrefix(commitDirPath, updatedStartCommitVersion),
-          deltaLog.newDeltaHadoopConf)
-        .collect { case UnbackfilledDeltaFile(f, deltaFileVersion, _) => (f, deltaFileVersion) }
-        .takeWhile(_._2 <= eligibleEndCommitVersion)
-        .toSeq
-    } else {
-      Seq.empty
-    }
-
-    val allDeltaLogFilesOutsideTheRetentionWindow = eligibleDeltaLogFilesFromDeltaLogDirectory ++
-      eligibleDeltaLogFilesFromCommitDirectory
-    val deltaLogFileIndex = DeltaLogFileIndex(DeltaLogFileIndex.COMMIT_FILE_FORMAT,
-      allDeltaLogFilesOutsideTheRetentionWindow.map(_._1)).get
-
-    val allActions = deltaLog.loadIndex(deltaLogFileIndex).as[SingleAction]
-    val nonCDFFiles = allActions
-      .where("remove IS NOT NULL")
-      .select(col("remove")
-      .as[RemoveFile])
-      .mapPartitions { iter =>
-        iter.flatMap { r =>
-          val modificationTime = r.deletionTimestamp.getOrElse(0L)
-          val dv = getDeletionVectorRelativePathAndSize(r).map { case (path, length) =>
-            SerializableFileStatus(path, length, isDir = false, modificationTime)
-          }
-          dv.iterator ++ Iterator.single(SerializableFileStatus(
-            r.path, r.size.getOrElse(0L), isDir = false, modificationTime))
-        }
-      }
-      .as[SerializableFileStatus]
-    val cdfFiles = allActions
-      .where("cdc IS NOT NULL")
-      .select(col("cdc")
-      .as[AddCDCFile])
-      .map(cdc => SerializableFileStatus(cdc.path, cdc.size, isDir = false, modificationTime = 0L))
-
-    val relativizeIgnoreError =
-      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_VACUUM_RELATIVIZE_IGNORE_ERROR)
-    nonCDFFiles.union(cdfFiles).mapPartitions { iter =>
-      val reservoirBase = new Path(basePath)
-      val fs = reservoirBase.getFileSystem(hadoopConf.value.value)
-      iter.flatMap { f =>
-        // if file path is outside of the table base path, those files are not considered as they
-        // are not part of this table. Shallow clone is one example where this happens.
-        getRelativePath(f.path, fs, reservoirBase, relativizeIgnoreError)
-          .map(SerializableFileStatus(_, f.length, f.isDir, f.modificationTime))
-      }
-    }
-  }
+  case class ValidFilesResult(
+    validFiles: DataFrame
+  )
 }
 
 trait VacuumCommandImpl extends DeltaCommand {
@@ -662,7 +507,7 @@ trait VacuumCommandImpl extends DeltaCommand {
    */
   private def shouldLogVacuum(
       spark: SparkSession,
-      deltaLog: DeltaLog,
+      table: DeltaTableV2,
       hadoopConf: Configuration,
       path: Path): Boolean = {
     val logVacuumConf = spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_VACUUM_LOGGING_ENABLED)
@@ -671,6 +516,7 @@ trait VacuumCommandImpl extends DeltaCommand {
       return logVacuumConf.get
     }
 
+    val deltaLog = table.deltaLog
     val logStore = deltaLog.store
 
     try {
@@ -689,8 +535,7 @@ trait VacuumCommandImpl extends DeltaCommand {
    * Record Vacuum specific metrics in the commit log at the START of vacuum.
    *
    * @param spark - spark session
-   * @param deltaLog - DeltaLog of the table
-   * @param path - the (data) path to the root of the table
+   * @param table - the delta table
    * @param diff - the list of paths (files, directories) that are safe to delete
    * @param sizeOfDataToDelete - the amount of data (bytes) to be deleted
    * @param specifiedRetentionMillis - the optional override retention period (millis) to keep
@@ -699,32 +544,34 @@ trait VacuumCommandImpl extends DeltaCommand {
    */
   protected def logVacuumStart(
       spark: SparkSession,
-      deltaLog: DeltaLog,
-      path: Path,
+      table: DeltaTableV2,
       diff: Dataset[String],
       sizeOfDataToDelete: Long,
       specifiedRetentionMillis: Option[Long],
       defaultRetentionMillis: Long): Unit = {
+    val deltaLog = table.deltaLog
     logInfo(
       log"Deleting untracked files and empty directories in " +
-      log"${MDC(DeltaLogKeys.PATH, path)}. The amount " +
+      log"${MDC(DeltaLogKeys.PATH, deltaLog.dataPath)}. The amount " +
       log"of data to be deleted is ${MDC(DeltaLogKeys.NUM_BYTES, sizeOfDataToDelete)} (in bytes)"
       )
 
     // We perform an empty commit in order to record information about the Vacuum
-    if (shouldLogVacuum(spark, deltaLog, deltaLog.newDeltaHadoopConf(), path)) {
+    if (shouldLogVacuum(spark, table, deltaLog.newDeltaHadoopConf(), deltaLog.dataPath)) {
       val checkEnabled =
         spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_VACUUM_RETENTION_CHECK_ENABLED)
-      val txn = deltaLog.startTransaction()
+      // Count before starting the transaction. The count runs a Spark job that can take a long
+      // time on large tables, and a metadata change committed while the transaction is open makes
+      // this empty commit fail with a MetadataChangedException.
+      val numFilesToDelete = diff.count()
       val metrics = Map[String, SQLMetric](
         "numFilesToDelete" -> createMetric(spark.sparkContext, "number of files to deleted"),
         "sizeOfDataToDelete" -> createMetric(spark.sparkContext,
           "The total amount of data to be deleted in bytes")
       )
-      metrics("numFilesToDelete").set(diff.count())
+      metrics("numFilesToDelete").set(numFilesToDelete)
       metrics("sizeOfDataToDelete").set(sizeOfDataToDelete)
-      txn.registerSQLMetrics(spark, metrics)
-      val version = txn.commit(actions = Seq(), DeltaOperations.VacuumStart(
+      val version = commitWithRetries(spark, table, metrics, DeltaOperations.VacuumStart(
         checkEnabled,
         specifiedRetentionMillis,
         defaultRetentionMillis
@@ -736,25 +583,23 @@ trait VacuumCommandImpl extends DeltaCommand {
   /**
    * Record Vacuum specific metrics in the commit log at the END of vacuum.
    *
-   * @param deltaLog - DeltaLog of the table
    * @param spark - spark session
-   * @param path - the (data) path to the root of the table
+   * @param table - the delta table
    * @param filesDeleted - if the vacuum completed this will contain the number of files deleted.
    *                       if the vacuum failed, this will be None.
    * @param dirCounts - if the vacuum completed this will contain the number of directories
    *                    vacuumed. if the vacuum failed, this will be None.
    */
   protected def logVacuumEnd(
-      deltaLog: DeltaLog,
       spark: SparkSession,
-      path: Path,
+      table: DeltaTableV2,
       commandMetrics: Map[String, SQLMetric],
       filesDeleted: Option[Long] = None,
       dirCounts: Option[Long] = None): Unit = {
-    if (shouldLogVacuum(spark, deltaLog, deltaLog.newDeltaHadoopConf(), path)) {
-      val txn = deltaLog.startTransaction()
+    val deltaLog = table.deltaLog
+    if (shouldLogVacuum(spark, table, deltaLog.newDeltaHadoopConf(), deltaLog.dataPath)) {
       val status = if (filesDeleted.isEmpty && dirCounts.isEmpty) { "FAILED" } else { "COMPLETED" }
-      if (filesDeleted.nonEmpty && dirCounts.nonEmpty) {
+      val endMetrics = if (filesDeleted.nonEmpty && dirCounts.nonEmpty) {
         // Populate top level metrics.
         commandMetrics.get("numDeletedFiles").foreach(_.set(filesDeleted.get))
         commandMetrics.get("numVacuumedDirectories").foreach(_.set(dirCounts.get))
@@ -767,9 +612,11 @@ trait VacuumCommandImpl extends DeltaCommand {
         )
         metrics("numDeletedFiles").set(filesDeleted.get)
         metrics("numVacuumedDirectories").set(dirCounts.get)
-        txn.registerSQLMetrics(spark, metrics)
+        metrics
+      } else {
+        Map.empty[String, SQLMetric]
       }
-      val version = txn.commit(actions = Seq(), DeltaOperations.VacuumEnd(
+      val version = commitWithRetries(spark, table, endMetrics, DeltaOperations.VacuumEnd(
         status
       ))
       setCommitClock(deltaLog, version)
@@ -780,6 +627,36 @@ trait VacuumCommandImpl extends DeltaCommand {
         s"of ${dirCounts.get} directories.")
     }
   }
+
+  /**
+   * Commits the empty VACUUM START or VACUUM END commit. These commits only record the VACUUM in
+   * the table history. If the commit fails with a [[MetadataChangedException]], commit again, at
+   * most [[DeltaSQLConf.DELTA_VACUUM_COMMIT_MAX_RETRIES]] times. Each attempt starts a new
+   * transaction, so a retry reads the latest snapshot, which includes the concurrent change.
+   *
+   * @return the committed version
+   */
+  private def commitWithRetries(
+      spark: SparkSession,
+      table: DeltaTableV2,
+      metrics: Map[String, SQLMetric],
+      operation: DeltaOperations.Operation): Long = {
+    def commit(retriesRemaining: Int): Long = {
+      val txn = table.startTransaction()
+      txn.registerSQLMetrics(spark, metrics)
+      try {
+        txn.commit(actions = Seq(), operation)
+      } catch {
+        case _: MetadataChangedException if retriesRemaining > 0 =>
+          logInfo(log"Retrying the ${MDC(DeltaLogKeys.OP_NAME, operation.name)} commit on " +
+            log"${MDC(DeltaLogKeys.PATH, table.deltaLog.dataPath)} after a concurrent change " +
+            log"to the table metadata.")
+          commit(retriesRemaining - 1)
+      }
+    }
+    commit(spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_VACUUM_COMMIT_MAX_RETRIES))
+  }
+
   protected def setCommitClock(deltaLog: DeltaLog, version: Long) = {
     // This is done to make sure that the commit timestamp reflects the one provided by the clock
     // object.
@@ -850,7 +727,8 @@ trait VacuumCommandImpl extends DeltaCommand {
       fs: FileSystem,
       basePath: Path,
       relativizeIgnoreError: Boolean): Option[String] = {
-    getRelativePath(action.path, fs, basePath, relativizeIgnoreError)
+    getRelativePath(action.path, fs, basePath,
+      relativizeIgnoreError = relativizeIgnoreError)
   }
   /** Returns the relative path of a file or None if the file lives outside of the table. */
   protected def getRelativePath(
@@ -885,7 +763,8 @@ trait VacuumCommandImpl extends DeltaCommand {
       relativizeIgnoreError: Boolean,
       dvDiscoveryDisabled: Boolean
   ): Seq[String] = {
-    val paths = getActionRelativePath(action, fs, basePath, relativizeIgnoreError)
+    val paths = getActionRelativePath(action, fs, basePath,
+        relativizeIgnoreError = relativizeIgnoreError)
       .map {
         relativePath =>
         Seq(relativePath) ++ getAllSubdirs("/", relativePath, fs)
@@ -912,7 +791,7 @@ trait VacuumCommandImpl extends DeltaCommand {
 
     dv match {
       case Some(dv) if dv.isOnDisk =>
-        if (dv.isRelative) {
+        if (dv.isUuidRelative || dv.isUnencodedRelative) {
           // We actually want a relative path here.
           Some((pathToUrlEncodedString(dv.absolutePath(new Path("."))), dv.sizeInBytes))
         } else {
@@ -922,6 +801,405 @@ trait VacuumCommandImpl extends DeltaCommand {
         }
       case None => None
     }
+  }
+
+  // Utility methods for use by VacuumCommand and other commands
+
+  /**
+   * Additional check on retention duration to prevent people from shooting themselves in the foot.
+   */
+  protected def checkRetentionPeriodSafety(
+      spark: SparkSession,
+      retentionMs: Option[Long],
+      configuredRetention: Long): Unit = {
+    if (retentionMs.exists(_ < 0)) {
+      throw DeltaErrors.vacuumRetentionPeriodNegative()
+    }
+    val checkEnabled =
+      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_VACUUM_RETENTION_CHECK_ENABLED)
+    val retentionSafe = retentionMs.forall(_ >= configuredRetention)
+    var configuredRetentionHours = TimeUnit.MILLISECONDS.toHours(configuredRetention)
+    if (TimeUnit.HOURS.toMillis(configuredRetentionHours) < configuredRetention) {
+      configuredRetentionHours += 1
+    }
+    if (checkEnabled && !retentionSafe) {
+      throw DeltaErrors.vacuumRetentionPeriodTooShort(configuredRetentionHours)
+    }
+  }
+
+  /**
+   * Configuration for getValidFilesFromSnapshot behavior.
+   *
+   * @param checkAbsolutePathOnly If true, filters out files not in table path (for clones)
+   * @param performRetentionSafetyCheck If true, validates retention period is safe
+   * @param relativizeIgnoreError If None, reads from config; if Some(value), uses that value
+   * @param dvDiscoveryDisabled If None, reads from config+test; if Some(value), uses that value
+   * @param sourceTombstonesFromCommits When true, RemoveFile tombstones are NOT emitted from the
+   *                                    reconstructed snapshot state; the "files removed within the
+   *                                    retention window" part of the protection set is instead
+   *                                    sourced from commit traversal, removing Vacuum's dependency
+   *                                    on checkpoints carrying tombstones.
+   */
+  case class ValidFilesConfig(
+    checkAbsolutePathOnly: Boolean,
+    performRetentionSafetyCheck: Boolean,
+    relativizeIgnoreError: Option[Boolean],
+    dvDiscoveryDisabled: Option[Boolean],
+    sourceTombstonesFromCommits: Boolean
+  )
+
+  /**
+   * Returns eligible files (RemoveFile + CDC) from a range of commit versions.
+   *
+   * @param relativizeIgnoreError If None, reads from config; if Some(value), uses that value
+   */
+  protected def getFilesFromDeltaLog(
+      spark: SparkSession,
+      snapshot: Snapshot,
+      basePath: String,
+      hadoopConf: Broadcast[SerializableConfiguration],
+      eligibleStartCommitVersion: Long,
+      eligibleEndCommitVersion: Long,
+      relativizeIgnoreError: Option[Boolean]): Dataset[SerializableFileStatus] = {
+    import org.apache.spark.sql.delta.implicits._
+    val allActions = new DeltaHistoryManager(snapshot.deltaLog)
+      .getAllCommittedFileActions(eligibleStartCommitVersion, eligibleEndCommitVersion, snapshot)
+    val nonCDFFiles = allActions
+      .where("remove IS NOT NULL")
+      .select(col("remove")
+      .as[RemoveFile])
+      .mapPartitions { iter =>
+        iter.flatMap { r =>
+          val modificationTime = r.deletionTimestamp.getOrElse(0L)
+          val dv = getDeletionVectorRelativePathAndSize(r).map { case (path, length) =>
+            SerializableFileStatus(path, length, isDir = false, modificationTime)
+          }
+          dv.iterator ++ Iterator.single(SerializableFileStatus(
+            r.path, r.size.getOrElse(0L), isDir = false, modificationTime))
+        }
+      }
+      .as[SerializableFileStatus]
+    val cdfFiles = allActions
+      .where("cdc IS NOT NULL")
+      .select(col("cdc")
+      .as[AddCDCFile])
+      .map(cdc => SerializableFileStatus(cdc.path, cdc.size, isDir = false, modificationTime = 0L))
+
+    val relativizeIgnoreErrorValue = relativizeIgnoreError.getOrElse(
+      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_VACUUM_RELATIVIZE_IGNORE_ERROR)
+    )
+    nonCDFFiles.union(cdfFiles).mapPartitions { iter =>
+      val tableBasePath = new Path(basePath)
+      val fs = tableBasePath.getFileSystem(hadoopConf.value.value)
+      iter.flatMap { f =>
+        // if file path is outside of the table base path, those files are not considered as they
+        // are not part of this table. Shallow clone is one example where this happens.
+        getRelativePath(f.path, fs, tableBasePath,
+            relativizeIgnoreError = relativizeIgnoreErrorValue)
+          .map(SerializableFileStatus(_, f.length, f.isDir, f.modificationTime))
+      }
+    }
+  }
+
+  /**
+   * Returns files from filesystem via recursive directory listing.
+   *
+   * @param spark SparkSession
+   * @param deltaLog DeltaLog for the table
+   * @param snapshot Current snapshot
+   * @param hadoopConf Hadoop configuration
+   * @param shouldIcebergMetadataDirBeHidden Whether to hide Iceberg metadata directories
+   * @param applyHiddenFilters If true, excludes hidden directories (_delta_log, etc.).
+   * @param parallelism Optional parallelism for file listing
+   * @return Dataset of SerializableFileStatus with url-encoded relative paths
+   */
+  protected def getFilesFromFilesystem(
+      spark: SparkSession,
+      deltaLog: DeltaLog,
+      snapshot: Snapshot,
+      hadoopConf: Broadcast[SerializableConfiguration],
+      shouldIcebergMetadataDirBeHidden: Boolean,
+      applyHiddenFilters: Boolean,
+      parallelism: Option[Int]): Dataset[SerializableFileStatus] = {
+    import org.apache.spark.sql.delta.implicits._
+
+    val basePath = deltaLog.dataPath.toString
+    val partitionColumns = snapshot.metadata.partitionColumns
+
+    val (hiddenDirFilter, hiddenFileFilter) = if (applyHiddenFilters) {
+      // Apply filters to exclude _delta_log and other hidden directories
+      val filter = DeltaTableUtils.isHiddenDirectory(
+        partitionColumns, _: String, shouldIcebergMetadataDirBeHidden)
+      (filter, filter)
+    } else {
+      // Include all directories and files
+      ((_: String) => false, (_: String) => false)
+    }
+
+    // Use DeltaFileOperations.recursiveListDirs
+    val files = DeltaFileOperations.recursiveListDirs(
+      spark,
+      Seq(basePath),
+      hadoopConf,
+      hiddenDirNameFilter = hiddenDirFilter,
+      hiddenFileNameFilter = hiddenFileFilter,
+      fileListingParallelism = parallelism
+    )
+      .map { f =>
+        // Make paths url-encoded (same pattern as VacuumCommand)
+        val path = pathStringtoUrlEncodedString(f.path)
+        SerializableFileStatus(path, f.length, f.isDir, f.modificationTime)
+      }
+
+    files
+  }
+
+
+  /**
+   * Helper to compute all valid files based on basePath and Snapshot provided.
+   * Returns a DataFrame with a single column "path" containing all files that should be
+   * protected from vacuum (active files, tombstones in retention, DVs, subdirs, etc.)
+   *
+   * @param config Configuration for behavior customization
+   */
+  protected def getValidFilesFromSnapshot(
+      spark: SparkSession,
+      basePath: String,
+      snapshot: Snapshot,
+      retentionMillis: Option[Long],
+      hadoopConf: Broadcast[SerializableConfiguration],
+      clock: Clock,
+      config: ValidFilesConfig): VacuumCommand.ValidFilesResult = {
+    import org.apache.spark.sql.delta.implicits._
+    require(snapshot.version >= 0, "No state defined for this table. Is this really " +
+      "a Delta table? Refusing to garbage collect.")
+
+    val snapshotTombstoneRetentionMillis = DeltaLog.tombstoneRetentionMillis(snapshot.metadata)
+
+    // Safety check only for vacuum (not for read-only metrics)
+    if (config.performRetentionSafetyCheck) {
+      checkRetentionPeriodSafety(spark, retentionMillis, snapshotTombstoneRetentionMillis)
+    }
+
+    val deleteBeforeTimestamp = retentionMillis match {
+      case Some(millis) => clock.getTimeMillis() - millis
+      case _ => snapshot.minFileRetentionTimestamp
+    }
+
+    // Use provided values or read from config
+    val relativizeIgnoreErrorValue = config.relativizeIgnoreError.getOrElse(
+      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_VACUUM_RELATIVIZE_IGNORE_ERROR)
+    )
+    val dvDiscoveryDisabledValue = config.dvDiscoveryDisabled.getOrElse(
+      DeltaUtils.isTesting && spark.sessionState.conf.getConf(
+        DeltaSQLConf.FAST_DROP_FEATURE_DV_DISCOVERY_IN_VACUUM_DISABLED)
+    )
+
+    val canonicalizedBasePath = SparkPath.fromPathString(basePath).urlEncoded
+
+
+    // Source the "removed within retention" protection files from commit traversal
+    // rather than the reconstructed checkpoint state when either the conf opts in, or the table
+    // supports the Adaptive Metadata Tree (AMT / Delta on Iceberg V4) feature -- V4 checkpoints
+    // do not carry tombstones, so the checkpoint state cannot supply them. Evaluated per snapshot
+    // so the base table and each clone independently pick the right source for their own protocol.
+    // Keyed on AMT support, not on AMT writes: a table whose AMT writes are off (a downgrading
+    // table) can still be reconstructed from an AMT tree that carries no tombstones.
+    val sourceTombstonesFromCommits = config.sourceTombstonesFromCommits ||
+      AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)
+
+    val files = snapshot.stateDS.mapPartitions { actions =>
+      val reservoirBase = new Path(basePath)
+      val fs = reservoirBase.getFileSystem(hadoopConf.value.value)
+      actions.flatMap {
+        _.unwrap match {
+          // When tombstones are sourced from commit traversal instead of checkpoint state,
+          // do not emit any RemoveFile-derived paths from the reconstructed state here.
+          case _: RemoveFile if sourceTombstonesFromCommits => Nil
+          // Existing tables may not store canonicalized paths, so we check both the canonicalized
+          // and non-canonicalized paths to ensure we don't accidentally delete wrong files.
+          case fa: FileAction if config.checkAbsolutePathOnly &&
+            !fa.path.contains(basePath) && !fa.path.contains(canonicalizedBasePath) => Nil
+          case tombstone: RemoveFile if tombstone.delTimestamp < deleteBeforeTimestamp => Nil
+          case fa: FileAction =>
+            getValidRelativePathsAndSubdirs(
+              fa,
+              fs,
+              reservoirBase,
+              relativizeIgnoreErrorValue,
+              dvDiscoveryDisabledValue
+            )
+          case _ => Nil
+        }
+      }
+    }
+
+    val validFilesFromSnapshot = files
+    .toDF("path")
+    // When tombstones are excluded from the reconstructed state above, source the
+    // "files removed within the retention window" part of the protection set by
+    // traversing this snapshot's own commits in [ECV .. snapshot.version], where ECV is the
+    // earliest commit within the retention window. This makes the protection set independent of
+    // checkpoints carrying tombstones, and applies uniformly to the base table and to each
+    // clone snapshot (each uses its own deltaLog and retention window).
+    // Note: We don't have to protect tombstones part of a commit exactly at deleteBeforeTimestamp
+    // as time-travel to that version doesn't need to access those tombstones files as they are
+    // no longer part of table snapshot at that version.
+    val validFiles = if (sourceTombstonesFromCommits) {
+      val cloneOrBaseDeltaLog = snapshot.deltaLog
+      val tombstoneStartVersion =
+        try {
+          val commit = new DeltaHistoryManager(cloneOrBaseDeltaLog).getActiveCommitAtTime(
+            new Timestamp(deleteBeforeTimestamp),
+            catalogTableOpt = None,
+            canReturnLastCommit = true,
+            mustBeRecreatable = false)
+          commit.version + 1
+        } catch {
+          case _: DeltaErrors.TimestampEarlierThanCommitRetentionException =>
+            DeltaHistoryManager.getEarliestDeltaFile(cloneOrBaseDeltaLog)
+        }
+      validFilesFromSnapshot
+        .union(getTombstoneProtectionFromCommits(
+          snapshot, basePath, hadoopConf,
+          startVersion = tombstoneStartVersion,
+          endVersion = snapshot.version,
+          deleteBeforeTimestamp = deleteBeforeTimestamp,
+          relativizeIgnoreErrorValue = relativizeIgnoreErrorValue,
+          dvDiscoveryDisabledValue = dvDiscoveryDisabledValue
+          , checkAbsolutePathOnly = config.checkAbsolutePathOnly))
+    } else {
+      validFilesFromSnapshot
+    }
+    VacuumCommand.ValidFilesResult(
+      validFiles
+      )
+  }
+
+  /**
+   * Returns the protection-set paths for files removed within the retention window, sourced via
+   * [[DeltaHistoryManager.getRemoveFileActions]] rather than from the reconstructed checkpoint
+   * state. Used when
+   * [[DeltaSQLConf.VACUUM_PROTECTION_SET_TOMBSTONES_FROM_COMMITS_ENABLED]] is set.
+   *
+   * @param checkAbsolutePathOnly When true (clone snapshots), tombstones whose paths are not under
+   *                              the base path are ignored rather than relativized, matching the
+   *                              reconstructed-state path in [[getValidFilesFromSnapshot]].
+   * @return a DataFrame with a single `path` column of url-encoded, table-relative paths.
+   */
+  // scalastyle:off argcount
+  protected def getTombstoneProtectionFromCommits(
+      snapshot: Snapshot,
+      basePath: String,
+      hadoopConf: Broadcast[SerializableConfiguration],
+      startVersion: Long,
+      endVersion: Long,
+      deleteBeforeTimestamp: Long,
+      relativizeIgnoreErrorValue: Boolean,
+      dvDiscoveryDisabledValue: Boolean
+      , checkAbsolutePathOnly: Boolean): DataFrame = {
+    // scalastyle:on argcount
+    import org.apache.spark.sql.delta.implicits._
+
+    if (startVersion > endVersion) {
+      // Empty retention range: no commits to source tombstones from.
+      return SparkSession.active.emptyDataset[String].toDF("path")
+    }
+
+    // For clone snapshots (checkAbsolutePathOnly), drop tombstones whose paths are not under the
+    // table base path -- these point at another filesystem (e.g. a cross-bucket shallow clone) and
+    // must be ignored rather than relativized, matching the reconstructed-state path in
+    // getValidFilesFromSnapshot. Existing tables may not store canonicalized paths, so check both.
+    val canonicalizedBasePath = SparkPath.fromPathString(basePath).urlEncoded
+
+    val tombstones = new DeltaHistoryManager(snapshot.deltaLog)
+      .getRemoveFileActions(startVersion, endVersion, snapshot)
+      .filter(_.delTimestamp >= deleteBeforeTimestamp)
+
+    tombstones.mapPartitions { removes =>
+      val reservoirBase = new Path(basePath)
+      val fs = reservoirBase.getFileSystem(hadoopConf.value.value)
+      removes.flatMap { remove =>
+        if (checkAbsolutePathOnly &&
+            !remove.path.contains(basePath) && !remove.path.contains(canonicalizedBasePath)) {
+          Nil
+        } else {
+          getValidRelativePathsAndSubdirs(
+            remove,
+            fs,
+            reservoirBase,
+            relativizeIgnoreErrorValue,
+            dvDiscoveryDisabledValue
+          )
+        }
+      }
+    }.toDF("path")
+  }
+
+  /**
+   * Expands files into their parent directories.
+   * Used by both VacuumCommand (for deletion).
+   *
+   * For each file, this creates entries for all parent directories.
+   * The caller must then aggregate and perform safety checks:
+   * 1. GroupBy path and aggregate (count, sum length, max modificationTime)
+   * 2. Join with validFiles (leftanti) to remove protected files
+   * 3. Filter where count === 1 (safety check - only unique paths are safe to delete)
+   *
+   * @param files Dataset of files to process
+   * @param basePath Base path of the table
+   * @param deleteBeforeTimestamp If Some(timestamp), filters files by modificationTime
+   *                              < timestamp (for VacuumCommand). If None, includes all files
+   *                              regardless of time.
+   * @param hadoopConf Hadoop configuration
+   *
+   * @return DataFrame with schema (path: String, length: Long,
+   *         isDir: Boolean, modificationTime: Long)
+   *         The caller should groupBy, aggregate, join with validFiles, then filter count === 1
+   */
+  protected def includeRespectiveDirectoriesWithFilesAndSafetyCheck(
+      files: Dataset[SerializableFileStatus],
+      basePath: String,
+      deleteBeforeTimestamp: Option[Long],
+      hadoopConf: Broadcast[SerializableConfiguration]
+  ): DataFrame = {
+    import org.apache.spark.sql.functions.col
+
+    implicit val serializableFileStatusEncoder =
+      org.apache.spark.sql.Encoders.product[SerializableFileStatus]
+
+    val canonicalizedBasePath = SparkPath.fromPathString(basePath).urlEncoded
+
+    val filteredFiles = deleteBeforeTimestamp match {
+      case Some(timestamp) =>
+        files.where(col("modificationTime") < timestamp || col("isDir"))
+      case None =>
+        files
+    }
+
+    filteredFiles
+      .mapPartitions { fileStatusIterator =>
+        val reservoirBase = new Path(basePath)
+        val fs = reservoirBase.getFileSystem(hadoopConf.value.value)
+        fileStatusIterator.flatMap { fileStatus =>
+          if (fileStatus.isDir) {
+            Iterator.single(SerializableFileStatus(
+              relativize(urlEncodedStringToPath(fileStatus.path), fs,
+                reservoirBase, isDir = true), 0L, isDir = true, fileStatus.modificationTime))
+          } else {
+            val dirs = getAllSubdirs(canonicalizedBasePath, fileStatus.path, fs)
+            val dirsWithSlash = dirs.map { p =>
+              val relativizedPath = relativize(urlEncodedStringToPath(p), fs,
+                reservoirBase, isDir = true)
+              SerializableFileStatus(relativizedPath, 0L, isDir = true, fileStatus.modificationTime)
+            }
+            dirsWithSlash ++ Iterator(
+              SerializableFileStatus(relativize(
+                urlEncodedStringToPath(fileStatus.path), fs, reservoirBase, isDir = false),
+                fileStatus.length, isDir = false, fileStatus.modificationTime))
+          }
+        }
+      }.toDF()
   }
 }
 

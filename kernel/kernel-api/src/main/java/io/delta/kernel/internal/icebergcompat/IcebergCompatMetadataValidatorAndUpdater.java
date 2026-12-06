@@ -33,6 +33,7 @@ import io.delta.kernel.utils.DataFileStatus;
 import java.util.*;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Contains interfaces and common utility classes for defining the iceberg conversion compatibility
@@ -77,21 +78,28 @@ public abstract class IcebergCompatMetadataValidatorAndUpdater {
     final boolean isCreatingNewTable;
     final Metadata newMetadata;
     final Protocol newProtocol;
+    /**
+     * The protocol from the previous snapshot, used to guard against concurrent writers that may
+     * have enabled incompatible features (e.g. deletion vectors). Empty for new tables.
+     */
+    final Optional<Protocol> prevProtocol;
 
     public IcebergCompatInputContext(
         String compatFeatureName,
         boolean isCreatingNewTable,
         Metadata newMetadata,
-        Protocol newProtocol) {
+        Protocol newProtocol,
+        Optional<Protocol> prevProtocol) {
       this.compatFeatureName = compatFeatureName;
       this.isCreatingNewTable = isCreatingNewTable;
       this.newMetadata = newMetadata;
       this.newProtocol = newProtocol;
+      this.prevProtocol = prevProtocol;
     }
 
     public IcebergCompatInputContext withUpdatedMetadata(Metadata newMetadata) {
       return new IcebergCompatInputContext(
-          compatFeatureName, isCreatingNewTable, newMetadata, newProtocol);
+          compatFeatureName, isCreatingNewTable, newMetadata, newProtocol, prevProtocol);
     }
   }
 
@@ -264,12 +272,17 @@ public abstract class IcebergCompatMetadataValidatorAndUpdater {
               MapType.class,
               StructType.class));
 
+  private static final Set<Class<? extends DataType>> V3_SUPPORTED_TYPES =
+      Stream.concat(
+              V2_SUPPORTED_TYPES.stream(),
+              Stream.of(VariantType.class, GeometryType.class, GeographyType.class))
+          .collect(Collectors.toSet());
+
   protected static final IcebergCompatCheck V2_CHECK_HAS_SUPPORTED_TYPES =
       hasOnlySupportedTypes(V2_SUPPORTED_TYPES);
 
   protected static final IcebergCompatCheck V3_CHECK_HAS_SUPPORTED_TYPES =
-      // todo: add VariantType once it is supported
-      hasOnlySupportedTypes(V2_SUPPORTED_TYPES);
+      hasOnlySupportedTypes(V3_SUPPORTED_TYPES);
 
   // These are the common supported partition types for both Iceberg compat V2 and V3
   protected static final IcebergCompatCheck CHECK_HAS_ALLOWED_PARTITION_TYPES =
@@ -315,7 +328,18 @@ public abstract class IcebergCompatMetadataValidatorAndUpdater {
 
   protected static final IcebergCompatCheck CHECK_HAS_NO_DELETION_VECTORS =
       (inputContext) -> {
-        if (inputContext.newProtocol.supportsFeature(DELETION_VECTORS_RW_FEATURE)) {
+        // Check both newProtocol and prevProtocol as defense-in-depth against cases where
+        // the previous snapshot already had deletion vectors enabled. This matches Spark's
+        // CheckDeletionVectorDisabled which checks both prevSnapshot and newestProtocol.
+        // Note: the conflict checker may also catch concurrent DV enablement at commit time.
+        boolean dvInNewProtocol =
+            inputContext.newProtocol.supportsFeature(DELETION_VECTORS_RW_FEATURE);
+        boolean dvInPrevProtocol =
+            inputContext
+                .prevProtocol
+                .map(prev -> prev.supportsFeature(DELETION_VECTORS_RW_FEATURE))
+                .orElse(false);
+        if (dvInNewProtocol || dvInPrevProtocol) {
           throw DeltaErrors.icebergCompatIncompatibleTableFeatures(
               inputContext.compatFeatureName, Collections.singleton(DELETION_VECTORS_RW_FEATURE));
         }
@@ -441,17 +465,14 @@ public abstract class IcebergCompatMetadataValidatorAndUpdater {
   protected static void blockConfigChangeOnExistingTable(
       TableConfig<Boolean> tableConfig,
       Map<String, String> oldConfig,
-      Map<String, String> newConfig,
-      boolean isNewTable) {
-    if (!isNewTable) {
-      boolean wasEnabled = tableConfig.fromMetadata(oldConfig);
-      boolean isEnabled = tableConfig.fromMetadata(newConfig);
-      if (!wasEnabled && isEnabled) {
-        throw DeltaErrors.enablingIcebergCompatFeatureOnExistingTable(tableConfig.getKey());
-      }
-      if (wasEnabled && !isEnabled) {
-        throw DeltaErrors.disablingIcebergCompatFeatureOnExistingTable(tableConfig.getKey());
-      }
+      Map<String, String> newConfig) {
+    boolean wasEnabled = tableConfig.fromMetadata(oldConfig);
+    boolean isEnabled = tableConfig.fromMetadata(newConfig);
+    if (!wasEnabled && isEnabled) {
+      throw DeltaErrors.enablingIcebergCompatFeatureOnExistingTable(tableConfig.getKey());
+    }
+    if (wasEnabled && !isEnabled) {
+      throw DeltaErrors.disablingIcebergCompatFeatureOnExistingTable(tableConfig.getKey());
     }
   }
 }

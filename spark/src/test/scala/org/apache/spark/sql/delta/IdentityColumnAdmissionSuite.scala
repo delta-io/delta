@@ -21,6 +21,8 @@ import java.io.{File, FileNotFoundException, PrintWriter}
 import org.apache.spark.sql.delta.GeneratedAsIdentityType.GeneratedAlways
 import org.apache.spark.sql.delta.actions.RemoveFile
 import org.apache.spark.sql.delta.sources.{DeltaSourceUtils, DeltaSQLConf}
+import org.apache.spark.sql.delta.test.DeltaTestImplicits._
+import org.apache.spark.sql.delta.test.shims.StreamingTestShims.MemoryStream
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkConf, SparkException}
@@ -28,7 +30,6 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.execution.streaming.MemoryStream
 import org.apache.spark.sql.streaming.{StreamingQueryException, Trigger}
 import org.apache.spark.sql.types.{DoubleType, IntegerType, LongType}
 import org.apache.spark.util.Utils
@@ -271,6 +272,9 @@ trait IdentityColumnAdmissionSuiteBase
       withTempDir { checkpointDir =>
         val ex = intercept[StreamingQueryException] {
           val stream = MemoryStream[Int]
+          // AvailableNow snapshots the source data when the query starts, so enqueue data first.
+          // Otherwise, the query can finish before exercising the identity column write.
+          stream.addData(1 to 10)
           val q = stream
             .toDF
             .map(_ => Tuple2(1L, 1))
@@ -281,7 +285,6 @@ trait IdentityColumnAdmissionSuiteBase
             .option("checkpointLocation", checkpointDir.getCanonicalPath)
             .trigger(Trigger.AvailableNow)
             .start(path)
-          stream.addData(1 to 10)
           q.processAllAvailable()
           q.stop()
         }

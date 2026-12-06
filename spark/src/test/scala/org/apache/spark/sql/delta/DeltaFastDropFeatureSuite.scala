@@ -28,6 +28,7 @@ import org.apache.spark.sql.delta.commands.DeltaReorgTableCommand
 import org.apache.spark.sql.delta.deletionvectors.{RoaringBitmapArray, RoaringBitmapArrayFormat}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
+import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.util.DeltaFileOperations
 import org.apache.hadoop.fs.Path
 
@@ -634,7 +635,7 @@ class DeltaFastDropFeatureSuite
     val snapshot = log.update()
     val dvPath = DeletionVectorDescriptor
       .urlEncodedRelativePathIfExists(col("deletionVector"), log.dataPath)
-    val isDVTombstone = DeletionVectorDescriptor.isDeletionVectorPath(col("path"))
+    val isDVTombstone = DeletionVectorDescriptor.isSparkImplDeletionVectorPath(col("path"))
     val isInlineDeletionVector = DeletionVectorDescriptor.isInline(col("deletionVector"))
 
     val uniqueDvsFromParquetRemoveFiles = snapshot
@@ -940,7 +941,7 @@ class DeltaFastDropFeatureSuite
 
         val deleteCountInDropFeature = CDCReader
           .changesToBatchDF(deltaLog, versionBeforeDrop + 1, deltaLog.update().version, spark)
-          .filter(s"${CDCReader.CDC_TYPE_COLUMN_NAME} = '${CDCReader.CDC_TYPE_DELETE_STRING}'")
+          .filter(s"${CDCReader.CDC_TYPE_COLUMN_NAME} = '${CDCReader.CDC_TYPE_DELETE}'")
           .count()
         assert(deleteCountInDropFeature === 0)
       }

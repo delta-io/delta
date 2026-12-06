@@ -18,8 +18,10 @@ package io.delta.storage.commit.uccommitcoordinator;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import io.delta.storage.commit.Commit;
+import io.delta.storage.commit.CoordinatedCommitsUtils;
 import io.delta.storage.commit.actions.AbstractMetadata;
 import io.delta.storage.commit.actions.AbstractProtocol;
+import io.delta.storage.commit.uniform.UniformMetadata;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.Path;
 
@@ -62,14 +64,15 @@ class UCRestClientPayload {
       return commitInfo;
     }
 
-    static Commit toCommit(CommitInfo commitInfo, Path basePath) {
+    static Commit toCommit(CommitInfo commitInfo, Path logPath) {
       FileStatus fileStatus = new FileStatus(
         commitInfo.fileSize,
         false /* isdir */,
         0 /* block_replication */,
         0 /* blocksize */,
         commitInfo.fileModificationTimestamp,
-        new Path(basePath, commitInfo.fileName));
+        CoordinatedCommitsUtils.catalogCommitPath(
+          logPath, commitInfo.version, commitInfo.fileName));
       return new Commit(commitInfo.version, fileStatus, commitInfo.timestamp);
     }
   }
@@ -200,6 +203,42 @@ class UCRestClientPayload {
   }
 
   // ==============================
+  // IcebergMetadata Class
+  // ==============================
+  static class IcebergMetadata {
+    String metadataLocation;
+    Long convertedDeltaVersion;
+    String convertedDeltaTimestamp;
+
+    static IcebergMetadata fromIcebergMetadata(io.delta.storage.commit.uniform.IcebergMetadata icebergMetadata) {
+      if (icebergMetadata == null) {
+        throw new IllegalArgumentException("icebergMetadata cannot be null");
+      }
+
+      IcebergMetadata iceberg = new IcebergMetadata();
+      iceberg.metadataLocation = icebergMetadata.getMetadataLocation();
+      iceberg.convertedDeltaVersion = icebergMetadata.getConvertedDeltaVersion();
+      iceberg.convertedDeltaTimestamp = icebergMetadata.getConvertedDeltaTimestamp();
+      return iceberg;
+    }
+  }
+
+  // ==============================
+  // Uniform Class
+  // ==============================
+  static class Uniform {
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    IcebergMetadata iceberg;
+
+    static Uniform fromUniformMetadata(UniformMetadata uniformMetadata) {
+      Uniform uniform = new Uniform();
+      uniformMetadata.getIcebergMetadata().ifPresent(
+          icebergMeta -> uniform.iceberg = IcebergMetadata.fromIcebergMetadata(icebergMeta));
+      return uniform;
+    }
+  }
+
+  // ==============================
   // CommitRequest Class
   // ==============================
   static class CommitRequest {
@@ -209,6 +248,8 @@ class UCRestClientPayload {
     Long latestBackfilledVersion;
     Metadata metadata;
     Protocol protocol;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    Uniform uniform;
   }
 
   // ==============================
