@@ -23,12 +23,15 @@ Add a new feature:
 > Nanosecond timestamp values (`timestamp_ltz(9)` and `timestamp_ntz(9)`) in JSON `minValues` and `maxValues` statistics are stored as an ISO8601 format serialized string representation of the timestamp,
 > truncated to millisecond precision by dropping sub-millisecond digits (floored toward negative infinity), with a Z suffix for `timestamp_ltz(9)` and no timezone offset for `timestamp_ntz(9)`.
 > For example, `1970-01-01T00:00:00.123Z` for a `timestamp_ltz(9)` column, and `1970-01-01T00:00:00.123` for a `timestamp_ntz(9)` column.
+> Writers must use a `Z` timezone specifier rather than a numeric offset for `timestamp_ltz(9)`. Writers MAY omit trailing zeros.
 > Note that this differs from partition value serialization, which serializes values with full nanosecond precision and uses a space separator instead of `T` for `timestamp_ntz(9)`.
 >
 > In the `add.stats_parsed` struct in a checkpoint file,
-> `minValues` and `maxValues` for a `timestamp_ltz(9)` column use Parquet physical type int64 with logical type `TIMESTAMP(isAdjustedToUTC = true, unit = NANOS)`.
-> `minValues` and `maxValues` for a `timestamp_ntz(9)` column use Parquet physical type int64 with logical type `TIMESTAMP(isAdjustedToUTC = false, unit = NANOS)`.
+> `minValues` and `maxValues` for a `timestamp_ltz(9)` column MUST use Parquet physical type int64 with logical type `TIMESTAMP(isAdjustedToUTC = true, unit = NANOS)`.
+> `minValues` and `maxValues` for a `timestamp_ntz(9)` column MUST use Parquet physical type int64 with logical type `TIMESTAMP(isAdjustedToUTC = false, unit = NANOS)`.
 > The values are truncated down to millisecond precision, the same way as for JSON statistics.
+>
+> Because nanosecond timestamp statistics are stored truncated, readers MUST adjust the stored maximum value when computing a maximum bound on a column, as `min(maxValue + 999,999 ns, INT64_MAX)`.
 
 ## Update footnote 1 in "Per-file Statistics"
 
