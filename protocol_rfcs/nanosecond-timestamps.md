@@ -33,6 +33,12 @@ Add a new feature:
 > The values are truncated down to millisecond precision, the same way as for JSON statistics.
 >
 > Because nanosecond timestamp statistics are stored truncated, readers MUST adjust the stored maximum value when computing a maximum bound on a column, as `min(maxValue + 999,999 ns, INT64_MAX)`.
+>
+> The minimum representable int64 nanosecond timestamp is `1677-09-21T00:12:43.145224192Z` (or `1677-09-21T00:12:43.145224192` for `timestamp_ntz(9)`).
+> Truncating any `timestamp_ltz(9)` value before `1677-09-21T00:12:43.146Z` down to millisecond precision yields `1677-09-21T00:12:43.145Z`,
+> which is less than the minimum int64 nanosecond value and cannot be represented as an int64. The same problem applies to `timestamp_ntz(9)`.
+> When writing `add.stats_parsed` (including when converting JSON `add.stats` to `add.stats_parsed` in a checkpoint), writers MUST omit (null) any `minValues` or `maxValues` entry whose truncated value underflows int64.
+> When reading JSON `add.stats`, readers MUST safely handle values that underflow int64, for example by treating them as a missing statistic.
 
 ## Update footnote 1 in "Per-file Statistics"
 
