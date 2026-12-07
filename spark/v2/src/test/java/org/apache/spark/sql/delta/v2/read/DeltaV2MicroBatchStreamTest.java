@@ -480,6 +480,32 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   }
 
   @Test
+  public void testLatestOffset_unsupportedProtocolFailsLikeV1(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            emptyDeltaOptions());
+    Offset firstEndOffset = stream.latestOffset(stream.initialOffset(), ReadLimit.allAvailable());
+
+    // A later commit sets a reader version that Kernel rejects. The stream must fail with V1's
+    // error.
+    assertFailsLikeV1OnUnsupportedProtocol(
+        tempDir, () -> stream.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+  }
+
+  @Test
   public void testInitialOffset_noDataRemainsFirstBatch(@TempDir File tempDir) throws Exception {
     String testTablePath = tempDir.getAbsolutePath();
     String testTableName = "test_initial_offset_no_data_" + System.nanoTime();

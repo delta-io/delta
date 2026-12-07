@@ -1201,6 +1201,26 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
         });
   }
 
+  /**
+   * A table whose reader version Kernel does not support fails at construction with V1's error, so
+   * a new query on it fails like V1 before a stream starts.
+   */
+  @Test
+  public void testConstructorFailsLikeV1OnUnsupportedProtocol(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String tableName = "unsupported_protocol_table";
+    withTable(
+        new String[] {tableName},
+        () -> {
+          spark.sql(
+              String.format("CREATE TABLE %s (id INT) USING delta LOCATION '%s'", tableName, path));
+          spark.sql(String.format("INSERT INTO %s VALUES (1)", tableName));
+          Identifier identifier = Identifier.of(new String[] {"default"}, tableName);
+          assertFailsLikeV1OnUnsupportedProtocol(tempDir, () -> new DeltaV2Table(identifier, path));
+        });
+  }
+
   // ---------------------------------------------------------------------------
   // Time travel: withVersion(long)
   // ---------------------------------------------------------------------------

@@ -83,23 +83,6 @@ class AMTSingleCommitSuite extends AMTIncrementalWriteTestBase with GridTestShim
     }
   }
 
-  /** Removes inline AddFile and RemoveFile actions while preserving every other JSON action. */
-  private def stripInlineAddAndRemoveActions(
-      deltaLog: DeltaLog,
-      version: Long): Seq[Action] = {
-    val commitPath =
-      DeltaCommitFileProvider(deltaLog.unsafeVolatileSnapshot).deltaFile(version)
-    val hadoopConf = deltaLog.newDeltaHadoopConf()
-    val retainedJson = deltaLog.store.readAsIterator(commitPath, hadoopConf).filter { json =>
-      Action.fromJson(json) match {
-        case _: AddFile | _: RemoveFile => false
-        case _ => true
-      }
-    }.toSeq
-    deltaLog.store.write(commitPath, retainedJson.iterator, overwrite = true, hadoopConf)
-    retainedJson.map(Action.fromJson)
-  }
-
   test("getActionsIterator returns the commit's actions and matches getChanges") {
     withTable("amt_getactions") {
       val deltaLog = createLogCommitTable("amt_getactions", numVersions = 3)

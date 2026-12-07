@@ -35,6 +35,7 @@ import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
 import org.apache.spark.sql.delta.v2.utils.{PartitionUtils, PartitionValueCaster, ScalaUtils}
 import org.apache.spark.sql.delta.v2.utils.ExpressionUtils.dsv2PredicateToCatalystExpression
 import org.apache.spark.sql.delta.v2.utils.SchemaUtils
+import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import org.apache.hadoop.conf.Configuration
 import io.delta.kernel.expressions.{Predicate => KernelPredicate}
 import io.delta.kernel.internal.{SnapshotImpl => KernelSnapshotImpl}
@@ -239,7 +240,7 @@ private[read] class DeltaV2Scan(
     // checks. DeltaV2Scan's initialSnapshot is from analysis time and may be stale by stream
     // start/restart.
     // Matches V1's DeltaDataSource.createSource() behavior.
-    val latestSnapshot = snapshotManager.loadLatestSnapshot(originalQueryContext)
+    val latestSnapshot = loadLatestSnapshotForStream()
     val spark = SparkSession.active
     // Create metadata tracking log for non-additive schema evolution support.
     // Mirrors V1's DeltaDataSource.getMetadataTrackingLogForDeltaSource(). At execution time the
@@ -271,6 +272,18 @@ private[read] class DeltaV2Scan(
       checkpointLocation,
       originalQueryContext
     )
+  }
+
+  /**
+   * Loads the latest snapshot for a stream. If Kernel does not support the table's protocol
+   * version, fails with Delta's InvalidProtocolVersionException, as V1 and V2's latestOffset do.
+   */
+  private def loadLatestSnapshotForStream(): Snapshot = {
+    try snapshotManager.loadLatestSnapshot(originalQueryContext)
+    catch {
+      case e: Exception =>
+        throw StreamingHelper.toInvalidProtocolVersionError(e).orElse(e)
+    }
   }
 
   override def description(): String = {

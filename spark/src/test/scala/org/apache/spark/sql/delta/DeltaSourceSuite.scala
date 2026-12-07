@@ -1451,6 +1451,10 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
     }
   }
 
+  /** A protocol action, as JSON, whose reader version the source must reject. */
+  protected def unsupportedReaderProtocolJson: String =
+    Protocol(minReaderVersion = Int.MaxValue).json
+
   testQuietly("Delta sources should verify the protocol reader version") {
     withTempDir { tempDir =>
       spark.range(0).write.format("delta").save(tempDir.getCanonicalPath)
@@ -1465,8 +1469,8 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         val deltaLog = DeltaLog.forTable(spark, tempDir)
         deltaLog.store.write(
           FileNames.unsafeDeltaFile(deltaLog.logPath, deltaLog.snapshot.version + 1),
-          // Write a large reader version to fail the streaming query
-          Iterator(Protocol(minReaderVersion = Int.MaxValue).json),
+          // Write a reader version that the source does not support, to fail the streaming query
+          Iterator(unsupportedReaderProtocolJson),
           overwrite = false,
           deltaLog.newDeltaHadoopConf())
 

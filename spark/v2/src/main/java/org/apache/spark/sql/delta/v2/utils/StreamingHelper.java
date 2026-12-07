@@ -23,12 +23,15 @@ import io.delta.kernel.data.ColumnVector;
 import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.UnsupportedProtocolVersionException;
 import io.delta.kernel.internal.DeltaLogActionUtils;
 import io.delta.kernel.internal.actions.RemoveFile;
 import io.delta.kernel.internal.commitrange.CommitRangeImpl;
 import io.delta.kernel.internal.data.StructRow;
 import java.util.*;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.spark.annotation.Experimental;
+import org.apache.spark.sql.delta.DeltaErrors;
 import org.apache.spark.sql.delta.actions.AddFile;
 import org.apache.spark.sql.delta.v2.kernel.KernelActionUtils$;
 
@@ -156,6 +159,24 @@ public class StreamingHelper {
           Set<DeltaLogActionUtils.DeltaAction> actionSet) {
     return DeltaLogActionUtils.getActionsFromCommitFilesWithProtocolValidation(
         engine, tablePath, commitRange.getDeltaFiles(), actionSet);
+  }
+
+  /**
+   * Returns Delta's {@code InvalidProtocolVersionException} when the cause chain of the given
+   * throwable has a Kernel {@link UnsupportedProtocolVersionException}, so V2 fails like V1. The
+   * Kernel exception is its cause.
+   */
+  public static Optional<Throwable> toInvalidProtocolVersionError(Throwable t) {
+    return Optional.ofNullable(
+            ExceptionUtils.throwableOfType(t, UnsupportedProtocolVersionException.class))
+        .map(
+            p -> {
+              Throwable error =
+                  DeltaErrors.invalidProtocolVersionError(
+                      p.getTablePath(), p.getMinReaderVersion(), p.getMinWriterVersion());
+              error.initCause(p);
+              return error;
+            });
   }
 
   /** Private constructor to prevent instantiation of this utility class. */

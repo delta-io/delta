@@ -565,6 +565,7 @@ That means specifically that for any commit…
 
 The `dataChange` flag on either an `add` or a `remove` can be set to `false` to indicate that an action when combined with other actions in the same atomic version only rearranges existing data or adds new statistics.
 For example, streaming queries that are tailing the transaction log can use this flag to skip actions that would not affect the final results.
+Note: All `add` and `remove` actions in a commit must have the same value for `dataChange`, i.e. either all of them must have `true` or all of them must have `false`. A single commit cannot mix `add` and `remove` actions with `dataChange=true` and `dataChange=false`.
 
 The schema of the `add` action is as follows:
 

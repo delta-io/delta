@@ -25,6 +25,7 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.paths.SparkPath
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions.StructsToJson
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.functions.{col, lit, struct}
@@ -159,8 +160,8 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
     val actions = provider(tree.deltaLog, checkpoint, checkpoint.version)
       .loadActionsForStateReconstruction(spark, tree.deltaLog)
       .getOrElse(fail("AMT provider must contribute reconstructed actions."))
-    Seq("path", "size").foreach { field =>
-      val projection = actions.select(col(s"add.$field"))
+    Seq(col("add.path"), col("add.size"), lit(1)).foreach { column =>
+      val projection = actions.select(column)
       val error = intercept[Exception](projection.collect())
       assert(causeMessages(error).contains(expectedMessage), causeMessages(error))
     }
@@ -427,16 +428,62 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
     }
   }
 
-  test("field projections still validate leaf sequence numbers") {
-    withSyntheticTree("amt_add_file_path_without_sequence_number") { tree =>
-      val leaf = tree.writeLeaf(Seq(dataEntry(
-        "data/a.parquet", recordCount = 10L,
-        tracking = existingTracking(sequenceNumber = None))))
-      assertEntryProjectionsRejected(
-        tree,
-        Seq(leafPointer(leaf).wrap),
-        "Malformed AMT data entry 'data/a.parquet': tracking.sequence_number is null but the " +
-          "entry's status is EXISTING.")
+  test("field projections validate required leaf tracking fields") {
+    Seq(
+      "snapshot_id" -> existingTracking(snapshotId = None),
+      "sequence_number" -> existingTracking(sequenceNumber = None),
+      "file_sequence_number" -> existingTracking(fileSequenceNumber = None),
+      "first_row_id" -> existingTracking(firstRowId = None)
+    ).foreach { case (field, tracking) =>
+      withSyntheticTree("amt_add_file_path_without_" + field) { tree =>
+        val leaf = tree.writeLeaf(Seq(dataEntry(
+          "data/a.parquet", recordCount = 10L, tracking = tracking)))
+        assertEntryProjectionsRejected(
+          tree,
+          Seq(leafPointer(leaf).wrap),
+          "Malformed AMT data entry 'data/a.parquet': tracking." + field + " is null but the " +
+            "entry's status is EXISTING.")
+      }
+    }
+  }
+
+  test("null entry-check predicates do not reject an entry") {
+    withSyntheticTree("amt_add_file_null_check_conditions") { tree =>
+      val reader = new AMTManifestReader(
+        tree.deltaLog.dataPath, tree.base.metaData, tree.base.protocol)
+      val persistedSchema =
+        AMTSingleAction.persistedSchema(tree.base.metaData, tree.base.protocol)
+      val nullableNestedStructs = Set("tracking", "manifest_info")
+      val schema = StructType(persistedSchema.map { field =>
+        val dataType = field.dataType match {
+          case s: StructType if nullableNestedStructs.contains(field.name) => s.toNullable
+          case dt => dt
+        }
+        field.copy(dataType = dataType, nullable = true)
+      })
+      def nullStruct(field: String): Row =
+        Row.fromSeq(Seq.fill(schema(field).dataType.asInstanceOf[StructType].length)(null))
+
+      val nullDataEntryPredicate: Map[String, Any] =
+        Map("manifest_info" -> nullStruct("manifest_info"))
+      val nullNonAddedLeafDataEntryPredicate: Map[String, Any] =
+        Map(
+          "content_type" -> AMTSingleAction.ContentType.Type.Data,
+          "tracking" -> nullStruct("tracking"))
+      val rows = Seq(nullDataEntryPredicate, nullNonAddedLeafDataEntryPredicate)
+        .map(values => Row.fromSeq(schema.fieldNames.toSeq.map {
+          case "location" => "data/a.parquet"
+          case name => values.getOrElse(name, null)
+        }))
+      val entries = spark.createDataFrame(spark.sparkContext.parallelize(rows), schema)
+      val withContext = reader.withRootEntryContext(entries)
+        .withColumn(AMTManifestReader.IS_ROOT_ENTRY_COLUMN, lit(false))
+        .withColumn("pos", lit(0L))
+      val actions = reader.selectAddFileEntries(withContext, lit(0L)) { addFile =>
+        Seq(addFile.as("add"))
+      }
+
+      assert(actions.select(lit(1)).collect().toSeq == Seq(Row(1), Row(1)))
     }
   }
 
@@ -462,9 +509,14 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
         dataEntry("data/a.parquet", recordCount = 10L),
         dataEntry("data/masked.parquet", recordCount = 20L),
         dataEntry("data/deleted.parquet", recordCount = 30L,
-          tracking = existingTracking().copy(status = Tracking.Status.Deleted)),
-        dataEntry("data/d.parquet", recordCount = 40L)))
-      val files = reconstructedAddFiles(tree, Seq(leafPointer(leaf, mdvPositions = Seq(1L)).wrap))
+          tracking = existingTracking(snapshotId = None, sequenceNumber = None, firstRowId = None)
+            .copy(status = Tracking.Status.Deleted)),
+        dataEntry("data/d.parquet", recordCount = 40L),
+        dataEntry("data/malformed-masked.parquet", recordCount = 50L,
+          tracking = existingTracking(
+            snapshotId = None, sequenceNumber = None, firstRowId = None))))
+      val files = reconstructedAddFiles(
+        tree, Seq(leafPointer(leaf, mdvPositions = Seq(1L, 4L)).wrap))
 
       assertAddFiles(files,
         leafAddFile("data/a.parquet", 10L, leaf, pos = 0, baseRowId = 1000L),
@@ -492,7 +544,7 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
     }
   }
 
-  test("the incremental writer reads the live root files") {
+  test("the root row reader returns only live root files") {
     withSyntheticTree("amt_add_file_root_read") { tree =>
       val leaf = tree.writeLeaf(Seq(dataEntry("data/leaf.parquet", recordCount = 10L)))
       val checkpoint = tree.checkpoint(Seq(
@@ -500,8 +552,8 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
         dataEntry("data/deleted.parquet", recordCount = 5L,
           tracking = existingTracking().copy(status = Tracking.Status.Deleted)).wrap,
         leafPointer(leaf).wrap))
-      val rootFiles = provider(tree.deltaLog, checkpoint, checkpoint.version)
-        .readLiveRootDataEntries(spark, tree.deltaLog)
+      val rootFiles = readLiveRootAddFiles(
+        provider(tree.deltaLog, checkpoint, checkpoint.version), tree.deltaLog)
       assertAddFiles(rootFiles.map(add => add.path -> add).toMap,
         plainAddFile("data/a.parquet", numRecords = 4L))
     }
@@ -622,10 +674,17 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
               stateReconstructionAddFiles(provider, tree.deltaLog)
             }
             assert(causeMessages(error).contains(expectedMessage), causeMessages(error))
-            val writeError = intercept[Exception] {
-              provider.readLiveRootDataEntries(spark, tree.deltaLog)
+            val decodeError = intercept[Exception] {
+              readLiveRootAddFiles(provider, tree.deltaLog)
             }
-            assert(causeMessages(writeError).contains(expectedMessage), causeMessages(writeError))
+            val expectedDecodeMessage = if (field == "file_format") {
+              "file_format must be missing or 'parquet'; got orc."
+            } else {
+              "manifest_info must be set iff content_type is a manifest pointer; " +
+                "got content_type=0, manifest_info.isDefined=true."
+            }
+            assert(causeMessages(decodeError).contains(expectedDecodeMessage),
+              causeMessages(decodeError))
           }
         }
       }

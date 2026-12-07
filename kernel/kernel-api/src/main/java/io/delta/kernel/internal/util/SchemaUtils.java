@@ -836,6 +836,32 @@ public class SchemaUtils {
     }
   }
 
+  /** Returns true if the given type is or contains a {@link VoidType}. */
+  public static boolean containsVoidType(DataType dataType) {
+    if (dataType instanceof VoidType) {
+      return true;
+    } else if (dataType instanceof StructType) {
+      return ((StructType) dataType)
+          .fields().stream().anyMatch(field -> containsVoidType(field.getDataType()));
+    } else if (dataType instanceof ArrayType) {
+      return containsVoidType(((ArrayType) dataType).getElementType());
+    } else if (dataType instanceof MapType) {
+      return containsVoidType(((MapType) dataType).getKeyType())
+          || containsVoidType(((MapType) dataType).getValueType());
+    }
+    return false;
+  }
+
+  /**
+   * Throws if the given table schema contains a {@link VoidType}: writing data files to such tables
+   * is not supported yet.
+   */
+  public static void blockDataWriteIfVoidTypeInSchema(StructType tableSchema) {
+    if (containsVoidType(tableSchema)) {
+      throw DeltaErrors.voidTypeDataWriteNotSupported();
+    }
+  }
+
   protected static void validParquetColumnNames(List<String> columnNames) {
     for (String name : columnNames) {
       // ,;{}()\n\t= and space are special characters in Parquet schema

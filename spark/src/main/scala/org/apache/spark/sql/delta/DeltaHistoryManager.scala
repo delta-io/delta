@@ -68,12 +68,18 @@ class DeltaHistoryManager(
   import DeltaHistoryManager._
 
   /**
-   * Returns all staged and committed file actions (as raw `SingleAction`s) in the commits in the
-   * inclusive version range `[startVersion, endVersion]`, read directly by traversing the commit
-   * files.
+   * Returns the file actions (as raw `SingleAction`s) of the commits in the inclusive version
+   * range `[startVersion, endVersion]`, read directly by traversing the commit files.
    *
-   * This includes actions from unbackfilled commit files under `_delta_log/_commits/`, which may
-   * be staged commits that were never actually committed to the table.
+   * Backfilled commits are listed from `_delta_log/`. Commits that are not backfilled yet are taken
+   * from the log segment of `snapshot`, which holds exactly the staged commit files the catalog
+   * accepted. `_delta_log/_staged_commits/` is deliberately not listed: it also holds the staged
+   * files of commit attempts the catalog rejected, e.g. because another writer took that version
+   * first, and such a file is not a commit. Reading it surfaces file actions that the rejected
+   * attempt shares with its later, accepted retry, such as change data files, and VACUUM LITE
+   * would delete those although a commit inside the retention window references them. The
+   * unbackfilled commits are resolved from `snapshot`, so `endVersion` must not exceed
+   * `snapshot.version`.
    *
    * This reads the file actions straight from the commit JSONs. Note that a commit JSON is not
    * required to carry its file actions: the Iceberg V4 metadata protocol does not mandate them,
@@ -83,36 +89,37 @@ class DeltaHistoryManager(
    * callers must source them elsewhere. The authoritative spec is:
    * https://github.com/delta-io/delta/blob/master/protocol_rfcs/iceberg-v4-metadata.md
    */
-  def getAllStagedAndCommittedFileActions(
+  def getAllCommittedFileActions(
       startVersion: Long,
-      endVersion: Long): Dataset[SingleAction] = {
+      endVersion: Long,
+      snapshot: Snapshot): Dataset[SingleAction] = {
     import org.apache.spark.sql.delta.implicits._
     require(startVersion <= endVersion,
       s"startVersion ($startVersion) must be <= endVersion ($endVersion)")
+    require(endVersion <= snapshot.version,
+      s"endVersion ($endVersion) must be <= the snapshot version (${snapshot.version})")
     val hadoopConf = deltaLog.newDeltaHadoopConf()
 
-    // Backfilled commits in `_delta_log/`.
+    // Backfilled commits in `_delta_log/`. A recursive LogStore listing also surfaces the files
+    // under `_staged_commits/`; `BackfilledDeltaFile` leaves those out, so a staged file is read
+    // only when the snapshot's log segment names it.
     val backfilledCommitFiles = deltaLog.store
       .listFrom(listingPrefix(deltaLog.logPath, startVersion), hadoopConf)
-      .collect { case DeltaFile(f, version) => (f, version) }
+      .collect { case BackfilledDeltaFile(f, version) => (f, version) }
       .takeWhile(_._2 <= endVersion)
       .toSeq
+    val backfilledVersions = backfilledCommitFiles.map(_._2).toSet
 
-    // Unbackfilled commits in `_delta_log/_commits/`. Start listing from the last backfilled
-    // version we found so the two listings bridge without gaps. The directory may not exist on
-    // tables created in older versions.
-    val commitDirPath = FileNames.commitDirPath(deltaLog.logPath)
-    val fs = deltaLog.logPath.getFileSystem(hadoopConf)
-    val updatedStartVersion =
-      backfilledCommitFiles.lastOption.map(_._2).getOrElse(startVersion)
-    val unbackfilledCommitFiles = if (fs.exists(commitDirPath)) {
-      deltaLog.store
-        .listFrom(listingPrefix(commitDirPath, updatedStartVersion), hadoopConf)
-        .collect { case UnbackfilledDeltaFile(f, version, _) => (f, version) }
-        .takeWhile(_._2 <= endVersion)
-        .toSeq
-    } else {
-      Seq.empty
+    // Unbackfilled commits, taken from the staged commit files the catalog accepted, as recorded
+    // in the snapshot's log segment. A checkpoint is only written once every commit up to it is
+    // backfilled, so the log segment covers every unbackfilled commit in the range. A commit may
+    // have been backfilled after the snapshot was loaded and then appears in both lists; the
+    // backfilled copy wins.
+    val unbackfilledCommitFiles = snapshot.logSegment.unbackfilledDeltas.collect {
+      case (f, version, _)
+          if version >= startVersion && version <= endVersion &&
+            !backfilledVersions.contains(version) =>
+        (f, version)
     }
 
     val allCommitFiles = (backfilledCommitFiles ++ unbackfilledCommitFiles).map(_._1)
@@ -127,13 +134,14 @@ class DeltaHistoryManager(
   /**
    * Returns the `RemoveFile` (tombstone) actions for the removes within the inclusive version
    * range `[startVersion, endVersion]`, derived by traversing the commits in the range (the
-   * removes-only view of [[getAllStagedAndCommittedFileActions]]).
+   * removes-only view of [[getAllCommittedFileActions]]).
    */
   def getRemoveFileActions(
       startVersion: Long,
-      endVersion: Long): Dataset[RemoveFile] = {
+      endVersion: Long,
+      snapshot: Snapshot): Dataset[RemoveFile] = {
     import org.apache.spark.sql.delta.implicits._
-    getAllStagedAndCommittedFileActions(startVersion, endVersion)
+    getAllCommittedFileActions(startVersion, endVersion, snapshot)
       .where("remove IS NOT NULL")
       .select(col("remove").as[RemoveFile])
   }

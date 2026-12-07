@@ -18,8 +18,10 @@ package org.apache.spark.sql.delta.storage.dv
 
 import java.io.{DataInputStream, DataOutputStream, File}
 
+import com.databricks.spark.util.Log4jUsageLogger
 import org.apache.spark.sql.delta.{DeltaChecksumException, DeltaConfigs, DeltaLog}
-import org.apache.spark.sql.delta.deletionvectors.{RoaringBitmapArray, RoaringBitmapArrayFormat}
+import org.apache.spark.sql.delta.actions.DeletionVectorDescriptor
+import org.apache.spark.sql.delta.deletionvectors.{DeletionVectorStoredBitmap, RoaringBitmapArray, RoaringBitmapArrayFormat}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.dv.DeletionVectorStore.{getTotalSizeOfDVFieldsInFile, CHECKSUM_LEN}
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
@@ -151,6 +153,52 @@ trait DeletionVectorStoreSuiteBase
       assert(dvStore.read(dvPath.path, dvRange1.offset, dvRange1.length) === simpleBitmap)
       assert(dvStore.read(dvPath.path, dvRange2.offset, dvRange2.length) === simpleBitmap2)
     }
+  }
+
+  test("On-disk DV cardinality mismatch records the event with the DV path") {
+    withTempHadoopFileSystemPath { tableDir =>
+      val tableWithFS = PathWithFileSystem.withConf(tableDir, newHadoopConf)
+      val dvPath = dvStore.generateUniqueNameInTable(tableWithFS).makeQualified()
+      val dvBytes = simpleBitmap.serializeAsByteArray(RoaringBitmapArrayFormat.Portable)
+      val dvRange = Utils.tryWithResource(dvStore.createWriter(dvPath)) { writer =>
+        writer.write(dvBytes)
+      }
+      val dvDescriptor = DeletionVectorDescriptor.onDiskWithAbsolutePath(
+        dvPath.path.toUri.toString,
+        dvRange.length,
+        cardinality = 1000L,
+        offset = Some(dvRange.offset))
+      val storedBitmap = DeletionVectorStoredBitmap(dvDescriptor, Some(tableDir))
+      val mismatchEvents = Log4jUsageLogger.track {
+        checkError(
+          intercept[DeltaChecksumException](storedBitmap.load(dvStore)),
+          condition = "DELTA_DELETION_VECTOR_CARDINALITY_MISMATCH",
+          sqlState = "XXKDS",
+          parameters = Map.empty[String, String])
+      }.filter(_.tags.get("opType").contains(
+        "delta.assertions.deletionVectorReadCardinalityMismatch"))
+      assert(mismatchEvents.size === 1)
+      assert(mismatchEvents.head.blob.contains(s""""deletionVectorPath":"${dvPath.path}""""),
+        s"Expected deletionVectorPath ${dvPath.path} in: ${mismatchEvents.head.blob}")
+    }
+  }
+
+  test("Inline DV cardinality mismatch with a table path records the event without a path") {
+    val inlineDV = DeletionVectorDescriptor.inlineInLog(
+      RoaringBitmapArray(1L, 2L).serializeAsByteArray(RoaringBitmapArrayFormat.Portable),
+      cardinality = 5L)
+    val storedBitmap = DeletionVectorStoredBitmap(inlineDV, Some(new Path("/tmp/table")))
+    val mismatchEvents = Log4jUsageLogger.track {
+      checkError(
+        intercept[DeltaChecksumException](storedBitmap.load(dvStore)),
+        condition = "DELTA_DELETION_VECTOR_CARDINALITY_MISMATCH",
+        sqlState = "XXKDS",
+        parameters = Map.empty[String, String])
+    }.filter(_.tags.get("opType").contains(
+      "delta.assertions.deletionVectorReadCardinalityMismatch"))
+    assert(mismatchEvents.size === 1)
+    assert(!mismatchEvents.head.blob.contains("\"deletionVectorPath\":\""),
+      s"Unexpected deletionVectorPath in: ${mismatchEvents.head.blob}")
   }
 
   test("Exception is thrown for DVDescriptors with invalid maxRowIndex") {
