@@ -19,7 +19,7 @@ Row Commit Timestamps provide timestamps of the last insert or update operation 
 
 ## Feature summary
 
-A row commit timestamp shows the time, in milliseconds since the Unix epoch, of the last insert or update operation for each row. It has a similar lifecycle as a row commit version: New or updated rows inherit the file's default timestamp, while rows copied over into a new file without changes retain their previous timestamp through a materialized value that takes precedence over the new file's default.
+A row commit timestamp shows the timestamp of the last commit that inserted or updated each row. It has a similar lifecycle as a row commit version: New or updated rows inherit the file's default timestamp, while rows copied over into a new file without changes retain their previous timestamp through a materialized value that takes precedence over the new file's default.
 An update that writes a new row version assigns a new Row Commit Timestamp. A plain copy of a row does not change its row commit timestamp.
 
 ## Compatibility & Interaction with other features
