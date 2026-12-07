@@ -1,13 +1,13 @@
 # timestampNanos / Nanosecond timestamp primitive types
 **Associated Github issue for discussions: https://github.com/delta-io/delta/issues/6081**
 
-Nanosecond resolution timestamps are widely supported in related formats (Arrow, Parquet) and tools (Pandas, Iceberg, etc). However, currently the protocol only supports microsecond resolution timestamps. This proposes adding two additional primitive type for nanosecond timestamps: timestamp_ltz(9) for UTC timestamps, and timestamp_ntz(9) for timestamps without timezones, corresponding to the two already existing microsecond timestamp types.
+Nanosecond resolution timestamps are widely supported in related formats (Arrow, Parquet) and tools (Pandas, Iceberg, etc). However, currently the protocol only supports microsecond resolution timestamps. This proposes adding two additional primitive types for nanosecond timestamps: `timestamp_ltz(9)` for UTC timestamps, and `timestamp_ntz(9)` for timestamps without timezones, corresponding to the two already existing microsecond timestamp types.
 
-timestamp_ltz(9) and timestamp_ntz(9) columns are comparable, support per-column minValues and maxValues statistics, and therefore may be used as clustering or partition columns.
+`timestamp_ltz(9)` and `timestamp_ntz(9)` columns are comparable, support per-column minValues and maxValues statistics, and therefore may be used as clustering or partition columns.
 
 --------
 
-## Add a new feature: Nanosecond timestamps (timestamp_ltz(9) and timestamp_ntz(9))
+## Add a new feature: Nanosecond timestamps (`timestamp_ltz(9)` and `timestamp_ntz(9)`)
 
 Add a new feature:
 
@@ -16,57 +16,61 @@ Add a new feature:
 >
 > To support this feature:
 > - To have a column of `timestamp_ltz(9)` or `timestamp_ntz(9)` type in a table, the table must have Reader Version 3 and Writer Version 7. A feature name `timestampNanos` must exist in the table's `readerFeatures` and `writerFeatures`.
-> - The `timestampNtz` feature must also be enabled in `readerFeatures` and `writerFeatures`.
+> - The `timestampNtz` feature must also be supported in `readerFeatures` and `writerFeatures`.
 
 ## Add a new "Statistics for Nanosecond Timestamp Columns" section under "Per-file Statistics"
 
 > Nanosecond timestamp values (`timestamp_ltz(9)` and `timestamp_ntz(9)`) in JSON `minValues` and `maxValues` statistics are stored as an ISO8601 format serialized string representation of the timestamp,
-> truncated to millisecond precision by dropping sub-millisecond digits (floored toward negative infinity), with a Z suffix for timestamp_ltz(9) and no timezone offset for timestamp_ntz(9).
+> truncated to millisecond precision by dropping sub-millisecond digits (floored toward negative infinity), with a Z suffix for `timestamp_ltz(9)` and no timezone offset for `timestamp_ntz(9)`.
 > For example, `1970-01-01T00:00:00.123Z` for a `timestamp_ltz(9)` column, and `1970-01-01T00:00:00.123` for a `timestamp_ntz(9)` column.
 > Note that this differs from partition value serialization, which serializes values with full nanosecond precision and uses a space separator instead of `T` for `timestamp_ntz(9)`.
 >
 > In the `add.stats_parsed` struct in a checkpoint file,
-> `minValues` and `maxValues` for a timestamp_ltz(9) column use Parquet physical type int64 with logical type `TIMESTAMP(isAdjustedToUTC = true, unit = NANOS)`.
-> `minValues` and `maxValues` for a timestamp_ntz(9) column use Parquet physical type int64 with logical type `TIMESTAMP(isAdjustedToUTC = false, unit = NANOS)`.
+> `minValues` and `maxValues` for a `timestamp_ltz(9)` column use Parquet physical type int64 with logical type `TIMESTAMP(isAdjustedToUTC = true, unit = NANOS)`.
+> `minValues` and `maxValues` for a `timestamp_ntz(9)` column use Parquet physical type int64 with logical type `TIMESTAMP(isAdjustedToUTC = false, unit = NANOS)`.
 > The values are truncated down to millisecond precision, the same way as for JSON statistics.
 
-## Update footnote 1.
+## Update footnote 1 in "Per-file Statistics"
 
-Change "Timestamp columns are truncated down to milliseconds" to:
+Change:
 
-> All timestamp columns, regardless or their precision, are truncated down to milliseconds
+> [^1]: String columns are cut off at a fixed prefix length. Timestamp columns are truncated down to milliseconds.
+
+to:
+
+> [^1]: String columns are cut off at a fixed prefix length. All timestamp columns, regardless of their precision, are truncated down to milliseconds.
 
 ## Add nanosecond timestamps to the Schema Serialization Format
 
 Add entries for nanosecond timestamps to the Primitive Types table:
 
-> timestamp_ltz(9): Nanosecond precision timestamp elapsed since the Unix epoch, 1970-01-01 00:00:00 UTC. When this is stored in a parquet file, its `isAdjustedToUTC` must be set to `true`. To use this type, a table must support feature `timestampNanos` and `timestampNtz`.
+> `timestamp_ltz(9)`: Nanosecond precision timestamp elapsed since the Unix epoch, 1970-01-01 00:00:00 UTC. When this is stored in a parquet file, its `isAdjustedToUTC` must be set to `true`. To use this type, a table must support feature `timestampNanos` and `timestampNtz`.
 
-> timestamp_ntz(9): Nanosecond precision timestamp elapsed since the Unix epoch, 1970-01-01 00:00:00 UTC, in a local timezone. It doesn't have the timezone information, and a value of this type can map to multiple physical time instants. It should always be displayed in the same way, regardless of the local time zone in effect. When this is stored in a parquet file, its `isAdjustedToUTC` must be set to `false`. To use this type, a table must support feature `timestampNanos` and `timestampNtz`.
+> `timestamp_ntz(9)`: Nanosecond precision timestamp elapsed since the Unix epoch, 1970-01-01 00:00:00 UTC, in a local timezone. It doesn't have the timezone information, and a value of this type can map to multiple physical time instants. It should always be displayed in the same way, regardless of the local time zone in effect. When this is stored in a parquet file, its `isAdjustedToUTC` must be set to `false`. To use this type, a table must support feature `timestampNanos` and `timestampNtz`.
 
 ## Add nanosecond timestamps to the Partition Value Serialization
 
 Add entries for nanosecond timestamps:
 
-> timestamp_ltz(9): Timestamps should encoded as an ISO8601 formatted timestamp adjusted to UTC timestamp such as `1970-01-01T00:00:00.123456789Z`. They may also be encoded as `{year}-{month}-{day} {hour}:{minute}:{second}.{nanosecond}`, for example: `1970-01-01 00:00:00.123456789`.
+> `timestamp_ltz(9)`: Timestamps should be encoded as an ISO8601 formatted timestamp adjusted to UTC timestamp such as `1970-01-01T00:00:00.123456789Z`. They may also be encoded as `{year}-{month}-{day} {hour}:{minute}:{second}.{nanosecond}`, for example: `1970-01-01 00:00:00.123456789`.
 
-> timestamp_ntz(9): Encoded as `{year}-{month}-{day} {hour}:{minute}:{second}.{nanosecond}`. For example: `1970-01-01 00:00:00.123456789`.
+> `timestamp_ntz(9)`: Encoded as `{year}-{month}-{day} {hour}:{minute}:{second}.{nanosecond}`. For example: `1970-01-01 00:00:00.123456789`.
 
 ## Add Parquet Type mapping
 
 Add table entries for nanosecond timestamps:
 
-Nanosecond timestamp (timestamp_ltz(9)):
+Nanosecond timestamp (`timestamp_ltz(9)`):
 
 > Physical type: `int64`
 >
-> Logical type: `TIMESTAMP(isAdjustedToUTC = true, units = nanoseconds)`
+> Logical type: `TIMESTAMP(isAdjustedToUTC = true, unit = NANOS)`
 
-Nanosecond timestamp without timezone (timestamp_ntz(9)):
+Nanosecond timestamp without timezone (`timestamp_ntz(9)`):
 
 > Physical type: `int64`
 >
-> Logical type: `TIMESTAMP(isAdjustedToUTC = false, units = nanoseconds)`
+> Logical type: `TIMESTAMP(isAdjustedToUTC = false, unit = NANOS)`
 
 ## Add entry to the Valid Feature Names in Table Features
 
