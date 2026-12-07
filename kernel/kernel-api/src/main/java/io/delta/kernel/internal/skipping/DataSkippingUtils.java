@@ -261,11 +261,7 @@ public class DataSkippingUtils {
         Expression left = getLeft(dataFilters);
         Expression right = getRight(dataFilters);
         Optional<CollationIdentifier> collationIdentifier = dataFilters.getCollationIdentifier();
-        if (collationIdentifier
-            .filter(ci -> !ci.isSparkUTF8BinaryCollation() && ci.getVersion().isEmpty())
-            .isPresent()) {
-          // Each collated statistics is stored with a specific version, so collation must specify a
-          // version to be used for data skipping.
+        if (isCollationWithoutVersion(collationIdentifier)) {
           return Optional.empty();
         }
 
@@ -599,6 +595,18 @@ public class DataSkippingUtils {
   }
 
   /**
+   * Returns true if the collation is a non-binary collation without a version. Each collated
+   * statistic is stored with a specific collation version, so such a collation can't be used for
+   * data skipping.
+   */
+  private static boolean isCollationWithoutVersion(
+      Optional<CollationIdentifier> collationIdentifier) {
+    return collationIdentifier
+        .filter(ci -> !ci.isSparkUTF8BinaryCollation() && !ci.getVersion().isPresent())
+        .isPresent();
+  }
+
+  /**
    * Rewrite `EqualNullSafe(a, NotNullLiteral)` as `And(IsNotNull(a), EqualTo(a, NotNullLiteral))`
    * and rewrite `EqualNullSafe(a, null)` as `IsNull(a)`
    */
@@ -625,6 +633,9 @@ public class DataSkippingUtils {
     Expression leftChild = getLeft(equalPredicate);
     Expression rightChild = getRight(equalPredicate);
     Optional<CollationIdentifier> collationIdentifier = equalPredicate.getCollationIdentifier();
+    if (isCollationWithoutVersion(collationIdentifier)) {
+      return Optional.empty();
+    }
     if (rightChild instanceof Column && leftChild instanceof Literal) {
       return constructDataSkippingFilter(
           new Predicate(

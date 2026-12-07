@@ -15,8 +15,11 @@
  */
 package io.delta.kernel.internal.skipping
 
+import java.util.Optional
+
 import scala.collection.JavaConverters.setAsJavaSetConverter
 
+import io.delta.kernel.expressions.Column
 import io.delta.kernel.types.{ArrayType, BinaryType, BooleanType, ByteType, CollationIdentifier, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampNTZType, TimestampType}
 
 import org.scalatest.funsuite.AnyFunSuite
@@ -424,5 +427,17 @@ class StatsSchemaHelperSuite extends AnyFunSuite {
 
     val statsSchema = StatsSchemaHelper.getStatsSchema(dataSchema, collations.asJava)
     assert(statsSchema == expectedStatsSchema)
+  }
+
+  test("getMin/MaxColumn use binary stats for SPARK.UTF8_BINARY created from its name") {
+    val utf8BinaryFromName = CollationIdentifier.fromString("SPARK.UTF8_BINARY")
+    assert(utf8BinaryFromName ne CollationIdentifier.SPARK_UTF8_BINARY)
+    val helper = new StatsSchemaHelper(new StructType().add("a", StringType.STRING))
+    val a = new Column("a")
+
+    assert(helper.getMinColumn(a, Optional.of(utf8BinaryFromName))._1 ==
+      new Column(Array(StatsSchemaHelper.MIN, "a")))
+    assert(helper.getMaxColumn(a, Optional.of(utf8BinaryFromName))._1 ==
+      new Column(Array(StatsSchemaHelper.MAX, "a")))
   }
 }

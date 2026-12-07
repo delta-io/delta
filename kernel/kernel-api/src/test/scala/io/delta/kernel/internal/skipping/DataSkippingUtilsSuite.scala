@@ -603,4 +603,40 @@ class DataSkippingUtilsSuite extends AnyFunSuite with TestUtils {
       assert(dataSkippingPredicateOpt == expectedDataSkippingPredicate)
     }
   }
+
+  test("check constructDataSkippingFilter with collations (no version in collation) under NOT") {
+    val unicodeWithoutVersion = CollationIdentifier.fromString("ICU.UNICODE")
+    val schema = new StructType().add("a", StringType.STRING)
+
+    Seq("=", "IS NOT DISTINCT FROM").foreach { comparator =>
+      Seq(
+        createPredicate(comparator, col("a"), literal("m"), Optional.of(unicodeWithoutVersion)),
+        createPredicate(comparator, literal("m"), col("a"), Optional.of(unicodeWithoutVersion)))
+        .foreach { childPredicate =>
+          val predicate = new Predicate("NOT", childPredicate)
+          assert(
+            constructDataSkippingFilter(predicate, schema) == Optional.empty(),
+            s"Expected no data skipping filter for $predicate")
+        }
+    }
+  }
+
+  test("check constructDataSkippingFilter with SPARK.UTF8_BINARY created from its name") {
+    val utf8BinaryFromName = CollationIdentifier.fromString("SPARK.UTF8_BINARY")
+    assert(utf8BinaryFromName ne CollationIdentifier.SPARK_UTF8_BINARY)
+    val schema = new StructType().add("a", StringType.STRING)
+
+    Seq(
+      createPredicate("<", col("a"), literal("m"), _: Optional[CollationIdentifier]),
+      createPredicate("=", col("a"), literal("m"), _: Optional[CollationIdentifier]),
+      (collation: Optional[CollationIdentifier]) =>
+        new Predicate("NOT", createPredicate("=", col("a"), literal("m"), collation)))
+      .foreach { buildPredicate =>
+        assert(
+          constructDataSkippingFilter(buildPredicate(Optional.of(utf8BinaryFromName)), schema) ==
+            constructDataSkippingFilter(
+              buildPredicate(Optional.of(CollationIdentifier.SPARK_UTF8_BINARY)),
+              schema))
+      }
+  }
 }
