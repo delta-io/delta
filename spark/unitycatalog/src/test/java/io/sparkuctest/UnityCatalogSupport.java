@@ -39,18 +39,19 @@ import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdatePermissions;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -463,10 +464,7 @@ public abstract class UnityCatalogSupport {
 
     ucInfo = localUnityCatalogInfo();
     // Use the service token for readiness because the OAuth test user does not exist yet.
-    String setupToken =
-        mockOAuthBroker != null
-            ? Files.readString(Path.of("etc", "conf", "token.txt")).trim()
-            : UC_STATIC_TOKEN;
+    String setupToken = mockOAuthBroker != null ? localServiceToken(ucServer) : UC_STATIC_TOKEN;
     ApiClient setupClient =
         ApiClientBuilder.create()
             .uri(ucInfo.serverUri())
@@ -511,6 +509,16 @@ public abstract class UnityCatalogSupport {
 
     LOG.info("Unity Catalog server started and ready at " + ucInfo.serverUri());
     LOG.info("Created catalog '" + ucInfo.catalogName() + "' with schema 'default'");
+  }
+
+  /**
+   * Returns an admin token signed with the embedded server's key. The server no longer writes one
+   * to {@code etc/conf/token.txt}, and its {@code securityContext()} accessor is package-private.
+   */
+  private static String localServiceToken(UnityCatalogServer server) throws Exception {
+    Method accessor = UnityCatalogServer.class.getDeclaredMethod("securityContext");
+    accessor.setAccessible(true);
+    return ((SecurityContext) accessor.invoke(server)).createServiceToken();
   }
 
   /** Creates a regular OAuth user with access to create catalogs and use the test storage path. */
