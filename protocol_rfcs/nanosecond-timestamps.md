@@ -17,6 +17,24 @@ Add a new feature:
 > - To have a column of `timestamp_ltz(9)` or `timestamp_ntz(9)` type in a table, the table must have Reader Version 3 and Writer Version 7. A feature name `timestampNanos` must exist in the table's `readerFeatures` and `writerFeatures`.
 > - The `timestampNtz` feature must also be enabled in `readerFeatures` and `writerFeatures`.
 
+## Add a new "Statistics for Nanosecond Timestamp Columns" section under "Per-file Statistics"
+
+> Nanosecond timestamp values (`timestamp_ltz(9)` and `timestamp_ntz(9)`) in JSON `minValues` and `maxValues` statistics are stored as an ISO8601 format serialized string representation of the timestamp,
+> truncated to millisecond precision by dropping sub-millisecond digits (floored toward negative infinity), with a Z suffix for timestamp_ltz(9) and no timezone offset for timestamp_ntz(9).
+> For example, `1970-01-01T00:00:00.123Z` for a `timestamp_ltz(9)` column, and `1970-01-01T00:00:00.123` for a `timestamp_ntz(9)` column.
+> Note that this differs from partition value serialization, which serializes values with full nanosecond precision and uses a space separator instead of `T` for `timestamp_ntz(9)`.
+>
+> In the `add.stats_parsed` struct in a checkpoint file,
+> `minValues` and `maxValues` for a timestamp_ltz(9) column use Parquet physical type int64 with logical type `TIMESTAMP(isAdjustedToUTC = true, unit = NANOS)`.
+> `minValues` and `maxValues` for a timestamp_ntz(9) column use Parquet physical type int64 with logical type `TIMESTAMP(isAdjustedToUTC = false, unit = NANOS)`.
+> The values are truncated down to millisecond precision, the same way as for JSON statistics.
+
+## Update footnote 1.
+
+Change "Timestamp columns are truncated down to milliseconds" to:
+
+> All timestamp columns, regardless or their precision, are truncated down to milliseconds
+
 ## Add nanosecond timestamps to the Schema Serialization Format
 
 Add entries for nanosecond timestamps to the Primitive Types table:
