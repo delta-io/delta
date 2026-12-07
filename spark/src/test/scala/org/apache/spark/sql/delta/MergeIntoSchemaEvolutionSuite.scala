@@ -22,11 +22,15 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.scalatest.Tag
 
+import org.apache.spark.QueryContextType
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
+import org.apache.spark.sql.catalyst.expressions.{Cast, CreateArray, CreateNamedStruct, Expression, Literal}
+import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.functions.{array, lit, struct}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
-import org.apache.spark.sql.types.{ArrayType, DateType, IntegerType, LongType, MapType, NullType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DateType, IntegerType, LongType, MapType, NullType, StringType, StructType}
 import org.apache.spark.util.Utils
 
 /**
@@ -258,6 +262,19 @@ trait MergeIntoSchemaEvolutionCoreTests extends MergeIntoSchemaEvolutionMixin {
 }
 
 /**
+ * Formats error parameters as the error throw sites do. This is an object rather than a mixin,
+ * so the generated suites that extend the test traits don't need its dependencies.
+ */
+private object SchemaEvolutionTestErrors extends QueryErrorsBase {
+  /** A cast written by the user, which error messages show, unlike the casts of the analyzer. */
+  def userCast(child: Expression, dataType: DataType): Expression = {
+    val cast = Cast(child, dataType)
+    cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+    cast
+  }
+}
+
+/**
  * Trait collecting all base and new column tests for schema evolution.
  */
 trait MergeIntoSchemaEvolutionBaseNewColumnTests extends MergeIntoSchemaEvolutionMixin {
@@ -302,6 +319,100 @@ trait MergeIntoSchemaEvolutionBaseNewColumnTests extends MergeIntoSchemaEvolutio
       .asInstanceOf[List[(Integer, Integer, Integer)]]
       .toDF("key", "value", "extra"),
     expectErrorWithoutEvolutionContains = "cannot resolve extra in INSERT clause")
+
+  /**
+   * Tests that schema evolution adds a new field as nullable, even when its source field has no
+   * nulls, so that `UPDATE SET <set>` can assign a null value to it. Without
+   * DELTA_MERGE_SCHEMA_EVOLUTION_NEW_FIELDS_NULLABLE, the null value fails to cast to the new
+   * field: `setValue` is cast from `valueType` to `sourceType`.
+   */
+  private def testNewFieldAcceptsNull(name: String)(
+      targetData: => DataFrame,
+      sourceData: => DataFrame,
+      set: String,
+      expected: => DataFrame,
+      setValue: Expression,
+      valueType: DataType,
+      sourceType: DataType): Unit = {
+    for (newFieldsNullable <- BOOLEAN_DOMAIN) {
+      val outcome = if (newFieldsNullable) "accepts the null" else "fails to cast the null"
+      test(s"schema evolution - $name $outcome - newFieldsNullable=$newFieldsNullable",
+          DSv2DMLSchemaEvolution) {
+        withConf(
+            DeltaSQLConf.DELTA_SCHEMA_AUTO_MIGRATE.key -> "true",
+            DeltaSQLConf.DELTA_MERGE_SCHEMA_EVOLUTION_NEW_FIELDS_NULLABLE.key ->
+              newFieldsNullable.toString) {
+          append(targetData)
+          withTempView("source") {
+            sourceData.createOrReplaceTempView("source")
+            def runMerge(): Unit = executeMerge(
+              s"$tableSQLIdentifier t", "source s", "t.key = s.key", update(set = set))
+            if (newFieldsNullable) {
+              runMerge()
+              checkAnswer(readDeltaTableByIdentifier(), expected.collect())
+            } else {
+              val ex = intercept[AnalysisException] {
+                runMerge()
+              }
+              val contexts = ex.getQueryContext
+              if (this.isInstanceOf[MergeIntoScalaTestUtils]) {
+                // The Scala API has no SQL text for the error to point at.
+                assert(contexts.isEmpty, s"Unexpected query context: ${contexts.toSeq}")
+              } else {
+                // In SQL, the error points at the MERGE statement.
+                assert(contexts.length == 1, s"Expected one query context: ${contexts.toSeq}")
+                val context = contexts.head
+                assert(context.contextType() == QueryContextType.SQL)
+                assert(context.fragment().startsWith("MERGE") && context.fragment().contains(set),
+                  s"The cast error must point at the MERGE statement, not '${context.fragment()}'")
+              }
+              checkError(
+                exception = ex,
+                condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+                sqlState = Some("42K09"),
+                parameters = Map(
+                  "sqlExpr" -> SchemaEvolutionTestErrors.toSQLExpr(setValue),
+                  "srcType" -> SchemaEvolutionTestErrors.toSQLType(valueType),
+                  "targetType" -> SchemaEvolutionTestErrors.toSQLType(sourceType)),
+                // The context is checked above, as its offsets differ between the suites.
+                queryContext = contexts.map { ctx =>
+                  ExpectedContext(ctx.fragment(), ctx.startIndex(), ctx.stopIndex())
+                })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  testNewFieldAcceptsNull("new array column set to an array with a null element")(
+    targetData = Seq((0, 0), (1, 10)).toDF("key", "value"),
+    // The source array elements are NOT NULL.
+    sourceData = Seq((1, Seq(1, 2))).toDF("key", "arr"),
+    // No comma in the value: the Scala API test helpers split assignments on commas.
+    set = "arr = array(CAST(NULL AS INT))",
+    expected = Seq[(Int, Int, Seq[Integer])]((0, 0, null), (1, 10, Seq[Integer](null)))
+      .toDF("key", "value", "arr"),
+    setValue = CreateArray(Seq(SchemaEvolutionTestErrors.userCast(Literal(null), IntegerType))),
+    valueType = ArrayType(IntegerType, containsNull = true),
+    sourceType = ArrayType(IntegerType, containsNull = false))
+
+  testNewFieldAcceptsNull("new struct column set to a struct with a null field")(
+    targetData = Seq((0, 0), (1, 10)).toDF("key", "value"),
+    // The source struct field is NOT NULL.
+    sourceData = Seq((1, 1)).toDF("key", "a").selectExpr("key", "named_struct('a', a) AS st"),
+    set = "st = struct(CAST(NULL AS INT) AS a)",
+    expected = Seq((0, 0), (1, 10)).toDF("key", "value").selectExpr("key", "value",
+      "IF(key = 1, named_struct('a', CAST(NULL AS INT)), NULL) AS st"),
+    setValue = {
+      // `struct(...)` is a named struct that prints as `struct`.
+      val namedStruct = CreateNamedStruct(
+        Seq(Literal("a"), SchemaEvolutionTestErrors.userCast(Literal(null), IntegerType)))
+      namedStruct.setTagValue(FunctionRegistry.FUNC_ALIAS, "struct")
+      namedStruct
+    },
+    valueType = new StructType().add("a", IntegerType),
+    sourceType = new StructType().add("a", IntegerType, nullable = false))
 
   // Schema evolution (UPDATE) with two new columns in the source but only one added to the target.
   testEvolution("new column with update set and column not updated")(
