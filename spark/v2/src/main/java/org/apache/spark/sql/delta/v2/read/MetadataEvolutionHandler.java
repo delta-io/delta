@@ -422,7 +422,8 @@ public class MetadataEvolutionHandler {
                 TypeWideningMode.NoTypeWidening$.MODULE$,
                 (Seq<String>) Seq$.MODULE$.empty(),
                 (Seq<String>) Seq$.MODULE$.empty(),
-                /* caseSensitive= */ true)) {
+                /* caseSensitive= */ true,
+                /* forbidAddedNotNullFields= */ false)) {
           throw (RuntimeException)
               DeltaErrors.streamingMetadataLogInitFailedIncompatibleMetadataException(
                   startVersion, endVersion);
