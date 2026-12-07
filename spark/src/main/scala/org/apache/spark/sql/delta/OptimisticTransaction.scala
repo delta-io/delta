@@ -2330,12 +2330,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
       val notNullPartitionCols = getNotNullPartitionCols(metadata)
       // While the table is downgrading, every commit writes its file actions in Delta form.
       // RESTORE and CLONE copy files from another snapshot. In a snapshot that Delta built from a
-      // tree, in-table DVs are `r`. See `AMTDowngrade.toDeltaForm`.
+      // tree, in-table DVs are `r`. See `AMTDowngrade.toNonAMTForm`.
       val isDowngrading = AMTUtils.amtState(metadata, protocol) == AMTUtils.Downgrading
       var allActions =
         Iterator(commitInfo, metadata) ++
           nonProtocolMetadataActions.map { action =>
-            if (isDowngrading) AMTDowngrade.toDeltaForm(action, deltaLog.dataPath) else action
+            if (isDowngrading) AMTDowngrade.toNonAMTForm(action, deltaLog.dataPath) else action
           } ++
           newProtocol.toIterator
       allActions = allActions.map { action =>
@@ -3269,7 +3269,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       currentTransactionInfo.metadata, currentTransactionInfo.protocol) == AMTUtils.Downgrading
     val transactionInfoToWrite = if (isDowngrading) {
       transactionInfoWithSnapshotIds.copy(actions = transactionInfoWithSnapshotIds.actions
-        .map(AMTDowngrade.toDeltaForm(_, deltaLog.dataPath)))
+        .map(AMTDowngrade.toNonAMTForm(_, deltaLog.dataPath)))
     } else {
       transactionInfoWithSnapshotIds
     }
