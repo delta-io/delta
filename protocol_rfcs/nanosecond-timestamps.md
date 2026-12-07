@@ -12,7 +12,8 @@ Nanosecond resolution timestamps are widely supported in related formats (Arrow,
 Add a new feature:
 
 > This feature introduces two new data types to support timestamps with nanosecond resolution. `timestamp_ltz(9)` for UTC timestamps, and `timestamp_ntz(9)` for timestamps without a timezone, corresponding to `TimestampNtz`. For example: `1970-01-01T00:00:00.123456789Z` and `1970-01-01 00:00:00.123456789`, respectively.
-> The serialization method is described in Sections [Partition Value Serialization](#partition-value-serialization) and [Schema Serialization Format](#schema-serialization-format).
+> The serialization method is described in Sections [Partition Value Serialization](#partition-value-serialization), [Schema Serialization Format](#schema-serialization-format),
+> and [Statistics for Nanosecond Timestamp Columns](#statistics-for-nanosecond-timestamp-columns).
 >
 > To support this feature:
 > - To have a column of `timestamp_ltz(9)` or `timestamp_ntz(9)` type in a table, the table must have Reader Version 3 and Writer Version 7. A feature name `timestampNanos` must exist in the table's `readerFeatures` and `writerFeatures`.
@@ -49,7 +50,7 @@ Add entries for nanosecond timestamps to the Primitive Types table:
 
 > `timestamp_ltz(9)`: Nanosecond precision timestamp elapsed since the Unix epoch, 1970-01-01 00:00:00 UTC. When this is stored in a parquet file, its `isAdjustedToUTC` must be set to `true`. To use this type, a table must support feature `timestampNanos` and `timestampNtz`.
 
-> `timestamp_ntz(9)`: Nanosecond precision timestamp elapsed since the Unix epoch, 1970-01-01 00:00:00 UTC, in a local timezone. It doesn't have the timezone information, and a value of this type can map to multiple physical time instants. It should always be displayed in the same way, regardless of the local time zone in effect. When this is stored in a parquet file, its `isAdjustedToUTC` must be set to `false`. To use this type, a table must support feature `timestampNanos` and `timestampNtz`.
+> `timestamp_ntz(9)`: Nanosecond precision timestamp elapsed since the Unix epoch, 1970-01-01 00:00:00, in a local timezone. It doesn't have the timezone information, and a value of this type can map to multiple physical time instants. It should always be displayed in the same way, regardless of the local time zone in effect. When this is stored in a parquet file, its `isAdjustedToUTC` must be set to `false`. To use this type, a table must support feature `timestampNanos` and `timestampNtz`.
 
 ## Add nanosecond timestamps to the Partition Value Serialization
 
