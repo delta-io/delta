@@ -31,7 +31,7 @@ import org.apache.spark.sql.delta.DeltaTestUtils.filterUsageRecords
 import org.apache.spark.sql.delta.NonSparkReadIceberg
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, DeletionVectorDescriptor, DomainMetadata, Metadata}
 import org.apache.spark.sql.delta.deletionvectors.RoaringBitmapArray
-import org.apache.spark.sql.delta.icebergShaded.{IcebergConverter, UNIFORM_CC_MODE, UNIFORM_POST_COMMIT_MODE}
+import org.apache.spark.sql.delta.icebergShaded.{CREATE_TABLE, IcebergConversionTransaction, IcebergConverter, UNIFORM_CC_MODE, UNIFORM_POST_COMMIT_MODE}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.util.JsonUtils
@@ -95,8 +95,7 @@ class UniFormConverterSuite extends
       readSnapshot: Snapshot,
       newActions: Seq[Action],
       catalogTable: CatalogTable,
-      newMetadata: Metadata,
-      operation: String = "WRITE"): CurrentTransactionInfo = {
+      newMetadata: Metadata): CurrentTransactionInfo = {
     new CurrentTransactionInfo(
       txnId = s"test-txn-001",
       readPredicates = Vector.empty,
@@ -107,7 +106,7 @@ class UniFormConverterSuite extends
       protocol = readSnapshot.protocol,
       actions = newActions,
       readSnapshot = readSnapshot,
-      commitInfo = Some(CommitInfo.empty(Some(version)).copy(operation = operation)),
+      commitInfo = Some(CommitInfo.empty(Some(version))),
       readRowIdHighWatermark = 0L,
       catalogTable = Some(catalogTable),
       domainMetadata = Seq.empty,
@@ -591,6 +590,15 @@ class UniFormConverterSuite extends
         icebergTable.currentSnapshot().summary().get("total-data-files").toInt
       assert(numFilesInIceberg === currSnapshot.numOfFiles + 1)
       assertDeltaCommitRangeEvent(events, staleSnapshot.version + 1, attemptDeltaVersion)
+
+      // Commits 2 and 3 are caught up from the log and 4 is the new commit. Each event reports
+      // its own commit as actionVersion, and the conversion target 4 as version.
+      val convertedVersions =
+        filterUsageRecords(events, "delta.iceberg.conversion.convertActions").map { event =>
+          val data = JsonUtils.fromJson[Map[String, Any]](event.blob)
+          (data("actionVersion").toString.toLong, data("version").toString.toLong)
+        }
+      assert(convertedVersions === Seq((2L, 4L), (3L, 4L), (4L, 4L)))
     }
   }
 
@@ -749,134 +757,75 @@ class UniFormConverterSuite extends
     }
   }
 
-  /** Reads the data map from the first usage record matching the given opType. */
-  private def firstEventData(
-      events: Seq[com.databricks.spark.util.UsageRecord],
-      opType: String): Map[String, Any] = {
-    val matched = filterUsageRecords(events, opType)
-    assert(matched.nonEmpty, s"Expected at least one $opType event")
-    JsonUtils.fromJson[Map[String, Any]](matched.head.blob)
+  /**
+   * Creates a UniForm table at Delta version 2 and returns a function that converts the given
+   * actions as commit 1, while the conversion runs up to version 2. The two versions differ, so
+   * a diagnostic that reports the wrong one fails the test.
+   */
+  private def converterForCommit1Of2(tableName: String): Seq[Action] => Option[CommitInfo] = {
+    spark.sql(
+      s"""CREATE TABLE $tableName (id INT) USING DELTA
+         |TBLPROPERTIES (
+         |  'delta.columnMapping.mode' = 'name',
+         |  'delta.enableIcebergCompatV2' = 'true',
+         |  'delta.universalFormat.enabledFormats' = 'iceberg'
+         |)""".stripMargin)
+    spark.sql(s"INSERT INTO $tableName VALUES (1)")
+    spark.sql(s"INSERT INTO $tableName VALUES (2)")
+    val tableId = TableIdentifier(tableName)
+    val deltaLog = DeltaLog.forTable(spark, tableId)
+    val catalogTable = spark.sessionState.catalog.getTableMetadata(tableId)
+    val snapshot = deltaLog.update()
+    assert(snapshot.version === 2)
+
+    val converter = new IcebergConverterForTest()
+    converter.targetSnapshot = snapshot
+    // The tests fail before anything is written, so the Iceberg transaction is never committed.
+    val icebergTxn = new IcebergConversionTransaction(
+      spark, catalogTable, deltaLog.newDeltaHadoopConf(), snapshot, CREATE_TABLE)
+    actions => converter.runIcebergConversionForActions(
+      icebergTxn, actions, Some(deltaLog.getSnapshotAt(0)), deltaVersion = 1)
   }
 
-  test("convertActions success event reports latestVersion and per-commit version separately") {
-    val tableName = "test_convert_actions_event"
+  test("unsupportedActions event reports the failing commit and the conversion target") {
+    val tableName = "test_unsupported_actions_version"
     withTable(tableName) {
-      spark.sql(
-        s"""CREATE TABLE $tableName (id INT) USING DELTA
-           |TBLPROPERTIES (
-           |  'delta.columnMapping.mode' = 'name',
-           |  'delta.enableIcebergCompatV2' = 'true',
-           |  'delta.universalFormat.enabledFormats' = 'iceberg'
-           |)""".stripMargin)
-      spark.sql(s"INSERT INTO $tableName VALUES (1)")
-      spark.sql(s"INSERT INTO $tableName VALUES (2)")
-      val tableId = TableIdentifier(tableName)
-      val deltaLog = DeltaLog.forTable(spark, tableId)
-      val snapshot = deltaLog.update()
-      val catalogTable = spark.sessionState.catalog.getTableMetadata(tableId)
-
-      // Full conversion first to seed the Iceberg metadata.
-      val converter = new IcebergConverterForTest()
-      val metadataPath = converter.convertSnapshotAndReturnMetadataPath(snapshot, catalogTable)
-
-      // Incremental conversion of a single new AddFile (append-only -> success).
-      val catalogTableWithIcebergInfo =
-        catalogTableWithDeltaUniformIceberg(catalogTable, metadataPath, snapshot.version)
-      val attemptDeltaVersion = snapshot.version + 1
-      val txnInfo = constructDummyTxnInfo(
-        version = attemptDeltaVersion,
-        readSnapshot = snapshot,
-        newActions = Seq(constructDummyAddFile()),
-        catalogTable = catalogTableWithIcebergInfo,
-        newMetadata = snapshot.metadata
-      )
+      val convertCommit1 = converterForCommit1Of2(tableName)
+      // An add-only commit where only some of the files change data is not supported.
+      val actions = Seq(
+        CommitInfo.empty(Some(1L)),
+        constructDummyAddFile(path = "s3://path1/data-change.parquet", dataChange = true),
+        constructDummyAddFile(path = "s3://path1/no-data-change.parquet", dataChange = false))
 
       val events = Log4jUsageLogger.track {
-        converter.convertUncommitedTxn(
-          txnInfo, attemptDeltaVersion, deltaLog, catalogTableWithIcebergInfo)
+        intercept[UnsupportedOperationException] {
+          convertCommit1(actions)
+        }
       }
-
-      val data = firstEventData(events, "delta.iceberg.conversion.convertActions")
-      // New key: the latest snapshot being targeted.
-      assert(data.contains("latestVersion"),
-        "convertActions event should contain latestVersion")
-      assert(data("latestVersion").toString === attemptDeltaVersion.toString)
-      // Existing key now carries the per-commit version that was converted, not the head.
-      assert(data("version").toString === attemptDeltaVersion.toString)
-      // Renamed from commitInfo -> operation.
-      assert(data("operation").toString === "WRITE",
-        "convertActions event should contain operation (renamed from commitInfo)")
-      assert(!data.contains("commitInfo"),
-        "convertActions event should no longer contain the old commitInfo key")
-      assert(data.contains("txnHelper"))
+      val matched = filterUsageRecords(events, "delta.iceberg.conversion.unsupportedActions")
+      assert(matched.size === 1)
+      val data = JsonUtils.fromJson[Map[String, Any]](matched.head.blob)
+      assert(data("actionVersion").toString === "1")
+      assert(data("version").toString === "2")
+      assert(data("dataChange").toString === "Some")
     }
   }
 
-  test("unsupportedActions failure event reports offendingVersion and renamed keys") {
-    val tableName = "test_unsupported_actions_event"
+  test("dataChange mismatch error reports the failing commit") {
+    val tableName = "test_data_change_mismatch_version"
     withTable(tableName) {
-      spark.sql(
-        s"""CREATE TABLE $tableName (id INT) USING DELTA
-           |TBLPROPERTIES (
-           |  'delta.columnMapping.mode' = 'name',
-           |  'delta.enableIcebergCompatV2' = 'true',
-           |  'delta.universalFormat.enabledFormats' = 'iceberg'
-           |)""".stripMargin)
-      spark.sql(s"INSERT INTO $tableName VALUES (1)")
-      spark.sql(s"INSERT INTO $tableName VALUES (2)")
-      val tableId = TableIdentifier(tableName)
-      val deltaLog = DeltaLog.forTable(spark, tableId)
-      val snapshot = deltaLog.update()
-      val catalogTable = spark.sessionState.catalog.getTableMetadata(tableId)
+      val convertCommit1 = converterForCommit1Of2(tableName)
+      // The commit says it changes data, but its only file does not.
+      val actions = Seq(
+        CommitInfo.empty(Some(1L)).copy(dataChange = Some(true)),
+        constructDummyAddFile(dataChange = false))
 
-      // Full conversion first to seed the Iceberg metadata.
-      val converter = new IcebergConverterForTest()
-      val metadataPath = converter.convertSnapshotAndReturnMetadataPath(snapshot, catalogTable)
-
-      // Incremental conversion of an add-only commit with a *mix* of dataChange values
-      // (one true, one false) -> dataChange=Some -> unsupported combination of actions.
-      val catalogTableWithIcebergInfo =
-        catalogTableWithDeltaUniformIceberg(catalogTable, metadataPath, snapshot.version)
-      val attemptDeltaVersion = snapshot.version + 1
-      val txnInfo = constructDummyTxnInfo(
-        version = attemptDeltaVersion,
-        readSnapshot = snapshot,
-        newActions = Seq(
-          constructDummyAddFile(path = "s3://path1/dc-true.parquet", dataChange = true),
-          constructDummyAddFile(path = "s3://path1/dc-false.parquet", dataChange = false)
-        ),
-        catalogTable = catalogTableWithIcebergInfo,
-        newMetadata = snapshot.metadata
-      )
-
-      val events = Log4jUsageLogger.track {
-        val ex = intercept[UnsupportedOperationException] {
-          converter.convertUncommitedTxn(
-            txnInfo, attemptDeltaVersion, deltaLog, catalogTableWithIcebergInfo)
+      withSQLConf(DeltaSQLConf.DELTA_COMMIT_INFO_DATA_CHANGE_READ_ENABLED.key -> "true") {
+        val e = intercept[IllegalStateException] {
+          convertCommit1(actions)
         }
-        assert(ex.getMessage.contains(
-          "Unsupported combination of actions for incremental conversion"))
+        assert(e.getMessage.contains("dataChange mismatch at version 1:"))
       }
-
-      val data = firstEventData(events, "delta.iceberg.conversion.unsupportedActions")
-      // New key: the actual failing commit version (was not reported before this change).
-      assert(data.contains("offendingVersion"),
-        "unsupportedActions event should contain offendingVersion")
-      assert(data("offendingVersion").toString === attemptDeltaVersion.toString)
-      // Renamed from version -> latestVersion.
-      assert(data.contains("latestVersion"),
-        "unsupportedActions event should contain latestVersion (renamed from version)")
-      assert(!data.contains("version"),
-        "unsupportedActions event should no longer contain the old version key")
-      // Renamed from commitInfo -> operation.
-      assert(data("operation").toString === "WRITE",
-        "unsupportedActions event should contain operation (renamed from commitInfo)")
-      assert(!data.contains("commitInfo"),
-        "unsupportedActions event should no longer contain the old commitInfo key")
-      // The classification that triggered the failure.
-      assert(data("hasAdd").toString === "true")
-      assert(data("hasRemove").toString === "false")
-      assert(data("dataChange").toString === "Some")
     }
   }
 }
