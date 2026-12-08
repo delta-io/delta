@@ -1214,7 +1214,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     }
   }
 
-  test("dropping the AMT feature with sidecars fails cleanly and leaves the table readable") {
+  test("dropping the AMT feature with sidecars keeps every txn and domain") {
     withSmallSidecarTable("amt_sidecar_drop_feature") {
       val name = "amt_sidecar_drop_feature"
       val txns = (1 to 5).map(txn(_))
@@ -1222,23 +1222,12 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       commit(name, txns, domains)
       val cp = checkpoint(name, incremental = false)
       assert(txnSidecars(cp).nonEmpty && dmSidecars(cp).nonEmpty)
-      val versionBeforeDrop = deltaLogForName(name).update().version
 
       val feature = amtTableFeature
-      val ex = intercept[UnsupportedOperationException] {
-        sql(s"ALTER TABLE $name DROP FEATURE '${feature.name}'")
-      }
-      assert(ex.getMessage.contains(
-        s"Dropping the ${feature.name} table feature is not yet supported."),
-        s"Unexpected error: ${ex.getMessage}")
+      sql(s"ALTER TABLE $name DROP FEATURE '${feature.name}'")
 
-      // The drop fails before it commits anything, so the AMT and its sidecars stay in use.
       val snapshot = freshSnapshot(name)
-      assert(snapshot.version == versionBeforeDrop)
-      assert(snapshot.protocol.isFeatureSupported(feature))
-      assert(checkpointAt(deltaLogForName(name), versionBeforeDrop).contains(cp))
-      assertSidecarLayout(name, txnSidecars(cp), SidecarType.Type.Txn, expectedEntries = 5)
-      assertSidecarLayout(name, dmSidecars(cp), SidecarType.Type.DomainMetadata, 4)
+      assert(!snapshot.protocol.isFeatureSupported(feature))
       val (readTxns, readDms) = reconstructed(snapshot)
       assert(readTxns == txns.toSet)
       assert(userDomains(readDms) == domains.toSet)
