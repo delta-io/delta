@@ -46,7 +46,7 @@ import org.apache.spark.sql.SparkSession
  * Z85 encodes the entire envelope, plus 0~3 zero bytes padded at the end for alignment, so that the
  * envelope becomes a multiple of 4 bytes. This is required by the Z85 encoding algorithm.
  */
-private[delta] object AMTBinaryJsonCodec {
+private[delta] object AMTZ85BinaryJsonCodec {
 
   /** A payload exceeds its signed length header's capacity under the configured policy. */
   case class PayloadTooLarge(storedLength: Int, maxStoredLength: Int)
@@ -66,7 +66,7 @@ private[delta] object AMTBinaryJsonCodec {
    *         payload size limits according to the session's configured format.
    */
   def encode(spark: SparkSession, originalBytes: Array[Byte]): Either[PayloadTooLarge, String] = {
-    spark.conf.get(DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION) match {
+    spark.conf.get(DeltaSQLConf.AMT_BINARY_JSON_Z85_FORMAT_VERSION) match {
       case 1 => encodeFormatVersion1(spark, originalBytes)
       case version =>
         throw new IllegalArgumentException(s"Unsupported AMT binary JSON format version: $version")

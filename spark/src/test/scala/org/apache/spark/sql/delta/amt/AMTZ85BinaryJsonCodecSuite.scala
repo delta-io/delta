@@ -21,13 +21,13 @@ import java.nio.{ByteBuffer, ByteOrder}
 
 import scala.util.Random
 
-import org.apache.spark.sql.delta.amt.AMTBinaryJsonCodec.{
+import org.apache.spark.sql.delta.amt.AMTZ85BinaryJsonCodec.{
   encodedLength,
   FORMAT_VERSION_HEADER_SIZE,
   MalformedInput,
   PayloadTooLarge
 }
-import org.apache.spark.sql.delta.amt.AMTBinaryJsonCodec.ConstantsForFormatVersion1.{
+import org.apache.spark.sql.delta.amt.AMTZ85BinaryJsonCodec.ConstantsForFormatVersion1.{
   MAX_ENCODED_LENGTH,
   MAX_PAYLOAD_BYTES,
   TOTAL_HEADER_SIZE
@@ -45,12 +45,12 @@ import org.apache.spark.{SparkConf, SparkIllegalArgumentException}
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.test.SharedSparkSession
 
-class AMTBinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSparkSession {
+class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSparkSession {
 
   override protected def sparkConf: SparkConf = super.sparkConf
-    .set(DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION.key, "1")
+    .set(DeltaSQLConf.AMT_BINARY_JSON_Z85_FORMAT_VERSION.key, "1")
 
-  private val formatVersion = DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION.key
+  private val formatVersion = DeltaSQLConf.AMT_BINARY_JSON_Z85_FORMAT_VERSION.key
   private val compressionPolicy = DeltaSQLConf.AMT_BINARY_JSON_COMPRESSION_POLICY.key
 
   private def testAllPolicies(name: String)(f: String => Unit): Unit = {
@@ -63,7 +63,7 @@ class AMTBinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSparkSe
 
   private def encodeBytes(input: Array[Byte], policy: String): String = {
     withSQLConf(compressionPolicy -> policy) {
-      AMTBinaryJsonCodec.encode(spark, input) match {
+      AMTZ85BinaryJsonCodec.encode(spark, input) match {
         case Right(encodedStr) => encodedStr
         case Left(error) => fail(s"Encoding failed: $error")
       }
@@ -71,14 +71,14 @@ class AMTBinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSparkSe
   }
 
   private def assertDecoded(encodedStr: String, expected: Array[Byte]): Unit = {
-    AMTBinaryJsonCodec.decode(encodedStr) match {
+    AMTZ85BinaryJsonCodec.decode(encodedStr) match {
       case Right(actual) => assert(actual.sameElements(expected))
       case Left(error) => fail(s"Decoding failed: $error")
     }
   }
 
   private def assertMalformed(encodedStr: String, expectedReason: String): Unit = {
-    assert(AMTBinaryJsonCodec.decode(encodedStr) == Left(MalformedInput(expectedReason)))
+    assert(AMTZ85BinaryJsonCodec.decode(encodedStr) == Left(MalformedInput(expectedReason)))
   }
 
   private def randomBytes(length: Int): Array[Byte] = {
@@ -134,7 +134,7 @@ class AMTBinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSparkSe
   }
 
   test("format version config defaults to 1 and rejects unsupported values") {
-    assert(DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION.defaultValue.contains(1))
+    assert(DeltaSQLConf.AMT_BINARY_JSON_Z85_FORMAT_VERSION.defaultValue.contains(1))
     for (version <- Seq(0, 2, 0xff)) {
       intercept[IllegalArgumentException] {
         spark.conf.set(formatVersion, version.toString)
@@ -259,7 +259,7 @@ class AMTBinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSparkSe
   test("disabled policy rejects oversized input without wrapping the header") {
     withSQLConf(compressionPolicy -> DISABLED) {
       for (length <- Seq(MAX_PAYLOAD_BYTES + 1, 2 * MAX_PAYLOAD_BYTES)) {
-        assert(AMTBinaryJsonCodec.encode(spark, new Array[Byte](length)) ==
+        assert(AMTZ85BinaryJsonCodec.encode(spark, new Array[Byte](length)) ==
           Left(PayloadTooLarge(length, MAX_PAYLOAD_BYTES)))
       }
     }
@@ -270,7 +270,7 @@ class AMTBinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSparkSe
     val compressedBytes = Zstd.compress(originalBytes, ZSTD_COMPRESSION_LEVEL)
     assert(compressedBytes.length > MAX_PAYLOAD_BYTES)
     withSQLConf(compressionPolicy -> IF_BENEFICIAL) {
-      assert(AMTBinaryJsonCodec.encode(spark, originalBytes).isLeft)
+      assert(AMTZ85BinaryJsonCodec.encode(spark, originalBytes).isLeft)
     }
   }
 
