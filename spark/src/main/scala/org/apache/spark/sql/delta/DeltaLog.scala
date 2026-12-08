@@ -1316,6 +1316,15 @@ object DeltaLog extends DeltaLogging {
       .fromMetaData(metadata)
       .map(DeltaConfigs.getMilliSeconds)
   }
+
+  /**
+   * The timestamp before which [[SetTransaction]]s expire under the txn retention of `metadata`,
+   * measured from the current time of `clock`. None when `metadata` sets no txn retention.
+   */
+  def minSetTransactionRetentionTimestamp(metadata: Metadata, clock: Clock): Option[Long] = {
+    minSetTransactionRetentionInterval(metadata).map(clock.getTimeMillis() - _)
+  }
+
   /** How long to keep around logically deleted files before physically deleting them. */
   def tombstoneRetentionMillis(metadata: Metadata): Long = {
     DeltaConfigs.getMilliSeconds(DeltaConfigs.TOMBSTONE_RETENTION.fromMetaData(metadata))
