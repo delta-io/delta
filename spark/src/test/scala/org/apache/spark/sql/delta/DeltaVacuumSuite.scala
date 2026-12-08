@@ -753,14 +753,15 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
         spark.range(1).write.format("delta").save(path)
         val deltaLog = DeltaLog.forTable(spark, path)
         val tablePath = deltaLog.dataPath.toString
-        val liveFile = deltaLog.update().allFiles.collect().head.path
+        // An inventory lists the real file path, not the URL-encoded path stored in the log.
+        val liveFile = deltaLog.update().allFiles.collect().head.absolutePath(deltaLog).toString
 
         // Literal values are not nullable, and the columns are not in the documented order.
         // One row is a file the table still uses, the other is not part of the table.
         val result = sql(
           s"""VACUUM delta.`$path` USING INVENTORY (
              |  SELECT * FROM VALUES
-             |    (0L, '$tablePath/$liveFile', false, 100L),
+             |    (0L, '$liveFile', false, 100L),
              |    (0L, '$tablePath/unused.parquet', false, 100L)
              |  AS inventory(modificationTime, path, isDir, length)
              |) RETAIN 0 HOURS DRY RUN""".stripMargin)
