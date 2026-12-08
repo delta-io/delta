@@ -805,7 +805,7 @@ class UniFormConverterSuite extends
       val matched = filterUsageRecords(events, "delta.iceberg.conversion.unsupportedActions")
       assert(matched.size === 1)
       val data = JsonUtils.fromJson[Map[String, Any]](matched.head.blob)
-      assert(data("actionVersion").toString === "1")
+      assert(data("failedConversionVersion").toString === "1")
       assert(data("version").toString === "2")
       assert(data("dataChange").toString === "Some")
     }

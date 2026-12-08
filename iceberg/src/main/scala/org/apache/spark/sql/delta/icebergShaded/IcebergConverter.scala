@@ -915,7 +915,7 @@ class IcebergConverter
               data = Map(
                 "version" -> targetSnapshot.version,
                 // The commit that failed. `version` is the version the conversion runs up to.
-                "actionVersion" -> deltaVersion,
+                "failedConversionVersion" -> deltaVersion,
                 "commitInfo" -> commitInfo.map(_.operation).getOrElse(""),
                 "hasAdd" -> addFiles.nonEmpty.toString,
                 "hasRemove" -> removeFiles.nonEmpty.toString,
@@ -926,7 +926,7 @@ class IcebergConverter
             logError(
               s"""Unsupported combination of actions for incremental conversion. Context:
                  |version -> ${targetSnapshot.version},
-                 |actionVersion -> $deltaVersion,
+                 |failedConversionVersion -> $deltaVersion,
                  |commitInfo -> ${commitInfo.map(_.operation).getOrElse("")},
                  |hasAdd -> ${addFiles.nonEmpty.toString},
                  |hasRemove -> ${removeFiles.nonEmpty.toString},
