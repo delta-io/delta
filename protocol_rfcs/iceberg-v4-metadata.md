@@ -576,7 +576,7 @@ To assign field IDs to new keys, a writer must, in a single commit:
 1. Increase the table property `delta.columnMapping.maxColumnId` by the number of new keys in a `metaData` action.
 2. Write the `delta.adaptiveMetadata` domain with a different field ID for each new key. Each ID must be greater than the old value of `delta.columnMapping.maxColumnId` and not greater than its new value.
 
-A field ID must be assigned no later than the commit that first writes a manifest entry carrying a value for that field. Once assigned, a field ID must not change, and neither the entry nor the `delta.adaptiveMetadata` domain may be removed while `adaptiveMetadata` is supported.
+A field ID must be assigned no later than the commit that first writes a manifest entry carrying a value for that field. Once assigned, a field ID must not change, and neither the entry nor the `delta.adaptiveMetadata` domain may be removed while `adaptiveMetadata` is supported. After `adaptiveMetadata` is removed, the `delta.adaptiveMetadata` domain may be removed. If the feature is added again, writers assign field IDs again, and the new IDs can differ from the earlier IDs.
 
 #### Reader Requirements for File Metadata Fields
 
