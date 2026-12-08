@@ -174,14 +174,6 @@ This design enables:
 
 <ins>CRC files remain optional. Readers may obtain `lastManifestCommit` from the CRC at the target snapshot version. If that CRC is unavailable, readers must read `commitInfo` from the original JSON commit file at that version. If that CRC is available, its `lastManifestCommit` must be identical to the counterpart from the `commitInfo` of the corresponding version.</ins>
 
-<ins>The CRC file also records the [file metadata field ID mapping](#file-metadata-fields) as a top-level field:</ins>
-
-| Field Name | Data Type | Description | Optional/Required |
-| - | - | - | - |
-| <ins>fileMetadataFieldIds</ins> | <ins>Map[String, Int]</ins> | <ins>The `fileMetadataFieldIds` map from the `delta.adaptiveMetadata` domain configuration at this version.</ins> | <ins>Required when the `delta.adaptiveMetadata` domain exists at this version; absent otherwise.</ins> |
-
-<ins>Readers may obtain the mapping from the CRC at the target snapshot version. If that CRC is unavailable, readers must obtain it from the `delta.adaptiveMetadata` domain. If that CRC is available, its `fileMetadataFieldIds` must be identical to the domain's at that version.</ins>
-
 ### Writer Requirements for Column Mapping
 
 > ***Change to [existing section](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#writer-requirements-for-column-mapping)***
@@ -588,7 +580,7 @@ A field ID must be assigned no later than the commit that first writes a manifes
 
 #### Reader Requirements for File Metadata Fields
 
-- Readers must obtain the field ID mapping from the `delta.adaptiveMetadata` domain at the snapshot version, from the `checkpoint` action, log replay, or the [Version Checksum File](#version-checksum-file).
+- Readers must obtain the field ID mapping from the `delta.adaptiveMetadata` domain at the snapshot version, from the `checkpoint` action, log replay, or the `domainMetadata` field of the [Version Checksum File](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#version-checksum-file-schema).
 - When reconstructing an `add` action from a `DATA` entry, readers must set each file metadata field from `lower_bound` (field ID `10_000 + 200 × id + 1`) of the stats struct for its field ID `id`. A null `lower_bound` or missing stats struct means the field is absent on the `add`.
 - Readers must read variant values in manifests as defined by the [Parquet Variant encoding](https://github.com/apache/parquet-format/blob/master/VariantEncoding.md), even when the table does not support the `variantType` feature.
 - For `tags`, readers must reconstruct a `Map[String, String]` using each variant field name as the tag key. Readers must use a variant string unchanged, convert a variant integer of any width to canonical decimal form, restore a variant null as a null value, and fail on any other variant type.
