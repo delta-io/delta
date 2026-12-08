@@ -2666,6 +2666,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
+  val DELTA_UNIFORM_ICEBERG_QUOTE_TYPED_LITERAL_DEFAULTS_ENABLED =
+    buildConf("uniform.iceberg.quoteTypedLiteralDefaults.enabled")
+      .internal()
+      .doc("If true, IcebergCompatV3 and later accept a column default that is a typed literal " +
+        "of the column type, such as TIMESTAMP '1970-01-01 00:00:00', and store it as a quoted " +
+        "string. If false, they reject such a default.")
+      .booleanConf
+      .createWithDefault(false)
+
   val DELTA_UNIFORM_ICEBERG_SYNC_CONVERT_ENABLED =
     buildConf("uniform.iceberg.sync.convert.enabled")
       .doc("If enabled, iceberg conversion will be done synchronously. " +

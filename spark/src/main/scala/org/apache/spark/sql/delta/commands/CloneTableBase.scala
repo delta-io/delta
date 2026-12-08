@@ -450,7 +450,13 @@ abstract class CloneTableBase(
     }
 
     verifyMetadataInvariants(targetSnapshot, metadata)
-    metadata
+    // CLONE commits with commitLarge, which skips the IcebergCompat enforcement that quotes typed
+    // literal defaults in other commits. Every later commit would reject an unquoted one.
+    if (IcebergCompat.isGeqEnabled(metadata, 3)) {
+      CheckColumnDefaultIsLiteral.quoteTypedLiteralDefaults(metadata).getOrElse(metadata)
+    } else {
+      metadata
+    }
   }
 
   /**
