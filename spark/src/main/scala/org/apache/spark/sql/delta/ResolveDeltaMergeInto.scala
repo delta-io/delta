@@ -26,6 +26,7 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf.AllowAutomaticWideningMod
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis._
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.internal.SQLConf
@@ -159,13 +160,18 @@ object ResolveDeltaMergeInto {
               allowAutomaticWidening = AllowAutomaticWideningMode.fromConf(conf))
         }.getOrElse(TypeWideningMode.NoTypeWidening)
 
+      // New fields are stored as nullable, so make them nullable here too. Otherwise a null value
+      // can't be cast to a new field that is NOT NULL in the source. Existing target fields keep
+      // their own nullability, since schema merging keeps it for them.
+      val nullableMigrationSchema =
+        if (newFieldsNullable(conf)) migrationSchema.asNullable else migrationSchema
       // The implicit conversions flag allows any type to be merged from source to target if Spark
       // SQL considers the source type implicitly castable to the target. Normally, mergeSchemas
       // enforces Parquet-level write compatibility, which would mean an INT source can't be merged
       // into a LONG target.
       SchemaMergingUtils.mergeSchemas(
         target.schema,
-        migrationSchema,
+        nullableMigrationSchema,
         allowImplicitConversions = true,
         typeWideningMode = typeWideningMode
       )
@@ -256,6 +262,39 @@ object ResolveDeltaMergeInto {
     clause.makeCopy(Array(resolvedCondition,
         resolvedDeltaMergeActions ++ resolvedOtherExpressions
     )).asInstanceOf[T]
+  }
+
+  /**
+   * Whether MERGE schema evolution adds new columns and new nested fields as nullable, as they
+   * are stored, instead of keeping the nullability of the source.
+   */
+  private def newFieldsNullable(conf: SQLConf): Boolean =
+    conf.getConf(DeltaSQLConf.DELTA_MERGE_SCHEMA_EVOLUTION_NEW_FIELDS_NULLABLE)
+
+  /**
+   * Makes nullable an assignment key that was resolved against the source because the column is
+   * not in the target yet. Schema evolution adds that column as nullable, so the key must be
+   * nullable too. For example, `col = DEFAULT` must resolve to NULL instead of failing on the
+   * NOT NULL of the source column. A DEFAULT value defined on the source column still applies,
+   * as it is kept in the metadata.
+   *
+   * A key qualified with the source alias, such as `s.col`, also resolves against the source when
+   * the target already has a column `col`. That column is not new, so the key is kept unchanged.
+   */
+  def relaxSourceResolvedKeyNullability(
+      key: Expression,
+      target: LogicalPlan,
+      conf: SQLConf): Expression = {
+    if (newFieldsNullable(conf)) {
+      key match {
+        case attr: AttributeReference
+            if !target.output.exists(col => conf.resolver(col.name, attr.name)) =>
+          attr.withNullability(true)
+        case other => other
+      }
+    } else {
+      key
+    }
   }
 
   /**

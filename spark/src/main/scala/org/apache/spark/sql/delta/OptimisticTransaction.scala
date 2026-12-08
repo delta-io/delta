@@ -37,12 +37,12 @@ import org.apache.spark.sql.delta.DeltaGeoSpatial
 import org.apache.spark.sql.delta.DeltaOperations.{ChangeColumn, ChangeColumns, CreateTable, Operation, ReplaceColumns, ReplaceTable, UpdateSchema}
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions._
-import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCommitStats, AMTSnapshotId, AMTUtils, AMTWriteResult, AMTWriterManager}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCommitStats, AMTDowngrade, AMTSnapshotId, AMTUsageLogs, AMTUtils, AMTWriteResult, AMTWriterManager, LazyCompleteAMTCheckpointProvider}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.constraints.{Constraints, Invariants}
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogOwnedTableUtils, CoordinatedCommitsUtils, TableCommitCoordinatorClient}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CoordinatedCommitsUtils, TableCommitCoordinatorClient}
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogTrackedInfo
 import org.apache.spark.sql.delta.files._
 import org.apache.spark.sql.delta.hooks.{CheckpointHook, ChecksumHook, GenerateSymlinkManifest, HudiConverterHook, IcebergConverterHook, PostCommitHook, UpdateCatalogFactory}
@@ -126,6 +126,36 @@ case class PrepareCommitResult(
     amtCheckpointProviderForPostCommitSnapshot: Option[AMTCheckpointProvider],
     prepMetrics: CommitPrepMetrics)
 
+/**
+ * A semantic classification of a commit derived only from its [[AddFile]] and [[RemoveFile]]
+ * actions. This is intentionally separate from [[CommitInfo.operation]], which records the command
+ * that produced the commit.
+ */
+private[delta] object FileActionOperationClass extends Enumeration {
+  val COMPUTE_STATS, REORGANIZATION, LOGICAL_DATA_REPLACEMENT, INSERT, DELETE,
+    INVALID_REMOVE_ONLY, INVALID, NO_FILE_ACTIONS = Value
+
+  def classify(
+      numAdd: Int,
+      numRemove: Int,
+      dataChange: Boolean): Value = {
+    if (numAdd < 0 || numRemove < 0) {
+      INVALID
+    } else {
+      (dataChange, numAdd > 0, numRemove > 0) match {
+        case (false, false, false) => NO_FILE_ACTIONS
+        case (false, true, false) => COMPUTE_STATS
+        case (false, true, true) => REORGANIZATION
+        case (false, false, true) => INVALID_REMOVE_ONLY
+        case (true, true, false) => INSERT
+        case (true, true, true) => LOGICAL_DATA_REPLACEMENT
+        case (true, false, true) => DELETE
+        case _ => INVALID
+      }
+    }
+  }
+}
+
 /** Record metrics about a successful commit. */
 case class CommitStats(
   /** The version read by the txn when it starts. */
@@ -174,7 +204,9 @@ case class CommitStats(
   numOfDomainMetadatas: Long = 0,
   txnId: Option[String] = None,
   /** Metrics for the AMT (Adaptive Metadata Tree) write used by this commit, if any. */
-  amtCommitStats: Option[AMTCommitStats] = None
+  amtCommitStats: Option[AMTCommitStats] = None,
+  /** The operation class derived from this commit's AddFile and RemoveFile actions. */
+  fileActionOperationClass: Option[String] = None
 )
 
 /**
@@ -502,29 +534,29 @@ trait OptimisticTransactionImpl extends TransactionHelper
   /** Creates new metadata with global Delta configuration defaults. */
   private def withGlobalConfigDefaults(metadata: Metadata): Metadata = {
     val isActiveReplaceCommand = isCreatingNewTable && readVersion != -1
-    val shouldUnsetCatalogOwnedConf =
-      isActiveReplaceCommand && CatalogOwnedTableUtils.defaultCatalogOwnedEnabled(spark)
-    val conf = if (shouldUnsetCatalogOwnedConf) {
-      // Unset default CatalogOwned enablement iff:
+    val shouldUnsetCatalogManagedConf =
+      isActiveReplaceCommand && CatalogManagedTableUtils.defaultCatalogManagedEnabled(spark)
+    val conf = if (shouldUnsetCatalogManagedConf) {
+      // Unset default CatalogManaged enablement iff:
       // 0. `isCreatingNewTable` indicates that this either is a REPLACE or CREATE command.
       // 1. `readVersion != 1` indicates the table already exists.
       //    - 0) and 1) suggest that this is an active REPLACE command.
       // 2. Default CC enablement is set in the spark conf.
       // This prevents any unintended modifications to the `newProtocol`.
-      // E.g., [[CatalogOwnedTableFeature]] and its dependent features
+      // E.g., [[CatalogManagedTableFeature]] and its dependent features
       //       [[InCommitTimestampTableFeature]] & [[VacuumProtocolCheckTableFeature]].
       //
       // Note that this does *not* affect global spark conf state as we are modifying
-      // the copy of `spark.sessionState.conf`. Thus, `defaultCatalogOwnedFeatureEnabledKey`
+      // the copy of `spark.sessionState.conf`. Thus, `defaultCatalogManagedFeatureEnabledKey`
       // will remain unchanged for any concurrent operations that use the same SparkSession.
-      val defaultCatalogOwnedFeatureEnabledKey =
-        TableFeatureProtocolUtils.defaultPropertyKey(CatalogOwnedTableFeature)
+      val defaultCatalogManagedFeatureEnabledKey =
+        TableFeatureProtocolUtils.defaultPropertyKey(CatalogManagedTableFeature)
       // Isolate the spark conf to be used in the subsequent [[DeltaConfigs.mergeGlobalConfigs]]
       // by cloning the existing configuration.
       // Note: [[SQLConf.clone]] is already atomic so no extra synchronization is needed.
       val clonedConf = spark.sessionState.conf.clone()
       // Unset default CC conf on the cloned spark conf.
-      clonedConf.unsetConf(defaultCatalogOwnedFeatureEnabledKey)
+      clonedConf.unsetConf(defaultCatalogManagedFeatureEnabledKey)
       clonedConf
     } else {
       spark.sessionState.conf
@@ -725,17 +757,17 @@ trait OptimisticTransactionImpl extends TransactionHelper
     // where the table has not existed yet.
     // `isCreatingNewTable` will be true for commands like REPLACE and CREATE,
     // this is just a double check since we only want to auto-enable QoL features
-    // when creating a new CatalogOwned table through CREATE.
-    if (CatalogOwnedTableUtils.shouldEnableCatalogOwned(
+    // when creating a new CatalogManaged table through CREATE.
+    if (CatalogManagedTableUtils.shouldEnableCatalogManaged(
         spark, propertyOverrides = newMetadataTmp.configuration) &&
         isCreatingNewTable && this.readVersion == -1) {
 
-      // For CatalogOwned table, we add "quality of life" table features as a part of CCv2 table
-      // creation. Look for [[CatalogOwnedTableUtils.updateMetadataForQoLFeatures]] to see
+      // For CatalogManaged table, we add "quality of life" table features as a part of CCv2 table
+      // creation. Look for [[CatalogManagedTableUtils.updateMetadataForQoLFeatures]] to see
       // what features are in the list.
       // Note that we need to add features here because features like `ColumnMapping` or
       // `RowTracking` have their own validation/update logic below.
-      newMetadataTmp = CatalogOwnedTableUtils.updateMetadataForQoLFeatures(
+      newMetadataTmp = CatalogManagedTableUtils.updateMetadataForQoLFeatures(
         spark,
         metadata = newMetadataTmp
         )
@@ -891,13 +923,13 @@ trait OptimisticTransactionImpl extends TransactionHelper
           .withFeatures(newFeaturesFromTableConf)
           .merge(newProtocolBeforeAddingFeatures))
     }
-    // For CatalogOwned table feature, we don't support the upgrade yet.
+    // For CatalogManaged table feature, we don't support the upgrade yet.
     newProtocol.foreach { p =>
       if (!isCreatingNewTable &&
-          p.readerAndWriterFeatureNames.contains(CatalogOwnedTableFeature.name) &&
-          !existingFeatureNames.contains(CatalogOwnedTableFeature.name)) {
-        throw new NotImplementedException("Upgrading to CatalogOwned table is not yet " +
-          s"supported. Please create a new table with the CatalogOwned table feature.")
+          p.readerAndWriterFeatureNames.contains(CatalogManagedTableFeature.name) &&
+          !existingFeatureNames.contains(CatalogManagedTableFeature.name)) {
+        throw new NotImplementedException("Upgrading to CatalogManaged table is not yet " +
+          s"supported. Please create a new table with the CatalogManaged table feature.")
       }
     }
 
@@ -959,10 +991,8 @@ trait OptimisticTransactionImpl extends TransactionHelper
    *   configurations is finalized.
    */
   def updateMetadataForNewTableInReplace(metadata: Metadata): Unit = {
-    assert(CoordinatedCommitsUtils.getExplicitCCConfigurations(metadata.configuration).isEmpty,
-      "Command-specified Coordinated Commits configurations should have been blocked earlier.")
     assert(!metadata.configuration.contains(UCCommitCoordinatorClient.UC_TABLE_ID_KEY),
-      "Command-specified Catalog-Owned table UUID (ucTableId) should have been blocked earlier.")
+      "Command-specified catalog-managed table UUID (ucTableId) should have been blocked earlier.")
     // Extract any existing ucTableId from the snapshot metadata.
     val existingUCTableIdConf: Map[String, String] =
       snapshot.metadata.configuration.filter { case (k, v) =>
@@ -991,18 +1021,27 @@ trait OptimisticTransactionImpl extends TransactionHelper
     // to remove them and retain the Coordinated Commits configurations from the existing table.
     val newConfsWithoutCC = newMetadata.get.configuration --
       CoordinatedCommitsUtils.TABLE_PROPERTY_KEYS
+    // An AMT table cannot keep a QoL feature that AMT is incompatible with (e.g. v2Checkpoint).
+    val amtIncompatibleQoLKeys = if (AMTUtils.amtRequested(metadata.configuration)) {
+      CatalogManagedTableUtils.QOL_TABLE_FEATURES_AND_PROPERTIES.collect {
+        case (feature, config, _)
+            if AdaptiveMetadataTableFeature.incompatibleFeatures.contains(feature) => config.key
+      }.toSet
+    } else {
+      Set.empty[String]
+    }
     val existingQoLConfsToRetain = existingQoLConfs.filterNot { case (key, _) =>
-      newConfsWithoutCC.contains(key)
+      newConfsWithoutCC.contains(key) || amtIncompatibleQoLKeys.contains(key)
     }
     var newConfs: Map[String, String] =
       newConfsWithoutCC ++ existingCCConfs ++ existingQoLConfsToRetain ++ existingUCTableIdConf
     // We also need to retain the existing ICT dependency configurations, but only when the
-    // existing table does have Coordinated Commits configurations or Catalog-Owned enabled.
+    // existing table does have Coordinated Commits configurations or Catalog-Managed enabled.
     // Otherwise, we treat the ICT configurations the same as any other configurations,
     // by merging them from the default.
-    val isCatalogOwnedEnabledBeforeReplace = snapshot.protocol
-      .readerAndWriterFeatureNames.contains(CatalogOwnedTableFeature.name)
-    if (existingCCConfs.nonEmpty || isCatalogOwnedEnabledBeforeReplace) {
+    val isCatalogManagedEnabledBeforeReplace = snapshot.protocol
+      .readerAndWriterFeatureNames.contains(CatalogManagedTableFeature.name)
+    if (existingCCConfs.nonEmpty || isCatalogManagedEnabledBeforeReplace) {
       val newConfsWithoutICT = newConfs -- CoordinatedCommitsUtils.ICT_TABLE_PROPERTY_KEYS
       newConfs = newConfsWithoutICT ++ existingICTConfs
     }
@@ -1108,8 +1147,8 @@ trait OptimisticTransactionImpl extends TransactionHelper
   private def getMetadataWithDependentFeaturesEnabled(
       metadata: Metadata, protocols: Seq[Protocol]): Metadata = {
     if (DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.fromMetaData(metadata).isDefined ||
-        protocols.exists(_.readerAndWriterFeatureNames.contains(CatalogOwnedTableFeature.name))) {
-      // coordinated-commits/catalog-owned require ICT to be enabled as per the spec.
+        protocols.exists(_.readerAndWriterFeatureNames.contains(CatalogManagedTableFeature.name))) {
+      // coordinated-commits/catalog-managed require ICT to be enabled as per the spec.
       // If ICT is just in Protocol and not in Metadata,
       // then it is in a 'supported' state but not enabled.
       // In order to enable ICT, we have to set the table property in Metadata.
@@ -1124,24 +1163,56 @@ trait OptimisticTransactionImpl extends TransactionHelper
   }
 
   /**
-   * Enable the dependencies of the [[AdaptiveMetadataTableFeature]] in the metadata.
-   * [[AdaptiveMetadataTableFeature.requiredFeatures]] only guarantees these features are present
+   * Enable the dependencies of the AMT table feature (see [[AdaptiveMetadataTableFeatureBase]]) in
+   * the metadata. Its `requiredFeatures` only guarantees these features are present
    * in the protocol (supported); several of them additionally need a metadata flag to be truly
    * enabled(rowTracking, deletionVectors) or a specific configuration (column mapping `id` mode).
    */
   private def enableAdaptiveMetadataDependentFeatures(metadata: Metadata): Metadata = {
-    val adaptiveMetadataEnabled =
-      AMTUtils.amtEnabled(metadata, protocol) ||
-        TableFeatureProtocolUtils.isFeatureSupportedInTableConfigs(
-          metadata.configuration, AdaptiveMetadataTableFeature)
-    if (!adaptiveMetadataEnabled) {
+    val amtProperty = AMTUtils.amtPropertyValue(metadata.configuration)
+    val existingTableHasAdaptiveMetadata =
+      AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)
+    val isUpgrade = !isCreatingNewTable && !existingTableHasAdaptiveMetadata
+    // The AMT feature the table has or is being given, which names it in the errors below. A table
+    // has at most one; `performTableFeatureIncompatibilityCheck` checks that on the final protocol.
+    val amtFeatureOpt = AdaptiveMetadataTableFeatureBase.features.find { feature =>
+      protocol.isFeatureSupported(feature) ||
+        TableFeatureProtocolUtils.isFeatureSupportedInTableConfigs(metadata.configuration, feature)
+    }.orElse(Option.when(isUpgrade && amtProperty.contains(true))(AdaptiveMetadataTableFeature))
+    val adaptiveMetadataEnabled = amtFeatureOpt.isDefined
+    // With the AMT property false, the commit writes no AMT state, so it needs no AMT dependency.
+    if (!adaptiveMetadataEnabled || amtProperty.contains(false)) {
       return metadata
     }
+    // Iceberg-native V4 tables get the preview feature; see `IcebergNativeV4TableFeature`.
+    val amtFeature = amtFeatureOpt.getOrElse(AdaptiveMetadataPreviewTableFeature)
+    val amtFeatureName = amtFeature.name
 
-    val existingTableHasAdaptiveMetadata =
-      AMTUtils.amtEnabled(snapshot)
-    if (!isCreatingNewTable && !existingTableHasAdaptiveMetadata) {
-      throw DeltaErrors.adaptiveMetadataUpgradeNotSupported(AdaptiveMetadataTableFeature.name)
+    // An existing table without AMT. Only the enablement commit of an upgrade may add AMT to it: it
+    // sets the AMT property to true. REPLACE is never one: it keeps the table and its history. For
+    // the enablement commit, this block checks only the dependencies.
+    if (readVersion >= 0 && !existingTableHasAdaptiveMetadata) {
+      val setsAMTProperty =
+        amtFeature == AdaptiveMetadataTableFeature && amtProperty.contains(true)
+      if (isCreatingNewTable || !setsAMTProperty) {
+        throw DeltaErrors.adaptiveMetadataUpgradeNotSupported(amtFeatureName)
+      }
+      // Row tracking on an existing table needs a backfill, so the upgrade cannot enable it.
+      Seq(
+        DeltaConfigs.ROW_TRACKING_ENABLED ->
+          RowTracking.isEnabled(snapshot.protocol, snapshot.metadata),
+        DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION ->
+          DeletionVectorUtils.deletionVectorsWritable(snapshot.protocol, snapshot.metadata))
+        .collectFirst { case (config, false) => config }
+        .foreach { config =>
+          throw DeltaErrors.adaptiveMetadataRequiresDependentFeatureEnabled(amtFeatureName,
+            config.key, snapshot.metadata.configuration.getOrElse(config.key, "false"))
+        }
+      if (metadata.columnMappingMode != IdMapping) {
+        throw DeltaErrors.adaptiveMetadataRequiresColumnMappingIdMode(
+          amtFeatureName, metadata.columnMappingMode.name)
+      }
+      return metadata
     }
 
     // rowTracking / deletionVectors: these dependencies must be enabled via their metadata flag.
@@ -1157,7 +1228,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
           case Some(v) if v.toBoolean => None
           case Some(v) =>
             throw DeltaErrors.adaptiveMetadataRequiresDependentFeatureEnabled(
-              AdaptiveMetadataTableFeature.name, key, v)
+              amtFeatureName, key, v)
         }
       }
     var updatedConfig = metadata.configuration ++ flagEnablements
@@ -1171,7 +1242,18 @@ trait OptimisticTransactionImpl extends TransactionHelper
       updatedConfig += (DeltaConfigs.COLUMN_MAPPING_MODE.key -> IdMapping.name)
     } else if (metadata.columnMappingMode != IdMapping) {
       throw DeltaErrors.adaptiveMetadataRequiresColumnMappingIdMode(
-        AdaptiveMetadataTableFeature.name, metadata.columnMappingMode.name)
+        amtFeatureName, metadata.columnMappingMode.name)
+    }
+
+    // The AMT property is false when unset, and only `adaptiveMetadata-dev` reads it. CREATE sets
+    // it to true. REPLACE keeps the value of the table it replaces, so it does not turn AMT writes
+    // on or off.
+    val amtPropertyKey = DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key
+    if (isCreatingNewTable && amtFeature == AdaptiveMetadataTableFeature &&
+        !metadata.configuration.contains(amtPropertyKey)) {
+      val valueOpt =
+        if (readVersion >= 0) snapshot.metadata.configuration.get(amtPropertyKey) else Some("true")
+      valueOpt.foreach(value => updatedConfig += (amtPropertyKey -> value))
     }
 
     metadata.copy(configuration = updatedConfig)
@@ -1226,10 +1308,19 @@ trait OptimisticTransactionImpl extends TransactionHelper
 
     val addFileMustHaveWideBounds = op.checkAddFileWithDeletionVectorStatsAreNotTightBounds
 
+    // A manifest tree cannot store inline DVs, so the next tree build would fail on such a file.
+    val inlineDeletionVectorDisallowed =
+      AMTUtils.amtEnabled(metadata, protocol, isPreviewCompatible = true)
+
     action => action match {
       case a: AddFile if a.deletionVector != null =>
         if (!deletionVectorAllowedForAddFiles) {
           throw DeltaErrors.addingDeletionVectorsDisallowedException()
+        }
+
+        if (inlineDeletionVectorDisallowed && a.deletionVector.isInline) {
+          throw DeltaErrors.adaptiveMetadataInlineDeletionVectorDisallowed(
+            AdaptiveMetadataTableFeature.name)
         }
 
         // Protocol requirement checks:
@@ -1556,6 +1647,18 @@ trait OptimisticTransactionImpl extends TransactionHelper
   }
 
   /**
+   * Rejects incompatible feature combinations in the protocol and metadata being committed, and a
+   * change of the AMT state by an operation that may not make it.
+   */
+  protected def performTableFeatureIncompatibilityCheck(op: DeltaOperations.Operation): Unit = {
+    val tableName = catalogTable.map(_.qualifiedName).getOrElse(dataPath.toString)
+    AMTUtils.assertFeatureCompatibility(
+      spark, snapshot, protocol, metadata, isCreatingNewTable, tableName)
+    // Only a commit that changes the metadata can change the AMT state.
+    newMetadata.foreach(AMTUtils.checkPropertyChange(snapshot, _, protocol, op))
+  }
+
+  /**
    * Per-commit usage-log throttlers for the AddFile sanity checks. A single commit can contain
    * many invalid AddFiles; in logging-only mode that would emit one event per invalid action and
    * flood usage logs, so we cap each check to [[maxSanityCheckEventsToLog]] events per commit.
@@ -1633,13 +1736,15 @@ trait OptimisticTransactionImpl extends TransactionHelper
   }
 
   /**
-   * Runs all AddFile sanity checks: empty-file detection and null-partition validation.
+   * Runs all AddFile sanity checks: empty-file detection and null-partition validation, and in
+   * tests, that the file's tightness flags agree (see [[StatsTightness]]).
    */
   protected def validateAddFileInvariants(
       addFile: AddFile,
       notNullPartitionCols: Set[String]): Unit = {
     validateAddFileNotEmpty(addFile)
     validateAddFileForNullPartitions(addFile, notNullPartitionCols)
+    if (Utils.isTesting) StatsTightness.checkTightnessFlags(addFile, protocol)
   }
 
   /**
@@ -2178,6 +2283,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
     // feature in the metadata (if needed) and add it to the protocol.
     // e.g. Coordinated Commits requires ICT and VacuumProtocolCheck to be enabled.
     updateMetadataAndProtocolWithRequiredFeatures(newMetadata, newProtocol.toSeq)
+    performTableFeatureIncompatibilityCheck(op)
 
     def recordCommitLargeFailure(ex: Throwable, op: DeltaOperations.Operation): Unit = {
       val coordinatedCommitsExceptionOpt = ex match {
@@ -2222,9 +2328,15 @@ trait OptimisticTransactionImpl extends TransactionHelper
 
       // Precompute NOT NULL partition columns for validation during action processing
       val notNullPartitionCols = getNotNullPartitionCols(metadata)
+      // While the table is downgrading, every commit writes its file actions in Delta form.
+      // RESTORE and CLONE copy files from another snapshot. In a snapshot that Delta built from a
+      // tree, in-table DVs are `r`. See `AMTDowngrade.toNonAMTForm`.
+      val isDowngrading = AMTUtils.amtState(metadata, protocol) == AMTUtils.Downgrading
       var allActions =
         Iterator(commitInfo, metadata) ++
-          nonProtocolMetadataActions ++
+          nonProtocolMetadataActions.map { action =>
+            if (isDowngrading) AMTDowngrade.toNonAMTForm(action, deltaLog.dataPath) else action
+          } ++
           newProtocol.toIterator
       allActions = allActions.map { action =>
         action match {
@@ -2653,6 +2765,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       )
     newProtocol = protocolUpdate1.orElse(newProtocol)
     newMetadata = metadataUpdate1.orElse(newMetadata)
+    performTableFeatureIncompatibilityCheck(op)
 
     var finalActions = newMetadata.toSeq ++ newProtocol.toSeq ++ otherActions
 
@@ -2787,6 +2900,81 @@ trait OptimisticTransactionImpl extends TransactionHelper
               "non-AMT table, which must not happen.")
           case _ => // File action without a back reference, or a non-file action: nothing to check.
         }
+    }
+  }
+
+  /**
+   * Test-only invariant check that an inline manifest commit's tree reconstructs the commit's own
+   * AddFiles and RemoveFiles, compared by (path, dv, add or remove). `AddCDCFile`s are not recorded
+   * in the tree, so they are left out of the comparison.
+   */
+  private[delta] def verifyAmtCommitReconstruction(
+      actionsToCommit: Seq[Action],
+      attemptVersion: Long,
+      amtWriteResultOpt: Option[AMTWriteResult]): Unit = {
+    if (!DeltaUtils.isTesting) return
+    // Only an incremental AMT that describes this commit records the commit's changes:
+    //  - A deferred tree describes the previous table version.
+    //  - A full rewrite marks every live entry EXISTING and has no tombstones or changed positions.
+    //  - A non-AMT doesn't perform such check at all.
+    val result = amtWriteResultOpt match {
+      case Some(result) if result.checkpoint.contentRoot.version == attemptVersion &&
+          result.checkpoint.contentRoot.isIncremental.contains(true) => result
+      case _ => return
+    }
+    val committedFileActions: Seq[FileAction] = actionsToCommit.collect {
+      case a: AddFile => a
+      case r: RemoveFile => r
+    }
+    // Look for commit level dataChange.
+    val dataChange =
+      actionsToCommit.collectFirst { case commitInfo: CommitInfo => commitInfo }
+        .flatMap(_.dataChange) match {
+        case Some(dataChange) => dataChange
+        case None =>
+          deltaAssert(
+            check = false,
+            name = AMTUsageLogs.ALERT_COMMIT_MISSING_DATA_CHANGE,
+            msg = s"Manifest commit $attemptVersion has no dataChange in its CommitInfo.",
+            deltaLog = deltaLog)
+          return
+      }
+    // A metadata-only re-add (a dataChange=false commit without removes, e.g. a stats backfill)
+    // re-commits already-live files, which stay EXISTING in the tree, so the tree cannot
+    // reconstruct it.
+    if (!dataChange && !committedFileActions.exists(_.isInstanceOf[RemoveFile])) return
+
+    val tableRoot = deltaLog.dataPath
+    val committedKeys =
+      committedFileActions.map(AMTCheckpointProvider.FileActionKey(_, tableRoot)).toSet
+    val provider = AMTCheckpointProvider(
+      manifestCommitVersion = attemptVersion,
+      checkpointAction = result.checkpoint,
+      leaves = result.leaves,
+      tableRoot = tableRoot)
+    // Only file identities are compared, so neither the deletion timestamp stamped on the
+    // reconstructed RemoveFiles nor the order of the actions matters.
+    val treeKeys =
+        provider.reconstructFileActions(
+          spark, deltaLog, dataChange, commitTimestamp = 0L, ordered = false)
+        .map(AMTCheckpointProvider.FileActionKey(_, tableRoot)).toSet
+    if (treeKeys != committedKeys) {
+      val onlyInTree = treeKeys -- committedKeys
+      val onlyInCommit = committedKeys -- treeKeys
+      // Bound the number of files named in the message.
+      val maxFilesToReport = 10
+      deltaAssert(
+        check = false,
+        name = AMTUsageLogs.ALERT_COMMIT_RECONSTRUCTION_MISMATCH,
+        msg = s"The AMT of manifest commit $attemptVersion reconstructs file actions that " +
+          s"disagree with the committed ones. Only in the tree (${onlyInTree.size}): " +
+          s"${onlyInTree.take(maxFilesToReport)}. Only in the commit (${onlyInCommit.size}): " +
+          s"${onlyInCommit.take(maxFilesToReport)}.",
+        deltaLog = deltaLog,
+        data = Map(
+          "manifestCommitVersion" -> attemptVersion,
+          "numOnlyInTree" -> onlyInTree.size,
+          "numOnlyInCommit" -> onlyInCommit.size))
     }
   }
 
@@ -2930,8 +3118,9 @@ trait OptimisticTransactionImpl extends TransactionHelper
                   prepMetrics = rebaseResult.prepMetrics,
                   newChecksumOpt = None,
                   amtWriteResultOpt = rebaseResult.amtWriteResultForLastCheckpointOpt,
-                  amtCheckpointProviderForPostCommitSnapshot =
-                    rebaseResult.amtCheckpointProviderForPostCommitSnapshot,
+                  // An idempotent retry reconciles the post-commit AMT provider with the last
+                  // manifest commit, so it supplies none.
+                  amtCheckpointProviderForPostCommitSnapshot = None,
                   commitOpt = None,
                   isIdempotentRetry = true
                 )
@@ -3005,6 +3194,10 @@ trait OptimisticTransactionImpl extends TransactionHelper
    * winning commit should match exactly with what we were trying to write. Note that the
    * conflict checking logic injects a `version` in the winning commit's CommitInfo (see
    * [[WinningCommitSummary]]), which we explicitly ignore during the comparison.
+   *
+   * Here if the commit itself is an AMT inline manifest commit, we intentionally do not
+   * validate file actions. The prepared files actions may not be equal to those read from
+   * the tree. The checkpoint itself is still compared.
    */
   private def validateIdempotentCommitInvariants(
       prepared: PrepareCommitResult,
@@ -3020,11 +3213,16 @@ trait OptimisticTransactionImpl extends TransactionHelper
       case ci: CommitInfo => ci.copy(version = None)
       case other => other
     }
+    val shouldOmitFileActions = landedActions.collectFirst { case ci: CommitInfo => ci }
+      .exists(_.isAMTInlineManifestCommit(prepared.commitVersion))
+    def comparedActions(actions: Seq[Action]): Seq[Action] =
+      (if (shouldOmitFileActions) actions.filter(!FileAction.isAddOrRemove(_)) else actions)
+        .map(clearCommitInfoVersion)
+
     val msg = "Prepared commit actions do not match the actions read back from the landed " +
       "idempotent self-commit (ignoring CommitInfo.version)."
     deltaAssertAndThrow(
-      prepared.actionsToWriteInLogFile.map(clearCommitInfoVersion) ==
-        landedActions.map(clearCommitInfoVersion),
+      comparedActions(prepared.actionsToWriteInLogFile) == comparedActions(landedActions),
       name = "idempotentCommitPreparedActionsMismatch",
       msg = msg,
       throwable = new IllegalStateException(msg),
@@ -3067,9 +3265,17 @@ trait OptimisticTransactionImpl extends TransactionHelper
           currentTransactionInfo.copy(actions = actionsWithSnapshotIds)
         }
     }
+    val isDowngrading = AMTUtils.amtState(
+      currentTransactionInfo.metadata, currentTransactionInfo.protocol) == AMTUtils.Downgrading
+    val transactionInfoToWrite = if (isDowngrading) {
+      transactionInfoWithSnapshotIds.copy(actions = transactionInfoWithSnapshotIds.actions
+        .map(AMTDowngrade.toNonAMTForm(_, deltaLog.dataPath)))
+    } else {
+      transactionInfoWithSnapshotIds
+    }
     val amtWriteResultOpt = amtWriterManager.writeAMT(
       nextAttemptVersion = attemptVersion,
-      currentTransactionInfo = transactionInfoWithSnapshotIds,
+      currentTransactionInfo = transactionInfoToWrite,
       preCommitLogSegment = preCommitLogSegment,
       winningCommitMetricsForConflictedRange = winningCommitMetrics)
 
@@ -3085,7 +3291,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
             spark,
             this,
             attemptVersion,
-            transactionInfoWithSnapshotIds
+            transactionInfoToWrite
             , table
           )
         if (isConversionPerformed) {
@@ -3093,7 +3299,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
             NANOSECONDS.toMillis(System.nanoTime() - startNanos))
         }
         updatedInfo
-      }.getOrElse(transactionInfoWithSnapshotIds)
+      }.getOrElse(transactionInfoToWrite)
 
     val baseActions = updatedCurrentTransactionInfo.finalActionsToCommit
     val actions = amtWriteResultOpt match {
@@ -3109,15 +3315,15 @@ trait OptimisticTransactionImpl extends TransactionHelper
             version = attemptVersion,
             contentRootVersion = result.contentRootVersion)
         )
-        // CatalogOwned tables assume that before a checkpoint is written, all the commits till the
-        // checkpoint version (inclusive) have been backfilled (in [[Checkpoints.writeCheckpoint]]).
-        // For AMT though, since the checkpoint itself is a (manifest) commit, we lose the inclusive
-        // guarantee: the manifest commit itself cannot be backfilled as it hasn't been written yet.
-        // We still backfill up to the previous version (attemptVersion - 1), and we store the
-        // unbackfilled manifest commit file status in an extra field in LogSegment.
-        // We assume the readSnapshot's commit-coordinator is unchanged, otherwise the conflict
-        // checker would have detected a conflict earlier.
-        CatalogOwnedTableUtils
+        // CatalogManaged tables assume that before a checkpoint is written, all the commits till
+        // the checkpoint version (inclusive) have been backfilled (in
+        // [[Checkpoints.writeCheckpoint]]). For AMT though, since the checkpoint itself is a
+        // (manifest) commit, we lose the inclusive guarantee: the manifest commit itself cannot be
+        // backfilled as it hasn't been written yet. We still backfill up to the previous version
+        // (attemptVersion - 1), and we store the unbackfilled manifest commit file status in an
+        // extra field in LogSegment. We assume the readSnapshot's commit-coordinator is unchanged,
+        // otherwise the conflict checker would have detected a conflict earlier.
+        CatalogManagedTableUtils
           .populateTableCommitCoordinatorFromCatalog(spark, targetCatalogTable, snapshot)
           .foreach { readSnapshotTableCommitCoordinatorClient =>
             CoordinatedCommitsUtils.ensureCommitFilesBackfilled(
@@ -3287,6 +3493,9 @@ trait OptimisticTransactionImpl extends TransactionHelper
     commitEndNano = System.nanoTime()
 
     executionObserver.beginPostCommit()
+    // Verify the AMT reconstruction is correct according to file actions.
+    verifyAmtCommitReconstruction(
+      committedTransactionInfo.finalActionsToCommit, attemptVersion, amtWriteResultOpt)
     val catalogTableForPostCommitSnapshot = catalogTable
     val postCommitSnapshot = resolvePostCommitSnapshot(
       attemptVersion,
@@ -3297,7 +3506,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       isIdempotentRetry = isIdempotentRetry)
     val postCommitReconstructionTime = System.nanoTime()
     maintenanceOperation = if (
-        !AMTUtils.amtEnabled(postCommitSnapshot)) {
+        !AMTUtils.amtEnabled(postCommitSnapshot, isPreviewCompatible = true)) {
       MaintenanceOperation(
         shouldCheckpoint = isCheckpointNeeded(attemptVersion, postCommitSnapshot))
     } else if (amtWriteResultOpt.isEmpty) {
@@ -3649,9 +3858,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
           winningCommitSummary,
           commitIsolationLevel)
 
-        updatedCurrentTransactionInfo = resolveAgainstWinningCommit(
-            winningCommitSummary, firstWinningVersion, updatedCurrentTransactionInfo).getOrElse {
-          conflictChecker.checkConflictsAndValidateActions()
+        // The winners after this transaction's own landed commit committed on top of it.
+        if (updatedCurrentTransactionInfo.idempotentCommitAlreadyLandedAt.isEmpty) {
+          updatedCurrentTransactionInfo = resolveAgainstWinningCommit(
+              winningCommitSummary, firstWinningVersion, updatedCurrentTransactionInfo).getOrElse {
+            conflictChecker.checkConflictsAndValidateActions()
+          }
         }
 
         logInfo(logPrefix +
@@ -3751,6 +3963,8 @@ trait OptimisticTransactionImpl extends TransactionHelper
   protected def amtCheckpointProviderOpt: Option[AMTCheckpointProvider] =
     snapshot.checkpointProvider match {
       case amt: AMTCheckpointProvider => Some(amt)
+      case lazyAmt: LazyCompleteAMTCheckpointProvider =>
+        Some(lazyAmt.underlyingCheckpointProvider)
       case _ => None
     }
 

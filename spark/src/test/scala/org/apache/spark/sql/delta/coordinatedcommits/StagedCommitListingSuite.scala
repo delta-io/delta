@@ -20,7 +20,7 @@ package org.apache.spark.sql.delta.coordinatedcommits
 import java.io.File
 
 import org.apache.spark.sql.delta._
-import org.apache.spark.sql.delta.DeltaTestUtils.verifyUnbackfilled
+import org.apache.spark.sql.delta.DeltaTestUtils.{createTestAddFile, verifyUnbackfilled}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.storage.LogStore.logStoreClassConfKey
@@ -33,20 +33,20 @@ import org.apache.spark.SparkConf
 import org.apache.spark.sql.QueryTest
 
 /**
- * On a Catalog Owned table the fs listing must not promote a staged-commit file
+ * On a Catalog Managed table the fs listing must not promote a staged-commit file
  * (`_staged_commits/N.<uuid>.json`) to a commit. [[RecursiveListingLocalLogStore]] reproduces a
  * recursive-listing LogStore hermetically (no real object store).
  */
 class StagedCommitListingSuite extends QueryTest
-    with CatalogOwnedTestBaseSuite
+    with CatalogManagedTestBaseSuite
     with WithCatalogOwnedBatch100
     with DeltaSQLCommandTest {
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(logStoreClassConfKey, classOf[RecursiveListingLocalLogStore].getName)
 
-  /** Runs `f` with Catalog Owned (CCv2) and staged-commit filtering enabled. */
-  private def withCatalogOwnedCommits(f: => Unit): Unit = withDefaultCCTableFeature {
+  /** Runs `f` with Catalog Managed (CCv2) and staged-commit filtering enabled. */
+  private def withCatalogManagedCommits(f: => Unit): Unit = withDefaultCCTableFeature {
     withSQLConf(
       DeltaSQLConf.DELTA_SNAPSHOT_FILESYSTEM_LISTING_FILTER_STAGED_COMMITS_ENABLED.key ->
         "true") {
@@ -76,8 +76,8 @@ class StagedCommitListingSuite extends QueryTest
 
   /** The [[InMemoryCommitCoordinator]] backing the builder, for manipulating its ledger. */
   private def getInMemoryCoordinator: InMemoryCommitCoordinator = {
-    val client = getCatalogOwnedCommitCoordinatorClient(
-      CatalogOwnedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING)
+    val client = getCatalogManagedCommitCoordinatorClient(
+      CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING)
     client match {
       case tracking: TrackingCommitCoordinatorClient =>
         tracking.delegatingCommitCoordinatorClient.asInstanceOf[InMemoryCommitCoordinator]
@@ -90,7 +90,7 @@ class StagedCommitListingSuite extends QueryTest
 
   // Sanity check: the harness actually surfaces staged files, else the tests below pass vacuously.
   test("test harness: recursive listing surfaces _staged_commits files") {
-    withCatalogOwnedCommits {
+    withCatalogManagedCommits {
       withTempDir { tempDir =>
         val path = tempDir.getCanonicalPath
         spark.range(0, 10).write.format("delta").save(path)
@@ -115,7 +115,7 @@ class StagedCommitListingSuite extends QueryTest
   }
 
   test("filesystem listing keeps checkpoints and minor compactions") {
-    withCatalogOwnedCommits {
+    withCatalogManagedCommits {
       withTempDir { tempDir =>
         val path = tempDir.getCanonicalPath
         spark.range(0, 10).write.format("delta").save(path) // v0
@@ -158,7 +158,7 @@ class StagedCommitListingSuite extends QueryTest
     }
   }
 
-  testWithCatalogOwned(backfillBatchSize = 1)(
+  testWithCatalogManaged(backfillBatchSize = 1)(
       "rollout flag controls staged-commit filtering for a backfilled version") {
     withTempDir { tempDir =>
       val path = tempDir.getCanonicalPath
@@ -194,7 +194,7 @@ class StagedCommitListingSuite extends QueryTest
   }
 
   test("orphaned staged commit (not in getCommits) is not read") {
-    withCatalogOwnedCommits {
+    withCatalogManagedCommits {
       withTempDir { tempDir =>
         val path = tempDir.getCanonicalPath
         spark.range(0, 10).write.format("delta").save(path) // v0
@@ -228,7 +228,7 @@ class StagedCommitListingSuite extends QueryTest
   }
 
   test("ratified, not-yet-backfilled staged commit is still read via the coordinator") {
-    withCatalogOwnedCommits {
+    withCatalogManagedCommits {
       withTempDir { tempDir =>
         val path = tempDir.getCanonicalPath
         spark.range(0, 10).write.format("delta").save(path) // v0
@@ -265,6 +265,45 @@ class StagedCommitListingSuite extends QueryTest
         checkAnswer(
           spark.read.format("delta").load(path).orderBy("id"),
           (0 until 20).map(i => org.apache.spark.sql.Row(i.toLong)))
+      }
+    }
+  }
+
+  test("getAllCommittedFileActions reads only the commits the snapshot names under a " +
+      "recursive listing") {
+    // The staged-commit filter and a catalog-managed table, as the other tests of this suite.
+    withDefaultCCTableFeature {
+      withSQLConf(
+          DeltaSQLConf.DELTA_SNAPSHOT_FILESYSTEM_LISTING_FILTER_STAGED_COMMITS_ENABLED.key ->
+            "true") {
+        withTempDir { tempDir =>
+          val path = tempDir.getCanonicalPath
+          spark.range(0, 10).write.format("delta").save(path)
+          // Overwrite as v1; with batch size 100 it stays staged (un-backfilled).
+          spark.range(10, 20).write.format("delta").mode("overwrite").save(path)
+          assertStagedVersions(path, Seq(1L))
+          val deltaLog = DeltaLog.forTable(spark, path)
+          val snapshot = deltaLog.update()
+          assert(snapshot.version === 1)
+          // A commit attempt at version 1 that the catalog rejected: its staged file stays next to
+          // the accepted one, and a recursive listing of `_delta_log/` surfaces both.
+          val rejectedRemove =
+            createTestAddFile(encodedPath = "rejected-attempt.parquet").removeWithTimestamp(1L)
+          deltaLog.store.write(
+            FileNames.unbackfilledDeltaFile(deltaLog.logPath, 1L),
+            Iterator(rejectedRemove.json),
+            overwrite = false,
+            deltaLog.newDeltaHadoopConf())
+          assert(stagedCommitFiles(path).size === 2)
+
+          val removes = deltaLog.history.getAllCommittedFileActions(0, 1, snapshot).collect()
+            .filter(_.remove != null).map(_.remove.path)
+          // Version 1 is read once, from the staged file the snapshot names: the overwrite removed
+          // every file of version 0 and nothing else.
+          val version0Files = deltaLog.getSnapshotAt(0).allFiles.collect().map(_.path)
+          assert(removes.sorted === version0Files.sorted)
+          assert(!removes.contains(rejectedRemove.path))
+        }
       }
     }
   }

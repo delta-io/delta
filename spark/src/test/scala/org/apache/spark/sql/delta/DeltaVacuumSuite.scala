@@ -29,7 +29,9 @@ import org.apache.spark.sql.delta.DeltaUnsupportedOperationException
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, Metadata, RemoveFile}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.VacuumCommand
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
+import org.apache.spark.sql.delta.fuzzer.{OptimisticTransactionPhases, PhaseLockingTransactionExecutionObserver => TransactionObserver}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
@@ -53,7 +55,7 @@ import org.apache.spark.sql.functions.{col, expr, lit}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
-import org.apache.spark.util.ManualClock
+import org.apache.spark.util.{ManualClock, ThreadUtils}
 
 trait DeltaVacuumSuiteBase extends QueryTest
   with SharedSparkSession
@@ -61,7 +63,7 @@ trait DeltaVacuumSuiteBase extends QueryTest
   with DeltaSQLTestUtils
   with DeletionVectorsTestUtils
   with DeltaTestUtilsForTempViews
-  with CatalogOwnedTestBaseSuite {
+  with CatalogManagedTestBaseSuite {
 
   private def executeWithEnvironment(file: File)(f: (File, ManualClock) => Unit): Unit = {
     val clock = new ManualClock()
@@ -197,7 +199,7 @@ trait DeltaVacuumSuiteBase extends QueryTest
   }
 
   protected def gcTest(table: DeltaTableV2, clock: ManualClock)(actions: Operation*): Unit = {
-    import testImplicits._
+    import deltaImplicits._
     val basePath = table.deltaLog.dataPath.toString
     val fs = new Path(basePath).getFileSystem(table.deltaLog.newDeltaHadoopConf())
     actions.foreach {
@@ -502,8 +504,9 @@ trait DeltaVacuumSuiteBase extends QueryTest
   }
 }
 
-class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest {
-  import testImplicits._
+class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
+  with TransactionExecutionTestMixin with PhaseLockingTestMixin {
+  import deltaImplicits._
 
   override def sparkConf: SparkConf = {
     super.sparkConf.set("spark.sql.sources.parallelPartitionDiscovery.parallelism", "2")
@@ -527,7 +530,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest {
     val tableName = "deltaTable"
     withEnvironment { (_, _) =>
       withTable(tableName) {
-        import testImplicits._
+        import deltaImplicits._
         spark.emptyDataset[Int].write.format("delta").saveAsTable(tableName)
         val table = DeltaTableV2(spark, new TableIdentifier(tableName))
         vacuumSQLTest(table, tableName)
@@ -540,7 +543,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest {
     val viewName = "v"
     withEnvironment { (_, _) =>
       withTable(tableName) {
-        import testImplicits._
+        import deltaImplicits._
         spark.emptyDataset[Int].write.format("delta").saveAsTable(tableName)
         createTempViewFromTable(tableName, isSQLTempView)
         val table = DeltaTableV2(spark, new TableIdentifier(tableName))
@@ -554,7 +557,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest {
 
   test("basic case - Scala on path-based table") {
     withEnvironment { (tempDir, _) =>
-      import testImplicits._
+      import deltaImplicits._
       spark.emptyDataset[Int].write.format("delta").save(tempDir.getAbsolutePath)
       val deltaTable = io.delta.tables.DeltaTable.forPath(tempDir.getAbsolutePath)
       vacuumScalaTest(deltaTable, tempDir.getAbsolutePath)
@@ -566,7 +569,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest {
     withEnvironment { (tempDir, _) =>
       withTable(tableName) {
         // Initialize the table so that we can create the DeltaTable object
-        import testImplicits._
+        import deltaImplicits._
         spark.emptyDataset[Int].write.format("delta").saveAsTable(tableName)
         val deltaTable = io.delta.tables.DeltaTable.forName(tableName)
         val tablePath =
@@ -711,7 +714,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest {
   test("vacuum using inventory delta table and should not touch hidden files") {
     withSQLConf(DeltaSQLConf.DELTA_VACUUM_RETENTION_CHECK_ENABLED.key -> "false") {
       withEnvironment { (tempDir, clock) =>
-        import testImplicits._
+        import deltaImplicits._
         val path = s"""${tempDir.getCanonicalPath}_data"""
         val inventoryPath = s"""${tempDir.getCanonicalPath}_inventory"""
 
@@ -762,7 +765,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest {
   test("vacuum using inventory query and should not touch hidden files") {
     withSQLConf(DeltaSQLConf.DELTA_VACUUM_RETENTION_CHECK_ENABLED.key -> "false") {
       withEnvironment { (tempDir, clock) =>
-        import testImplicits._
+        import deltaImplicits._
         val path = s"""${tempDir.getCanonicalPath}_data"""
         val reservoirPath = s"""${tempDir.getCanonicalPath}_reservoir"""
 
@@ -809,6 +812,47 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest {
           CheckFiles(Seq("_underscore_col_=10/test.txt", "_underscore_col_=10/test2.txt"))
         )
       }
+    }
+  }
+
+  test("vacuum using inventory does not touch files in a nested hidden directory") {
+    withEnvironment { (tempDir, clock) =>
+      val table = DeltaTableV2(spark, tempDir, clock)
+      val txn = table.startTransaction()
+      val schema = new StructType()
+        .add("p", IntegerType).add("_q", IntegerType).add("n", IntegerType)
+      // `_q=2` is a partition directory, so it is not hidden even though it starts with `_`.
+      val metadata = Metadata(schemaString = schema.json, partitionColumns = Seq("p", "_q"))
+      val version = txn.commitActions(
+        DeltaOperations.CreateTable(metadata, isManaged = true), metadata)
+      setCommitClock(table, version, clock)
+      val dataPath = table.deltaLog.dataPath
+      val committedFile = "p=1/_q=2/file1.txt"
+      val visibleFiles = Seq("file2.txt", "p=1/_q=2/file3.txt")
+      // Each of these has a hidden segment below the first one: a hidden directory under a
+      // partition directory, or a hidden file name. Inventory VACUUM used to check the whole
+      // relative path as one name, so it deleted all of them; the filesystem listing never did.
+      val hiddenFiles = Seq(
+        "p=1/_hidden/file4.txt",
+        "p=1/.hidden/file5.txt",
+        "p=1/_q=2/_hidden/nested/file6.txt",
+        "p=1/_q=2/.file7.txt")
+      val data = (committedFile +: (visibleFiles ++ hiddenFiles)).map { file =>
+        Row(s"$dataPath/$file", 300000L, false, 0L)
+      } :+ Row(s"$dataPath", 300000L, true, 0L)
+      val inventory = spark.createDataFrame(spark.sparkContext.parallelize(data),
+        VacuumCommand.INVENTORY_SCHEMA)
+      val operations: Seq[Operation] =
+        Seq(CreateFile(committedFile, commitToActionLog = true, Map("p" -> "1", "_q" -> "2"))) ++
+          (visibleFiles ++ hiddenFiles).map(CreateFile(_, commitToActionLog = false)) ++
+          Seq(
+            AdvanceClock(defaultTombstoneInterval + 1000),
+            GCByInventory(dryRun = true, expectedDf = visibleFiles.map(f => s"$dataPath/$f"),
+              inventory = Some(inventory)),
+            GCByInventory(dryRun = false, expectedDf = Seq(tempDir), inventory = Some(inventory)),
+            CheckFiles(committedFile +: hiddenFiles),
+            CheckFiles(visibleFiles, exist = false))
+      gcTest(table, clock)(operations: _*)
     }
   }
 
@@ -1021,7 +1065,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest {
 
   test("vacuum for a partition path") {
     withEnvironment { (tempDir, _) =>
-      import testImplicits._
+      import deltaImplicits._
       val path = tempDir.getCanonicalPath
       Seq((1, "a"), (2, "b")).toDF("v1", "v2")
         .write
@@ -1457,6 +1501,119 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest {
     retentionHours = 20, // vacuum will not delete any files
     timeGapHours = 10
   )
+
+  /** Writes a table at `path` whose first data file is removed, so VACUUM can delete it. */
+  private def createTableWithRemovedFile(path: String): Unit = {
+    spark.range(10).repartition(1).write.format("delta").save(path)
+    spark.range(10).repartition(1).write.format("delta").mode("overwrite").save(path)
+  }
+
+  private def numDataFiles(dir: File): Int = dir.listFiles().count(_.getName.endsWith(".parquet"))
+
+  private def latestOperations(path: String, numCommits: Int): Seq[String] =
+    io.delta.tables.DeltaTable.forPath(spark, path).history(numCommits)
+      .select("operation").as[String].collect().toSeq
+
+  /**
+   * Runs VACUUM RETAIN 0 HOURS on the table at `path`. Holds each of the first `numConflicts`
+   * attempts to make the VACUUM START commit, or the VACUUM END commit if `holdEndCommit` is
+   * true, just before it commits, changes the table metadata so that the attempt fails, and then
+   * lets the attempt continue. Later attempts are not held.
+   */
+  private def vacuumWithConcurrentMetadataChanges(
+      path: String,
+      holdEndCommit: Boolean,
+      numConflicts: Int): Unit = {
+    val executor = ThreadUtils.newDaemonSingleThreadExecutor("vacuum-commit-retry")
+    try {
+      val (startObserver, vacuumFuture) =
+        runQueryWithObserver("vacuum", executor, s"VACUUM '$path' RETAIN 0 HOURS")
+      // Each attempt runs in a new transaction, so use one observer per transaction up to the last
+      // held attempt. Do not observe the transactions after it, such as a retry that commits.
+      val numObservedTxns = if (holdEndCommit) numConflicts + 1 else numConflicts
+      val observers = startObserver +: (2 to numObservedTxns).map { i =>
+        new TransactionObserver(OptimisticTransactionPhases.forName(s"vacuum-txn-$i"))
+      }
+      observers.zip(observers.tail).foreach { case (observer, nextObserver) =>
+        observer.setNextObserver(nextObserver, autoAdvance = true)
+      }
+      observers.last.setNextObserver(NoOpTransactionExecutionObserver, autoAdvance = true)
+      if (holdEndCommit) {
+        prepareAndCommitWithNextObserverSet(startObserver)
+      }
+      observers.takeRight(numConflicts).zipWithIndex.foreach { case (observer, attempt) =>
+        unblockUntilPreCommit(observer)
+        waitForPrecommit(observer)
+        sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('vacuumCommitRetryTest' = '$attempt')")
+        unblockCommit(observer)
+        observer.phases.postCommitPhase.leave()
+      }
+      ThreadUtils.awaitResult(vacuumFuture, timeout)
+    } finally {
+      executor.shutdownNow()
+    }
+  }
+
+  private def withVacuumCommitRetryConfs(maxRetries: Int)(f: => Unit): Unit = {
+    withSQLConf(
+        DeltaSQLConf.DELTA_VACUUM_LOGGING_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_VACUUM_RETENTION_CHECK_ENABLED.key -> "false",
+        DeltaSQLConf.DELTA_VACUUM_COMMIT_MAX_RETRIES.key -> maxRetries.toString) {
+      f
+    }
+  }
+
+  for (holdEndCommit <- DeltaTestUtils.BOOLEAN_DOMAIN) {
+    val commitName = if (holdEndCommit) "VACUUM END" else "VACUUM START"
+    test(s"$commitName commit is retried after a concurrent metadata change") {
+      withVacuumCommitRetryConfs(maxRetries = 3) {
+        withTempDir { dir =>
+          val path = dir.getAbsolutePath
+          createTableWithRemovedFile(path)
+          vacuumWithConcurrentMetadataChanges(path, holdEndCommit, numConflicts = 1)
+          val expectedOperations = if (holdEndCommit) {
+            Seq("VACUUM END", "SET TBLPROPERTIES", "VACUUM START")
+          } else {
+            Seq("VACUUM END", "VACUUM START", "SET TBLPROPERTIES")
+          }
+          assert(latestOperations(path, numCommits = 3) === expectedOperations)
+          assert(numDataFiles(dir) === 1)
+        }
+      }
+    }
+  }
+
+  test("VACUUM START commit is not retried when retries are disabled") {
+    withVacuumCommitRetryConfs(maxRetries = 0) {
+      withTempDir { dir =>
+        val path = dir.getAbsolutePath
+        createTableWithRemovedFile(path)
+        val e = intercept[SparkException] {
+          vacuumWithConcurrentMetadataChanges(path, holdEndCommit = false, numConflicts = 1)
+        }
+        assert(e.getCause.isInstanceOf[MetadataChangedException], e)
+        assert(latestOperations(path, numCommits = 1) === Seq("SET TBLPROPERTIES"))
+        assert(numDataFiles(dir) === 2)
+      }
+    }
+  }
+
+  test("VACUUM START commit fails when every retry conflicts") {
+    withVacuumCommitRetryConfs(maxRetries = 3) {
+      withTempDir { dir =>
+        val path = dir.getAbsolutePath
+        createTableWithRemovedFile(path)
+        // The first attempt and all 3 retries conflict. VACUUM must give up instead of retrying
+        // forever: a 5th attempt would not be held, so it would commit and VACUUM would succeed.
+        val e = intercept[SparkException] {
+          vacuumWithConcurrentMetadataChanges(path, holdEndCommit = false, numConflicts = 4)
+        }
+        assert(e.getCause.isInstanceOf[MetadataChangedException], e)
+        assert(latestOperations(path, numCommits = 4) === Seq.fill(4)("SET TBLPROPERTIES"))
+        assert(numDataFiles(dir) === 2)
+      }
+    }
+  }
 
   test(s"vacuum sql syntax checks") {
     val tableName = "testTable"

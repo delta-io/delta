@@ -34,6 +34,7 @@ import io.delta.kernel.internal.replay.CreateCheckpointIterator;
 import io.delta.kernel.internal.replay.LogReplayUtils;
 import io.delta.kernel.internal.replay.LogReplayUtils.UniqueFileActionTuple;
 import io.delta.kernel.internal.snapshot.LogSegment;
+import io.delta.kernel.internal.stats.DeletedRecordCountsHistogram;
 import io.delta.kernel.internal.stats.FileSizeHistogram;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
 import io.delta.kernel.internal.util.Clock;
@@ -84,7 +85,7 @@ public class ChecksumUtils {
    * actions across the folded range (e.g. many rewrites).
    */
   @VisibleForTesting static final int MAX_SEEN_IDENTITIES = 1000;
-
+  // Operations supported by incremental CRC computation.
   private static final Set<String> INCREMENTAL_SUPPORTED_OPS =
       Collections.unmodifiableSet(
           new HashSet<>(
@@ -93,12 +94,59 @@ public class ChecksumUtils {
                   "MERGE",
                   "UPDATE",
                   "DELETE",
+                  "TRUNCATE",
                   "OPTIMIZE",
                   "CREATE TABLE",
                   "REPLACE TABLE",
                   "CREATE TABLE AS SELECT",
                   "REPLACE TABLE AS SELECT",
-                  "CREATE OR REPLACE TABLE AS SELECT")));
+                  "CREATE OR REPLACE TABLE AS SELECT",
+                  "ADD COLUMNS",
+                  "DROP COLUMNS",
+                  "RENAME COLUMN",
+                  "CHANGE COLUMN",
+                  "CHANGE COLUMNS",
+                  "REPLACE COLUMNS",
+                  "UPDATE SCHEMA",
+                  "REMOVE COLUMN MAPPING",
+                  "SET TBLPROPERTIES",
+                  "ADD CONSTRAINT",
+                  "DROP CONSTRAINT",
+                  "UPGRADE PROTOCOL",
+                  "DROP FEATURE",
+                  "COMPUTE STATS",
+                  "RECOMPRESSION",
+                  "REORG",
+                  "VACUUM START",
+                  "VACUUM END",
+                  "REPAIR METADATA",
+                  "CLUSTER BY",
+                  "REPLACE PARTITIONED BY WITH CLUSTER BY",
+                  "LIQUID BACKFILL",
+                  "LIQUID TAGGING",
+                  "ROW TRACKING BACKFILL",
+                  "ROW TRACKING UNBACKFILL",
+                  "Deletion Vector Tombstones",
+                  "Empty Commit",
+                  "DOMAIN METADATA CLEANUP")));
+
+  // Operations re-add existing files to update their metadata. Skipping them
+  // for incremental CRC stats computations.
+  private static final Set<String> IGNORE_ADD_FILE_OPS =
+      Collections.unmodifiableSet(
+          new HashSet<>(
+              Arrays.asList(
+                  "COMPUTE STATS",
+                  "ROW TRACKING BACKFILL",
+                  "ROW TRACKING UNBACKFILL",
+                  "DROP FEATURE",
+                  "LIQUID BACKFILL",
+                  "LIQUID TAGGING",
+                  "REPLACE PARTITIONED BY WITH CLUSTER BY")));
+
+  // These tombstones refer to auxiliary DV files, skipping them for CRC stats computation
+  private static final Set<String> IGNORE_REMOVE_FILE_OPS =
+      Collections.singleton("Deletion Vector Tombstones");
 
   /**
    * Computes the state of a Delta table and writes a checksum file for the provided snapshot's
@@ -322,7 +370,7 @@ public class ChecksumUtils {
               "unexpected remove row found when "
                   + "setting minFileRetentionTimestampMillis to infinite future");
           // Step 2: Process add files, domain metadata, metadata, protocol, and transactions
-          processAddRecord(addVector, state, i);
+          processAddRecord(addVector, state, i, false /* ignoreAggregateStats */);
           processDomainMetadataRecord(domainMetadataVector, state, i);
           processMetadataRecord(metadataVector, state, i);
           processProtocolRecord(protocolVector, state, i);
@@ -357,7 +405,8 @@ public class ChecksumUtils {
             state.collectedSetTransactions(), finalMetadata, clock, state.setTransactionsThreshold),
         dvMetrics.numDeletedRecords,
         dvMetrics.numDeletionVectors,
-        state.collectedAllFiles());
+        state.collectedAllFiles(),
+        dvMetrics.deletedRecordCountsHistogram);
   }
 
   /**
@@ -395,29 +444,38 @@ public class ChecksumUtils {
       return Optional.empty();
     }
     // Deletion-vector metrics can only be folded forward from a trustworthy base. If the base
-    // table is DV-capable but its CRC omitted the DV metrics, seeding from 0 would undercount the
-    // records/vectors already present at the base version. Fall back to full replay in that case.
+    // table is DV-capable but its CRC omitted a DV metric, seeding it from 0 could undercount
+    // that metric. FULL checksum writes fall back to full replay in that case.
     boolean baseSupportsDv =
         lastSeenCrcInfo.getProtocol().supportsFeature(TableFeatures.DELETION_VECTORS_RW_FEATURE);
     boolean baseHasDvMetrics =
         lastSeenCrcInfo.getNumDeletionVectors().isPresent()
-            && lastSeenCrcInfo.getNumDeletedRecords().isPresent();
+            && lastSeenCrcInfo.getNumDeletedRecords().isPresent()
+            && lastSeenCrcInfo.getDeletedRecordCountsHistogram().isPresent();
     boolean dvSeedReliable = !baseSupportsDv || baseHasDvMetrics;
     if (!canBuildWithOnlyRequiredFields && !dvSeedReliable) {
       logger.info(
           "Falling back to full replay after {}ms: "
-              + "base crc missing deletion-vector metrics on a DV-enabled table.",
+              + "base CRC is missing deletion-vector counts or histogram on a DV-capable table.",
           System.currentTimeMillis() - startTime);
       return Optional.empty();
     }
 
     // Initialize state tracking
     StateTracker state = new StateTracker();
+    if (!baseSupportsDv) {
+      // Every live file at the base version had zero deleted records.
+      state.deletedRecordCountsHistogram.applyDvChange(0, lastSeenCrcInfo.getNumFiles());
+    } else if (baseHasDvMetrics) {
+      state.numDeletedRecords.add(lastSeenCrcInfo.getNumDeletedRecords().get());
+      state.numDeletionVectors.add(lastSeenCrcInfo.getNumDeletionVectors().get());
+      // Replay mutates the buckets, so give it a copy of the base histogram.
+      state.deletedRecordCountsHistogram =
+          new DeletedRecordCountsHistogram(
+              lastSeenCrcInfo.getDeletedRecordCountsHistogram().get().getCounts());
+    }
     // Maintain setTransactions incrementally only when the base CRC carries the list.
     state.collectSetTransactions = lastSeenCrcInfo.getSetTransactions().isPresent();
-    // Obtain deletion-vector metrics from the base CRC to allow incremental folding.
-    lastSeenCrcInfo.getNumDeletionVectors().ifPresent(n -> state.numDeletionVectors.add(n));
-    lastSeenCrcInfo.getNumDeletedRecords().ifPresent(n -> state.numDeletedRecords.add(n));
     // Incrementally update allFiles only when the base CRC already has it.
     if (collectAllFiles) {
       lastSeenCrcInfo
@@ -448,6 +506,9 @@ public class ChecksumUtils {
     try (CloseableIterator<ActionWrapper> iterator =
         new ActionsIterator(engine, deltaFiles, readSchema, java.util.Optional.empty())) {
       Optional<Long> lastSeenVersion = Optional.empty();
+      // A commit can span several batches; retain its policy until the next version begins.
+      boolean ignoreAddFiles = false;
+      boolean ignoreRemoveFiles = false;
       while (iterator.hasNext()) {
         ActionWrapper currentAction = iterator.next();
         ColumnarBatch batch = currentAction.getColumnarBatch();
@@ -491,32 +552,37 @@ public class ChecksumUtils {
               return Optional.empty();
             }
 
+            String operation = commitInfo.getOperation().get();
+            ignoreAddFiles = IGNORE_ADD_FILE_OPS.contains(operation);
+            ignoreRemoveFiles = IGNORE_REMOVE_FILE_OPS.contains(operation);
             lastSeenVersion = Optional.of(newVersion);
             continue;
           }
 
           // Process the row
           if (!addVector.isNullAt(i)) {
-            processAddRecord(addVector, state, i);
+            processAddRecord(addVector, state, i, ignoreAddFiles);
           }
 
           // Process remove file records
           if (!removeVector.isNullAt(i)) {
-            ColumnVector sizeVector = removeVector.getChild(REMOVE_SIZE_INDEX);
-            if (sizeVector.isNullAt(i)) {
-              logger.info(
-                  "Falling back to full replay after {}ms: "
-                      + "detected remove without file size in version {}",
-                  System.currentTimeMillis() - startTime,
-                  newVersion);
-              return Optional.empty();
+            if (!ignoreRemoveFiles) {
+              ColumnVector sizeVector = removeVector.getChild(REMOVE_SIZE_INDEX);
+              if (sizeVector.isNullAt(i)) {
+                logger.info(
+                    "Falling back to full replay after {}ms: "
+                        + "detected remove without file size in version {}",
+                    System.currentTimeMillis() - startTime,
+                    newVersion);
+                return Optional.empty();
+              }
+              long fileSize = sizeVector.getLong(i);
+              state.tableSizeByte.add(-fileSize);
+              state.removedFileSizeHistogram.insert(fileSize);
+              state.fileCount.decrement();
+              // Subtract the removed file's deletion-vector metrics.
+              applyDeletionVectorMetrics(removeVector, REMOVE_DV_INDEX, state, i, DvDelta.REMOVE);
             }
-            long fileSize = sizeVector.getLong(i);
-            state.tableSizeByte.add(-fileSize);
-            state.removedFileSizeHistogram.insert(fileSize);
-            state.fileCount.decrement();
-            // Subtract the removed file's deletion-vector metrics.
-            applyDeletionVectorMetrics(removeVector, REMOVE_DV_INDEX, state, i, DvDelta.REMOVE);
 
             if (state.collectAllFiles) {
               RemoveFile removeFile = new RemoveFile(StructRow.fromStructVector(removeVector, i));
@@ -570,7 +636,7 @@ public class ChecksumUtils {
         isSetTransactionRetentionConfigured(finalMetadata)
             ? Optional.empty()
             : state.collectedSetTransactions();
-    // Omit DV stats if the seed is unreliable (base CRC lacked DV metrics on a DV-enabled table).
+    // Omit DV stats if the seed is unreliable (base CRC lacked DV metrics on a DV-capable table).
     DvMetrics finalDvMetrics = dvMetricsFor(finalProtocol, state, dvSeedReliable);
 
     long finalNumFiles = state.fileCount.longValue() + lastSeenCrcInfo.getNumFiles();
@@ -594,22 +660,26 @@ public class ChecksumUtils {
             incrementalSetTransactions,
             finalDvMetrics.numDeletedRecords,
             finalDvMetrics.numDeletionVectors,
-            finalAllFiles));
+            finalAllFiles,
+            finalDvMetrics.deletedRecordCountsHistogram));
   }
 
   /** Processes an add file record and updates the state tracker. */
-  private static void processAddRecord(ColumnVector addVector, StateTracker state, int rowId) {
+  private static void processAddRecord(
+      ColumnVector addVector, StateTracker state, int rowId, boolean ignoreAggregateStats) {
     if (!addVector.isNullAt(rowId)) {
-      ColumnVector sizeVector = addVector.getChild(ADD_SIZE_INDEX);
-      checkState(!sizeVector.isNullAt(rowId), "Add record has null file size");
+      if (!ignoreAggregateStats) {
+        ColumnVector sizeVector = addVector.getChild(ADD_SIZE_INDEX);
+        checkState(!sizeVector.isNullAt(rowId), "Add record has null file size");
 
-      long fileSize = sizeVector.getLong(rowId);
-      checkState(fileSize >= 0, "Add record has negative file size: " + fileSize);
+        long fileSize = sizeVector.getLong(rowId);
+        checkState(fileSize >= 0, "Add record has negative file size: " + fileSize);
 
-      state.tableSizeByte.add(fileSize);
-      state.addedFileSizeHistogram.insert(fileSize);
-      state.fileCount.increment();
-      applyDeletionVectorMetrics(addVector, ADD_DV_INDEX, state, rowId, DvDelta.ADD);
+        state.tableSizeByte.add(fileSize);
+        state.addedFileSizeHistogram.insert(fileSize);
+        state.fileCount.increment();
+        applyDeletionVectorMetrics(addVector, ADD_DV_INDEX, state, rowId, DvDelta.ADD);
+      }
 
       if (state.collectAllFiles) {
         state.recordAddFile(new AddFile(StructRow.fromStructVector(addVector, rowId)));
@@ -720,7 +790,9 @@ public class ChecksumUtils {
     // full-replay path disables this so retention filtering runs before the threshold check.
     boolean abandonAboveThreshold = true;
 
-    // Deletion-vector metrics (2 fields).
+    // Running totals. Incremental replay initializes them from the base version.
+    DeletedRecordCountsHistogram deletedRecordCountsHistogram =
+        DeletedRecordCountsHistogram.empty();
     LongAdder numDeletionVectors = new LongAdder();
     LongAdder numDeletedRecords = new LongAdder();
 
@@ -838,9 +910,11 @@ public class ChecksumUtils {
       ColumnVector fileVector, int dvChildIndex, StateTracker state, int rowId, DvDelta delta) {
     ColumnVector dvVector = fileVector.getChild(dvChildIndex);
     if (dvVector.isNullAt(rowId)) {
+      state.deletedRecordCountsHistogram.applyDvChange(0, delta.sign);
       return;
     }
     long cardinality = dvVector.getChild(DV_CARDINALITY_INDEX).getLong(rowId);
+    state.deletedRecordCountsHistogram.applyDvChange(cardinality, delta.sign);
     state.numDeletionVectors.add(delta.sign);
     state.numDeletedRecords.add(delta.sign * cardinality);
   }
@@ -855,19 +929,25 @@ public class ChecksumUtils {
     if (dvSupported && seedReliable) {
       return new DvMetrics(
           Optional.of(state.numDeletedRecords.longValue()),
-          Optional.of(state.numDeletionVectors.longValue()));
+          Optional.of(state.numDeletionVectors.longValue()),
+          Optional.of(state.deletedRecordCountsHistogram));
     }
-    return new DvMetrics(Optional.empty(), Optional.empty());
+    return new DvMetrics(Optional.empty(), Optional.empty(), Optional.empty());
   }
 
-  /** The pair of deletion-vector metrics stored in a {@link CRCInfo}. */
+  /** The deletion-vector metrics stored in a {@link CRCInfo}. */
   private static class DvMetrics {
     final Optional<Long> numDeletedRecords;
     final Optional<Long> numDeletionVectors;
+    final Optional<DeletedRecordCountsHistogram> deletedRecordCountsHistogram;
 
-    DvMetrics(Optional<Long> numDeletedRecords, Optional<Long> numDeletionVectors) {
+    DvMetrics(
+        Optional<Long> numDeletedRecords,
+        Optional<Long> numDeletionVectors,
+        Optional<DeletedRecordCountsHistogram> deletedRecordCountsHistogram) {
       this.numDeletedRecords = numDeletedRecords;
       this.numDeletionVectors = numDeletionVectors;
+      this.deletedRecordCountsHistogram = deletedRecordCountsHistogram;
     }
   }
 

@@ -15,16 +15,19 @@
  */
 package org.apache.spark.sql.delta.v2.interop
 
-import scala.collection.JavaConverters._
+import java.io.{InterruptedIOException, IOException, UncheckedIOException}
+import java.nio.channels.ClosedByInterruptException
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 
-import org.apache.spark.sql.delta.DeltaSingleCommit
 import org.apache.spark.sql.delta.actions.Action
-import io.delta.spark.internal.v2.utils.KernelCommitActionsTestUtil._
-import io.delta.kernel.defaults.internal.json.{JsonUtils => KernelJsonUtils}
-import io.delta.kernel.internal.actions.{SingleAction => KernelSingleAction}
-import io.delta.kernel.internal.data.{GenericColumnVector => KernelColumnVectorImpl}
+import org.apache.spark.sql.delta.storage.{ClosableIterator, HDFSLogStore}
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.FileStatus
+import io.delta.kernel.{CommitFileStatus => KernelCommitFileStatus}
+import io.delta.kernel.utils.{FileStatus => KernelFileStatus}
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkConf, SparkFunSuite}
 
 class DeltaV2SingleCommitSuite extends SparkFunSuite {
 
@@ -36,98 +39,164 @@ class DeltaV2SingleCommitSuite extends SparkFunSuite {
       |"schemaString":"{\"type\":\"struct\",\"fields\":[]}",
       |"partitionColumns":[],"configuration":{}}}""".stripMargin)
   private val expectedActions = actionJsons.map(Action.fromJson).toList
-  private val rows = actionJsons.map { json =>
-    KernelJsonUtils.rowFromJson(json, KernelSingleAction.FULL_SCHEMA)
-  }
-  private val addRow = rows(0).getStruct(KernelSingleAction.FULL_SCHEMA.indexOf("add"))
-  private val removeRow = rows(1).getStruct(KernelSingleAction.FULL_SCHEMA.indexOf("remove"))
-  private val metadataRow = rows(2).getStruct(KernelSingleAction.FULL_SCHEMA.indexOf("metaData"))
-  private val addColumn = new KernelColumnVectorImpl(Seq(addRow, addRow).asJava, addRow.getSchema) {
-    override def isNullAt(rowId: Int): Boolean = rowId != 0
-  }
-  private val removeColumn =
-    new KernelColumnVectorImpl(Seq(removeRow, removeRow).asJava, removeRow.getSchema) {
-      override def isNullAt(rowId: Int): Boolean = rowId != 1
-    }
-  private val metadataColumn =
-    new KernelColumnVectorImpl(Seq(metadataRow).asJava, metadataRow.getSchema)
-  private def kernelCommitActions: TestCommitActions = createCommitActions(
-    Seq("add" -> addColumn, "remove" -> removeColumn),
-    Seq(Seq("metaData" -> metadataColumn)))
 
-  test("version and timestamp delegate to the wrapped CommitActions") {
-    val kernelCommit = kernelCommitActions
-    val commit: DeltaSingleCommit = DeltaV2SingleCommit(kernelCommit)
-    try {
-      assert(commit.version === 1L)
-      assert(commit.timestamp === 0L)
-    } finally {
-      commit.close()
-    }
-    assert(kernelCommit.closed)
-  }
+  private class TrackingLogStore(conf: Configuration)
+      extends HDFSLogStore(new SparkConf(false), conf) {
+    var opens = 0
+    var closes = 0
+    var onOperation: String => Unit = (_: String) => ()
 
-  test("getActionsIterator reads actions across batches and supports rewind") {
-    val kernelCommit = kernelCommitActions
-
-    val commit = new DeltaV2SingleCommit(kernelCommit)
-    val actions = commit.getActionsIterator()
-    try {
-      assert(actions.next() === expectedActions.head)
-
-      actions.rewind()
-      assert(actions.toList === expectedActions)
-      assert(!actions.hasNext)
-      intercept[NoSuchElementException] {
-        actions.next()
-      }
-
-      assert(!kernelCommit.closed)
-      commit.close()
-      assert(kernelCommit.closed)
-      intercept[IllegalStateException] {
-        actions.rewind()
-      }
-    } finally {
-      actions.close()
-      commit.close()
-    }
-  }
-
-  test("each getActionsIterator call opens an independent stream") {
-    val kernelCommit = kernelCommitActions
-
-    val commit = new DeltaV2SingleCommit(kernelCommit)
-    val first = commit.getActionsIterator()
-    val second = commit.getActionsIterator(maxInMemoryFileSizeBytes = 0)
-    try {
-      assert(first.next() === expectedActions.head)
-      first.close()
-      assert(!kernelCommit.closed)
-      assert(second.toList === expectedActions)
-    } finally {
-      first.close()
-      second.close()
-      commit.close()
-    }
-  }
-
-  test("getActionsIterator rejects nonzero memory thresholds") {
-    val kernelCommit = kernelCommitActions
-    val commit: DeltaSingleCommit = DeltaV2SingleCommit(kernelCommit)
-    try {
-      Seq(-1L, 1L, Long.MaxValue).foreach { threshold =>
-        val error = intercept[AssertionError] {
-          commit.getActionsIterator(maxInMemoryFileSizeBytes = threshold)
+    override def readAsIterator(
+        fileStatus: FileStatus,
+        hadoopConf: Configuration): ClosableIterator[String] = {
+      assert(hadoopConf eq conf)
+      onOperation("open")
+      opens += 1
+      val underlying = super.readAsIterator(fileStatus, hadoopConf)
+      new ClosableIterator[String] {
+        private var closed = false
+        override def hasNext: Boolean = {
+          onOperation("hasNext")
+          underlying.hasNext
         }
-        assert(error.getMessage ===
-          "getActionsIterator only supports maxInMemoryFileSizeBytes = 0")
+        override def next(): String = {
+          onOperation("next")
+          underlying.next()
+        }
+        override def close(): Unit = {
+          if (!closed) {
+            closed = true
+            closes += 1
+            underlying.close()
+            onOperation("close")
+          }
+        }
       }
-      commit.getActionsIterator().processAndClose { actions =>
-        assert(actions.toList === expectedActions)
+    }
+  }
+
+  private def withCommit(jsons: Seq[String] = actionJsons)(
+      f: (DeltaV2SingleCommit, TrackingLogStore, Long) => Unit): Unit = {
+    withTempDir { dir =>
+      val file = dir.toPath.resolve("commit with spaces.json")
+      Files.write(file, (jsons.map(_.replace("\n", "")).mkString("\n") + "\n").getBytes(UTF_8))
+      val fileSize = Files.size(file)
+      val conf = new Configuration()
+      val store = new TrackingLogStore(conf)
+      val status = new KernelCommitFileStatus(
+        7L, KernelFileStatus.of(file.toString, fileSize, 3000L))
+      val commit = DeltaV2SingleCommit(status, store, conf)
+      f(commit, store, fileSize)
+    }
+  }
+
+  Seq(-1L, 0L, 1L, Long.MaxValue).foreach { threshold =>
+    test(s"actions rewind after partial consumption and exhaustion (threshold=$threshold)") {
+      withCommit() { (commit, store, size) =>
+        val actions = commit.getActionsIterator(threshold)
+        val cached = size < threshold
+        try {
+          assert(store.opens === 1)
+          assert(store.closes === (if (cached) 1 else 0))
+          assert(actions.next() === expectedActions.head)
+          actions.rewind()
+          assert(actions.toList === expectedActions)
+          assert(!actions.hasNext)
+          intercept[NoSuchElementException] { actions.next() }
+          actions.rewind()
+          assert(actions.toList === expectedActions)
+          assert(store.opens === (if (cached) 1 else 3))
+        } finally {
+          actions.close()
+        }
+        assert(store.closes === store.opens)
       }
-    } finally {
-      commit.close()
+    }
+  }
+
+  test("files equal to the memory threshold stream and smaller files are cached") {
+    Seq(false, true).foreach { cached =>
+      withCommit() { (commit, store, size) =>
+        val actions = commit.getActionsIterator(size + (if (cached) 1L else 0L))
+        try {
+          assert(actions.toList === expectedActions)
+          actions.rewind()
+          assert(actions.toList === expectedActions)
+          assert(store.opens === (if (cached) 1 else 2))
+        } finally {
+          actions.close()
+        }
+        assert(store.closes === store.opens)
+      }
+    }
+  }
+
+  Seq(false, true).foreach { closedByInterrupt =>
+    Seq("open", "read", "rewind", "close").foreach { operation =>
+      test(s"interrupted $operation retains its cause (closedByInterrupt=$closedByInterrupt)") {
+        withCommit() { (commit, store, _) =>
+          val interruption = if (closedByInterrupt) {
+            new ClosedByInterruptException()
+          } else {
+            new InterruptedIOException("log read interrupted")
+          }
+          val actions = if (operation == "rewind" || operation == "close") {
+            Some(commit.getActionsIterator())
+          } else {
+            None
+          }
+          val failedOperation = operation match {
+            case "read" => "hasNext"
+            case "rewind" => "open"
+            case other => other
+          }
+          store.onOperation = current => if (current == failedOperation) throw interruption
+
+          try {
+            val error = intercept[UncheckedIOException] {
+              operation match {
+                case "open" => commit.getActionsIterator()
+                case "read" => commit.getActionsIterator(Long.MaxValue)
+                case "rewind" => actions.get.rewind()
+                case "close" => actions.get.close()
+                case other => fail(s"Unexpected operation: $other")
+              }
+            }
+            assert(error.getCause eq interruption)
+          } finally {
+            actions.foreach(_.close())
+          }
+          assert(store.closes === store.opens)
+        }
+      }
+    }
+  }
+
+  test("ordinary read failures keep their original exception and close the reader") {
+    withCommit() { (commit, store, _) =>
+      val failure = new IOException("log read failed")
+      store.onOperation = operation => if (operation == "hasNext") throw failure
+      val error = intercept[IOException] {
+        commit.getActionsIterator().processAndClose(_.hasNext)
+      }
+      assert(error eq failure)
+      assert(store.opens === 1)
+      assert(store.closes === 1)
+    }
+  }
+
+  Seq(None, Some(1234L)).foreach { ict =>
+    test(s"timestamp lazily uses persisted ICT or file modification time (ICT=$ict)") {
+      val jsons = ict.toSeq.map(ts => s"""{"commitInfo":{"inCommitTimestamp":$ts}}""") ++
+        actionJsons
+      withCommit(jsons) { (commit, store, _) =>
+        assert(store.opens === 0)
+        assert(commit.timestamp === ict.getOrElse(3000L))
+        assert(store.opens === 1)
+        assert(store.closes === 1)
+        assert(commit.timestamp === ict.getOrElse(3000L))
+        assert(store.opens === 1)
+      }
     }
   }
 }

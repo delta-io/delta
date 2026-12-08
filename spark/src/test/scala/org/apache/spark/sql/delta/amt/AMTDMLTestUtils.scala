@@ -16,9 +16,9 @@
 
 package org.apache.spark.sql.delta.amt
 
-import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, DeltaConfigs, DeltaLog, DeltaTable, DeltaTestUtils, RowCommitVersion, RowId, Snapshot}
+import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, DeltaConfigs, DeltaLog, DeltaTable, DeltaTestUtils, RowCommitVersion, RowId, Snapshot}
 import org.apache.spark.sql.delta.actions.TableFeatureProtocolUtils._
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogOwnedCommitCoordinatorProvider, CatalogOwnedTableUtils, TrackingInMemoryCommitCoordinatorBuilder}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedCommitCoordinatorProvider, CatalogManagedTableUtils, TrackingInMemoryCommitCoordinatorBuilder}
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 
@@ -39,7 +39,7 @@ trait AMTDMLTestUtils extends AMTCheckpointTestBase {
 
   override protected def sparkConf: SparkConf = {
     val conf = super.sparkConf
-      .set(defaultPropertyKey(AdaptiveMetadataTableFeature), FEATURE_PROP_SUPPORTED)
+      .set(defaultPropertyKey(AdaptiveMetadataPreviewTableFeature), FEATURE_PROP_SUPPORTED)
       // Disable periodic checkpoints so the only AMT checkpoints are the ones the harness commits
       // around each DML.
       .set(DeltaConfigs.CHECKPOINT_INTERVAL.defaultTablePropertyKey, Int.MaxValue.toString)
@@ -67,10 +67,10 @@ trait AMTDMLTestUtils extends AMTCheckpointTestBase {
   // RowTrackingMergeSuiteBase) create catalog-managed tables in their own beforeAll(), which runs
   // before the beforeEach() that normally registers the coordinator.
   override protected def beforeAll(): Unit = {
-    CatalogOwnedCommitCoordinatorProvider.clearBuilders()
-    catalogOwnedCoordinatorBackfillBatchSize.foreach { batchSize =>
-      CatalogOwnedCommitCoordinatorProvider.registerBuilder(
-        catalogName = CatalogOwnedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
+    CatalogManagedCommitCoordinatorProvider.clearBuilders()
+    catalogManagedCoordinatorBackfillBatchSize.foreach { batchSize =>
+      CatalogManagedCommitCoordinatorProvider.registerBuilder(
+        catalogName = CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
         commitCoordinatorBuilder = TrackingInMemoryCommitCoordinatorBuilder(batchSize))
     }
     super.beforeAll()
@@ -100,7 +100,7 @@ trait AMTDMLTestUtils extends AMTCheckpointTestBase {
         fail(s"DML target $target resolves to a Delta table accessed by path, but AMT tables " +
           "are catalog-managed and accessed by name"))
       val amtTarget = AMTTarget(index.deltaLog, catalogTable)
-      assert(AMTUtils.amtEnabled(amtTarget.snapshot),
+      assert(AMTUtils.amtEnabled(amtTarget.snapshot, isPreviewCompatible = true),
         s"DML target $target resolves to a Delta table without AMT")
       amtTarget
     }

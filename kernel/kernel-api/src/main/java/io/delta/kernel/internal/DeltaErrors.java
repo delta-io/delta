@@ -128,6 +128,21 @@ public final class DeltaErrors {
     return new KernelException(message);
   }
 
+  public static InvalidTableException missingCommitVersion(String tablePath, long version) {
+    return new InvalidTableException(
+        tablePath,
+        String.format(
+            "versions are not contiguous: "
+                + "Table version %d is missing or unavailable for this log operation.",
+            version));
+  }
+
+  public static KernelException commitActionIterationNotSupported() {
+    return new KernelException(
+        "Commit action iteration is not supported for a range built with commit range validation "
+            + "disabled.");
+  }
+
   public static KernelException invalidVersionRange(long startVersion, long endVersion) {
     String message =
         String.format(
@@ -225,6 +240,11 @@ public final class DeltaErrors {
                 + "Max known published version is %d",
             tablePath, version, maxPublishedVersion);
     return new KernelException(message);
+  }
+
+  public static KernelException voidTypeDataWriteNotSupported() {
+    return new KernelException(
+        "Writing data files to a table whose schema contains a VOID type is not supported yet.");
   }
 
   public static KernelException unsupportedDataType(DataType dataType) {
@@ -457,11 +477,6 @@ public final class DeltaErrors {
 
   public static KernelException protocolChangedException(long attemptVersion) {
     return new ProtocolChangedException(attemptVersion);
-  }
-
-  public static KernelException voidTypeEncountered() {
-    return new KernelException(
-        "Failed to parse the schema. Encountered unsupported Delta data type: VOID");
   }
 
   public static KernelException cannotModifyTableProperty(String key) {

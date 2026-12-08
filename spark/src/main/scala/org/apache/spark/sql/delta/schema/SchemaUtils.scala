@@ -181,7 +181,12 @@ object SchemaUtils extends DeltaLogging {
     }
   }
 
-  /** Turns the data types to nullable in a recursive manner for nested columns. */
+  /**
+   * Turns the data type nullable inside structs, and one level into arrays and into maps with
+   * struct keys or values. Unlike [[typeAsFullyNullable]], it leaves maps without struct keys or
+   * values, and the types nested in array elements or map values other than structs, as they are,
+   * which [[removeUnenforceableNotNullConstraints]] relies on.
+   */
   def typeAsNullable(dt: DataType): DataType = dt match {
     case s: StructType => s.asNullable
     case a @ ArrayType(s: StructType, _) => a.copy(s.asNullable, containsNull = true)
@@ -192,6 +197,17 @@ object SchemaUtils extends DeltaLogging {
       m.copy(keyType = s1.asNullable, valueContainsNull = true)
     case m @ MapType(_, s2: StructType, _) =>
       m.copy(valueType = s2.asNullable, valueContainsNull = true)
+    case other => other
+  }
+
+  /**
+   * Turns the data type nullable at every nesting level: struct fields, array elements, and map
+   * values, including those of primitive type, which [[typeAsNullable]] leaves as they are.
+   */
+  def typeAsFullyNullable(dt: DataType): DataType = dt match {
+    case s: StructType => s.toNullable
+    case a: ArrayType => a.toNullable
+    case m: MapType => m.toNullable
     case other => other
   }
 
@@ -534,6 +550,10 @@ def normalizeColumnNamesInDataType(
    *        Delta scan, the latest schema during execution (readSchema) has nullable=true but during
    *        analysis phase the schema (existingSchema) was nullable=false, so we should not project
    *        nulls from the later data onto a non-nullable schema analyzed in the past.
+   *   - If `forbidAddedNotNullFields` = true:
+   *      - Forbids fields that only the read schema has and that are nullable=false in it.
+   *      - Used when the existing schema is the schema of written data: that data has no value
+   *        for such a field, so reading it would project nulls into the non-nullable field.
    */
   def isReadCompatible(
       existingSchema: StructType,
@@ -543,7 +563,8 @@ def normalizeColumnNamesInDataType(
       typeWideningMode: TypeWideningMode = TypeWideningMode.NoTypeWidening,
       newPartitionColumns: Seq[String] = Seq.empty,
       oldPartitionColumns: Seq[String] = Seq.empty,
-      caseSensitive: Boolean = true): Boolean = {
+      caseSensitive: Boolean = true,
+      forbidAddedNotNullFields: Boolean = false): Boolean = {
 
     def isNullabilityCompatible(existingNullable: Boolean, readNullable: Boolean): Boolean = {
       if (forbidTightenNullability) {
@@ -560,7 +581,8 @@ def normalizeColumnNamesInDataType(
             forbidTightenNullability,
             typeWideningMode = typeWideningMode,
             allowMissingColumns = allowMissingColumns,
-            caseSensitive = caseSensitive
+            caseSensitive = caseSensitive,
+            forbidAddedNotNullFields = forbidAddedNotNullFields
           )
         case (e: ArrayType, n: ArrayType) =>
           // if existing elements are non-nullable, so should be the new element
@@ -607,8 +629,9 @@ def normalizeColumnNamesInDataType(
         return false
       }
       newtype.forall { newField =>
-        // new fields are fine, they just won't be returned
-        existingFields.get(newField.name).forall { existingField =>
+        // new fields are fine, they just won't be returned, unless NOT NULL ones are forbidden
+        val newFieldAllowed = !forbidAddedNotNullFields || newField.nullable
+        existingFields.get(newField.name).fold(newFieldAllowed) { existingField =>
           // when case-sensitive, verify exact name match (modulo case already matched)
           ((!caseSensitive || existingField.name == newField.name)
             // if existing value is non-nullable, so should be the new value
@@ -620,6 +643,22 @@ def normalizeColumnNamesInDataType(
     }
 
     isStructReadCompatible(existingSchema, readSchema)
+  }
+
+  /**
+   * `isReadCompatible` with the default value for each parameter after
+   * `forbidTightenNullability`, for Java callers: Java cannot use default arguments.
+   */
+  def isReadCompatible(
+      existingSchema: StructType,
+      readSchema: StructType,
+      forbidTightenNullability: Boolean): Boolean = {
+    // The named argument selects the method above: a call with three arguments selects this one.
+    isReadCompatible(
+      existingSchema,
+      readSchema,
+      forbidTightenNullability,
+      allowMissingColumns = false)
   }
 
   /**

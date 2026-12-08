@@ -27,8 +27,8 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.FileSizeHistogramUtils
 import org.apache.spark.sql.delta.storage.LogStore
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
-import io.delta.spark.internal.v2.kernel.KernelContext
-import io.delta.spark.internal.v2.snapshot.PathBasedSnapshotManager
+import org.apache.spark.sql.delta.v2.kernel.KernelContext
+import org.apache.spark.sql.delta.v2.snapshot.PathBasedSnapshotManager
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, Path, RawLocalFileSystem}
 import org.mockito.Mockito.{atLeastOnce, clearInvocations, spy, verify, verifyNoInteractions}
@@ -36,6 +36,7 @@ import io.delta.kernel.TableManager
 import io.delta.kernel.engine.Engine
 import io.delta.kernel.internal.{SnapshotImpl => KernelSnapshot}
 
+import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
@@ -48,7 +49,8 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
  */
 class DeltaV2SnapshotSuite extends DeltaSQLCommandTest {
 
-  private lazy val kernelContext = new KernelContext(Map.empty, LogStore(spark))
+  private lazy val kernelContext =
+    new KernelContext(Map.empty, LogStore(spark))
 
   private def engine: Engine = kernelContext.getDefaultEngine()
 
@@ -439,16 +441,17 @@ class DeltaV2SnapshotSuite extends DeltaSQLCommandTest {
       val error = intercept[IllegalStateException] {
         DeltaV2Snapshot.getKernelSnapshot(snapshot)
       }
-      assert(error.getMessage.contains("Expected a DeltaV2Snapshot"))
-      assert(error.getMessage.contains(snapshot.getClass.getName))
+      checkError(error.asInstanceOf[SparkThrowable],
+        "DELTA_V2_INTERNAL_ERROR.INVALID_SNAPSHOT", "XXKDS", Map.empty[String, String])
     }
   }
 
   test("getKernelSnapshot rejects null") {
-    val error = intercept[NullPointerException] {
+    val error = intercept[IllegalStateException] {
       DeltaV2Snapshot.getKernelSnapshot(null)
     }
-    assert(error.getMessage === "snapshot is null")
+    checkError(error.asInstanceOf[SparkThrowable],
+      "DELTA_V2_INTERNAL_ERROR.INVALID_SNAPSHOT", "XXKDS", Map.empty[String, String])
   }
 
 }

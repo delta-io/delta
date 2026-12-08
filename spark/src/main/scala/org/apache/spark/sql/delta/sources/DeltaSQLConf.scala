@@ -643,11 +643,47 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
   val V4_ADAPTIVE_METADATA_TABLE_PREVIEW_ENABLED =
     buildConf("adaptiveMetadataTree.preview.enabled")
       .internal()
-      .doc("When false, the `adaptiveMetadata-preview` reader/writer table feature is not " +
-        "registered in this client's supported-features map. Any attempt to enable the feature " +
-        "on a table is rejected with the standard `unsupported table feature` error, and any " +
-        "table that already has the feature in its protocol fails to be read. Acts as a " +
-        "kill-switch while the feature is in preview.")
+      .doc("When false, creating a table with the `adaptiveMetadata-preview` reader/writer " +
+        "table feature is rejected. The feature is always registered, so tables that already " +
+        "have it can still be read and written.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val V4_ADAPTIVE_METADATA_TABLE_ENABLED =
+    buildConf("adaptiveMetadataTree.enabled")
+      .internal()
+      .doc("When false, creating a table with the `adaptiveMetadata-dev` reader/writer table " +
+        "feature (to be renamed `adaptiveMetadata` once complete) is rejected. The feature is " +
+        "always registered, so tables that already have it can still be read and written. " +
+        s"Independent of `${V4_ADAPTIVE_METADATA_TABLE_PREVIEW_ENABLED.key}`, which gates " +
+        "creating `adaptiveMetadata-preview` tables: with both false no AMT table can be " +
+        "created, with only that one true AMT tables use the preview feature, and with this one " +
+        "true they can use `adaptiveMetadata-dev`.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val AMT_UPGRADE_ENABLED =
+    buildConf("amt.upgrade.enabled")
+      .internal()
+      .doc("When true, setting `delta.enableAdaptiveMetadata` to true on an existing table " +
+        "upgrades it to AMT.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val AMT_UPGRADE_BUILD_FIRST_TREE =
+    buildConf("amt.upgrade.buildFirstTree")
+      .internal()
+      .doc("When true, the post-commit checkpoint hook of the enablement commit of an upgrade " +
+        "runs an OPTIMIZE CHECKPOINT that builds the first AMT tree. When false, the first tree " +
+        "comes from a later scheduled checkpoint.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val AMT_UPGRADE_CHECK_INLINE_DVS =
+    buildConf("amt.upgrade.checkInlineDVs")
+      .internal()
+      .doc("When true, the upgrade to AMT scans all files of the table and rejects the table if " +
+        "a file has an inline deletion vector.")
       .booleanConf
       .createWithDefault(true)
 
@@ -658,6 +694,23 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .intConf
       .checkValue(_ > 0, "entriesPerLeaf must be positive.")
       .createWithDefault(50000)
+
+  val AMT_ROOT_CACHE_MAX_NUM_ENTRIES =
+    buildConf("amt.rootCache.maxNumEntries")
+      .internal()
+      .doc("Cache persisted AMT root rows when the root has fewer entries than this threshold. " +
+        "Discovery reads the entry count from the Parquet footer. Writers use the number of rows " +
+        "written. Set to 0 to disable root row caching and skip the footer count check.")
+      .intConf
+      .checkValue(_ >= 0, "amt.rootCache.maxNumEntries must be non-negative.")
+      .createWithDefault(50000)
+
+  val AMT_WRITE_MANIFESTS_ON_DRIVER =
+    buildConf("amt.writeManifestsOnDriver.enabled")
+      .internal()
+      .doc("Write an AMT root or spilled leaf manifest on the driver instead of in a Spark job.")
+      .booleanConf
+      .createWithDefault(true)
 
   val AMT_LARGE_COMMIT_ACTIONS_COUNT_THRESHOLD_FOR_INLINE_MANIFEST_COMMIT =
     buildConf("amt.largeCommitActionsCountThresholdForInlineManifestCommit")
@@ -693,12 +746,90 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
   val AMT_SNAPSHOT_DISCOVERY_ASYNC_COMMIT_INFO_READ_ENABLED =
     buildConf("amt.snapshotDiscovery.asyncCommitInfoRead.enabled")
       .internal()
-      .doc("When enabled, an async CommitInfo read will be kicked off during snapshot creation " +
-        "in parallel with the CRC read. Enabling it could cause slight performance overhead on " +
-        "non-AMT tables when CRC is absent, and extra checkpoint threadpool contention. " +
-        "Disabling it could result in missing file actions in snapshot discovery for AMT tables.")
+      .doc("When enabled, snapshot creation may read CommitInfo asynchronously in parallel with " +
+        "the CRC read to discover AMT checkpoints. The read is skipped when a CRC for the target " +
+        "version is already available or when hints identify the table as non-AMT. Tables with " +
+        "unknown AMT status may still incur extra I/O and checkpoint threadpool contention. " +
+        "Disabling this can cause missing file actions in snapshot discovery for AMT tables " +
+        "without a CRC.")
       .booleanConf
-      .createWithDefault(DeltaUtils.isTesting)
+      .createWithDefault(true)
+
+  val AMT_SINGLE_COMMIT_READ_ENABLED =
+    buildConf("amt.singleCommitRead.enabled")
+      .internal()
+      .doc("When enabled, DeltaLog.getChanges reads each commit through SingleCommit, which " +
+        "reconstructs the AddFile and RemoveFile actions of an inline manifest commit from its " +
+        "AMT. When disabled, it reads each commit's log file as written.")
+      .booleanConf
+      .createWithDefault(false)
+
+  final object AMTBinaryJsonCompressionPolicy {
+    final val DISABLED = "disabled"
+    final val IF_BENEFICIAL = "if-beneficial"
+    final val VALUES = Set(DISABLED, IF_BENEFICIAL)
+  }
+
+  val AMT_BINARY_JSON_COMPRESSION_POLICY =
+    buildConf("amt.binaryJson.compressionPolicy")
+      .internal()
+      .doc("Compression policy for individual AMT binary payloads encoded as JSON strings. " +
+        "'disabled' stores raw bytes. 'if-beneficial' tries ZSTD once and uses it when the " +
+        "compressed payload reduces the final Z85 size, including the header and padding. " +
+        "Ties and empty payloads use raw encoding. Encoding returns a size-limit result if " +
+        "the selected payload exceeds the length header's capacity.")
+      .stringConf
+      .transform(_.toLowerCase(Locale.ROOT))
+      .checkValues(AMTBinaryJsonCompressionPolicy.VALUES)
+      .createWithDefault(AMTBinaryJsonCompressionPolicy.IF_BENEFICIAL)
+
+  val AMT_BINARY_JSON_FORMAT_VERSION =
+    buildConf("amt.binaryJson.formatVersion")
+      .internal()
+      .doc("Envelope format version used to write AMT binary payloads as Z85 JSON strings. " +
+        "Readers use the stored version byte, independently of this writer setting.")
+      .intConf
+      .checkValues(Set(1))
+      .createWithDefault(1)
+
+  val AMT_NON_CONTENT_SIDECAR_ENABLED =
+    buildConf("amt.nonContentSidecar.enableWrites")
+      .internal()
+      .doc("When enabled, an AMT manifest commit writes the set transactions and the user " +
+        "domain metadata of the checkpoint into typed parquet sidecars under " +
+        "_delta_log/_sidecars/ once a kind exceeds its inline threshold. Readers always read " +
+        "such sidecars, whatever the value of this flag.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD =
+    buildConf("amt.nonContentSidecar.txnThreshold")
+      .internal()
+      .doc("An AMT checkpoint keeps its set transactions inline while their number is at most " +
+        "this value; above it, every set transaction moves into sidecars.")
+      .intConf
+      .checkValue(_ >= 0, "txnThreshold must be non-negative.")
+      .createWithDefault(100)
+
+  val AMT_NON_CONTENT_SIDECAR_DOMAIN_METADATA_THRESHOLD =
+    buildConf("amt.nonContentSidecar.domainMetadataThreshold")
+      .internal()
+      .doc("An AMT checkpoint keeps its spillable (user) domain metadata inline while the " +
+        "number of all its domains, always-inline plus spillable, is at most this value; above " +
+        "it, every spillable domain moves into sidecars. System domains and the other " +
+        "always-inline domains always stay inline but count towards this value.")
+      .intConf
+      .checkValue(_ >= 0, "domainMetadataThreshold must be non-negative.")
+      .createWithDefault(100)
+
+  val AMT_NON_CONTENT_SIDECAR_MAX_ENTRIES_PER_SIDECAR =
+    buildConf("amt.nonContentSidecar.maxEntriesPerSidecar")
+      .internal()
+      .doc("Maximum number of set transactions or domain metadata entries written into a " +
+        "single AMT non-content sidecar file.")
+      .intConf
+      .checkValue(_ > 0, "maxEntriesPerSidecar must be positive.")
+      .createWithDefault(50000)
 
   val UNSUPPORTED_TESTING_FEATURES_ENABLED =
     buildConf("tableFeatures.dev.unsupportedTableFeatures.enabled")
@@ -852,6 +983,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createOptional
 
+  val DELTA_VACUUM_COMMIT_MAX_RETRIES =
+    buildConf("vacuum.commit.maxRetries")
+      .internal()
+      .doc("Maximum number of times VACUUM retries its VACUUM START or VACUUM END commit in a " +
+        "new transaction after the commit fails because a concurrent commit changed the table " +
+        "metadata. 0 disables the retries.")
+      .intConf
+      .checkValue(_ >= 0, "vacuum.commit.maxRetries must be non-negative")
+      .createWithDefault(3)
+
   val LITE_VACUUM_ENABLED =
     buildConf("vacuum.lite.enabled")
       .doc("Allows Vacuum to be run in Lite mode")
@@ -904,6 +1045,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
+  val DELTA_GENERATED_COLUMN_EAGER_ANALYZE_PLAN =
+    buildConf("generatedColumn.eagerAnalyzePlan")
+      .internal()
+      .doc("When enabled, UPDATE and MERGE on a table with generated columns report the " +
+        "analysis error of an update expression. When disabled, they report " +
+        "DELTA_CANNOT_RESOLVE_EXPRESSION for a generation expression instead.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_MERGE_INSERT_FIX_CASE_SENSITIVE_DUPLICATE_COLUMNS =
     buildConf("merge.insert.fixCaseSensitiveDuplicateColumns")
       .internal()
@@ -921,6 +1071,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .doc("Internal flag covering a fix for a regression in schema evolution inside nested " +
         "structs in MERGE. Disabling this fix may cause MERGE operations to fail when a new " +
         "field is added to a struct that is omitted in at least one MATCHED clause.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val DELTA_MERGE_SCHEMA_EVOLUTION_NEW_FIELDS_NULLABLE =
+    buildConf("merge.schemaEvolution.newFieldsNullable.enabled")
+      .internal()
+      .doc("When true, MERGE with schema evolution adds new columns and new nested fields as " +
+        "nullable during analysis, as they are stored, instead of keeping the NOT NULL, " +
+        "containsNull and valueContainsNull of the source. Null values can then be assigned " +
+        "to new ARRAY, STRUCT and MAP fields. Existing target fields keep their nullability."
+      )
       .booleanConf
       .createWithDefault(true)
 
@@ -1069,49 +1230,6 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
-  //////////////////////////////////////////////
-  // DynamoDB Commit Coordinator-specific configs
-  /////////////////////////////////////////////
-
-  val COORDINATED_COMMITS_DDB_AWS_CREDENTIALS_PROVIDER_NAME =
-    buildConf("coordinatedCommits.commitCoordinator.dynamodb.awsCredentialsProviderName")
-      .internal()
-      .doc("The fully qualified class name of the AWS credentials provider to use for " +
-        "interacting with DynamoDB in the DynamoDB Commit Coordinator Client. e.g. " +
-        "com.amazonaws.auth.DefaultAWSCredentialsProviderChain.")
-      .stringConf
-      .createWithDefault("com.amazonaws.auth.DefaultAWSCredentialsProviderChain")
-
-  val COORDINATED_COMMITS_DDB_SKIP_PATH_CHECK =
-    buildConf("coordinatedCommits.commitCoordinator.dynamodb.skipPathCheckEnabled")
-      .internal()
-      .doc("When enabled, the DynamoDB Commit Coordinator will not enforce that the table path " +
-        "of the current Delta table matches the stored in the corresponding DynamoDB table. This " +
-        "should only be used when the observed table path for the same physical table varies " +
-        "depending on how it is accessed (e.g. abfs://path1 vs abfss://path1). Leaving this " +
-        "enabled can be dangerous as every physical copy of a Delta table with try to write to" +
-        " the same DynamoDB table.")
-      .booleanConf
-      .createWithDefault(false)
-
-  val COORDINATED_COMMITS_DDB_READ_CAPACITY_UNITS =
-    buildConf("coordinatedCommits.commitCoordinator.dynamodb.readCapacityUnits")
-      .internal()
-      .doc("Controls the provisioned read capacity units for the DynamoDB table backing the " +
-        "DynamoDB Commit Coordinator. This configuration is only used when the DynamoDB table " +
-        "is first provisioned and cannot be used configure an existing table.")
-      .intConf
-      .createWithDefault(5)
-
-  val COORDINATED_COMMITS_DDB_WRITE_CAPACITY_UNITS =
-    buildConf("coordinatedCommits.commitCoordinator.dynamodb.writeCapacityUnits")
-      .internal()
-      .doc("Controls the provisioned write capacity units for the DynamoDB table backing the " +
-        "DynamoDB Commit Coordinator. This configuration is only used when the DynamoDB table " +
-        "is first provisioned and cannot be used configure an existing table.")
-      .intConf
-      .createWithDefault(5)
-
   val COMMIT_FILES_ITERATOR_BACKFILL_GAP_FIX_ENABLED =
     buildConf("coordinatedCommits.commitFilesIterator.backfillGapFix.enabled")
       .internal()
@@ -1120,10 +1238,6 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "and Phase 2 (coordinator query), preventing silent data loss.")
       .booleanConf
       .createWithDefault(true)
-
-  //////////////////////////////////////////////
-  // DynamoDB Commit Coordinator-specific configs end
-  /////////////////////////////////////////////
 
   val IN_COMMIT_TIMESTAMP_RETAIN_ENABLEMENT_INFO_FIX_ENABLED =
     buildConf("inCommitTimestamp.retainEnablementInfoFix.enabled")
@@ -1275,6 +1389,19 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
 
     final val list = Set(NONE, ALL, AUTO)
   }
+
+  val INSERT_REPLACE_ON_OR_USING_PIN_STATEMENT_TIME_ENABLED =
+    buildConf("insertReplaceOnOrUsing.pinStatementTime.enabled")
+      .internal()
+      .doc(
+        """
+          |If enabled, INSERT REPLACE ON/USING folds current date/time functions in its source
+          |query and REPLACE ON condition to one statement instant. DELETE, INSERT and source
+          |materialization retries then use the same time. When disabled, the phases fold time
+          |independently, which can lose or duplicate rows selected by a current-time filter.
+          |""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
 
   val INSERT_REPLACE_ON_OR_USING_MATERIALIZE_SOURCE =
     buildConf("insertReplaceOnOrUsing.materializeSource")
@@ -1701,6 +1828,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val INCREMENTAL_COMMIT_SKIP_CHECKSUM_ON_NEGATIVE_FIELD =
+    buildConf("incremental.commit.skipChecksumOnNegativeField.enabled")
+      .internal()
+      .doc("An incrementally computed checksum with a negative counter (file count, table " +
+        "size, DV metrics, or a histogram bin) always emits a usage log. If true, that " +
+        "checksum is also discarded, so it is never written or reused for later incremental " +
+        "commits. If false, the checksum is only logged and used as is.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_WRITE_SET_TRANSACTIONS_IN_CRC =
     buildConf("setTransactionsInCrc.writeOnCommit")
       .internal()
@@ -1741,6 +1878,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         " should be enabled")
       .longConf
       .createWithDefault(10)
+
+  val DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS =
+    buildConf("snapshot.rejectDuplicateTxnAndDomainKeys.enabled")
+      .internal()
+      .doc("When enabled, Snapshot.setTransactions and Snapshot.domainMetadata fail with an " +
+        "internal error if their result holds two SetTransactions with the same appId or two " +
+        "DomainMetadatas with the same domain. The check runs on the driver over the result " +
+        "only and reads nothing.")
+      .booleanConf
+      .createWithDefault(true)
 
   val DELTA_ALL_FILES_IN_CRC_THRESHOLD_FILES =
     buildConf("allFilesInCrc.thresholdNumFiles")
@@ -2110,6 +2257,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val STREAMING_PARTITION_SCHEMA_VALIDATION_ON_RESTART =
+    buildConf("streaming.partitionSchemaValidationOnRestart.enabled")
+      .internal()
+      .doc("Whether to validate that the analysis-time partition schema matches the read " +
+        "partition schema when a V2 streaming query starts. This check is independent of " +
+        s"${STREAMING_SCHEMA_VALIDATION_ON_RESTART.key}.")
+      .booleanConf
+      .createWithDefault(true)
+
   val STREAMING_TRAILING_COMMIT_VALIDATION =
     buildConf("streaming.trailingCommitValidation.enabled")
       .internal()
@@ -2175,6 +2331,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "partition-like data skipping can be safely applied.")
       .stringConf
       .createOptional
+
+  val DELTA_DATASKIPPING_PARTITION_LIKE_FILTERS_FLOATING_POINT_VALIDATION_ENABLED =
+    buildConf("skipping.partitionLikeDataSkipping.floatingPointValidation.enabled")
+      .internal()
+      .doc("Whether to prevent partition-like data skipping from inferring exact FLOAT or DOUBLE " +
+        "values from equal min/max statistics."
+      )
+      .booleanConf
+      .createWithDefault(false)
 
   val DELTA_DATASKIPPING_ISNULL_PUSHDOWN_EXPRS_ENABLED =
     buildConf("skipping.enhancedIsNullPushdownExprs.enabled")
@@ -2409,7 +2574,19 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .stringConf
       .transform(_.toUpperCase(Locale.ROOT))
       .checkValues(ValidateCheckConstraintsMode.values.map(_.toString))
-      .createWithDefault(ValidateCheckConstraintsMode.LOG_ONLY.toString)
+      .createWithDefault(ValidateCheckConstraintsMode.ASSERT.toString)
+
+  val CHECK_CONSTRAINTS_RESOLVE_PARENLESS_FUNCTIONS =
+    buildConf("checkConstraints.resolveParenlessFunctions.enabled")
+      .internal()
+      .doc(
+        """When true, the write-time checker of a CHECK constraint resolves a name that matches
+          |no column as the parenless function of that name, as the analyzer does when the
+          |constraint is added, if CHECK constraints allow that function: for example
+          |current_date or current_timestamp. When false, the name is evaluated as NULL, which
+          |makes a constraint like `d <= current_date` reject every row.""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
 
   val DELTA_CONVERT_ICEBERG_ENABLED =
     buildConf("convert.iceberg.enabled")
@@ -2576,6 +2753,96 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         .bytesConf(ByteUnit.BYTE)
         .checkValue(_ > 0, "batchSize has to be positive")
         .createOptional
+
+  val DELTA_REORG_FOOTER_MEMORY_ADMISSION_ENABLED =
+    buildConf("reorg.footerScan.memoryAdmission.enabled")
+      .internal()
+      .doc(
+        "Whether REORG / PURGE uses executor-wide memory admission while reading Parquet " +
+          "footers. When enabled, each worker reads, decodes and filters one footer before " +
+          "returning only the selected AddFile. When disabled, REORG / PURGE retains the " +
+          "existing batched footer-reading and caller-side filtering behavior.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val DELTA_REORG_FOOTER_MEMORY_ADMISSION_MAX_ACTIVE_READERS =
+    buildStaticConf("reorg.footerScan.memoryAdmission.maxActiveReaders")
+      .internal()
+      .doc(
+        "Maximum number of active REORG / PURGE footer readers per executor. This bounds " +
+          "connector buffers and streams opened before the exact footer size is known and memory " +
+          "admission can occur.")
+      .intConf
+      .checkValue(_ > 0, "maxActiveReaders must be positive")
+      .createWithDefault(64)
+
+  val DELTA_REORG_FOOTER_MEMORY_ADMISSION_EXECUTOR_MEMORY_FRACTION =
+    buildStaticConf("reorg.footerScan.memoryAdmission.executorMemoryFraction")
+      .internal()
+      .doc(
+        "Fraction of the executor's maximum JVM heap used as the executor-wide REORG / PURGE " +
+          "footer memory-admission pool. This is a logical admission budget and does not " +
+          "preallocate heap memory.")
+      .doubleConf
+      .checkValue(
+        value => value > 0.0 && value <= 1.0,
+        "executorMemoryFraction must be greater than 0 and at most 1")
+      .createWithDefault(0.10)
+
+  val DELTA_REORG_FOOTER_SCAN_PARALLELISM =
+    buildConf("reorg.footerScan.parallelism")
+      .internal()
+      .doc(
+        """
+          |Maximum number of worker threads per task while REORG / PURGE reads Parquet footers.
+          |When memory admission is enabled, each worker also converts the schema and evaluates the
+          |file predicate, returning only the selected AddFile so decoded footers are not
+          |accumulated.
+          |
+          |When enabled, executor-wide admission independently limits the combined footer working
+          |set across concurrent tasks to a configured fraction of the maximum JVM heap, 10% by
+          |default. A file is charged in 1 KiB units for its raw footer buffer size (footer length
+          |plus the 8-byte trailer) plus a 512 KiB decoded-object allowance through predicate
+          |evaluation. The allowance starts with the widest measured 999-node QPL graph at about
+          |150 KiB, adds 64 KiB of file-unique footer metadata, rounds the resulting 214 KiB up to
+          |256 KiB, and applies a 2x safety margin.
+          |AddFile stats are excluded because a positive batch size bounds them separately; a
+          |zero batch size does not. A footer larger than the pool acquires the full admitted-memory
+          |budget to guarantee forward progress. Other readers may still hold streams while waiting
+          |for memory admission.
+          |An executor-wide active-reader cap bounds stream buffers allocated before memory
+          |admission. The cap defaults to 64. Lowering it trades per-task scan throughput for fewer
+          |concurrently active readers; it does not affect the file-rewrite stage.
+          |""".stripMargin)
+      .intConf
+      .checkValue(
+        value => value > 0 && value <= Short.MaxValue,
+        s"'reorg.footerScan.parallelism' must be between 1 and ${Short.MaxValue}.")
+      .createWithDefault(8)
+
+  val DELTA_REORG_FOOTER_SCAN_BATCH_SIZE =
+    buildConf("reorg.footerScan.batchSize")
+      .internal()
+      .doc(
+        """
+          |Maximum number of files passed to one REORG / PURGE parallel footer-filtering call.
+          |ThreadUtils.parmap eagerly creates futures for all inputs and retains all completed
+          |results until the call finishes, so batching bounds those structures, decoded AddFiles
+          |and the batch-local candidate-file map. When memory admission is disabled, it also
+          |bounds the Footer objects returned by the existing reader. When admission is enabled,
+          |footer buffers and decoded footer objects are released per file instead.
+          |
+          |With a positive batch size, input UnsafeRows and AddFile stats are retained only for the
+          |current batch. The partition-wide path-collision set remains outside footer admission for
+          |the task lifetime. Set to 0 to disable batching and materialize the complete input
+          |partition in one call. Lowering this value does not add a shuffle or change stage
+          |parallelism. Read parallelism within a batch is bounded separately by
+          |'reorg.footerScan.parallelism'. Disabling batching does not disable memory admission when
+          |its separate gate is enabled.
+          |""".stripMargin)
+      .intConf
+      .checkValue(_ >= 0, "'reorg.footerScan.batchSize' must be >= 0 (0 disables batching).")
+      .createWithDefault(500)
 
   val DELTA_OPTIMIZE_REPARTITION_ENABLED =
     buildConf("optimize.repartition.enabled")
@@ -2842,11 +3109,9 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
   val DELTA_CREATE_DATAFRAME_DROP_NULL_COLUMNS =
     buildConf("createDataFrame.dropNullColumns")
       .internal()
-      .doc("Whether to drop columns with NullType in DeltaLog.createDataFrame. Defaults to " +
-        "dropping (no NullType column support) on Spark 4.0, which lacks the Parquet read " +
-        "support for materializing NullType columns, and to keeping them on Spark 4.1+.")
+      .doc("Whether to drop columns with NullType in DeltaLog.createDataFrame.")
       .booleanConf
-      .createWithDefault(org.apache.spark.SPARK_VERSION.startsWith("4.0"))
+      .createWithDefault(false)
 
   val DELTA_STREAMING_SINK_IMPLICIT_CAST_FOR_TYPE_MISMATCH_ONLY =
     buildConf("streaming.sink.implicitCastForTypeMismatchOnly")
@@ -2903,6 +3168,18 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "is disabled.")
       .booleanConf
       .createWithDefault(false)
+
+  val DELTA_CDF_RELAX_TIGHTENED_NULLABILITY_ENABLED =
+    buildConf("changeDataFeed.relaxTightenedNullability.enabled")
+      .internal()
+      .doc(
+        """When true, batch CDF relations relax NOT NULL fields that were nullable at the
+          |starting version during analysis. This prevents Catalyst from pruning null filters
+          |before scan-time schema validation can reject an incompatible version range.
+          |When false, the relation retains the selected read schema's nullability and will
+          |not fail on specific invalid CDF scans.""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
 
   val DELTA_CDF_DEFAULT_SCHEMA_MODE_FOR_COLUMN_MAPPING_TABLE =
     buildConf("changeDataFeed.defaultSchemaModeForColumnMappingTable")
@@ -2983,6 +3260,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
     buildConf("replaceUsing.dataframe.writer.enabled")
       .internal()
       .doc("When false, the `replaceUsing` option is blocked in DataFrameWriter APIs.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val REPLACE_USING_CAST_MATCHING_KEYS_ENABLED =
+    buildConf("replaceUsing.castMatchingKeys.enabled")
+      .internal()
+      .doc("When enabled, row-based REPLACE USING converts source matching keys to their " +
+        "corresponding destination insertion types using the insert assignment rules. When " +
+        "disabled, row-based matching uses the original source keys without insertion " +
+        "conversions. The dynamic partition overwrite path is unaffected.")
       .booleanConf
       .createWithDefault(true)
 
@@ -3308,6 +3595,14 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val DELTA_FIND_LAST_CHECKPOINT_STOP_AT_NON_DELTA_FILES_ENABLED =
+    buildConf("findLastCompleteCheckpoint.stopAtNonDeltaFiles.enabled")
+      .internal()
+      .doc("If true, each window of the backward checkpoint search also stops its listing at " +
+        "the first .crc or compacted .json file after the window.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTALOG_MINOR_COMPACTION_USE_FOR_READS =
     buildConf("deltaLog.minorCompaction.useForReads")
       .doc("If true, minor compacted delta log files will be used for creating Snapshots")
@@ -3526,6 +3821,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
     .timeConf(TimeUnit.MINUTES)
     .createWithDefault(60)
 
+  val DELTA_EVENT_ONCE_PER_TABLE_CACHE_SIZE =
+    buildStaticConf("eventLogging.oncePerTable.cacheSize")
+      .internal()
+      .doc("The maximum number of (table, opType) pairs remembered by " +
+        "recordDeltaEventOncePerTable. A pair that was evicted is logged again.")
+      .longConf
+      .checkValue(_ > 0, "'eventLogging.oncePerTable.cacheSize' must be positive.")
+      .createWithDefault(5000)
+
   //////////////////
   // Delta Sharing
   //////////////////
@@ -3549,17 +3853,6 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .doc("When true, auto-resolve Delta Sharing streaming source format by calling getMetadata " +
         "on the table and using the server's responded format (parquet or delta). When false, " +
         "use the responseFormat option from the user.")
-      .internal()
-      .booleanConf
-      .createWithDefault(false)
-
-  val DELTA_SHARING_CDF_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT =
-    buildConf("spark.sql.delta.sharing.cdfStreamingAutoResolveResponseFormat")
-      .doc("When true, auto-resolve the Delta Sharing streaming CDF source format by calling " +
-        "getMetadata on the table and using the server's responded format (parquet or delta). " +
-        "When false, use the responseFormat option from the user. Gates the streaming CDF " +
-        "(readChangeFeed=true) path independently from the non-CDF streaming path controlled " +
-        "by spark.sql.delta.sharing.streamingAutoResolveResponseFormat.")
       .internal()
       .booleanConf
       .createWithDefault(false)
@@ -3598,12 +3891,11 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
-  val DELTA_SHARING_ENABLE_AUTO_RESOLVE_FOR_CDF =
-    buildConf("spark.sql.delta.sharing.enableAutoResolveForCdf")
-      .doc("When true, Delta Sharing CDF queries without an explicit responseFormat will " +
-        "call getMetadata on the sharing server and pick the parquet or delta CDF code path " +
-        "based on the server's responded format. When false, CDF queries without a response " +
-        "format fall back to the legacy parquet path.")
+  val DELTA_SHARING_SNAPSHOT_DELTA_LOG_REUSE_ENABLED =
+    buildConf("spark.sql.delta.sharing.snapshotDeltaLogReuse.enabled")
+      .doc("If true, a Delta Sharing V1 snapshot query reuses the delta log and pre-signed urls " +
+        "of an identical earlier query on this cluster, skipping the queryTable RPC. Needs " +
+        "spark.delta.sharing.client.sparkParquetIOCache.enabled.")
       .internal()
       .booleanConf
       .createWithDefault(false)
@@ -3690,18 +3982,6 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         | on a table. When false, the 'variantShredding' feature is used instead.""".stripMargin)
     .booleanConf
     .createWithDefault(true)
-
-  val DISABLE_VARIANT_TABLE_FEATURE_FOR_SPARK_40 =
-    buildConf("variant.disableVariantTableFeatureForSpark40")
-    .internal()
-    .doc(
-      """
-        | If true, disables support for the 'variantType' and 'variantType-preview' table
-        | features on Spark 4.0 clients. Spark 4.0 does not support the parquet variant
-        | logical type annotation, which causes interoperability issues with Spark 4.1+.
-        |""".stripMargin)
-    .booleanConf
-    .createWithDefault(false)
 
   val COLLECT_VARIANT_DATA_SKIPPING_STATS =
     buildConf("variantShredding.collectVariantDataSkippingStats")
@@ -3881,6 +4161,11 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
+  // Named modes used by [[V2_ENABLE_MODE]].
+  val V2_ENABLE_MODE_NONE: String = "NONE"
+  val V2_ENABLE_MODE_AUTO: String = "AUTO"
+  val V2_ENABLE_MODE_STRICT: String = "STRICT"
+
   /**
    * Controls which connector implementation to use for Delta table operations.
    *
@@ -3907,8 +4192,8 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
           "NONE (use v1 connector for all cases), AUTO (use v2 only for v2 " +
           "supported operations, default), STRICT (should ONLY be enabled for testing).")
       .stringConf
-      .checkValues(Set("AUTO", "NONE", "STRICT"))
-      .createWithDefault("AUTO")
+      .checkValues(Set(V2_ENABLE_MODE_AUTO, V2_ENABLE_MODE_NONE, V2_ENABLE_MODE_STRICT))
+      .createWithDefault(V2_ENABLE_MODE_AUTO)
 
   val V2_TRANSACTIONS_ENABLED =
     buildConf("v2.transactions.enabled")
@@ -3944,19 +4229,6 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
           .stripMargin)
       .booleanConf
       .createWithDefault(true)
-
-  val DELTA_STREAMING_USE_DISTRIBUTED_INITIAL_SNAPSHOT =
-    buildConf("streaming.distributedInitialSnapshot")
-      .internal()
-      .doc(
-        "When enabled, the V2 streaming connector uses a distributed approach for " +
-        "initial snapshot loading. This avoids driver OOM for large tables by running " +
-        "Kernel log replay on an executor and sorting files via Spark's distributed sort. " +
-        "The persistence level is controlled by " +
-        "spark.databricks.delta.snapshotCache.storageLevel."
-      )
-      .booleanConf
-      .createWithDefault(false)
 
   val TABLE_PARQUET_V2_DEFAULT_TIMESTAMP_ENCODING =
     buildConf("table.parquetV2.timestampOutputType")
