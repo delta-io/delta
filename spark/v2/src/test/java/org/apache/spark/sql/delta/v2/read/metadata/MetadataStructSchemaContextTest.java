@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
+import org.apache.spark.sql.delta.DeltaColumnMapping;
 import org.apache.spark.sql.delta.RowCommitVersion$;
 import org.apache.spark.sql.delta.RowId$;
 import org.apache.spark.sql.execution.datasources.FileFormat$;
@@ -118,6 +119,22 @@ public class MetadataStructSchemaContextTest {
         MATERIALIZED_ROW_COMMIT_VERSION_COLUMN, ctx.getParquetReadSchema().fields()[2].name());
     assertEquals(1, ctx.getValueSetterBuilders().length);
     assertTrue(ctx.getValueSetterBuilders()[0] instanceof RowCommitVersionValueSetterBuilder);
+  }
+
+  @Test
+  public void testMaterializedHelperColumnsAreInternalForColumnMapping() {
+    StructType readSchema =
+        readSchemaWithMetadata(
+            RowId$.MODULE$.ROW_ID(), RowCommitVersion$.MODULE$.METADATA_STRUCT_FIELD_NAME());
+    MetadataStructSchemaContext ctx = forSchema(readSchema, EMPTY_PARTITION_SCHEMA);
+
+    // Column mapping must not try to resolve the helper columns against the table schema.
+    StructType parquetSchema = ctx.getParquetReadSchema();
+    assertTrue(DeltaColumnMapping.isInternalField(parquetSchema.apply(MATERIALIZED_ROW_ID_COLUMN)));
+    assertTrue(
+        DeltaColumnMapping.isInternalField(
+            parquetSchema.apply(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN)));
+    assertFalse(DeltaColumnMapping.isInternalField(parquetSchema.apply("id")));
   }
 
   @Test

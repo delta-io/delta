@@ -79,6 +79,12 @@ public class MetadataStructSchemaContext implements Serializable {
   private static final String ROW_COMMIT_VERSION_FIELD_NAME =
       RowCommitVersion$.MODULE$.METADATA_STRUCT_FIELD_NAME();
 
+  /**
+   * Matches V1's {@code RowTracking.createMetadataStructFields}, which never assigns the Iceberg
+   * reserved parquet field IDs to the materialized helper columns when building the read schema.
+   */
+  private static final boolean SET_ICEBERG_RESERVED_FIELD_ID = false;
+
   private final StructType prunedMetadataStruct;
   private final StructType parquetReadSchema;
   private final StructType dataSchema;
@@ -159,6 +165,9 @@ public class MetadataStructSchemaContext implements Serializable {
     boolean rowCommitVersionRequested =
         containsField(prunedMetadata, ROW_COMMIT_VERSION_FIELD_NAME);
 
+    // The materialized helper columns are tagged with Delta's row-tracking column metadata so
+    // column mapping (name / id mode) treats them as internal fields instead of trying to resolve
+    // them against the table schema; they are always read by their physical name.
     StructType augmented = baseSchema;
     int materializedRowIdIdx = -1;
     int rowIndexIdx = -1;
@@ -168,7 +177,13 @@ public class MetadataStructSchemaContext implements Serializable {
       String rowIdColumnName =
           MaterializedRowTrackingColumn.MATERIALIZED_ROW_ID.getPhysicalColumnName(
               tableMetadata.getConfiguration());
-      augmented = augmented.add(rowIdColumnName, DataTypes.LongType, true);
+      augmented =
+          augmented.add(
+              new StructField(
+                  rowIdColumnName,
+                  DataTypes.LongType,
+                  true,
+                  RowId$.MODULE$.columnMetadata(rowIdColumnName, SET_ICEBERG_RESERVED_FIELD_ID)));
       materializedRowIdIdx = augmented.fields().length - 1;
 
       augmented =
@@ -180,7 +195,14 @@ public class MetadataStructSchemaContext implements Serializable {
       String rowCommitVersionColumnName =
           MaterializedRowTrackingColumn.MATERIALIZED_ROW_COMMIT_VERSION.getPhysicalColumnName(
               tableMetadata.getConfiguration());
-      augmented = augmented.add(rowCommitVersionColumnName, DataTypes.LongType, true);
+      augmented =
+          augmented.add(
+              new StructField(
+                  rowCommitVersionColumnName,
+                  DataTypes.LongType,
+                  true,
+                  RowCommitVersion$.MODULE$.columnMetadata(
+                      rowCommitVersionColumnName, SET_ICEBERG_RESERVED_FIELD_ID)));
       materializedRowCommitVersionIdx = augmented.fields().length - 1;
     }
     this.parquetReadSchema = augmented;
