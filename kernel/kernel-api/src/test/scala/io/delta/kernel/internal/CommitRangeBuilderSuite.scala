@@ -22,7 +22,7 @@ import scala.collection.JavaConverters._
 import io.delta.kernel.{CommitRange, TableManager}
 import io.delta.kernel.CommitRangeBuilder.CommitBoundary
 import io.delta.kernel.engine.Engine
-import io.delta.kernel.exceptions.{InvalidTableException, KernelException, StartVersionNotFoundException}
+import io.delta.kernel.exceptions.{InvalidTableException, KernelException}
 import io.delta.kernel.internal.commitrange.{CommitRangeBuilderImpl, CommitRangeImpl}
 import io.delta.kernel.internal.files.{ParsedCatalogCommitData, ParsedDeltaData, ParsedLogData}
 import io.delta.kernel.internal.fs.Path
@@ -891,8 +891,10 @@ class CommitRangeBuilderSuite extends AnyFunSuite with MockFileSystemClientUtils
       .withEndBoundary(CommitBoundary.atVersion(2))
       .withLogData(logData.toList.asJava)
 
-    intercept[StartVersionNotFoundException] {
+    val exception = intercept[KernelException] {
       builder.build(createMockFSListFromEngine(deltaFileStatuses(1L to 2L)))
     }
+    assert(exception.getMessage.contains("startVersion=0 but no log file found for version 0"))
+    assert(exception.getMessage.contains("Earliest available version is 1"))
   }
 }
