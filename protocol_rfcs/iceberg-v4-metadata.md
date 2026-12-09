@@ -615,7 +615,7 @@ and the `domainMetadata` action is:
 }
 ```
 
-An `add` with `"clusteringProvider": "z-order"` is stored in its `DATA` entry's `content_stats` as the string `"z-order"` in `lower_bound` (field ID 30001) of stats struct 30000.
+An `add` with `"clusteringProvider": "liquid"` is stored in its `DATA` entry's `content_stats` as the string `"liquid"` in `lower_bound` (field ID 30001) of stats struct 30000.
 
 An `add` with `"tags": {"label": "042", "n": "42"}` can store the variant object `{"label": "042", "n": 42}` in `lower_bound` (field ID 30201) of stats struct 30200. The value `"042"` must be a variant string. The value `"42"` can be the variant integer `42`, as shown, or the variant string `"42"`.
 
