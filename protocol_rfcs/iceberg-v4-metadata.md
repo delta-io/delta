@@ -573,8 +573,9 @@ The mapping from file metadata field to field ID is stored in the system domain 
 | fileMetadataFieldIds | Map[String, Int] | Maps each file metadata field key to its assigned field ID. | required |
 
 To assign field IDs to new keys, a writer must, in a single commit:
-1. Increase the table property `delta.columnMapping.maxColumnId` by the number of new keys in a `metaData` action.
-2. Write the `delta.adaptiveMetadata` domain with a different field ID for each new key. Each ID must be greater than the old value of `delta.columnMapping.maxColumnId` and not greater than its new value.
+1. Choose a different field ID for each new key. Each ID must be greater than the current value of `delta.columnMapping.maxColumnId`.
+2. Write a `metaData` action that sets `delta.columnMapping.maxColumnId` to a value not less than any field ID assigned in the commit.
+3. Write the `delta.adaptiveMetadata` domain with the new keys and their field IDs.
 
 A field ID must be assigned no later than the commit that first writes a manifest entry carrying a value for that field. Once assigned, a field ID must not change, and neither the entry nor the `delta.adaptiveMetadata` domain may be removed while `adaptiveMetadata` is supported. After `adaptiveMetadata` is removed, the `delta.adaptiveMetadata` domain may be removed. If the feature is added again, writers assign field IDs again, and the new IDs can differ from the earlier IDs.
 
