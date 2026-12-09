@@ -21,6 +21,8 @@ jobs:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
         with:
           fetch-depth: 0
+      - name: Test change detection
+        run: bash .github/actions/detect-changes/test-detect-changes.sh
       - name: Detect changes
         id: detect
         uses: ./.github/actions/detect-changes

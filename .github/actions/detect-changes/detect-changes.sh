@@ -14,7 +14,8 @@
 #   EVENT_NAME                pull_request: diff merge-base(PR_BASE_SHA, PR_HEAD_SHA)..PR_HEAD_SHA
 #                             push:         diff PUSH_BEFORE..PUSH_AFTER
 #                             anything else: run=true
-# CHANGED_FILES_FILE, if set, is read instead of git (one path per line; for local testing).
+# CHANGED_FILES_FILE, if set, is read instead of git (NUL-delimited paths, as from
+# `git diff -z`; used by test-detect-changes.sh).
 # Whenever the changed files can't be determined (new branch, missing commits, empty
 # diff, ...), the decision is run=true. Writes `run=true|false` to $GITHUB_OUTPUT if set.
 set -euo pipefail
@@ -69,9 +70,17 @@ decide() {
   exit 0
 }
 
+# The changed-file list is NUL-delimited end to end (`git diff -z`), so names with spaces,
+# newlines or non-ASCII bytes are matched verbatim instead of git's C-quoted form.
+files_nul="$(mktemp)"
+trap 'rm -f "$files_nul"' EXIT
+# --no-renames lists a rename as delete + add, so both old and new paths count. That can
+# run tests GitHub's filter would skip (old path relevant, new path not): fail-safe on purpose.
+diff_to_file() { git diff -z --no-renames --name-only "$1" "$2" > "$files_nul"; }
+
 zero_sha='^0+$'
 if [[ -n "${CHANGED_FILES_FILE:-}" ]]; then
-  files="$(cat "$CHANGED_FILES_FILE")"
+  cp "$CHANGED_FILES_FILE" "$files_nul"
 elif [[ "${EVENT_NAME:-}" == "pull_request" ]]; then
   if [[ -z "${PR_BASE_SHA:-}" || -z "${PR_HEAD_SHA:-}" ]]; then
     decide true "missing PR base/head SHA"
@@ -80,7 +89,7 @@ elif [[ "${EVENT_NAME:-}" == "pull_request" ]]; then
     decide true "cannot compute merge-base of $PR_BASE_SHA and $PR_HEAD_SHA"
   fi
   echo "Diffing merge-base $merge_base..$PR_HEAD_SHA"
-  if ! files="$(git diff --no-renames --name-only "$merge_base" "$PR_HEAD_SHA")"; then
+  if ! diff_to_file "$merge_base" "$PR_HEAD_SHA"; then
     decide true "git diff failed"
   fi
 elif [[ "${EVENT_NAME:-}" == "push" ]]; then
@@ -88,23 +97,30 @@ elif [[ "${EVENT_NAME:-}" == "push" ]]; then
     decide true "push without a previous commit (e.g. new branch)"
   fi
   echo "Diffing $PUSH_BEFORE..$PUSH_AFTER"
-  if ! files="$(git diff --no-renames --name-only "$PUSH_BEFORE" "$PUSH_AFTER")"; then
+  if ! diff_to_file "$PUSH_BEFORE" "$PUSH_AFTER"; then
     decide true "git diff failed (e.g. previous commit unavailable after a force push)"
   fi
 else
   decide true "event '${EVENT_NAME:-}' is not path-filtered"
 fi
 
-if [[ -z "$files" ]]; then
+files=()
+while IFS= read -r -d '' f; do
+  if [[ -n "$f" ]]; then files+=("$f"); fi
+done < "$files_nul"
+
+if [[ ${#files[@]} -eq 0 ]]; then
   decide true "no changed files found"
 fi
 
-echo "::group::Changed files ($(wc -l <<< "$files"))"
-echo "$files"
+echo "::group::Changed files (${#files[@]})"
+# %q keeps one line per file and makes spaces, newlines and non-ASCII bytes visible.
+printf '%q\n' "${files[@]}"
 echo "::endgroup::"
 
-while IFS= read -r f; do
-  [[ -n "$f" ]] || continue
+# Match bytes, not locale characters, so any byte sequence in a path is handled.
+export LC_ALL=C
+for f in "${files[@]}"; do
   if [[ "$mode" == "paths-ignore" ]]; then
     included=true
     for re in "${regexes[@]}"; do
@@ -120,8 +136,8 @@ while IFS= read -r f; do
     done
   fi
   if [[ "$included" == true ]]; then
-    decide true "'$f' is relevant under the $mode filter"
+    decide true "$(printf '%q' "$f") is relevant under the $mode filter"
   fi
-done <<< "$files"
+done
 
 decide false "no changed file is relevant under the $mode filter"
