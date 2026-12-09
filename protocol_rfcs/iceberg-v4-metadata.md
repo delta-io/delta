@@ -48,7 +48,7 @@ This design enables:
 | <ins>backReference</ins> | <ins>Struct</ins> | <ins>Reference to the leaf-manifest entry this add supersedes in place, without a paired `remove` (e.g., a stats backfill). Null otherwise, including a DV update, where the backreference is on the paired `remove`. Contains `manifest` (String) and `pos` (Int). See [Backreferences](#backreferences).</ins> |
 | <ins>amtPassthrough</ins> | <ins>Struct</ins> | <ins>Content entry fields that describe the physical file and have no native `add` field. See [Passthrough Fields](#passthrough-fields).</ins> |
 
-<ins>When the `adaptiveMetadata` table feature is enabled, `modificationTime` is the In-Commit Timestamp of the commit that added the file, replacing the Delta protocol's meaning of the time the file was created. Writers must set the `modificationTime` of each `add` action to the In-Commit Timestamp of the commit that contains it, including an `add` that restores a previously removed file. An `add` that replaces a file's metadata without changing its rows (a DV update or a stats backfill) is the exception: it keeps the file's existing `modificationTime`. See [Modification Time](#modification-time).</ins>
+<ins>When the `adaptiveMetadata` table feature is enabled, `rowCommitTimestamp` is also enabled, so `modificationTime` follows the rules of that feature. See [Modification Time](#modification-time).</ins>
 
 ### Remove File
 
@@ -208,6 +208,9 @@ Required table features that must also be enabled:
 - `domainMetadata`: Storing feature-specific metadata
 - `deletionVectors`: Deletes are represented as deletion vectors, not by rewriting files
 - `inCommitTimestamp`: Reliable timestamp-based metadata cleanup and time travel
+- `rowCommitTimestamp`: `modificationTime` is the file's default Row Commit Timestamp, which content-tree entries store as `snapshot_timestamp` ([Row Commit Timestamps](https://github.com/delta-io/delta/pull/8238/))
+
+An existing table that has `adaptiveMetadata` enabled without `rowCommitTimestamp` must enable `rowCommitTimestamp` by following that feature's rules for existing tables.
 
 `adaptiveMetadata` and `v2Checkpoint` are mutually exclusive: a table must not enable both.
 
@@ -551,7 +554,7 @@ When converting an `add` or `remove` to a content entry, writers copy each non-n
 
 ## Modification Time
 
-A file's `add.modificationTime` maps to its entry's `snapshot_timestamp`, resolved through [Inheritance](#inheritance) and converted from microseconds to milliseconds, rounding down. Readers must produce this value as the `modificationTime` of a file read from the metadata tree. Because a log `add` carries the In-Commit Timestamp of its commit (see [Add File](#add-file)), a file reports the same modification time whether it is read from the log or from the tree.
+A file's `add.modificationTime` maps to its entry's `snapshot_timestamp`, resolved through [Inheritance](#inheritance) and converted from microseconds to milliseconds, rounding down. Readers must produce this value as the `modificationTime` of a file read from the metadata tree. Because `rowCommitTimestamp` is required, a log `add` carries the same `modificationTime` that the tree stores, so a file reports the same modification time whether it is read from the log or from the tree.
 
 ## Snapshot ID Generation
 
@@ -577,14 +580,15 @@ On compaction, the output file is a new physical file at the compaction commit v
 
 ### Materialized Row Tracking Columns
 
-Row tracking values that must survive file rewrites are stored in the materialized row ID and row commit version columns of the data files (see [Row Tracking](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#row-tracking)). The physical names of these columns are table-specific, so writers must set Parquet `field_id` metadata on them using the field IDs that the [Iceberg specification reserves](https://iceberg.apache.org/spec/#reserved-field-ids) for row lineage, and readers must resolve them by field ID, not by name:
+Row tracking values that must survive file rewrites are stored in the materialized row ID, row commit version and row commit timestamp columns of the data files (see [Row Tracking](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#row-tracking)). The physical names of these columns are table-specific, so writers must set Parquet `field_id` metadata on them using the field IDs that the [Iceberg specification reserves](https://iceberg.apache.org/spec/#reserved-field-ids) for row lineage, and readers must resolve them by field ID, not by name:
 
 | Materialized Column | Iceberg Row Lineage Field | Field ID |
 |---------------------|---------------------------|----------|
 | Row ID (`delta.rowTracking.materializedRowIdColumnName`) | `_row_id` | 2147483540 |
 | Row commit version (`delta.rowTracking.materializedRowCommitVersionColumnName`) | `_last_updated_sequence_number` | 2147483539 |
+| Row commit timestamp (`delta.rowTracking.materializedRowCommitTimestampColumnName`) | `_last_updated_timestamp` | 2147483538 |
 
-A null (or absent) materialized value resolves to the same result under both protocols: the row ID is the entry's `first_row_id` plus the row's physical position in the file, and the last updated sequence number is the entry's data sequence number. Because `sequence_number` is the Delta commit version, materialized row commit versions are valid `_last_updated_sequence_number` values without conversion.
+A null (or absent) materialized value resolves to the same result under both protocols: the row ID is the entry's `first_row_id` plus the row's physical position in the file, the last updated sequence number is the entry's data sequence number, and the last updated timestamp is the entry's `snapshot_timestamp`. Because `sequence_number` is the Delta commit version, materialized row commit versions are valid `_last_updated_sequence_number` values without conversion. Materialized row commit timestamps use the Delta `timestamp` type, which is `timestamptz` in Iceberg, so they are valid `_last_updated_timestamp` values without conversion.
 
 ## Partition Specs
 
@@ -678,7 +682,7 @@ When `adaptiveMetadata` is supported and active, writers must:
 - Write timestamp columns in data files as `int64` `TIMESTAMP(MICROS)`, not `int96`, with `isAdjustedToUTC = true` for `timestamp` and `false` for `timestampNtz`.
 - Write timestamp values in manifests as `int64` `TIMESTAMP(MICROS)`, not `int96`, with `isAdjustedToUTC = true` for `timestamp` and `false` for `timestampNtz`. This covers the `partition` tuple (field 102) and the `lower_bound` / `upper_bound` of [Content Stats](#content-stats) (field 146).
 - Set `tightStats` on newly written or updated file actions, and write `minValues` and `maxValues` of `timestamp` and `timestamp without time zone` columns in `add.stats` and `remove.stats` as valid lower and upper bounds without truncating down to milliseconds (see [Per-file Statistics](#per-file-statistics) and [Stats Reconciliation](#stats-reconciliation)).
-- Set the `modificationTime` of each new `add` action to the commit's In-Commit Timestamp, and populate `snapshot_timestamp` on manifest entries (see [Add File](#add-file) and [Modification Time](#modification-time)).
+- Populate `snapshot_timestamp` on manifest entries (see [Modification Time](#modification-time)).
 - Resolve conflicts with commits that land concurrently, per [Conflict Resolution](#conflict-resolution).
 - Include the `dataChange` field in the `commitInfo` action of every commit (see [Commit Provenance Information](#commit-provenance-information)).
 
