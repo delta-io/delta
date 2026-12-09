@@ -273,7 +273,7 @@ private[tablemanager] class CachedSnapshotManager(
       if (current != null && version == current.snapshot.version) {
         return current.snapshot
       }
-      if (current != null && current.snapshot.version >= version) {
+      if (current != null && current.snapshot.version > version) {
         current.snapshot
       } else {
         withSnapshotLoadOperation("snapshot.loadVersion") {
