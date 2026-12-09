@@ -219,9 +219,8 @@ object IcebergStatsConverter {
 
     dt match {
       case _: StringType | _: IntegerType | _: FloatType | _: DoubleType |
-        _: DoubleType | _: DecimalType | _: BooleanType | _: DateType | _: TimestampType |
-        // _: LongType TODO: enable after https://github.com/apache/spark/pull/42083 is released
-        _: TimestampNTZType | _: ByteType | _: ShortType => true
+        _: DecimalType | _: BooleanType | _: DateType | _: TimestampType |
+        _: LongType | _: TimestampNTZType | _: ByteType | _: ShortType => true
       case _ => false
     }
   }
