@@ -1291,6 +1291,297 @@ class DefaultExpressionEvaluatorSuite extends AnyFunSuite with ExpressionSuiteBa
       expectedNoMatchWithNull)
   }
 
+  /** A vector of the given type backed by values in the representation of `getValueAsObject`. */
+  private def inTestVector(dataType: DataType, values: Seq[AnyRef]): ColumnVector = {
+    new ColumnVector {
+      override def getDataType: DataType = dataType
+      override def getSize: Int = values.length
+      override def close(): Unit = {}
+      override def isNullAt(rowId: Int): Boolean = values(rowId) == null
+      override def getBoolean(rowId: Int): Boolean = values(rowId).asInstanceOf[BooleanJ]
+      override def getByte(rowId: Int): Byte = values(rowId).asInstanceOf[java.lang.Byte]
+      override def getShort(rowId: Int): Short = values(rowId).asInstanceOf[java.lang.Short]
+      override def getInt(rowId: Int): Int = values(rowId).asInstanceOf[IntegerJ]
+      override def getLong(rowId: Int): Long = values(rowId).asInstanceOf[LongJ]
+      override def getFloat(rowId: Int): Float = values(rowId).asInstanceOf[FloatJ]
+      override def getDouble(rowId: Int): Double = values(rowId).asInstanceOf[DoubleJ]
+      override def getString(rowId: Int): String = values(rowId).asInstanceOf[String]
+      override def getBinary(rowId: Int): Array[Byte] = values(rowId).asInstanceOf[Array[Byte]]
+      override def getDecimal(rowId: Int): BigDecimalJ = values(rowId).asInstanceOf[BigDecimalJ]
+    }
+  }
+
+  private def inTestLiteral(dataType: DataType, value: AnyRef): Literal = {
+    if (value == null) {
+      Literal.ofNull(dataType)
+    } else {
+      dataType match {
+        case BooleanType.BOOLEAN => ofBoolean(value.asInstanceOf[BooleanJ])
+        case ByteType.BYTE => ofByte(value.asInstanceOf[java.lang.Byte])
+        case ShortType.SHORT => ofShort(value.asInstanceOf[java.lang.Short])
+        case IntegerType.INTEGER => ofInt(value.asInstanceOf[IntegerJ])
+        case LongType.LONG => ofLong(value.asInstanceOf[LongJ])
+        case FloatType.FLOAT => ofFloat(value.asInstanceOf[FloatJ])
+        case DoubleType.DOUBLE => ofDouble(value.asInstanceOf[DoubleJ])
+        case DateType.DATE => ofDate(value.asInstanceOf[IntegerJ])
+        case TimestampType.TIMESTAMP => ofTimestamp(value.asInstanceOf[LongJ])
+        case StringType.STRING => ofString(value.asInstanceOf[String])
+        case BinaryType.BINARY => ofBinary(value.asInstanceOf[Array[Byte]])
+        case d: DecimalType =>
+          ofDecimal(value.asInstanceOf[BigDecimalJ], d.getPrecision, d.getScale)
+      }
+    }
+  }
+
+  /** Evaluates `col IN (inList)` over `values` and returns the result as nullable booleans. */
+  private def evalIn(
+      dataType: DataType,
+      values: Seq[AnyRef],
+      inList: Seq[AnyRef]): Seq[BooleanJ] = {
+    val schema = new StructType().add("col", dataType)
+    val input = new DefaultColumnarBatch(values.size, schema, Array(inTestVector(dataType, values)))
+    val expr = in(new Column("col"), inList.map(inTestLiteral(dataType, _)): _*)
+    val result = evaluator(schema, expr, BooleanType.BOOLEAN).eval(input)
+    (0 until result.getSize).map { rowId =>
+      if (result.isNullAt(rowId)) null else BooleanJ.valueOf(result.getBoolean(rowId))
+    }
+  }
+
+  /**
+   * Reference IN semantics: compares the value against each list element in turn, using the
+   * comparison semantics of the type.
+   */
+  private def referenceIn(dataType: DataType, value: AnyRef, inList: Seq[AnyRef]): BooleanJ = {
+    def equal(v1: AnyRef, v2: AnyRef): Boolean = dataType match {
+      case FloatType.FLOAT =>
+        FloatJ.compare(v1.asInstanceOf[FloatJ], v2.asInstanceOf[FloatJ]) == 0
+      case DoubleType.DOUBLE =>
+        DoubleJ.compare(v1.asInstanceOf[DoubleJ], v2.asInstanceOf[DoubleJ]) == 0
+      case _: DecimalType =>
+        v1.asInstanceOf[BigDecimalJ].compareTo(v2.asInstanceOf[BigDecimalJ]) == 0
+      case StringType.STRING =>
+        util.Arrays.equals(
+          v1.asInstanceOf[String].getBytes(java.nio.charset.StandardCharsets.UTF_8),
+          v2.asInstanceOf[String].getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      case BinaryType.BINARY =>
+        util.Arrays.equals(v1.asInstanceOf[Array[Byte]], v2.asInstanceOf[Array[Byte]])
+      case _ => v1 == v2
+    }
+    if (value == null) {
+      null
+    } else if (inList.exists(e => e != null && equal(value, e))) {
+      true
+    } else if (inList.contains(null)) {
+      null
+    } else {
+      false
+    }
+  }
+
+  private val DECIMAL_10_2 = new DecimalType(10, 2)
+
+  /** For each type: (vector values, IN list) with duplicates and nulls in the list. */
+  private def inTestCasesPerType: Seq[(DataType, Seq[AnyRef], Seq[AnyRef])] = {
+    def bytes(b: Int*): Array[Byte] = b.map(_.toByte).toArray
+    Seq(
+      (
+        BooleanType.BOOLEAN,
+        Seq[AnyRef](BooleanJ.TRUE, BooleanJ.FALSE, null),
+        Seq[AnyRef](BooleanJ.TRUE, BooleanJ.TRUE)),
+      (
+        ByteType.BYTE,
+        Seq[AnyRef](Byte.box(-128.toByte), Byte.box(0.toByte), Byte.box(127.toByte), null),
+        Seq[AnyRef](Byte.box(127.toByte), Byte.box(-128.toByte), Byte.box(127.toByte))),
+      (
+        ShortType.SHORT,
+        Seq[AnyRef](Short.box(-1.toShort), Short.box(300.toShort), null),
+        Seq[AnyRef](Short.box(300.toShort), null)),
+      (
+        IntegerType.INTEGER,
+        Seq[AnyRef](Int.box(Int.MinValue), Int.box(0), Int.box(Int.MaxValue), null),
+        Seq[AnyRef](Int.box(Int.MaxValue), Int.box(0), Int.box(0))),
+      (
+        LongType.LONG,
+        Seq[AnyRef](Long.box(Long.MinValue), Long.box(1L), Long.box(Long.MaxValue), null),
+        Seq[AnyRef](Long.box(Long.MinValue), Long.box(Long.MaxValue))),
+      (
+        DateType.DATE,
+        Seq[AnyRef](Int.box(-12123), Int.box(0), Int.box(19000), null),
+        Seq[AnyRef](Int.box(19000), Int.box(-12123), null)),
+      (
+        TimestampType.TIMESTAMP,
+        Seq[AnyRef](Long.box(343L), Long.box(-1000000L), Long.box(1232123423312L), null),
+        Seq[AnyRef](Long.box(1232123423312L), Long.box(-1000000L))),
+      (
+        FloatType.FLOAT,
+        Seq[AnyRef](
+          FloatJ.valueOf(Float.NaN),
+          FloatJ.valueOf(java.lang.Float.intBitsToFloat(0x7FC00001)), // non-canonical NaN
+          FloatJ.valueOf(-0.0f),
+          FloatJ.valueOf(0.0f),
+          FloatJ.valueOf(Float.PositiveInfinity),
+          FloatJ.valueOf(1.5f),
+          null),
+        Seq[AnyRef](FloatJ.valueOf(Float.NaN), FloatJ.valueOf(0.0f), FloatJ.valueOf(1.5f))),
+      (
+        DoubleType.DOUBLE,
+        Seq[AnyRef](
+          DoubleJ.valueOf(Double.NaN),
+          DoubleJ.valueOf(java.lang.Double.longBitsToDouble(0x7FF8000000000001L)),
+          DoubleJ.valueOf(-0.0),
+          DoubleJ.valueOf(0.0),
+          DoubleJ.valueOf(Double.NegativeInfinity),
+          DoubleJ.valueOf(2.25),
+          null),
+        Seq[AnyRef](DoubleJ.valueOf(-0.0), DoubleJ.valueOf(Double.NaN), DoubleJ.valueOf(2.25))),
+      (
+        DECIMAL_10_2,
+        // Vector values with scales different from the type's scale but equal numeric values.
+        Seq[AnyRef](
+          new BigDecimalJ("1.5"),
+          new BigDecimalJ("1.50"),
+          new BigDecimalJ("0"),
+          new BigDecimalJ("-0.00"),
+          new BigDecimalJ("10"),
+          new BigDecimalJ("2.01"),
+          null),
+        Seq[AnyRef](new BigDecimalJ("1.50"), new BigDecimalJ("0.00"), new BigDecimalJ("10.00"))),
+      (
+        StringType.STRING,
+        Seq[AnyRef](
+          "",
+          "a",
+          "A",
+          "\u00e9", // é
+          "e\u0301", // e + combining accent, not equal to é in UTF8_BINARY
+          "\ud83d\udc95", // surrogate pair
+          "\ud800", // unpaired surrogate: encodes to '?' in UTF-8, so equals "?"
+          "?",
+          null),
+        Seq[AnyRef]("", "a", "\u00e9", "\ud83d\udc95", "?", "a")),
+      (
+        BinaryType.BINARY,
+        Seq[AnyRef](bytes(), bytes(0), bytes(1, 2), bytes(1, 2, 0), bytes(255), null),
+        Seq[AnyRef](bytes(), bytes(1, 2), bytes(255), bytes(1, 2))))
+  }
+
+  test("evaluate expression: in with all supported types") {
+    val expected = Map[DataType, Seq[BooleanJ]](
+      BooleanType.BOOLEAN -> Seq(true, false, null),
+      ByteType.BYTE -> Seq(true, false, true, null),
+      ShortType.SHORT -> Seq(null, true, null),
+      IntegerType.INTEGER -> Seq(false, true, true, null),
+      LongType.LONG -> Seq(true, false, true, null),
+      DateType.DATE -> Seq(true, null, true, null),
+      TimestampType.TIMESTAMP -> Seq(false, true, true, null),
+      // All NaNs are equal to each other, and -0.0 is not equal to 0.0.
+      FloatType.FLOAT -> Seq(true, true, false, true, false, true, null),
+      DoubleType.DOUBLE -> Seq(true, true, true, false, false, true, null),
+      DECIMAL_10_2 -> Seq(true, true, true, true, true, false, null),
+      StringType.STRING -> Seq(true, true, false, true, false, true, true, true, null),
+      BinaryType.BINARY -> Seq(true, false, true, false, true, null))
+    inTestCasesPerType.foreach { case (dataType, values, inList) =>
+      val result = evalIn(dataType, values, inList)
+      assert(result === expected(dataType), s"for type $dataType")
+      assert(result === values.map(referenceIn(dataType, _, inList)), s"for type $dataType")
+
+      // A null in the list turns every non-match into null, but keeps the matches.
+      val resultWithNull = evalIn(dataType, values, inList :+ null)
+      assert(
+        resultWithNull === expected(dataType).map(r => if (r == true) r else null),
+        s"for type $dataType")
+
+      // A list of only nulls is null for every row.
+      assert(evalIn(dataType, values, Seq(null, null)) === values.map(_ => null))
+    }
+  }
+
+  test("evaluate expression: in distinguishes empty string from null") {
+    val values = Seq[AnyRef]("", null, "x")
+    assert(evalIn(StringType.STRING, values, Seq("")) === Seq[BooleanJ](true, null, false))
+    assert(evalIn(StringType.STRING, values, Seq(null)) === Seq[BooleanJ](null, null, null))
+    assert(evalIn(StringType.STRING, values, Seq("x", null)) === Seq[BooleanJ](null, null, true))
+  }
+
+  test("evaluate expression: in with a large list") {
+    val numLiterals = 10000
+    val intList = (0 until numLiterals).map(i => Int.box(i * 2))
+    val intValues = (-5 until 2 * numLiterals + 5).map(Int.box) :+ null
+    val intResult = evalIn(IntegerType.INTEGER, intValues, intList)
+    assert(intResult === intValues.map { v =>
+      if (v == null) null else BooleanJ.valueOf(v >= 0 && v < 2 * numLiterals && v % 2 == 0)
+    })
+    assert(
+      evalIn(IntegerType.INTEGER, intValues, intList :+ null) === intValues.map { v =>
+        if (v != null && v >= 0 && v < 2 * numLiterals && v % 2 == 0) BooleanJ.TRUE else null
+      })
+
+    val stringList = (0 until numLiterals).map(i => s"partition-$i")
+    val stringValues = (0 until numLiterals + 100).map(i => s"partition-$i")
+    assert(evalIn(StringType.STRING, stringValues, stringList) ===
+      stringValues.indices.map(i => BooleanJ.valueOf(i < numLiterals)))
+  }
+
+  test("evaluate expression: in matches per-element comparison on random inputs") {
+    val random = new scala.util.Random(42)
+    def pick[T](choices: IndexedSeq[T]): T = choices(random.nextInt(choices.size))
+    def bytes(): Array[Byte] = Array.fill(random.nextInt(3))(pick(IndexedSeq(0, 1, -1)).toByte)
+    // Small domains so that values collide with list elements often.
+    val generators: Seq[(DataType, () => AnyRef)] = Seq(
+      (BooleanType.BOOLEAN, () => BooleanJ.valueOf(random.nextBoolean())),
+      (ByteType.BYTE, () => Byte.box((random.nextInt(20) - 10).toByte)),
+      (ShortType.SHORT, () => Short.box((random.nextInt(20) - 10).toShort)),
+      (IntegerType.INTEGER, () => Int.box(random.nextInt(50) - 25)),
+      (LongType.LONG, () => Long.box(random.nextInt(50).toLong << 40)),
+      (DateType.DATE, () => Int.box(random.nextInt(50))),
+      (TimestampType.TIMESTAMP, () => Long.box(random.nextInt(50) * 1000000L)),
+      (
+        FloatType.FLOAT,
+        () =>
+          FloatJ.valueOf(pick(IndexedSeq(
+            Float.NaN,
+            java.lang.Float.intBitsToFloat(0x7FC00001),
+            -0.0f,
+            0.0f,
+            1.0f,
+            -1.0f,
+            Float.MinPositiveValue,
+            Float.PositiveInfinity)))),
+      (
+        DoubleType.DOUBLE,
+        () =>
+          DoubleJ.valueOf(pick(IndexedSeq(
+            Double.NaN,
+            java.lang.Double.longBitsToDouble(0x7FF8000000000001L),
+            -0.0,
+            0.0,
+            1.0,
+            0.1 + 0.2,
+            0.3,
+            Double.NegativeInfinity)))),
+      (
+        DECIMAL_10_2,
+        () =>
+          new BigDecimalJ(BigInt(random.nextInt(20) - 10).bigInteger, 2)
+            .setScale(pick(IndexedSeq(2, 3, 4)))),
+      (
+        StringType.STRING,
+        () =>
+          pick(IndexedSeq("", "a", "b", "ab", "\u00e9", "\ud800", "\udc00", "?", "\ud83d\udc95"))),
+      (BinaryType.BINARY, () => bytes()))
+
+    generators.foreach { case (dataType, gen) =>
+      def genNullable(): AnyRef = if (random.nextInt(10) == 0) null else gen()
+      (0 until 20).foreach { _ =>
+        val inList = Seq.fill(1 + random.nextInt(10))(genNullable())
+        val values = Seq.fill(100)(genNullable())
+        assert(
+          evalIn(dataType, values, inList) === values.map(referenceIn(dataType, _, inList)),
+          s"for type $dataType and IN list $inList")
+      }
+    }
+  }
+
   test("evaluate expression: comparators (=, <, <=, >, >=, 'IS NOT DISTINCT FROM')") {
     val ASCII_MAX_CHARACTER = '\u007F'
     val UTF8_MAX_CHARACTER = new String(Character.toChars(Character.MAX_CODE_POINT))
