@@ -580,6 +580,124 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
     }
   }
 
+  /** Fails unless `q` read its one source with the connector that this suite runs. */
+  private def assertReadsWithExpectedSource(q: StreamingQuery, clue: String): Unit = {
+    // A source description is its toString: "DeltaSource[<path>]" on V1, and the class name of
+    // DeltaV2MicroBatchStream on V2.
+    val expected = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource["
+    val sources = q.lastProgress.sources.map(_.description)
+    assert(sources.length == 1 && sources.head.contains(expected),
+      s"expected one source matching $expected, got ${sources.mkString(", ")}; $clue")
+  }
+
+  test("restart reruns an uncommitted first batch with startingVersion, then reads the rest") {
+    // restartMaxFiles=10: the rerun keeps the planned range of batch 0. restartMaxFiles=1: the
+    // batch after the rerun gets the end of batch 0 as its start, which is not a first batch.
+    // A source that took it for one would plan batch 0 again and read nothing after it.
+    for (availableNow <- Seq(false, true); restartMaxFiles <- Seq("1", "10")) {
+      val clue = s"availableNow=$availableNow, restartMaxFiles=$restartMaxFiles"
+      withTempDirs { (inputDir, _, checkpointDir) =>
+        val inputPath = inputDir.getCanonicalPath
+        // Version 0 is before startingVersion, so its row must never be read.
+        (0 until 4).foreach { i =>
+          Seq(i.toString).toDF().write.mode("append").format("delta").save(inputPath)
+        }
+        val rows = new ConcurrentLinkedQueue[String]()
+        val firstBatch0 = new ConcurrentLinkedQueue[String]()
+        val replayBatch0 = new ConcurrentLinkedQueue[String]()
+        def collectRows(batch0Sink: ConcurrentLinkedQueue[String]): (DataFrame, Long) => Unit =
+          (batch, batchId) => {
+            val values = batch.collect().map(_.getString(0))
+            values.foreach(rows.add)
+            if (batchId == 0) values.foreach(batch0Sink.add)
+          }
+        def startQuery(
+            trigger: Trigger,
+            maxFiles: String,
+            batch0Sink: ConcurrentLinkedQueue[String]): StreamingQuery =
+          loadStreamWithOptions(
+            inputPath,
+            Map("startingVersion" -> "1", DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> maxFiles))
+            .writeStream
+            .trigger(trigger)
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .foreachBatch(collectRows(batch0Sink))
+            .start()
+        def seqOf(q: ConcurrentLinkedQueue[String]): Seq[String] =
+          q.toArray(new Array[String](0)).toSeq
+
+        // maxFilesPerTrigger=1 plans one batch for each of versions 1, 2 and 3.
+        val q = startQuery(Trigger.ProcessingTime(0), maxFiles = "1", batch0Sink = firstBatch0)
+        try q.processAllAvailable() finally q.stop()
+        assertReadsWithExpectedSource(q, clue)
+        assert(seqOf(rows).sorted === Seq("1", "2", "3"), clue)
+        assert(seqOf(firstBatch0) === Seq("1"), clue)
+
+        // Keep only the offsets of batch 0, so batch 0 is planned but not committed. On restart,
+        // the source reruns batch 0, and the next batch must start after it.
+        def deleteBatch(dir: String, batchId: Int): Unit = {
+          assert(new File(checkpointDir, s"$dir/$batchId").delete())
+          new File(checkpointDir, s"$dir/.$batchId.crc").delete()
+        }
+        (0 until 3).foreach(deleteBatch("commits", _))
+        (1 until 3).foreach(deleteBatch("offsets", _))
+        rows.clear()
+
+        val q2 = startQuery(
+          if (availableNow) Trigger.AvailableNow() else Trigger.ProcessingTime(0),
+          maxFiles = restartMaxFiles,
+          batch0Sink = replayBatch0)
+        try {
+          if (availableNow) {
+            assert(q2.awaitTermination(streamingTimeout.toMillis))
+          } else {
+            q2.processAllAvailable()
+          }
+        } finally {
+          q2.stop()
+        }
+        assertReadsWithExpectedSource(q2, clue)
+        assert(seqOf(rows).sorted === Seq("1", "2", "3"), clue)
+        assert(seqOf(replayBatch0) === Seq("1"), clue)
+      }
+    }
+  }
+
+  test("Trigger.AvailableNow with startingVersion, then a restart reads only the new version") {
+    withTempDirs { (inputDir, _, checkpointDir) =>
+      val inputPath = inputDir.getCanonicalPath
+      (0 until 3).foreach { i =>
+        Seq(i.toString).toDF().write.mode("append").format("delta").save(inputPath)
+      }
+      val rows = new ConcurrentLinkedQueue[String]()
+      val collectRows: (DataFrame, Long) => Unit =
+        (batch, _) => batch.collect().foreach(r => rows.add(r.getString(0)))
+      def runAvailableNow(clue: String): Unit = {
+        val q = loadStreamWithOptions(
+            inputPath,
+            Map("startingVersion" -> "1", DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> "1"))
+          .writeStream
+          .trigger(Trigger.AvailableNow())
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .foreachBatch(collectRows)
+          .start()
+        try assert(q.awaitTermination(streamingTimeout.toMillis)) finally q.stop()
+        assertReadsWithExpectedSource(q, clue)
+      }
+      def readRows(): Seq[String] = rows.toArray(new Array[String](0)).toSeq.sorted
+
+      // The first run starts at version 1 and stops at the latest version, 2.
+      runAvailableNow("first run")
+      assert(readRows() === Seq("1", "2"))
+
+      // The restart starts from the checkpoint: it ignores startingVersion and reads version 3.
+      Seq("3").toDF().write.mode("append").format("delta").save(inputPath)
+      rows.clear()
+      runAvailableNow("restart")
+      assert(readRows() === Seq("3"))
+    }
+  }
+
   testQuietly("maxFilesPerTrigger: invalid parameter") {
     withTempDir { inputDir =>
       val deltaLog = DeltaLog.forTable(spark, new Path(inputDir.toURI))
