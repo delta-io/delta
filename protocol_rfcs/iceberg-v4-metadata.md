@@ -592,8 +592,8 @@ A field ID must be assigned no later than the commit that first writes a manifes
 
 - When writing a `DATA` entry for an `add`, writers must store each non-null file metadata field in `lower_bound` of the stats struct for its field ID, except that they must not store an empty `tags` map. Writers must not truncate the stored value, including variant field names and values.
 - Writers must not shred the `tags` value.
-- Writers must not write stats structs for file metadata field IDs in `DATA_MANIFEST` entries. This includes IDs for mapping keys they do not recognize.
-- When copying or rewriting a `DATA` entry (for example during [Manifest Compaction](#manifest-compaction)), writers must preserve stats structs for every field ID, including field IDs they do not recognize.
+- Writers must not write stats structs for file metadata field IDs in `DATA_MANIFEST` entries.
+- When copying or rewriting a `DATA` entry (for example during [Manifest Compaction](#manifest-compaction)), writers must preserve the stats struct for each field ID in the field ID mapping.
 
 #### Example
 
