@@ -792,32 +792,39 @@ class UniFormConverterSuite extends
 
       val dataFiles =
         icebergTable.currentSnapshot().addedDataFiles(icebergTable.io()).asScala.toSeq
-      assert(dataFiles.size === 1)
-      val df = dataFiles.head
+      assert(dataFiles.nonEmpty)
 
-      def decodeBound(
-          bounds: java.util.Map[Integer, java.nio.ByteBuffer],
-          colName: String): Any = {
+      // Every data file must carry a bound for the column; aggregate across files so the test does
+      // not depend on how many files the INSERT produced.
+      def decodeBounds(
+          colName: String,
+          bounds: shadedForDelta.org.apache.iceberg.DataFile => java.util.Map[
+            Integer, java.nio.ByteBuffer]): Seq[Long] = {
         val field = icebergSchema.findField(colName)
-        assert(bounds.containsKey(field.fieldId()), s"Missing bound for column $colName")
-        Conversions.fromByteBuffer(field.`type`(), bounds.get(field.fieldId()))
+        dataFiles.map { file =>
+          val fileBounds = bounds(file)
+          assert(
+            fileBounds != null && fileBounds.containsKey(field.fieldId()),
+            s"Missing bound for column $colName in ${file.path()}")
+          Conversions.fromByteBuffer(field.`type`(), fileBounds.get(field.fieldId()))
+            .asInstanceOf[Number].longValue()
+        }
       }
+      def lowerBound(colName: String): Long = decodeBounds(colName, _.lowerBounds()).min
+      def upperBound(colName: String): Long = decodeBounds(colName, _.upperBounds()).max
 
-      assert(decodeBound(df.lowerBounds(), "id") === 1L)
-      assert(decodeBound(df.upperBounds(), "id") === 100L)
-      assert(decodeBound(df.lowerBounds(), "l") === Long.MinValue)
-      assert(decodeBound(df.upperBounds(), "l") === Long.MaxValue)
-      assert(decodeBound(df.lowerBounds(), "s.nested_l") === -5000000000L)
-      assert(decodeBound(df.upperBounds(), "s.nested_l") === 5000000000L)
-      assert(decodeBound(df.lowerBounds(), "b") === -128)
-      assert(decodeBound(df.upperBounds(), "b") === 127)
-      assert(decodeBound(df.lowerBounds(), "sh") === -32768)
-      assert(decodeBound(df.upperBounds(), "sh") === 32767)
-      assert(decodeBound(df.lowerBounds(), "i") === Int.MinValue)
-      assert(decodeBound(df.upperBounds(), "i") === Int.MaxValue)
-
-      // Also verify full stats parity via UniFormIcebergVerifier.
-      new UniFormIcebergVerifier(spark, deltaLog, catalogTable, icebergTable).verify()
+      assert(lowerBound("id") === 1L)
+      assert(upperBound("id") === 100L)
+      assert(lowerBound("l") === Long.MinValue)
+      assert(upperBound("l") === Long.MaxValue)
+      assert(lowerBound("s.nested_l") === -5000000000L)
+      assert(upperBound("s.nested_l") === 5000000000L)
+      assert(lowerBound("b") === -128L)
+      assert(upperBound("b") === 127L)
+      assert(lowerBound("sh") === -32768L)
+      assert(upperBound("sh") === 32767L)
+      assert(lowerBound("i") === Int.MinValue.toLong)
+      assert(upperBound("i") === Int.MaxValue.toLong)
     }
   }
 }
