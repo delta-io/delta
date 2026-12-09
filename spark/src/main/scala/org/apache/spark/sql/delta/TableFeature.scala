@@ -1019,6 +1019,9 @@ object AdaptiveMetadataTableFeature
       metadata: Metadata,
       spark: SparkSession): Boolean =
     AMTUtils.amtPropertyValue(metadata.configuration).contains(true)
+
+  // Writers that read before the enablement commit convert their actions to the AMT form on rebase.
+  override def failConcurrentTransactionsAtUpgrade: Boolean = false
 }
 
 object AdaptiveMetadataTableFeatureBase {

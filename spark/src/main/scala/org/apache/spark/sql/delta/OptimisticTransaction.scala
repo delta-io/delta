@@ -3515,7 +3515,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
       // (issued by the post-commit checkpoint hook)
       // if needed.
       AMTWriterManager.planMaintenance(
-        spark, snapshot, committedTransactionInfo.op, attemptVersion, postCommitSnapshot)
+        spark,
+        snapshot,
+        committedTransactionInfo.actions.collectFirst { case p: Protocol => p },
+        committedTransactionInfo.op,
+        attemptVersion,
+        postCommitSnapshot)
     } else {
       // The _last_checkpoint file must be updated here rather than the checkpoint hook, because the
       // hook does not know about the new AMT checkpoint emitted in this commit.
