@@ -28,7 +28,24 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 
 /**
- * The downgrade of an AMT table. DROP FEATURE runs these steps:
+ * The downgrade of an AMT table. Example timeline:
+ *
+ * {{{
+ *                        v111           v112           v113 - v114    v115 - v117    v118 -
+ *                        AMT            pre-downgrade  downgrading    barriers       drop, Delta
+ *                      +--------------+--------------+--------------+--------------+--------------+
+ *   AMT feature        | on           | on           | on           | on           | removed      |
+ *   AMT property       | true         | false        | false        | false        | removed      |
+ *   tightness flag     | tightStats   | tightBounds  | tightBounds  | tightBounds  | tightBounds  |
+ *   snapshot IDs       | new files    | -            | -            | -            | -            |
+ *   back references    | yes          | -            | -            | -            | -            |
+ *   lastManifestCommit | set          | set          | set          | set          | cleared      |
+ *   new checkpoint     | tree         | classic/V2   | classic/V2   | classic/V2   | classic/V2   |
+ *   readers start from | tree         | tree         | tree         | classic/V2   | classic/V2   |
+ *                      +--------------+--------------+--------------+--------------+--------------+
+ * }}}
+ *
+ * DROP FEATURE runs these steps:
  *  1. The pre-downgrade commit sets the AMT property to false. From then on:
  *     - writers write Delta file actions (no back references, no snapshot IDs);
  *     - no commit or checkpoint writes a tree, and checkpoints are classic or V2 again, in Delta
