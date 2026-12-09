@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.delta.{ConcurrentAMTCheckpointLandedException, CurrentTransactionInfo, DeltaErrors, DeltaLog, DeltaOperations, FullAMTWriteFailedWithConflict, LogSegment, MaintenanceOperation, Snapshot, WinningCommitMetrics}
-import org.apache.spark.sql.delta.actions.{Action, Checkpoint, ContentRoot, FileAction, LastManifestCommit, SidecarFile, SidecarType}
+import org.apache.spark.sql.delta.actions.{Action, Checkpoint, ContentRoot, FileAction, LastManifestCommit, Protocol, SidecarFile, SidecarType}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -1190,17 +1190,20 @@ object AMTWriterManager extends DeltaLogging {
   def planMaintenance(
       spark: SparkSession,
       readSnapshot: Snapshot,
+      committedProtocolOpt: Option[Protocol],
       initialOperation: DeltaOperations.Operation,
       commitVersion: Long,
       postCommitSnapshot: Snapshot): MaintenanceOperation = {
     require(AMTUtils.amtEnabled(postCommitSnapshot, isPreviewCompatible = true),
       s"AMT writes are off after commit $commitVersion; there is no AMT maintenance to plan.")
-    // The enablement commit of an upgrade: the table existed without AMT, and this commit added
-    // AMT. Its post-commit hook builds the first tree. This case comes before the check below,
-    // which schedules nothing for a commit whose read snapshot has AMT writes off.
+    // The enablement commit of an upgrade: the table existed without AMT, and this commit wrote
+    // the Protocol action that adds AMT. Its post-commit hook builds the first tree. A writer that
+    // read before the upgrade and rebased across it also has a read snapshot without AMT, but it
+    // writes no Protocol action. This case comes before the check below, which schedules nothing
+    // for a commit whose read snapshot has AMT writes off.
     val isUpgradeEnablementCommit = readSnapshot.version >= 0 &&
       !AMTUtils.amtSupported(readSnapshot.protocol, isPreviewCompatible = true) &&
-      AMTUtils.amtSupported(postCommitSnapshot.protocol, isPreviewCompatible = false)
+      committedProtocolOpt.exists(AMTUtils.amtSupported(_, isPreviewCompatible = false))
     if (isUpgradeEnablementCommit && spark.conf.get(DeltaSQLConf.AMT_UPGRADE_BUILD_FIRST_TREE)) {
       return MaintenanceOperation(
         shouldCheckpoint = true, amtTriggerModeOpt = Some(AMTTriggerMode.UpgradeFirstTree))
