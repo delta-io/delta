@@ -243,13 +243,20 @@ case class SingleAMTWriteMetrics(
     // full rewrite.
     numDomainMetadataSidecarsWithoutCountTag: Int = 0,
     // Total size of the non-content sidecars referenced by the new checkpoint, in bytes.
-    nonContentSidecarSizeInBytes: Long = 0L) {
+    nonContentSidecarSizeInBytes: Long = 0L,
+    // Wall-clock time to split the non-content state into inline entries and sidecars and to
+    // write those sidecars, in milliseconds. With the parallel sidecar write it overlaps
+    // materializeDurationMs.
+    sidecarWriteDurationMs: Long = 0L) {
 
   /**
    * These metrics with the inline and sidecar counts and the non-content sidecar fields set from
-   * the non-content part `nonContent` of the checkpoint.
+   * the non-content part `nonContent` of the checkpoint, and the sidecar write time
+   * `sidecarWriteDurationMs`.
    */
-  def withNonContentSidecarMetrics(nonContent: AMTNonContentWriteResult): SingleAMTWriteMetrics = {
+  def withNonContentSidecarMetrics(
+      nonContent: AMTNonContentWriteResult,
+      sidecarWriteDurationMs: Long): SingleAMTWriteMetrics = {
     val sidecarMetrics = nonContent.metrics
     copy(
       // Replaces the non-content sidecar size counted so far (none for the content tree alone).
@@ -264,7 +271,8 @@ case class SingleAMTWriteMetrics(
       numTxnSidecarsReused = sidecarMetrics.numTxnSidecarsReused,
       numDomainMetadataSidecarsWritten = sidecarMetrics.numDomainMetadataSidecarsWritten,
       numDomainMetadataSidecarsReused = sidecarMetrics.numDomainMetadataSidecarsReused,
-      nonContentSidecarSizeInBytes = sidecarMetrics.nonContentSidecarSizeInBytes)
+      nonContentSidecarSizeInBytes = sidecarMetrics.nonContentSidecarSizeInBytes,
+      sidecarWriteDurationMs = sidecarWriteDurationMs)
   }
 
   /**
