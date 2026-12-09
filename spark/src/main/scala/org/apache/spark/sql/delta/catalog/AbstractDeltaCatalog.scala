@@ -1116,8 +1116,8 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
       val (props, sqlWriteOptions) = getTablePropsAndWriteOptions(properties)
       val effectiveWriteOptions = AbstractDeltaCatalog.mergeStagedWriteOptions(
         writeOptions, sqlWriteOptions, isUnityCatalog)
-      // UC's temporary filesystem credentials are needed for the write, but must never become
-      // table properties, even when the legacy option-to-property behavior is enabled.
+      // For staged UC writes, keep filesystem options from the catalog or writer available
+      // to the write without copying them into table properties under the legacy setting.
       val optionsForTableProperties = if (isUnityCatalog) {
         AbstractDeltaCatalog.withoutFileSystemOptions(effectiveWriteOptions)
       } else {
