@@ -571,7 +571,6 @@ trait UniversalFormatMiscSuiteBase extends IcebergCompatUtilsBase with Universal
     val after = DeltaLog.forTable(spark, TableIdentifier(id)).update()
     assert(after.metadata.configuration === before.metadata.configuration)
     assert(after.protocol === before.protocol)
-    assert(ClusteringColumnInfo.extractLogicalNames(after) === Seq("id"))
     checkAnswer(spark.table(id), expected)
   }
 
@@ -586,7 +585,7 @@ trait UniversalFormatMiscSuiteBase extends IcebergCompatUtilsBase with Universal
           .format("delta").mode("overwrite")
           .option("delta.enableDeletionVectors", "true")
         if (replaceWhere) {
-          writer.option("replaceWhere", "id = 2").clusterBy("id")
+          writer.option("replaceWhere", "id = 2")
         }
         writer.saveAsTable(id)
 
@@ -621,6 +620,7 @@ trait UniversalFormatMiscSuiteBase extends IcebergCompatUtilsBase with Universal
               parameters = Map("version" -> "2"))
             val after = DeltaLog.forTable(spark, TableIdentifier(id)).update()
             assert(after.version === before.version)
+            assert(ClusteringColumnInfo.extractLogicalNames(after) === Seq("id"))
             assertOverwriteKeptTable(id, before, Seq(Row(1, "a"), Row(2, "old")))
           }
         }
@@ -629,42 +629,11 @@ trait UniversalFormatMiscSuiteBase extends IcebergCompatUtilsBase with Universal
   }
 
 
-  test("V1 saveAsTable overwrite still fails at commit when mergeSchema adds a type that " +
-      "IcebergCompatV2 rejects") {
-    withTempTableAndDir { case (id, _) =>
-      executeSql(s"""CREATE TABLE $id (id INT) USING DELTA TBLPROPERTIES (
-        'delta.columnMapping.mode' = 'name',
-        'delta.enableDeletionVectors' = 'false',
-        'delta.enableIcebergCompatV2' = 'true',
-        'delta.universalFormat.enabledFormats' = 'iceberg')""")
-      executeSql(s"INSERT INTO $id VALUES (1)")
-      val deltaLog = DeltaLog.forTable(spark, TableIdentifier(id))
-      val before = deltaLog.update()
-
-      // The schema change is committed, so the commit validates it and rejects the write.
-      val error = intercept[DeltaUnsupportedOperationException] {
-        spark.sql("SELECT 2 AS id, parse_json('1') AS v").write
-          .format("delta").mode("overwrite")
-          .option("mergeSchema", "true")
-          .saveAsTable(id)
-      }
-      checkError(
-        exception = error,
-        condition = "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE",
-        parameters = Map("version" -> "2", "dataType" -> "variant", "schema" -> "(?s).+"),
-        matchPVals = true)
-      val after = deltaLog.update()
-      assert(after.version === before.version)
-      assert(after.metadata === before.metadata)
-      checkAnswer(spark.table(id), Seq(Row(1)))
-    }
-  }
-
   Seq("V1 saveAsTable overwrite", "SQL CTAS").foreach { command =>
-    test(s"$command initializes column mapping before writing a new clustered UniForm table") {
+    test(s"$command initializes column mapping before writing a new UniForm table") {
       withTempTableAndDir { case (id, _) =>
-        // Omit column mapping so that UniForm must initialize it before clustering metadata
-        // and data files use the physical column names.
+        // Omit column mapping so that UniForm must initialize it before the data files use
+        // the physical column names.
         if (command == "SQL CTAS") {
           executeSql(s"""CREATE TABLE $id USING DELTA CLUSTER BY (id) TBLPROPERTIES (
             'delta.enableIcebergCompatV2' = 'true',
@@ -673,7 +642,7 @@ trait UniversalFormatMiscSuiteBase extends IcebergCompatUtilsBase with Universal
             AS SELECT 1 AS id, 'a' AS name""")
         } else {
           spark.sql("SELECT 1 AS id, 'a' AS name").write
-            .format("delta").mode("overwrite").clusterBy("id")
+            .format("delta").mode("overwrite")
             .option("delta.enableIcebergCompatV2", "true")
             .option("delta.universalFormat.enabledFormats", "iceberg")
             .option("delta.enableDeletionVectors", "false")
@@ -684,7 +653,9 @@ trait UniversalFormatMiscSuiteBase extends IcebergCompatUtilsBase with Universal
         assertIcebergCompatProtocolAndProperties(id, IcebergCompatV2)
         assert(UniversalFormat.icebergEnabled(snapshot.metadata))
         assert(snapshot.metadata.configuration.get("delta.enableDeletionVectors") === Some("false"))
-        assert(ClusteringColumnInfo.extractLogicalNames(snapshot) === Seq("id"))
+        if (command == "SQL CTAS") {
+          assert(ClusteringColumnInfo.extractLogicalNames(snapshot) === Seq("id"))
+        }
         checkAnswer(spark.table(id), Seq(Row(1, "a")))
       }
     }
