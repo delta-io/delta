@@ -444,7 +444,7 @@ object TableFeature {
       TestUnsupportedWriterFeature)
   }
 
-  private val allDependentFeaturesMap: Map[TableFeature, Set[TableFeature]] = {
+  private def allDependentFeaturesMap: Map[TableFeature, Set[TableFeature]] = {
     val dependentFeatureTuples =
       allSupportedFeaturesMap.values.toSeq.flatMap(f => f.requiredFeatures.map(_ -> f))
     dependentFeatureTuples
