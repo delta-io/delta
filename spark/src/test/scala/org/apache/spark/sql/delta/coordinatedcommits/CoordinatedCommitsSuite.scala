@@ -159,6 +159,27 @@ class CoordinatedCommitsSuite
     }
   }
 
+  test("a commit to a table that is already at a newer version sends one commit request") {
+    val trackingClient =
+      new TrackingCommitCoordinatorClient(new InMemoryCommitCoordinator(batchSize = 10))
+    val builder = TrackingInMemoryCommitCoordinatorBuilder(batchSize = 10, Some(trackingClient))
+    registerBuilder(builder)
+    withTempDir { tempDir =>
+      val log = DeltaLog.forTable(spark, tempDir.getAbsolutePath)
+      log.startTransaction().commitManually(Metadata().copy(
+        configuration = Map(COORDINATED_COMMITS_COORDINATOR_NAME.key -> builder.getName)))
+      val txn = log.startTransaction()
+      // Version 1 lands after `txn` read version 0.
+      log.startTransaction().commitManually(createTestAddFile("f1"))
+      trackingClient.numCommitsCalled.set(0)
+
+      txn.commitManually(createTestAddFile("f2"))
+
+      assert(log.update().version === 2)
+      assert(trackingClient.numCommitsCalled.get === 1)
+    }
+  }
+
   test("transfer from one commit-coordinator to another commit-coordinator fails " +
     "[CC-1 -> CC-2 fails]") {
     clearBuilders()

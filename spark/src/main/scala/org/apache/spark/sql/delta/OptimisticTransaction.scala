@@ -3058,7 +3058,11 @@ trait OptimisticTransactionImpl extends TransactionHelper
       val maxNonConflictRetryAttempts =
         spark.conf.get(DeltaSQLConf.DELTA_MAX_NON_CONFLICT_RETRY_COMMIT_ATTEMPTS)
       var nonConflictAttemptNumber = 0
-      var shouldCheckForConflicts = false
+      // When this DeltaLog already has a snapshot at `attemptVersion`, a write there fails, so
+      // the first attempt checks for conflicts first. An FS to CC commit does not retry after a
+      // conflict, so it keeps that write.
+      var shouldCheckForConflicts =
+        !isFsToCcCommit && deltaLog.unsafeVolatileSnapshot.version >= attemptVersion
       // Idempotent handling: sometimes the commit RPC fails but the commit actually landed. We
       // discover that in the next iteration during rebase. Once we establish that our commit from
       // the previous attempt really succeeded, we finalize it by invoking performPostCommitActions
