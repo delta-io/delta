@@ -1,10 +1,11 @@
+# Path filtering lives in the `changes` job, not in `on:`. A workflow skipped by a trigger path
+# filter never reports its checks, so a required check would block the PR forever, while a job
+# skipped via `if:` counts as passing. This workflow always starts, skips its jobs when no
+# relevant file changed, and "Spark Test Gate" is the only check to mark as required.
 name: "Delta Spark"
 on:
   push:
     branches: [master, branch-*]
-    paths-ignore:
-      - '**.md'
-      - '**.txt'
   pull_request:
     branches: [master, branch-*]
     # The default types plus labeled/unlabeled, so adding or removing the `full-ci` label
@@ -12,9 +13,6 @@ on:
     # Other label changes also re-run it. They are not skipped: the concurrency block below
     # cancels the PR's in-flight run, so a skipped run would drop that run's results.
     types: [opened, synchronize, reopened, labeled, unlabeled]
-    paths-ignore:
-      - '**.md'
-      - '**.txt'
   workflow_dispatch:
     inputs:
       source-cache-key-suffix:
@@ -53,9 +51,11 @@ concurrency:
 #   different exception classes). Testing oldest + newest and compiling the rest would have
 #   caught all of them. Most of those breakages were 4.0-only, so they no longer apply.
 #   Because job names depend on the matrix, branch protection should require the stable
-#   "DS: Spark tests summary" job rather than individual shards.
+#   "Spark Test Gate" job (which includes "DS: Spark tests summary") rather than individual shards.
 #
 # Workflow jobs:
+# 0. changes: decides whether anything but docs changed (see top of file); if not, every
+#    other job except the gate is skipped.
 # 1. generate-matrix: split Spark versions (from CrossSparkVersions.scala) into published
 #    vs source-build lists, and pick the PR test / compile versions (policy above).
 # 2. prepare_spark_source_cache: for each source-build Spark version, build Spark once and
@@ -70,6 +70,7 @@ concurrency:
 #    versions that the reduced PR matrix doesn't test. Skipped when there are none.
 # 6. summary: one stable check that passes only if every test, source-build test and
 #    compile job that should have run succeeded.
+# 7. gate: the required check; fails if any other job failed or was cancelled.
 #
 # test and source_spark_test share two composite actions:
 #   - .github/actions/prepare-spark-env: installs the JDK and, for source-build rows,
@@ -79,11 +80,33 @@ concurrency:
 # The Spark SHA, artifact version, and exact Maven cache key all come from
 # project/scripts/get_spark_version_info.py, so they are not hand-assembled in this workflow.
 jobs:
+  # Reproduces the former trigger-level `paths-ignore` filter (see top of file).
+  changes:
+    name: "Detect changes"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
+        with:
+          fetch-depth: 0
+      - name: Detect changes
+        id: detect
+        uses: ./.github/actions/detect-changes
+        with:
+          paths-ignore: |
+            **.md
+            **.txt
+
   # Generate Spark versions matrix from CrossSparkVersions.scala
   # This ensures the workflow always uses the versions defined in the build
   generate-matrix:
     name: "Generate Spark Versions Matrix"
     runs-on: ubuntu-24.04
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     # pull-requests: read lets the job list the PR's changed files.
     permissions:
       contents: read
@@ -265,17 +288,17 @@ jobs:
           build/sbt -DsparkVersion="$SPARK_VERSION" "++ $SCALA_VERSION" sparkGroup/Test/compile \
             -J-XX:+UseG1GC -J-Xmx6G
 
-  # Single stable check for branch protection: the test/compile job names depend on the
-  # matrix, so require this job instead. It fails if the matrix couldn't be generated or
+  # Single stable check over the test/compile jobs, whose names depend on the matrix; the gate
+  # job below makes it required. It fails if the matrix couldn't be generated or
   # any test shard, source-build test shard or compile job that should have run didn't
   # succeed.
   summary:
     name: "DS: Spark tests summary"
     runs-on: ubuntu-24.04
     # When re-enabling the source-build jobs, use this instead:
-    # needs: [generate-matrix, test, compile, source_spark_test]
-    needs: [generate-matrix, test, compile]
-    if: ${{ always() }}
+    # needs: [changes, generate-matrix, test, compile, source_spark_test]
+    needs: [changes, generate-matrix, test, compile]
+    if: ${{ always() && needs.changes.outputs.run == 'true' }}
     steps:
       - name: Check Spark test and compile results
         env:
@@ -349,3 +372,25 @@ jobs:
   #         scala: ${{ matrix.scala }}
   #         shard: ${{ matrix.shard }}
   #         num-shards: '8'
+
+  # The single stable check for branch protection: fails if any job failed or was cancelled;
+  # skipped jobs (no relevant changes) pass.
+  # When re-enabling the source-build jobs, add prepare_spark_source_cache and source_spark_test
+  # to `needs`.
+  gate:
+    name: "Spark Test Gate"
+    runs-on: ubuntu-24.04
+    needs: [changes, generate-matrix, test, compile, summary]
+    if: always()
+    permissions: {}
+    steps:
+      - name: Check job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS"
+          failed="$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key' <<< "$NEEDS")"
+          if [[ -n "$failed" ]]; then
+            echo "::error::Failed or cancelled jobs: ${failed//$'\n'/, }"
+            exit 1
+          fi
