@@ -93,10 +93,10 @@ You can remove files no longer referenced by a Delta table and are older than th
 
 <Aside type="note">
   The retention threshold is the table property `delta.deletedFileRetentionDuration`
-  (7 days by default). In Delta Lake 4.1.0 and above, a retention value passed to
-  `VACUUM ... RETAIN n HOURS` or `DeltaTable.vacuum(retentionHours)` is ignored
-  unless it rounds to 0 hours. A warning is logged and the table property is used
-  instead. To change the retention period, set the table property with
+  (7 days by default). In Delta Lake 4.1.0 and above, by default a retention value
+  passed to `VACUUM ... RETAIN n HOURS` or `DeltaTable.vacuum(retentionHours)` is
+  ignored unless it rounds to 0 hours. A warning is logged and the table property
+  is used instead. To change the retention period, set the table property with
   `ALTER TABLE ... SET TBLPROPERTIES`. See [Data retention](/delta-batch/#data-retention).
 </Aside>
 
