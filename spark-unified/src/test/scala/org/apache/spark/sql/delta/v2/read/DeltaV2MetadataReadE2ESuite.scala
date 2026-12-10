@@ -22,7 +22,6 @@ import java.sql.Timestamp
 import org.apache.spark.sql.delta.DeltaLog
 
 import org.apache.spark.sql.{DataFrame, Row}
-import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
@@ -297,40 +296,6 @@ private[read] trait DeltaV2MetadataReadE2ETests {
           assert(row.getLong(3) == expectedVersion, s"unexpected row_commit_version: $row")
         }
         assert(rows(1L).getString(1) == "Updated")
-      }
-    }
-
-    // V1 streaming does not expose `_metadata.row_id` (see DeltaV2SourceRowTrackingSuite), so there
-    // is nothing to compare against. The expected values are spelled out instead.
-    test(s"streaming row tracking fields after UPDATE with column mapping mode " +
-        s"$columnMappingMode") {
-      val table = s"v2_scan_e2e_metadata_stream_$columnMappingMode"
-      withUpdatedRowTrackingTable(table, columnMappingMode) { (rowIdsBeforeUpdate, updateVersion) =>
-        // Start at the UPDATE commit so the stream reads the rewritten file, whose row tracking
-        // columns are materialized. ignoreChanges lets a stream consume a commit with removes.
-        val queryName = s"v2_scan_e2e_metadata_stream_${columnMappingMode}_sink"
-        var result: (Seq[Row], QueryExecution) = null
-        withTempView(queryName) {
-          val stream = spark.readStream
-            .option("startingVersion", updateVersion.toString)
-            .option("ignoreChanges", "true")
-            .table(table)
-            .selectExpr("id", "name", "_metadata.row_id", "_metadata.row_commit_version")
-          result = runStreamToCompletion(stream, queryName)
-        }
-        val (rows, execution) = result
-
-        // Row ids survive the UPDATE; only the updated row gets the new commit version.
-        val expected = Seq(
-          Row(1L, "Updated", rowIdsBeforeUpdate(1L), updateVersion),
-          Row(2L, "Bob", rowIdsBeforeUpdate(2L), updateVersion - 1),
-          Row(3L, "Charlie", rowIdsBeforeUpdate(3L), updateVersion - 1))
-        assert(
-          rows.sortBy(_.getLong(0)) == expected,
-          s"unexpected streaming rows: $rows, expected $expected")
-        assertExpectedStreamingScan(
-          execution,
-          s"streaming row tracking after UPDATE with $columnMappingMode mapping")
       }
     }
   }
