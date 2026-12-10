@@ -35,11 +35,13 @@ import java.util.function.Supplier
 import scala.collection.JavaConverters._
 
 import org.apache.spark.sql.delta.{
+  DeltaIllegalStateException,
   DeltaTableUtils,
   RowCommitVersion,
   RowId,
   RowTracking,
-  Snapshot
+  Snapshot,
+  TransactionExecutionObserver
 }
 import org.apache.spark.sql.delta.catalog.DeltaV2TableMarker
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
@@ -53,7 +55,9 @@ import org.apache.spark.sql.delta.v2.exception.{
 import org.apache.spark.sql.delta.v2.interop.{
   AbstractMetadata,
   AbstractProtocol,
+  DeltaV2OptimisticTransaction,
   DeltaV2QueryContext,
+  DeltaV2Snapshot,
   DeltaV2SnapshotManager
 }
 import org.apache.spark.sql.delta.v2.read.{DeltaV2ScanUtils, MetadataEvolutionHandler}
@@ -62,6 +66,7 @@ import org.apache.spark.sql.delta.v2.tablemanager.{
   DeltaV2TableManager,
   DeltaV2TableManagerCache
 }
+import org.apache.spark.sql.delta.v2.transaction.{DeltaV2TableTransaction, DeltaV2TableTransactionSupport}
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils.{
   toJavaOptional,
   toScalaMap,
@@ -83,7 +88,7 @@ import io.delta.kernel.exceptions.{
 }
 import io.delta.kernel.internal.{DeltaHistoryManager => KernelDeltaHistoryManager}
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStatistics, CatalogTable}
 import org.apache.spark.sql.catalyst.util.QuotingUtils
 import org.apache.spark.sql.connector.catalog.{
@@ -135,7 +140,8 @@ class DeltaV2Table private (
     with SupportsMetadataColumns
     with SupportsRowLevelOperations
     with DeltaV2TableMarker
-    with DeltaV2TableVersion {
+    with DeltaV2TableVersion
+    with DeltaV2TableTransactionSupport {
 
   import DeltaV2Table._
 
@@ -161,7 +167,8 @@ class DeltaV2Table private (
   }
 
   /** Snapshot created during connector setup */
-  private val initialSnapshotValue = loadInitialSnapshot(timeTravelVersion)
+  private val initialSnapshotValue: DeltaV2Snapshot =
+    loadInitialSnapshot(timeTravelVersion).asInstanceOf[DeltaV2Snapshot]
 
   private def loadInitialSnapshot(timeTravelVersion: Option[Long]): Snapshot = try {
     if (timeTravelVersion.isDefined) {
@@ -193,6 +200,19 @@ class DeltaV2Table private (
   private val isCDCRead = CDCReader.isCDCRead(new CaseInsensitiveStringMap(options))
   // True when this table is pinned to a time travel version.
   private val isTimeTravel = timeTravelVersion.isDefined
+
+  // Joins this table to a DSv2 Spark transaction. It ensures there is a single table instance per
+  // identifier for that transaction, records its scans/predicates and stages its actions.
+  //
+  // It is always initialized. It maintains transactional state for write targets and read-only
+  // source tables. The underlying optimistic transaction is opened only when committing a write.
+  override protected val tableTransaction: DeltaV2TableTransaction =
+    new DeltaV2TableTransaction(
+      initialSnapshotValue.version,
+      () => TransactionExecutionObserver.getObserver.startingTransaction {
+        new DeltaV2OptimisticTransaction(
+          toScalaOption(catalogTableValue), initialSnapshotValue, tableManager)
+      })
 
   private val schemaProvider = {
     val persistedMetadata: Optional[PersistedMetadata] =
@@ -471,7 +491,9 @@ class DeltaV2Table private (
       partitionSchema = schemaProvider.getPartitionSchema(),
       tableSchema = schemaProvider.getRawSchema(),
       catalogStats = toScalaOption(catalogStats),
-      options = merged)
+      options = merged,
+      recordReadFilters = tableTransaction.recordReadFilters,
+      recordReadFiles = tableTransaction.recordReadFiles)
   }
 
   /**
@@ -490,6 +512,11 @@ class DeltaV2Table private (
 
   override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
     requireNonNull(info, "write info is null")
+    if (isPinnedByTransaction) {
+      throw new DeltaIllegalStateException(
+        "INTERNAL_ERROR",
+        Array("DSv2 transactions require the FileWrite API."))
+    }
     new DeltaV2WriteBuilder(
       kernelEngine(),
       tablePath,
@@ -502,6 +529,16 @@ class DeltaV2Table private (
       info)
   }
 
+  protected def requireSupportedDelete(): Unit = {
+    if (isPinnedByTransaction) {
+      throw new AnalysisException(
+        errorClass = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        messageParameters = Map(
+          "tableName" -> QuotingUtils.quoteIdentifier(name()),
+          "operation" -> "DELETE in a Spark transaction"))
+    }
+  }
+
   /**
    * Returns a builder for Delta row-level operations. The builder currently wires Spark planning to
    * Delta's copy-on-write operation shell; the concrete ReplaceData write path is introduced in a
@@ -510,6 +547,13 @@ class DeltaV2Table private (
   override def newRowLevelOperationBuilder(
       info: RowLevelOperationInfo): RowLevelOperationBuilder = {
     requireNonNull(info, "row-level operation info is null")
+    if (isPinnedByTransaction) {
+      throw new AnalysisException(
+        errorClass = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        messageParameters = Map(
+          "tableName" -> QuotingUtils.quoteIdentifier(name()),
+          "operation" -> "row-level writes in a Spark transaction"))
+    }
     new DeltaRowLevelOperationBuilder(
       this, kernelEngine(), hadoopConf, initialSnapshotValue, info)
   }

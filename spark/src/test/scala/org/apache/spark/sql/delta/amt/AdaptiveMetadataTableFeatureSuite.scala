@@ -472,18 +472,15 @@ class AdaptiveMetadataTableFeatureSuite
     }
   }
 
-  Seq(AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature).foreach { feature =>
-    test(s"dropping the ${feature.name} feature names it in the error") {
-      withSQLConf(DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true") {
-        withTable("amt_drop_feature") {
-          createAdaptiveMetadataTable("amt_drop_feature", feature = feature)
-          val ex = intercept[UnsupportedOperationException] {
-            sql(s"ALTER TABLE amt_drop_feature DROP FEATURE '${feature.name}'")
-          }
-          assert(ex.getMessage.contains(s"Dropping the ${feature.name} table feature"),
-            s"Unexpected error: ${ex.getMessage}")
-        }
+  test(s"dropping the ${AdaptiveMetadataPreviewTableFeature.name} feature names it in the error") {
+    val name = AdaptiveMetadataPreviewTableFeature.name
+    withTable("amt_drop_feature") {
+      createAdaptiveMetadataTable("amt_drop_feature", feature = AdaptiveMetadataPreviewTableFeature)
+      val ex = intercept[UnsupportedOperationException] {
+        sql(s"ALTER TABLE amt_drop_feature DROP FEATURE '$name'")
       }
+      assert(ex.getMessage.contains(s"Dropping the $name table feature"),
+        s"Unexpected error: ${ex.getMessage}")
     }
   }
 

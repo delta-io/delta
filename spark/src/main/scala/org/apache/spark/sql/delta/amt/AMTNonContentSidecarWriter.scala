@@ -235,6 +235,35 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
         threshold = limits.domainMetadataThreshold))
   }
 
+  /** Whether the txn kind spills: every txn moves into sidecars above the threshold. */
+  private def spillsTxns(txns: Seq[SetTransaction], txnThreshold: Int): Boolean =
+    txns.size > txnThreshold
+
+  /**
+   * Whether the domain metadata kind spills: the spillable domains move into sidecars when all
+   * domains together, always-inline ones included, are above the threshold.
+   */
+  private def spillsDomainMetadata(
+      domainMetadata: Seq[DomainMetadata], domainMetadataThreshold: Int): Boolean =
+    domainMetadata.exists(isSpillable) && domainMetadata.size > domainMetadataThreshold
+
+  /**
+   * Whether [[writeSidecarsIfNeeded]] with the same arguments writes any new sidecar. It does
+   * not when the sidecar write switch is off, or when every kind stays inline or is reused.
+   */
+  def writesAnySidecar(
+      spark: SparkSession,
+      txns: Seq[SetTransaction],
+      domainMetadata: Seq[DomainMetadata],
+      reusePlan: AMTNonContentSidecarReusePlan): Boolean = {
+    writeEnabled(spark) && {
+      val limits = sidecarLimits(spark)
+      (reusePlan.reusedTxnSidecars.isEmpty && spillsTxns(txns, limits.txnThreshold)) ||
+        (reusePlan.reusedDomainMetadataSidecars.isEmpty &&
+          spillsDomainMetadata(domainMetadata, limits.domainMetadataThreshold))
+    }
+  }
+
   /**
    * Splits the full post-checkpoint non-content sets into inline entries and sidecars.
    *
@@ -273,7 +302,7 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
             "A reused txn kind must not carry set transactions inline.")
         }
         (txns, reused)
-      case None if txns.size > txnThreshold =>
+      case None if spillsTxns(txns, txnThreshold) =>
         val writtenSidecar = writeSidecars(spark, deltaLog, SidecarType.Type.Txn, writeVersion,
           txns.sortBy(_.appId).map(_.wrap).grouped(maxEntriesPerSidecar).toSeq)
         (Seq.empty[SetTransaction], writtenSidecar)
@@ -295,8 +324,7 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
         (domainMetadata, reused)
       case None =>
         val (spillable, alwaysInline) = domainMetadata.partition(isSpillable)
-        val spillDms = spillable.nonEmpty && domainMetadata.size > dmThreshold
-        if (spillDms) {
+        if (spillsDomainMetadata(domainMetadata, dmThreshold)) {
           val writtenSidecar = writeSidecars(spark, deltaLog, SidecarType.Type.DomainMetadata,
             writeVersion,
             spillable.sortBy(_.domain).map(_.wrap).grouped(maxEntriesPerSidecar).toSeq)

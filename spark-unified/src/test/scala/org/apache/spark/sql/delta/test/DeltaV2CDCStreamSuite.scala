@@ -70,6 +70,13 @@ class DeltaV2CDCStreamSuite extends DeltaCDCStreamSuite with V2ForceTest {
     "rateLimit - maxBytesPerTrigger - overall",
     "rateLimit - maxFilesPerTrigger - starting from initial snapshot",
     "rateLimit - maxBytesPerTrigger - starting from initial snapshot",
+    "rateLimit - maxFilesPerTrigger - commit with both adds and removes is admitted atomically",
+    "rateLimit - maxBytesPerTrigger - commit with both adds and removes is admitted atomically",
+    "rateLimit - maxFilesPerTrigger - append-only commit is split across batches",
+    "rateLimit - maxBytesPerTrigger - append-only commit is split across batches",
+    "commit with both adds and removes is split when atomic admission is disabled",
+    "commit with both adds and removes is deferred to the next batch when it does not fit",
+    "rest of a commit with both adds and removes is admitted atomically after a restart",
     "rateLimit - maxFilesPerTrigger - should not deadlock",
     "rateLimit - maxBytesPerTrigger - should not deadlock",
     "maxFilesPerTrigger - 2 successive AddCDCFile commits",
@@ -77,6 +84,7 @@ class DeltaV2CDCStreamSuite extends DeltaCDCStreamSuite with V2ForceTest {
     "maxFilesPerTrigger with Trigger.AvailableNow respects read limits",
 
     // ========== Misc tests ==========
+    "starting[Version/Timestamp] > latest version",
     "check starting[Version/Timestamp] > latest version without error",
     "excludeRegex works with cdc",
     "excludeRegex on cdcPath should not return Add/RemoveFiles",
@@ -96,8 +104,6 @@ class DeltaV2CDCStreamSuite extends DeltaCDCStreamSuite with V2ForceTest {
   )
 
   override protected def shouldFailTests: Set[String] = Set(
-    // === Error message format differs in V2 (missing [DELTA_VERSION_NOT_FOUND] prefix) ===
-    "starting[Version/Timestamp] > latest version",
     // === V2 wraps DeltaAnalysisException in RuntimeException, so the test's
     // === ExpectFailure[DeltaAnalysisException] cause-class check fails.
     "startingVersion before CDF was enabled rejects with change-data-not-recorded"

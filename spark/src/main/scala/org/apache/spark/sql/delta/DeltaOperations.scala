@@ -17,6 +17,8 @@
 package org.apache.spark.sql.delta
 
 // scalastyle:off import.ordering.noEmptyLine
+import scala.collection.mutable
+
 import org.apache.spark.sql.delta.DeltaOperationMetrics.MetricsTransformer
 import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -36,6 +38,62 @@ import org.apache.spark.sql.types.{StructField, StructType}
  * tracked as the first line in delta logs, and power `DESCRIBE HISTORY` for Delta tables.
  */
 object DeltaOperations {
+  /** A parameter key that a Delta operation can record in its commit history. */
+  case class OperationParameterKey(
+      name: String
+  ) {
+    /** Lets parameter maps read `Key -> value` and still produce a `(String, Any)` entry. */
+    def ->(value: Any): (String, Any) = name -> value
+  }
+
+  /** The parameter keys that the operations named `operationNames` can record. */
+  sealed abstract class OperationParameterKeys(val operationNames: String*) {
+    private val declared = mutable.ArrayBuffer.empty[OperationParameterKey]
+
+    protected def declare(
+        name: String
+    ): OperationParameterKey = {
+      val key = OperationParameterKey(
+        name
+      )
+      declared += key
+      key
+    }
+
+    /** Declares a key whose values describe the table's structure, never its data. */
+    protected def safe(name: String): OperationParameterKey = declare(
+      name
+    )
+
+    /** Declares a key whose values can contain table data, such as a predicate. */
+    protected def redacted(name: String): OperationParameterKey = declare(
+      name
+    )
+
+    /** Declares a key that is shared with other operations. */
+    protected def reuse(key: OperationParameterKey): OperationParameterKey = {
+      declared += key
+      key
+    }
+
+    final lazy val keys: Map[String, OperationParameterKey] =
+      declared.map(k => k.name -> k).toMap
+  }
+
+  /** Parameter keys that several operations record. */
+  object SharedKeys extends OperationParameterKeys() {
+    val Predicate = redacted("predicate")
+    val PartitionBy = safe("partitionBy")
+    val ClusterByColumns = safe(CLUSTERING_PARAMETER_KEY)
+    val IsDynamicPartitionOverwrite = safe("isDynamicPartitionOverwrite")
+    val CanOverwriteSchema = safe("canOverwriteSchema")
+    val CanMergeSchema = safe("canMergeSchema")
+    val IsManaged = safe("isManaged")
+    val Description = redacted("description")
+    val Properties = redacted("properties")
+    val Columns = redacted("columns")
+    val BatchId = safe("batchId")
+  }
 
   /**
    * An operation that can be performed on a Delta table.
@@ -127,11 +185,22 @@ object DeltaOperations {
   abstract class OperationWithPredicates(name: String, val predicates: Seq[Expression])
       extends Operation(name) {
     private val predicateString = JsonUtils.toJson(predicatesToString(predicates))
-    override def parameters: Map[String, Any] = Map("predicate" -> predicateString)
+    override def parameters: Map[String, Any] = Map(SharedKeys.Predicate -> predicateString)
   }
 
   /** Recorded during batch inserts. Predicates can be provided for overwrites. */
   val OP_WRITE = "WRITE"
+  object WriteKeys extends OperationParameterKeys(OP_WRITE) {
+    val Mode = safe("mode")
+    val PartitionBy = reuse(SharedKeys.PartitionBy)
+    val Predicate = reuse(SharedKeys.Predicate)
+    val IsDynamicPartitionOverwrite = reuse(SharedKeys.IsDynamicPartitionOverwrite)
+    val CanOverwriteSchema = reuse(SharedKeys.CanOverwriteSchema)
+    val CanMergeSchema = reuse(SharedKeys.CanMergeSchema)
+    val ReplaceOnCond = redacted("replaceOnCond")
+    val ReplaceUsingCols = safe("replaceUsingCols")
+  }
+
   case class Write(
       mode: SaveMode,
       partitionBy: Option[Seq[String]] = None,
@@ -143,18 +212,19 @@ object DeltaOperations {
       replaceOnCond: Option[String] = None,
       replaceUsingCols: Option[String] = None
   ) extends Operation(OP_WRITE) {
-    override val parameters: Map[String, Any] = Map("mode" -> mode.name()
+    import WriteKeys._
+    override val parameters: Map[String, Any] = Map(Mode -> mode.name()
     ) ++
-      partitionBy.map("partitionBy" -> JsonUtils.toJson(_)) ++
+      partitionBy.map(PartitionBy -> JsonUtils.toJson(_)) ++
       // Only log these fields when explicitly set to avoid noise in DESCRIBE HISTORY when users do
       // not set them. This means we don't distinguish between explicitly disabled (false) and unset
       // (defaults to disabled), but that's fine as the distinction is not particularly interesting.
-      predicate.map("predicate" -> _) ++
-      isDynamicPartitionOverwrite.map("isDynamicPartitionOverwrite" -> _) ++
-      canOverwriteSchema.map("canOverwriteSchema" -> _) ++
-      canMergeSchema.map("canMergeSchema" -> _) ++
-      replaceOnCond.map("replaceOnCond" -> _) ++
-      replaceUsingCols.map(v => "replaceUsingCols" -> s"($v)")
+      predicate.map(Predicate -> _) ++
+      isDynamicPartitionOverwrite.map(IsDynamicPartitionOverwrite -> _) ++
+      canOverwriteSchema.map(CanOverwriteSchema -> _) ++
+      canMergeSchema.map(CanMergeSchema -> _) ++
+      replaceOnCond.map(ReplaceOnCond -> _) ++
+      replaceUsingCols.map(v => ReplaceUsingCols -> s"($v)")
 
     val replaceWhereMetricsEnabled = SparkSession.active.conf.get(
       DeltaSQLConf.REPLACEWHERE_METRICS_ENABLED)
@@ -248,6 +318,12 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object StreamingUpdateKeys extends OperationParameterKeys("STREAMING UPDATE") {
+    val QueryOutputMode = safe("outputMode")
+    val QueryId = safe("queryId")
+    val EpochId = safe("epochId")
+  }
+
   /** Recorded during streaming inserts. */
   case class StreamingUpdate(
       outputMode: OutputMode,
@@ -255,8 +331,9 @@ object DeltaOperations {
       epochId: Long,
       override val userMetadata: Option[String] = None
   ) extends Operation("STREAMING UPDATE") {
+    import StreamingUpdateKeys._
     override val parameters: Map[String, Any] =
-      Map("outputMode" -> outputMode.toString, "queryId" -> queryId, "epochId" -> epochId.toString
+      Map(QueryOutputMode -> outputMode.toString, QueryId -> queryId, EpochId -> epochId.toString
       )
     override val operationMetrics: Set[String] = DeltaOperationMetrics.STREAMING_UPDATE
     override def changesData: Boolean = true
@@ -272,6 +349,10 @@ object DeltaOperations {
   }
   /** Recorded while deleting certain partitions. */
   val OP_DELETE = "DELETE"
+  object DeleteKeys extends OperationParameterKeys(OP_DELETE) {
+    val Predicate = reuse(SharedKeys.Predicate)
+  }
+
   case class Delete(predicate: Seq[Expression])
       extends OperationWithPredicates(OP_DELETE, predicate) {
     override val operationMetrics: Set[String] = DeltaOperationMetrics.DELETE
@@ -317,6 +398,14 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object ConvertKeys extends OperationParameterKeys("CONVERT") {
+    val NumFiles = safe("numFiles")
+    val PartitionedBy = safe("partitionedBy")
+    val CollectStats = safe("collectStats")
+    val CatalogTableName = redacted("catalogTable")
+    val SourceFormat = safe("sourceFormat")
+  }
+
   /** Recorded when converting a table into a Delta table. */
   case class Convert(
       numFiles: Long,
@@ -324,12 +413,13 @@ object DeltaOperations {
       collectStats: Boolean,
       catalogTable: Option[String],
       sourceFormat: Option[String]) extends Operation("CONVERT") {
+    import ConvertKeys._
     override val parameters: Map[String, Any] = Map(
-      "numFiles" -> numFiles,
-      "partitionedBy" -> JsonUtils.toJson(partitionBy),
-      "collectStats" -> collectStats) ++
-        catalogTable.map("catalogTable" -> _) ++
-        sourceFormat.map("sourceFormat" -> _)
+      NumFiles -> numFiles,
+      PartitionedBy -> JsonUtils.toJson(partitionBy),
+      CollectStats -> collectStats) ++
+        catalogTable.map(CatalogTableName -> _) ++
+        sourceFormat.map(SourceFormat -> _)
     override val operationMetrics: Set[String] = DeltaOperationMetrics.CONVERT
     override def changesData: Boolean = true
 
@@ -364,6 +454,16 @@ object DeltaOperations {
    * `notMatchedBySourcePredicates` to record the merge.
    */
   val OP_MERGE = "MERGE"
+  object MergeKeys extends OperationParameterKeys(OP_MERGE) {
+    val Predicate = reuse(SharedKeys.Predicate)
+    val UpdatePredicate = redacted("updatePredicate")
+    val DeletePredicate = redacted("deletePredicate")
+    val InsertPredicate = redacted("insertPredicate")
+    val MatchedPredicates = redacted("matchedPredicates")
+    val NotMatchedPredicates = redacted("notMatchedPredicates")
+    val NotMatchedBySourcePredicates = redacted("notMatchedBySourcePredicates")
+  }
+
   case class Merge(
       predicate: Option[Expression],
       updatePredicate: Option[String],
@@ -375,14 +475,15 @@ object DeltaOperations {
   )
     extends OperationWithPredicates(OP_MERGE, predicate.toSeq) {
 
+    import MergeKeys._
     override val parameters: Map[String, Any] = {
       super.parameters ++
-        updatePredicate.map("updatePredicate" -> _).toMap ++
-        deletePredicate.map("deletePredicate" -> _).toMap ++
-        insertPredicate.map("insertPredicate" -> _).toMap +
-        ("matchedPredicates" -> JsonUtils.toJson(matchedPredicates)) +
-        ("notMatchedPredicates" -> JsonUtils.toJson(notMatchedPredicates)) +
-        ("notMatchedBySourcePredicates" -> JsonUtils.toJson(notMatchedBySourcePredicates))
+        updatePredicate.map(UpdatePredicate -> _).toMap ++
+        deletePredicate.map(DeletePredicate -> _).toMap ++
+        insertPredicate.map(InsertPredicate -> _).toMap +
+        (MatchedPredicates -> JsonUtils.toJson(matchedPredicates)) +
+        (NotMatchedPredicates -> JsonUtils.toJson(notMatchedPredicates)) +
+        (NotMatchedBySourcePredicates -> JsonUtils.toJson(notMatchedBySourcePredicates))
     }
     override val operationMetrics: Set[String] = DeltaOperationMetrics.MERGE
 
@@ -441,6 +542,10 @@ object DeltaOperations {
 
   /** Recorded when an update operation is committed to the table. */
   val OP_UPDATE = "UPDATE"
+  object UpdateKeys extends OperationParameterKeys(OP_UPDATE) {
+    val Predicate = reuse(SharedKeys.Predicate)
+  }
+
   case class Update(predicate: Option[Expression])
       extends OperationWithPredicates(OP_UPDATE, predicate.toSeq) {
     override val operationMetrics: Set[String] = DeltaOperationMetrics.UPDATE
@@ -461,6 +566,14 @@ object DeltaOperations {
 
     override def canChangePartitionColumns: Boolean = false
   }
+  object CreateTableKeys extends OperationParameterKeys("CREATE TABLE", "CREATE TABLE AS SELECT") {
+    val IsManaged = reuse(SharedKeys.IsManaged)
+    val Description = reuse(SharedKeys.Description)
+    val PartitionBy = reuse(SharedKeys.PartitionBy)
+    val ClusterByColumns = reuse(SharedKeys.ClusterByColumns)
+    val Properties = reuse(SharedKeys.Properties)
+  }
+
   /** Recorded when the table is created. */
   case class CreateTable(
       metadata: Metadata,
@@ -468,12 +581,13 @@ object DeltaOperations {
       asSelect: Boolean = false,
       clusterBy: Option[Seq[String]] = None
   ) extends Operation("CREATE TABLE" + s"${if (asSelect) " AS SELECT" else ""}") {
+    import CreateTableKeys._
     override val parameters: Map[String, Any] = Map(
-      "isManaged" -> isManaged.toString,
-      "description" -> Option(metadata.description),
-      "partitionBy" -> JsonUtils.toJson(metadata.partitionColumns),
-      CLUSTERING_PARAMETER_KEY -> JsonUtils.toJson(clusterBy.getOrElse(Seq.empty)),
-      "properties" -> JsonUtils.toJson(metadata.configuration)
+      IsManaged -> isManaged.toString,
+      Description -> Option(metadata.description),
+      PartitionBy -> JsonUtils.toJson(metadata.partitionColumns),
+      ClusterByColumns -> JsonUtils.toJson(clusterBy.getOrElse(Seq.empty)),
+      Properties -> JsonUtils.toJson(metadata.configuration)
     )
     override val operationMetrics: Set[String] = if (!asSelect) {
       Set()
@@ -491,6 +605,23 @@ object DeltaOperations {
 
     override def canChangePartitionColumns: Boolean = true
   }
+  object ReplaceTableKeys extends OperationParameterKeys(
+      "REPLACE TABLE",
+      "REPLACE TABLE AS SELECT",
+      "CREATE OR REPLACE TABLE",
+      "CREATE OR REPLACE TABLE AS SELECT") {
+    val IsManaged = reuse(SharedKeys.IsManaged)
+    val Description = reuse(SharedKeys.Description)
+    val PartitionBy = reuse(SharedKeys.PartitionBy)
+    val ClusterByColumns = reuse(SharedKeys.ClusterByColumns)
+    val Properties = reuse(SharedKeys.Properties)
+    val Predicate = reuse(SharedKeys.Predicate)
+    val IsDynamicPartitionOverwrite = reuse(SharedKeys.IsDynamicPartitionOverwrite)
+    val CanOverwriteSchema = reuse(SharedKeys.CanOverwriteSchema)
+    val CanMergeSchema = reuse(SharedKeys.CanMergeSchema)
+    val IsV1SaveAsTableOverwrite = safe("isV1SaveAsTableOverwrite")
+  }
+
   /** Recorded when the table is replaced. */
   case class ReplaceTable(
       metadata: Metadata,
@@ -506,21 +637,22 @@ object DeltaOperations {
       isV1SaveAsTableOverwrite: Option[Boolean] = None
   ) extends Operation(s"${if (orCreate) "CREATE OR " else ""}REPLACE TABLE" +
       s"${if (asSelect) " AS SELECT" else ""}") {
+    import ReplaceTableKeys._
     override val parameters: Map[String, Any] = Map(
-      "isManaged" -> isManaged.toString,
-      "description" -> Option(metadata.description),
-      "partitionBy" -> JsonUtils.toJson(metadata.partitionColumns),
-      CLUSTERING_PARAMETER_KEY -> JsonUtils.toJson(clusterBy.getOrElse(Seq.empty)),
-      "properties" -> JsonUtils.toJson(metadata.configuration)
+      IsManaged -> isManaged.toString,
+      Description -> Option(metadata.description),
+      PartitionBy -> JsonUtils.toJson(metadata.partitionColumns),
+      ClusterByColumns -> JsonUtils.toJson(clusterBy.getOrElse(Seq.empty)),
+      Properties -> JsonUtils.toJson(metadata.configuration)
   ) ++
     // Only log these fields when explicitly set to avoid noise in DESCRIBE HISTORY when users do
     // not set them. This means we don't distinguish between explicitly disabled (false) and unset
     // (defaults to disabled), but that's fine as the distinction is not particularly interesting.
-    predicate.map("predicate" -> _) ++
-    isDynamicPartitionOverwrite.map("isDynamicPartitionOverwrite" -> _) ++
-    canOverwriteSchema.map("canOverwriteSchema" -> _) ++
-    canMergeSchema.map("canMergeSchema" -> _) ++
-    isV1SaveAsTableOverwrite.map("isV1SaveAsTableOverwrite" -> _)
+    predicate.map(Predicate -> _) ++
+    isDynamicPartitionOverwrite.map(IsDynamicPartitionOverwrite -> _) ++
+    canOverwriteSchema.map(CanOverwriteSchema -> _) ++
+    canMergeSchema.map(CanMergeSchema -> _) ++
+    isV1SaveAsTableOverwrite.map(IsV1SaveAsTableOverwrite -> _)
 
     private val insertOverwriteRemoveMetricsEnabled = SparkSession.active.conf.get(
       DeltaSQLConf.OVERWRITE_REMOVE_METRICS_ENABLED)
@@ -550,9 +682,14 @@ object DeltaOperations {
   }
   /** Recorded when the table properties are set. */
   val OP_SET_TBLPROPERTIES = "SET TBLPROPERTIES"
+  object SetTablePropertiesKeys extends OperationParameterKeys(OP_SET_TBLPROPERTIES) {
+    val Properties = reuse(SharedKeys.Properties)
+  }
+
   case class SetTableProperties(
       properties: Map[String, String]) extends Operation(OP_SET_TBLPROPERTIES) {
-    override val parameters: Map[String, Any] = Map("properties" -> JsonUtils.toJson(properties))
+    override val parameters: Map[String, Any] =
+      Map(SetTablePropertiesKeys.Properties -> JsonUtils.toJson(properties))
 
     // This operation shouldn't be introducing AddFile actions at all. This check should be trivial.
     // Note: This operation may trigger additional actions and additional commits. For example
@@ -565,13 +702,19 @@ object DeltaOperations {
 
     override def canChangePartitionColumns: Boolean = false
   }
+  object UnsetTablePropertiesKeys extends OperationParameterKeys("UNSET TBLPROPERTIES") {
+    val Properties = reuse(SharedKeys.Properties)
+    val IfExists = safe("ifExists")
+  }
+
   /** Recorded when the table properties are unset. */
   case class UnsetTableProperties(
       propKeys: Seq[String],
       ifExists: Boolean) extends Operation("UNSET TBLPROPERTIES") {
+    import UnsetTablePropertiesKeys._
     override val parameters: Map[String, Any] = Map(
-      "properties" -> JsonUtils.toJson(propKeys),
-      "ifExists" -> ifExists)
+      Properties -> JsonUtils.toJson(propKeys),
+      IfExists -> ifExists)
 
     // This operation shouldn't be introducing AddFile actions at all. This check should be trivial.
     override def checkAddFileWithDeletionVectorStatsAreNotTightBounds: Boolean = true
@@ -584,12 +727,18 @@ object DeltaOperations {
   }
   /** Recorded when dropping a table feature. */
   val OP_DROP_FEATURE = "DROP FEATURE"
+  object DropTableFeatureKeys extends OperationParameterKeys(OP_DROP_FEATURE) {
+    val FeatureName = safe("featureName")
+    val TruncateHistory = safe("truncateHistory")
+  }
+
   case class DropTableFeature(
       featureName: String,
       truncateHistory: Boolean) extends Operation(OP_DROP_FEATURE) {
+    import DropTableFeatureKeys._
     override val parameters: Map[String, Any] = Map(
-      "featureName" -> featureName,
-      "truncateHistory" -> truncateHistory)
+      FeatureName -> featureName,
+      TruncateHistory -> truncateHistory)
 
     // This operation shouldn't be introducing AddFile actions at all. This check should be trivial.
     // Note: this operation may trigger additional actions and additional commits. These would be
@@ -621,12 +770,16 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object AddColumnsKeys extends OperationParameterKeys("ADD COLUMNS") {
+    val Columns = reuse(SharedKeys.Columns)
+  }
+
   /** Recorded when columns are added. */
   case class AddColumns(
       colsToAdd: Seq[QualifiedColTypeWithPositionForLog]) extends Operation("ADD COLUMNS") {
 
     override val parameters: Map[String, Any] = Map(
-      "columns" -> JsonUtils.toJson(colsToAdd.map {
+      AddColumnsKeys.Columns -> JsonUtils.toJson(colsToAdd.map {
         case QualifiedColTypeWithPositionForLog(columnPath, column, colPosition) =>
           Map(
             "column" -> structFieldToMap(columnPath, column)
@@ -645,11 +798,15 @@ object DeltaOperations {
 
   /** Recorded when columns are dropped. */
   val OP_DROP_COLUMN = "DROP COLUMNS"
+  object DropColumnsKeys extends OperationParameterKeys(OP_DROP_COLUMN) {
+    val Columns = reuse(SharedKeys.Columns)
+  }
+
   case class DropColumns(
     colsToDrop: Seq[Seq[String]]) extends Operation(OP_DROP_COLUMN) {
 
     override val parameters: Map[String, Any] = Map(
-      "columns" -> JsonUtils.toJson(colsToDrop.map(UnresolvedAttribute(_).name)))
+      DropColumnsKeys.Columns -> JsonUtils.toJson(colsToDrop.map(UnresolvedAttribute(_).name)))
 
     // This operation shouldn't be introducing AddFile actions at all. This check should be trivial.
     override def checkAddFileWithDeletionVectorStatsAreNotTightBounds: Boolean = true
@@ -663,11 +820,17 @@ object DeltaOperations {
 
   /** Recorded when column is renamed */
   val OP_RENAME_COLUMN = "RENAME COLUMN"
+  object RenameColumnKeys extends OperationParameterKeys(OP_RENAME_COLUMN) {
+    val OldColumnPath = safe("oldColumnPath")
+    val NewColumnPath = safe("newColumnPath")
+  }
+
   case class RenameColumn(oldColumnPath: Seq[String], newColumnPath: Seq[String])
     extends Operation(OP_RENAME_COLUMN) {
+    import RenameColumnKeys._
     override val parameters: Map[String, Any] = Map(
-      "oldColumnPath" -> UnresolvedAttribute(oldColumnPath).name,
-      "newColumnPath" -> UnresolvedAttribute(newColumnPath).name
+      OldColumnPath -> UnresolvedAttribute(oldColumnPath).name,
+      NewColumnPath -> UnresolvedAttribute(newColumnPath).name
     )
 
     // This operation shouldn't be introducing AddFile actions at all. This check should be trivial.
@@ -680,6 +843,11 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = true
   }
 
+  object ChangeColumnKeys extends OperationParameterKeys("CHANGE COLUMN") {
+    val Column = redacted("column")
+    val Position = safe("position")
+  }
+
   /** Recorded when columns are changed. */
   case class ChangeColumn(
       columnPath: Seq[String],
@@ -687,9 +855,10 @@ object DeltaOperations {
       newColumn: StructField,
       colPosition: Option[String]) extends Operation("CHANGE COLUMN") {
 
+    import ChangeColumnKeys._
     override val parameters: Map[String, Any] = Map(
-      "column" -> JsonUtils.toJson(structFieldToMap(columnPath, newColumn))
-    ) ++ colPosition.map("position" -> _)
+      Column -> JsonUtils.toJson(structFieldToMap(columnPath, newColumn))
+    ) ++ colPosition.map(Position -> _)
 
     // This operation shouldn't be introducing AddFile actions at all. This check should be trivial.
     override def checkAddFileWithDeletionVectorStatsAreNotTightBounds: Boolean = true
@@ -701,11 +870,15 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object ChangeColumnsKeys extends OperationParameterKeys("CHANGE COLUMNS") {
+    val Columns = reuse(SharedKeys.Columns)
+  }
+
   /** Recorded when columns are changed in bulk. */
   case class ChangeColumns(columns: Seq[ChangeColumn]) extends Operation("CHANGE COLUMNS") {
 
     override val parameters: Map[String, Any] = Map(
-      "columns" -> JsonUtils.toJson(
+      ChangeColumnsKeys.Columns -> JsonUtils.toJson(
         columns.map(col =>
           structFieldToMap(col.columnPath, col.newColumn) ++ col.colPosition.map("position" -> _))
       )
@@ -721,12 +894,16 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object ReplaceColumnsKeys extends OperationParameterKeys("REPLACE COLUMNS") {
+    val Columns = reuse(SharedKeys.Columns)
+  }
+
   /** Recorded when columns are replaced. */
   case class ReplaceColumns(
       columns: Seq[StructField]) extends Operation("REPLACE COLUMNS") {
 
     override val parameters: Map[String, Any] = Map(
-      "columns" -> JsonUtils.toJson(columns.map(structFieldToMap(Seq.empty, _))))
+      ReplaceColumnsKeys.Columns -> JsonUtils.toJson(columns.map(structFieldToMap(Seq.empty, _))))
 
     // This operation shouldn't be introducing AddFile actions at all. This check should be trivial.
     override def checkAddFileWithDeletionVectorStatsAreNotTightBounds: Boolean = true
@@ -738,8 +915,13 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object UpgradeProtocolKeys extends OperationParameterKeys("UPGRADE PROTOCOL") {
+    val NewProtocol = safe("newProtocol")
+  }
+
   case class UpgradeProtocol(newProtocol: Protocol) extends Operation("UPGRADE PROTOCOL") {
-    override val parameters: Map[String, Any] = Map("newProtocol" -> JsonUtils.toJson(Map(
+    override val parameters: Map[String, Any] =
+      Map(UpgradeProtocolKeys.NewProtocol -> JsonUtils.toJson(Map(
       "minReaderVersion" -> newProtocol.minReaderVersion,
       "minWriterVersion" -> newProtocol.minWriterVersion,
       "readerFeatures" -> newProtocol.readerFeatures,
@@ -785,12 +967,16 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object UpdateColumnMetadataKeys extends OperationParameterKeys() {
+    val Columns = reuse(SharedKeys.Columns)
+  }
+
   case class UpdateColumnMetadata(
       operationName: String,
       columns: Seq[(Seq[String], StructField)])
     extends Operation(operationName) {
     override val parameters: Map[String, Any] = {
-      Map("columns" -> JsonUtils.toJson(columns.map {
+      Map(UpdateColumnMetadataKeys.Columns -> JsonUtils.toJson(columns.map {
         case (path, field) => structFieldToMap(path, field)
       }))
     }
@@ -805,11 +991,17 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object UpdateSchemaKeys extends OperationParameterKeys("UPDATE SCHEMA") {
+    val OldSchema = redacted("oldSchema")
+    val NewSchema = redacted("newSchema")
+  }
+
   case class UpdateSchema(oldSchema: StructType, newSchema: StructType)
       extends Operation("UPDATE SCHEMA") {
+    import UpdateSchemaKeys._
     override val parameters: Map[String, Any] = Map(
-      "oldSchema" -> JsonUtils.toJson(oldSchema),
-      "newSchema" -> JsonUtils.toJson(newSchema))
+      OldSchema -> JsonUtils.toJson(oldSchema),
+      NewSchema -> JsonUtils.toJson(newSchema))
 
     // This operation shouldn't be introducing AddFile actions at all. This check should be trivial.
     override def checkAddFileWithDeletionVectorStatsAreNotTightBounds: Boolean = true
@@ -819,11 +1011,17 @@ object DeltaOperations {
     override def expectedFileDataChange: Option[Boolean] = Some(false)
 
     override def canChangePartitionColumns: Boolean = false
+  }
+
+  object AddConstraintKeys extends OperationParameterKeys("ADD CONSTRAINT") {
+    val ConstraintName = redacted("name")
+    val Expr = redacted("expr")
   }
 
   case class AddConstraint(
       constraintName: String, expr: String) extends Operation("ADD CONSTRAINT") {
-    override val parameters: Map[String, Any] = Map("name" -> constraintName, "expr" -> expr)
+    import AddConstraintKeys._
+    override val parameters: Map[String, Any] = Map(ConstraintName -> constraintName, Expr -> expr)
 
     // This operation shouldn't be introducing AddFile actions at all. This check should be trivial.
     override def checkAddFileWithDeletionVectorStatsAreNotTightBounds: Boolean = true
@@ -835,13 +1033,20 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object DropConstraintKeys extends OperationParameterKeys("DROP CONSTRAINT") {
+    val ConstraintName = redacted("name")
+    val Expr = redacted("expr")
+    val Existed = safe("existed")
+  }
+
   case class DropConstraint(
       constraintName: String, expr: Option[String]) extends Operation("DROP CONSTRAINT") {
+    import DropConstraintKeys._
     override val parameters: Map[String, Any] = {
       expr.map { e =>
-        Map("name" -> constraintName, "expr" -> e, "existed" -> "true")
+        Map(ConstraintName -> constraintName, Expr -> e, Existed -> "true")
       }.getOrElse {
-        Map("name" -> constraintName, "existed" -> "false")
+        Map(ConstraintName -> constraintName, Existed -> "false")
       }
     }
 
@@ -853,6 +1058,10 @@ object DeltaOperations {
     override def expectedFileDataChange: Option[Boolean] = Some(false)
 
     override def canChangePartitionColumns: Boolean = false
+  }
+
+  object ComputeStatsKeys extends OperationParameterKeys("COMPUTE STATS") {
+    val Predicate = reuse(SharedKeys.Predicate)
   }
 
   /** Recorded when recomputing stats on the table. */
@@ -873,12 +1082,18 @@ object DeltaOperations {
 
   /** Recorded when restoring a Delta table to an older version. */
   val OP_RESTORE = "RESTORE"
+  object RestoreKeys extends OperationParameterKeys(OP_RESTORE) {
+    val Version = safe("version")
+    val Timestamp = safe("timestamp")
+  }
+
   case class Restore(
       version: Option[Long],
       timestamp: Option[String]) extends Operation(OP_RESTORE) {
+    import RestoreKeys._
     override val parameters: Map[String, Any] = Map(
-      "version" -> version,
-      "timestamp" -> timestamp)
+      Version -> version,
+      Timestamp -> timestamp)
     override def changesData: Boolean = true
 
     override val operationMetrics: Set[String] = DeltaOperationMetrics.RESTORE
@@ -919,6 +1134,14 @@ object DeltaOperations {
   /** parameter key to indicate the operation for `OPTIMIZE tbl FULL` */
   val CLUSTERING_IS_FULL_KEY = "isFull"
 
+  object OptimizeKeys extends OperationParameterKeys(OPTIMIZE_OPERATION_NAME) {
+    val Predicate = reuse(SharedKeys.Predicate)
+    val ZOrderBy = safe(ZORDER_PARAMETER_KEY)
+    val ClusterByColumns = reuse(SharedKeys.ClusterByColumns)
+    val Auto = safe(AUTO_COMPACTION_PARAMETER_KEY)
+    val IsFull = safe(CLUSTERING_IS_FULL_KEY)
+  }
+
   /** Recorded when optimizing the table. */
   case class Optimize(
       predicate: Seq[Expression],
@@ -927,14 +1150,15 @@ object DeltaOperations {
       clusterBy: Option[Seq[String]] = None,
       isFull: Boolean = false
   ) extends OptimizeOrReorg(OPTIMIZE_OPERATION_NAME, predicate) {
+    import OptimizeKeys._
     override val parameters: Map[String, Any] = super.parameters ++ Map(
       // When clustering columns are specified, set the zOrderBy key to empty.
-      ZORDER_PARAMETER_KEY -> JsonUtils.toJson(if (clusterBy.isEmpty) zOrderBy else Seq.empty),
-      CLUSTERING_PARAMETER_KEY -> JsonUtils.toJson(clusterBy.getOrElse(Seq.empty)),
-      AUTO_COMPACTION_PARAMETER_KEY -> auto
+      ZOrderBy -> JsonUtils.toJson(if (clusterBy.isEmpty) zOrderBy else Seq.empty),
+      ClusterByColumns -> JsonUtils.toJson(clusterBy.getOrElse(Seq.empty)),
+      Auto -> auto
     )
     // `isFull` is not relevant for non-clustering tables, so skip it.
-    .++(clusterBy.filter(_.nonEmpty).map(_ => CLUSTERING_IS_FULL_KEY -> isFull))
+    .++(clusterBy.filter(_.nonEmpty).map(_ => IsFull -> isFull))
 
     override val operationMetrics: Set[String] = DeltaOperationMetrics.OPTIMIZE
 
@@ -948,13 +1172,19 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object OptimizeCheckpointKeys extends OperationParameterKeys("OPTIMIZE CHECKPOINT") {
+    val Incremental = safe("incremental")
+    val TriggerName = safe("triggerName")
+  }
+
   /**
    * Recorded for manifest commits made just for AMT maintenance.
    */
   case class OptimizeCheckpoint(incremental: Boolean, triggerName: String)
     extends Operation("OPTIMIZE CHECKPOINT") {
     override val parameters: Map[String, Any] =
-      Map("incremental" -> incremental, "triggerName" -> triggerName)
+      Map(OptimizeCheckpointKeys.Incremental -> incremental,
+        OptimizeCheckpointKeys.TriggerName -> triggerName)
 
     // This operation only rewrites the manifest tree; it commits no new AddFile actions.
     override def checkAddFileWithDeletionVectorStatsAreNotTightBounds: Boolean = false
@@ -968,13 +1198,19 @@ object DeltaOperations {
 
   /** Recorded when cloning a Delta table into a new location. */
   val OP_CLONE = "CLONE"
+  object CloneKeys extends OperationParameterKeys(OP_CLONE) {
+    val Source = redacted("source")
+    val SourceVersion = safe("sourceVersion")
+  }
+
   case class Clone(
       source: String,
       sourceVersion: Long
   ) extends Operation(OP_CLONE) {
+    import CloneKeys._
     override val parameters: Map[String, Any] = Map(
-      "source" -> source,
-      "sourceVersion" -> sourceVersion
+      Source -> source,
+      SourceVersion -> sourceVersion
     )
     override def changesData: Boolean = true
     override val operationMetrics: Set[String] = DeltaOperationMetrics.CLONE
@@ -990,6 +1226,12 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = true
   }
 
+  object VacuumStartKeys extends OperationParameterKeys(VacuumStart.OPERATION_NAME) {
+    val RetentionCheckEnabled = safe("retentionCheckEnabled")
+    val SpecifiedRetentionMillis = safe("specifiedRetentionMillis")
+    val DefaultRetentionMillis = safe("defaultRetentionMillis")
+  }
+
   /**
    * @param retentionCheckEnabled - whether retention check was enabled for this run of vacuum.
    * @param specifiedRetentionMillis - specified retention interval
@@ -999,10 +1241,11 @@ object DeltaOperations {
       retentionCheckEnabled: Boolean,
       specifiedRetentionMillis: Option[Long],
       defaultRetentionMillis: Long) extends Operation(VacuumStart.OPERATION_NAME) {
+    import VacuumStartKeys._
     override val parameters: Map[String, Any] = Map(
-      "retentionCheckEnabled" -> retentionCheckEnabled,
-      "defaultRetentionMillis" -> defaultRetentionMillis
-    ) ++ specifiedRetentionMillis.map("specifiedRetentionMillis" -> _)
+      RetentionCheckEnabled -> retentionCheckEnabled,
+      DefaultRetentionMillis -> defaultRetentionMillis
+    ) ++ specifiedRetentionMillis.map(SpecifiedRetentionMillis -> _)
 
     override val operationMetrics: Set[String] = DeltaOperationMetrics.VACUUM_START
 
@@ -1020,12 +1263,16 @@ object DeltaOperations {
     val OPERATION_NAME = "VACUUM START"
   }
 
+  object VacuumEndKeys extends OperationParameterKeys(VacuumEnd.OPERATION_NAME) {
+    val Status = safe("status")
+  }
+
   /**
    * @param status - whether the vacuum operation was successful; either "COMPLETED" or "FAILED"
    */
   case class VacuumEnd(status: String) extends Operation(VacuumEnd.OPERATION_NAME) {
     override val parameters: Map[String, Any] = Map(
-      "status" -> status
+      VacuumEndKeys.Status -> status
     )
 
     override val operationMetrics: Set[String] = DeltaOperationMetrics.VACUUM_END
@@ -1044,12 +1291,18 @@ object DeltaOperations {
     val OPERATION_NAME = "VACUUM END"
   }
 
+  object ReorgKeys extends OperationParameterKeys(REORG_OPERATION_NAME) {
+    val Predicate = reuse(SharedKeys.Predicate)
+    val ApplyPurge = safe("applyPurge")
+  }
+
   /** Recorded when running REORG on the table. */
   case class Reorg(
       predicate: Seq[Expression],
       applyPurge: Boolean = true) extends OptimizeOrReorg(REORG_OPERATION_NAME, predicate) {
+    import ReorgKeys._
     override val parameters: Map[String, Any] = super.parameters ++ Map(
-      "applyPurge" -> applyPurge
+      ApplyPurge -> applyPurge
     )
 
     override val operationMetrics: Set[String] = DeltaOperationMetrics.OPTIMIZE
@@ -1064,13 +1317,19 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object ClusterByKeys extends OperationParameterKeys("CLUSTER BY") {
+    val OldClusteringColumns = safe("oldClusteringColumns")
+    val NewClusteringColumns = safe("newClusteringColumns")
+  }
+
   /** Recorded when clustering columns are changed on clustered tables. */
   case class ClusterBy(
       oldClusteringColumns: String,
       newClusteringColumns: String) extends Operation("CLUSTER BY") {
+    import ClusterByKeys._
     override val parameters: Map[String, Any] = Map(
-      "oldClusteringColumns" -> oldClusteringColumns,
-      "newClusteringColumns" -> newClusteringColumns)
+      OldClusteringColumns -> oldClusteringColumns,
+      NewClusteringColumns -> newClusteringColumns)
 
     // This operation shouldn't be introducing AddFile actions at all. This check should be trivial.
     override def checkAddFileWithDeletionVectorStatsAreNotTightBounds: Boolean = true
@@ -1082,11 +1341,16 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object RowTrackingBackfillKeys
+      extends OperationParameterKeys(ROW_TRACKING_BACKFILL_OPERATION_NAME) {
+    val BatchId = reuse(SharedKeys.BatchId)
+  }
+
   /** Recorded when we backfill a Delta table's existing AddFiles with row tracking data. */
   case class RowTrackingBackfill(
       batchId: Int = 0) extends Operation(ROW_TRACKING_BACKFILL_OPERATION_NAME) {
     override val parameters: Map[String, Any] = Map(
-      "batchId" -> JsonUtils.toJson(batchId)
+      RowTrackingBackfillKeys.BatchId -> JsonUtils.toJson(batchId)
     )
 
     // RowTrackingBackfill operation commits AddFiles with files, DVs and stats copied over.
@@ -1101,6 +1365,11 @@ object DeltaOperations {
     override def canChangePartitionColumns: Boolean = false
   }
 
+  object RowTrackingUnBackfillKeys
+      extends OperationParameterKeys(ROW_TRACKING_UNBACKFILL_OPERATION_NAME) {
+    val BatchId = reuse(SharedKeys.BatchId)
+  }
+
   /**
    * Recorded when we unbackfill a Delta table's existing row tracking data from AddFiles.
    * This operation is used when dropping the row tracking feature.
@@ -1108,7 +1377,7 @@ object DeltaOperations {
   case class RowTrackingUnBackfill(
       batchId: Int = 0) extends Operation(ROW_TRACKING_UNBACKFILL_OPERATION_NAME) {
     override val parameters: Map[String, Any] = Map(
-      "batchId" -> JsonUtils.toJson(batchId)
+      RowTrackingUnBackfillKeys.BatchId -> JsonUtils.toJson(batchId)
     )
 
     // RowTrackingUnBackfill operation commits AddFiles with files, DVs and stats copied over.
@@ -1132,6 +1401,10 @@ object DeltaOperations {
     )
   }
 
+  object DomainMetadataCleanupKeys extends OperationParameterKeys("DOMAIN METADATA CLEANUP") {
+    val DomainMetadataRemovedCount = safe("domainMetadataRemovedCount")
+  }
+
   /**
    * Recorded when cleaning up domain metadata. This process takes place when dropping
    * the domainMetadata feature.
@@ -1139,7 +1412,7 @@ object DeltaOperations {
   case class DomainMetadataCleanup(domainMetadataRemovedCount: Int)
       extends Operation("DOMAIN METADATA CLEANUP") {
     override val parameters: Map[String, Any] = Map(
-      "domainMetadataRemovedCount" -> domainMetadataRemovedCount)
+      DomainMetadataCleanupKeys.DomainMetadataRemovedCount -> domainMetadataRemovedCount)
 
     // This operation shouldn't be introducing AddFile actions with DVs and tight bounds stats.
     override def checkAddFileWithDeletionVectorStatsAreNotTightBounds: Boolean = true
@@ -1187,12 +1460,17 @@ object DeltaOperations {
   /** Recorded when the table properties are set. */
   private val OP_UPGRADE_UNIFORM_BY_REORG = "REORG TABLE UPGRADE UNIFORM"
 
+  object UpgradeUniformPropertiesKeys extends OperationParameterKeys(OP_UPGRADE_UNIFORM_BY_REORG) {
+    val Properties = reuse(SharedKeys.Properties)
+  }
+
   /**
    * recorded when upgrading a table set uniform properties by REORG TABLE ... UPGRADE UNIFORM
    */
   case class UpgradeUniformProperties(properties: Map[String, String]) extends Operation(
       OP_UPGRADE_UNIFORM_BY_REORG) {
-    override val parameters: Map[String, Any] = Map("properties" -> JsonUtils.toJson(properties))
+    override val parameters: Map[String, Any] =
+      Map(UpgradeUniformPropertiesKeys.Properties -> JsonUtils.toJson(properties))
 
     // This operation shouldn't be introducing AddFile actions with DVs and tight bounds stats.
     override def checkAddFileWithDeletionVectorStatsAreNotTightBounds: Boolean = true

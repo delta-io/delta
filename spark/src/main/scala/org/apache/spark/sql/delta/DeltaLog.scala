@@ -433,14 +433,85 @@ class DeltaLog private(
       failOnDataLoss: Boolean,
       skipNoDataChangeFileActions: Boolean,
       manifestCommitVersionsHintOpt: Option[Set[Long]] = None): DataFrame = {
+    val commitFiles = getChangeLogFiles(startVersion, endVersion, catalogTableOpt, failOnDataLoss)
+    loadChangesDf(commitFiles, skipNoDataChangeFileActions, manifestCommitVersionsHintOpt)
+  }
+
+  /**
+   * All actions over [startVersion, endVersion] (both inclusive) as a [[DataFrame]] of
+   * [[Action.logSchema]] columns plus [[DeltaLogFileIndex.COMMIT_VERSION_COLUMN]], the distributed
+   * counterpart of [[getChanges]]. When [[DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED]] is enabled,
+   * the AddFile and RemoveFile actions of an inline AMT manifest commit come from its tree, not
+   * from its log file.
+   *
+   * Lists backfilled commits from `_delta_log/` and accepted unbackfilled commits from `snapshot`.
+   * Requires `endVersion <= snapshot.version` and does not refresh the table.
+   *
+   * @param startVersion the first version to read.
+   * @param endVersion the last version to read.
+   * @param snapshot the snapshot that identifies accepted unbackfilled commits.
+   * @param failOnDataLoss whether to throw when a version after `startVersion` is missing.
+   * @param skipNoDataChangeFileActions whether to omit the AddFile and RemoveFile actions that
+   *                                    `dataChange = false`.
+   * @param manifestCommitVersionsHintOpt a hint of the versions of all the inline manifest commits
+   *                                      in the range. When defined, only the log files of these
+   *                                      commits are read to find the trees. Callers should only
+   *                                      pass in this parameter when they know AMT and the
+   *                                      versions of all the inline manifest commits in the range.
+   */
+  def loadChangesDf(
+      startVersion: Long,
+      endVersion: Long,
+      snapshot: Snapshot,
+      failOnDataLoss: Boolean,
+      skipNoDataChangeFileActions: Boolean,
+      manifestCommitVersionsHintOpt: Option[Set[Long]]): DataFrame = {
+    require(startVersion <= endVersion,
+      s"startVersion ($startVersion) must be <= endVersion ($endVersion)")
+    require(endVersion <= snapshot.version,
+      s"endVersion ($endVersion) must be <= the snapshot version (${snapshot.version})")
+
+    // Backfilled commits in `_delta_log/`. A recursive LogStore listing also surfaces the files
+    // under `_staged_commits/`; `BackfilledDeltaFile` leaves those out, so a staged file is read
+    // only when the snapshot's log segment names it.
+    val backfilled = store.listFrom(listingPrefix(logPath, startVersion), newDeltaHadoopConf())
+      .collect { case BackfilledDeltaFile(file, version) => (file, version) }
+      .takeWhile(_._2 <= endVersion)
+      .toSeq
+    val backfilledVersions = backfilled.map(_._2).toSet
+
+    // Unbackfilled commits, taken from the staged commit files the catalog accepted, as recorded
+    // in the snapshot's log segment. A checkpoint is only written once every commit up to it is
+    // backfilled, so the log segment covers every unbackfilled commit in the range. A commit may
+    // have been backfilled after the snapshot was loaded and then appears in both lists; the
+    // backfilled copy wins.
+    val unbackfilled = snapshot.logSegment.unbackfilledDeltas.collect {
+      case (file, version, _) if version >= startVersion && version <= endVersion &&
+          !backfilledVersions.contains(version) => (file, version)
+    }
+    var lastSeenVersion = startVersion - 1
+    val commitFiles = (backfilled ++ unbackfilled).sortBy(_._2).iterator.map {
+      case (file, version) =>
+        if (failOnDataLoss && version > lastSeenVersion + 1) {
+          throw DeltaErrors.failOnDataLossException(lastSeenVersion + 1, version)
+        }
+        lastSeenVersion = version
+        (version, file)
+    }
+    loadChangesDf(commitFiles, skipNoDataChangeFileActions, manifestCommitVersionsHintOpt)
+  }
+
+  private def loadChangesDf(
+      commitFiles: Iterator[(Long, FileStatus)],
+      skipNoDataChangeFileActions: Boolean,
+      manifestCommitVersionsHintOpt: Option[Set[Long]]): DataFrame = {
     val singleCommitRead =
       spark.sessionState.conf.getConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED)
     val isFileAction = col("add").isNotNull || col("remove").isNotNull
     val actions = if (singleCommitRead) {
-      val commits =
-        getSingleCommitIterator(startVersion, endVersion, catalogTableOpt, failOnDataLoss)
-          .map(_.asInstanceOf[SingleCommit])
-          .toSeq
+      val commits = commitFiles.map { case (version, file) =>
+        SingleCommit(this, version, file).asInstanceOf[SingleCommit]
+      }.toSeq
       val commitJsonActions = loadIndex(SingleCommit.logFileIndex(commits), Action.logSchema)
       val manifestCommitCandidates = manifestCommitVersionsHintOpt match {
         case Some(versions) => commits.filter(commit => versions.contains(commit.version))
@@ -464,9 +535,7 @@ class DeltaLog private(
         .map(logActions.unionByName(_))
         .getOrElse(logActions)
     } else {
-      val logFiles = getChangeLogFiles(startVersion, endVersion, catalogTableOpt, failOnDataLoss)
-        .map(_._2)
-        .toArray
+      val logFiles = commitFiles.map(_._2).toArray
       val index = DeltaLogFileIndex(DeltaLogFileIndex.COMMIT_FILE_FORMAT, logFiles)
       loadIndex(index, Action.logSchema)
     }
@@ -1316,6 +1385,15 @@ object DeltaLog extends DeltaLogging {
       .fromMetaData(metadata)
       .map(DeltaConfigs.getMilliSeconds)
   }
+
+  /**
+   * The timestamp before which [[SetTransaction]]s expire under the txn retention of `metadata`,
+   * measured from the current time of `clock`. None when `metadata` sets no txn retention.
+   */
+  def minSetTransactionRetentionTimestamp(metadata: Metadata, clock: Clock): Option[Long] = {
+    minSetTransactionRetentionInterval(metadata).map(clock.getTimeMillis() - _)
+  }
+
   /** How long to keep around logically deleted files before physically deleting them. */
   def tombstoneRetentionMillis(metadata: Metadata): Long = {
     DeltaConfigs.getMilliSeconds(DeltaConfigs.TOMBSTONE_RETENTION.fromMetaData(metadata))

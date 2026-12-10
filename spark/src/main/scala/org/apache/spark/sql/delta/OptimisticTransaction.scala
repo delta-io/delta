@@ -2096,9 +2096,10 @@ trait OptimisticTransactionImpl extends TransactionHelper
         userMetadata = getUserMetadata(op),
         tags = if (allTags.nonEmpty) Some(allTags) else None,
         txnId = Some(txnId),
-        // We initialize lastManifestCommit by carrying forward the previous one. If this commit
-        // writes a new AMT checkpoint, the commitInfo will be updated afterwards.
-        lastManifestCommit = snapshot.lastManifestCommitOpt)
+        // We initialize lastManifestCommit by carrying forward the previous one, until the drop
+        // commit removes AMT. If this commit writes a new AMT checkpoint, the commitInfo will be
+        // updated afterwards.
+        lastManifestCommit = AMTUtils.carriedLastManifestCommit(snapshot, protocol))
 
       val firstAttemptVersion = getFirstAttemptVersion
       val metadataUpdatedWithCoordinatedCommitsInfo = updateMetadataWithCoordinatedCommitsConfs()
@@ -2319,8 +2320,8 @@ trait OptimisticTransactionImpl extends TransactionHelper
         tags = if (tags.nonEmpty) Some(tags) else None,
         txnId = Some(txnId),
         // `commitLarge` never emits an inline AMT checkpoint, so it only carries the read
-        // snapshot's lastManifestCommitOpt forward.
-        lastManifestCommit = snapshot.lastManifestCommitOpt)
+        // snapshot's lastManifestCommitOpt forward, until the drop commit removes AMT.
+        lastManifestCommit = AMTUtils.carriedLastManifestCommit(snapshot, protocol))
 
       val assertDeletionVectorWellFormed = getAssertDeletionVectorWellFormedFunc(spark, op)
       updateMetadataWithCoordinatedCommitsConfs()
@@ -2330,12 +2331,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
       val notNullPartitionCols = getNotNullPartitionCols(metadata)
       // While the table is downgrading, every commit writes its file actions in Delta form.
       // RESTORE and CLONE copy files from another snapshot. In a snapshot that Delta built from a
-      // tree, in-table DVs are `r`. See `AMTDowngrade.toDeltaForm`.
+      // tree, in-table DVs are `r`. See `AMTDowngrade.toNonAMTForm`.
       val isDowngrading = AMTUtils.amtState(metadata, protocol) == AMTUtils.Downgrading
       var allActions =
         Iterator(commitInfo, metadata) ++
           nonProtocolMetadataActions.map { action =>
-            if (isDowngrading) AMTDowngrade.toDeltaForm(action, deltaLog.dataPath) else action
+            if (isDowngrading) AMTDowngrade.toNonAMTForm(action, deltaLog.dataPath) else action
           } ++
           newProtocol.toIterator
       allActions = allActions.map { action =>
@@ -3269,7 +3270,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       currentTransactionInfo.metadata, currentTransactionInfo.protocol) == AMTUtils.Downgrading
     val transactionInfoToWrite = if (isDowngrading) {
       transactionInfoWithSnapshotIds.copy(actions = transactionInfoWithSnapshotIds.actions
-        .map(AMTDowngrade.toDeltaForm(_, deltaLog.dataPath)))
+        .map(AMTDowngrade.toNonAMTForm(_, deltaLog.dataPath)))
     } else {
       transactionInfoWithSnapshotIds
     }
@@ -3514,7 +3515,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
       // (issued by the post-commit checkpoint hook)
       // if needed.
       AMTWriterManager.planMaintenance(
-        spark, snapshot, committedTransactionInfo.op, attemptVersion, postCommitSnapshot)
+        spark,
+        snapshot,
+        committedTransactionInfo.actions.collectFirst { case p: Protocol => p },
+        committedTransactionInfo.op,
+        attemptVersion,
+        postCommitSnapshot)
     } else {
       // The _last_checkpoint file must be updated here rather than the checkpoint hook, because the
       // hook does not know about the new AMT checkpoint emitted in this commit.

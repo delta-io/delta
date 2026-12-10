@@ -839,6 +839,7 @@ private[delta] class ConflictChecker(
       .++(v2CheckpointAllowList)
       .++(catalogManagedAllowList)
       .++(ictAllowList)
+      .++(Set(DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key))
   }
 
   /**
@@ -906,6 +907,11 @@ private[delta] class ConflictChecker(
         case DeltaConfigs.CHECKPOINT_POLICY.key =>
           currentTransactionInfo.protocol.isFeatureSupported(V2CheckpointTableFeature) &&
             value == CheckpointPolicy.V2.name
+        case DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key =>
+          // The enablement commit of an AMT upgrade sets it to true. Writers convert their
+          // actions to the AMT form on rebase.
+          AMTUtils.amtSupported(currentTransactionInfo.protocol, isPreviewCompatible = false) &&
+            value.toBoolean
         // ICT enablement configurations.
         case DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key =>
           currentTransactionInfo.protocol.isFeatureSupported(InCommitTimestampTableFeature) &&

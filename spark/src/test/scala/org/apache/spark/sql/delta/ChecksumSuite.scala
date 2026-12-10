@@ -772,10 +772,7 @@ class ChecksumSuite
       val duplicated = withChecksum(snapshot,
         checksum.copy(setTransactions = Some(txns), domainMetadata = Some(domains)))
 
-      Seq(
-        ("setTransactions", "app1", () => duplicated.setTransactions),
-        ("domainMetadata", "domain1", () => duplicated.domainMetadata)
-      ).foreach { case (kind, key, read) =>
+      def assertRejected(kind: String, key: String, read: () => Any): Unit = {
         val logs = Log4jUsageLogger.track {
           val error = intercept[DeltaIllegalStateException](read())
           checkError(
@@ -790,6 +787,15 @@ class ChecksumSuite
         assert(records.size == 1)
         assert(!records.head.blob.contains(key), records.head.blob)
       }
+      val reads = Seq(
+        ("setTransactions", "app1", () => duplicated.setTransactions),
+        ("domainMetadata", "domain1", () => duplicated.domainMetadata))
+
+      // A rejected result is never remembered as checked: every read fails again.
+      reads.foreach { case (kind, key, read) =>
+        assertRejected(kind, key, read)
+        assertRejected(kind, key, read)
+      }
 
       // With the check off, the duplicated keys are returned as they are.
       withSQLConf(
@@ -797,12 +803,17 @@ class ChecksumSuite
         assert(duplicated.setTransactions == txns)
         assert(duplicated.domainMetadata == domains)
       }
+      // A read with the check off does not count as checked: with the check on again, it fails.
+      reads.foreach { case (kind, key, read) => assertRejected(kind, key, read) }
 
       // Results without duplicated keys pass the check.
       val unique = withChecksum(snapshot, checksum.copy(
         setTransactions = Some(txns.take(2)), domainMetadata = Some(domains.take(2))))
       assert(unique.setTransactions == txns.take(2))
       assert(unique.domainMetadata == domains.take(2))
+      // A result that passed is checked once per snapshot: later reads return the same object.
+      assert(unique.setTransactions eq unique.setTransactions)
+      assert(unique.domainMetadata eq unique.domainMetadata)
     }
   }
 }

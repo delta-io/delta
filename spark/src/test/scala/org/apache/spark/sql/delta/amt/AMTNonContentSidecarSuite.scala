@@ -41,7 +41,9 @@ import org.apache.spark.sql.Row
  *    read-time checks, on hand-built sidecars that lay a writer-produced checkpoint out as
  *    another writer may (default confs, so the writer itself keeps everything inline);
  *  - the set transaction retention of incremental AMT writes, which must hold the same txns as
- *    the snapshot and a full rewrite.
+ *    the snapshot and a full rewrite;
+ *  - the parallel sidecar write, which overlaps the content tree write and must give the same
+ *    checkpoints as the sequential one, and its failure handling.
  */
 class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
 
@@ -1192,6 +1194,88 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   }
 
 
+  // ---- Parallel write of the non-content sidecars. ----
+
+  private def parallelWrite(enabled: Boolean): (String, String) =
+    DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_PARALLEL_WRITE_ENABLED.key -> enabled.toString
+
+  /**
+   * What a checkpoint holds apart from the random names of its files: the content root's version
+   * and shape, the inline entries, and the type and count tag of each sidecar in order.
+   */
+  private case class CheckpointLayout(
+      contentRoot: (Long, Option[Boolean], Option[Long], Option[Long]),
+      txns: Set[SetTransaction],
+      domainMetadata: Set[DomainMetadata],
+      sidecars: Seq[(Option[String], Option[Long])])
+
+  private def layoutOf(cp: Checkpoint): CheckpointLayout = CheckpointLayout(
+    contentRoot = (cp.contentRoot.version, cp.contentRoot.isIncremental,
+      cp.contentRoot.numLeaves, cp.contentRoot.numRootEntries),
+    txns = cp.txns.toSet,
+    domainMetadata = cp.domainMetadata.toSet,
+    sidecars =
+      cp.sidecars.map(sidecar => (sidecar.`type`, AMTNonContentSidecars.numEntries(sidecar))))
+
+  test("the parallel and the sequential sidecar write give the same checkpoints") {
+    // The same commits and checkpoints on one table per mode; returns the layout of each
+    // checkpoint and the state a fresh snapshot reads after it.
+    def run(
+        parallel: Boolean): Seq[(CheckpointLayout, (Set[SetTransaction], Set[DomainMetadata]))] = {
+      val name = s"amt_sidecar_parallel_same_$parallel"
+      var checkpoints = Seq.empty[(CheckpointLayout, (Set[SetTransaction], Set[DomainMetadata]))]
+      withConf(parallelWrite(parallel)) {
+        withSmallSidecarTable(name) {
+          def checkpointAndState(incremental: Boolean) = {
+            val cp = checkpoint(name, incremental)
+            (layoutOf(cp), reconstructed(freshSnapshot(name)))
+          }
+          commit(name, (1 to 5).map(txn(_)), (1 to 4).map(userDomain(_)))
+          // Writes both kinds.
+          val bothWritten = checkpointAndState(incremental = false)
+          commit(name, Seq(txn(6)))
+          // Rewrites the txn kind and reuses the domain metadata kind.
+          val txnRewritten = checkpointAndState(incremental = true)
+          commit(name, Nil, Seq(userDomain(5)))
+          // Reuses the txn kind and rewrites the domain metadata kind.
+          val domainMetadataRewritten = checkpointAndState(incremental = true)
+          checkpoints = Seq(bothWritten, txnRewritten, domainMetadataRewritten)
+        }
+      }
+      checkpoints
+    }
+    val parallel = run(parallel = true)
+    val sequential = run(parallel = false)
+    assert(parallel == sequential)
+    // Each checkpoint references sidecars of both kinds.
+    parallel.foreach { case (layout, _) =>
+      assert(layout.sidecars.flatMap(_._1).toSet ==
+        Set(SidecarType.Type.Txn, SidecarType.Type.DomainMetadata))
+    }
+  }
+
+  test("write metrics log the sidecar write time") {
+    Seq(true, false).foreach { parallel =>
+      val name = s"amt_sidecar_parallel_metrics_$parallel"
+      withConf(parallelWrite(parallel)) {
+        withSmallSidecarTable(name) {
+          commit(name, (1 to 5).map(txn(_)), (1 to 4).map(userDomain(_)))
+          val (full, fullMetrics) = checkpointWithMetrics(name, incremental = false)
+          commit(name, Seq(txn(6)))
+          val (incremental, incrementalMetrics) = checkpointWithMetrics(name, incremental = true)
+          // Both writes ran a sidecar write job, which takes more than a millisecond.
+          Seq(full -> fullMetrics, incremental -> incrementalMetrics).foreach { case (cp, m) =>
+            val clue = s"parallel = $parallel, incremental = ${m.incremental}"
+            assert(m.numTxnSidecarsWritten > 0, clue)
+            assert(cp.sidecars.nonEmpty, clue)
+            assert(m.sidecarWriteDurationMs > 0L, clue)
+          }
+        }
+      }
+    }
+  }
+
+
   // ---- CLONE and feature drop. ----
 
   test("SHALLOW CLONE never references the source's sidecars") {
@@ -1214,7 +1298,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     }
   }
 
-  test("dropping the AMT feature with sidecars fails cleanly and leaves the table readable") {
+  test("dropping the AMT feature with sidecars keeps every txn and domain") {
     withSmallSidecarTable("amt_sidecar_drop_feature") {
       val name = "amt_sidecar_drop_feature"
       val txns = (1 to 5).map(txn(_))
@@ -1222,23 +1306,12 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       commit(name, txns, domains)
       val cp = checkpoint(name, incremental = false)
       assert(txnSidecars(cp).nonEmpty && dmSidecars(cp).nonEmpty)
-      val versionBeforeDrop = deltaLogForName(name).update().version
 
       val feature = amtTableFeature
-      val ex = intercept[UnsupportedOperationException] {
-        sql(s"ALTER TABLE $name DROP FEATURE '${feature.name}'")
-      }
-      assert(ex.getMessage.contains(
-        s"Dropping the ${feature.name} table feature is not yet supported."),
-        s"Unexpected error: ${ex.getMessage}")
+      sql(s"ALTER TABLE $name DROP FEATURE '${feature.name}'")
 
-      // The drop fails before it commits anything, so the AMT and its sidecars stay in use.
       val snapshot = freshSnapshot(name)
-      assert(snapshot.version == versionBeforeDrop)
-      assert(snapshot.protocol.isFeatureSupported(feature))
-      assert(checkpointAt(deltaLogForName(name), versionBeforeDrop).contains(cp))
-      assertSidecarLayout(name, txnSidecars(cp), SidecarType.Type.Txn, expectedEntries = 5)
-      assertSidecarLayout(name, dmSidecars(cp), SidecarType.Type.DomainMetadata, 4)
+      assert(!snapshot.protocol.isFeatureSupported(feature))
       val (readTxns, readDms) = reconstructed(snapshot)
       assert(readTxns == txns.toSet)
       assert(userDomains(readDms) == domains.toSet)

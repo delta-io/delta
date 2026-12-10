@@ -456,10 +456,13 @@ trait CDCReaderBase extends DeltaLogging {
           // b) data type for common fields remain the same
           // c) metadata schema should not contain field that is nullable=true but the read schema
           //    is nullable=false.
+          // d) read schema should not contain a field that is nullable=false and that the
+          //    metadata schema lacks: data written with the metadata schema has no value for it.
           SchemaUtils.isReadCompatible(
             existingSchema = metadata.schema,
             readSchema = readSchemaSnapshot.schema,
-            forbidTightenNullability = true)
+            forbidTightenNullability = true,
+            forbidAddedNotNullFields = true)
         } else {
           // If the metadata is POST the read schema version, which can happen due to time-travel
           // or simply a divergence between analyzed version and the actual latest
@@ -571,7 +574,8 @@ trait CDCReaderBase extends DeltaLogging {
         SchemaUtils.isReadCompatible(
           existingSchema = metadata.schema,
           readSchema = readSchemaSnapshot.schema,
-          forbidTightenNullability = true)
+          forbidTightenNullability = true,
+          forbidAddedNotNullFields = true)
       } else {
         SchemaUtils.isReadCompatible(
           existingSchema = readSchemaSnapshot.schema,

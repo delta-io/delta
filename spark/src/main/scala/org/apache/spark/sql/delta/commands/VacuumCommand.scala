@@ -27,7 +27,7 @@ import scala.collection.JavaConverters._
 import scala.math.min
 import scala.util.control.NonFatal
 import org.apache.spark.sql.delta._
-import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, FileAction, RemoveFile, SingleAction}
+import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, FileAction, RemoveFile}
 import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
@@ -43,10 +43,11 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.MDC
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{Column, DataFrame, Dataset, Encoder, SparkSession}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.metric.SQLMetrics.createMetric
 import org.apache.spark.sql.functions.{col, count, lit, replace, startswith, substr, sum}
-import org.apache.spark.sql.types.{BooleanType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{BooleanType, CharType, LongType, StringType, StructField, StructType}
 import org.apache.spark.util.{Clock, SerializableConfiguration, SystemClock, Utils}
 
 /**
@@ -91,11 +92,17 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
     implicit val fileNameAndSizeEncoder: Encoder[SerializableFileStatus] =
       org.apache.spark.sql.Encoders.product[SerializableFileStatus]
 
-    // filter out required fields from provided inventory DF
-    val inventorySchema = StructType(
-        inventory.schema.fields.filter(f => INVENTORY_SCHEMA.fields.map(_.name).contains(f.name))
-      )
-    if (inventorySchema != INVENTORY_SCHEMA) {
+    // Only the names and types of the required columns matter. Nullability, comments and column
+    // order are ignored. CHAR columns are rejected: Spark reports them as plain strings, but pads
+    // the values with spaces, so the paths would not match the files on storage.
+    val hasRequiredFields = INVENTORY_SCHEMA.fields.forall { requiredField =>
+      inventory.schema.fields.exists { inventoryField =>
+        inventoryField.name == requiredField.name &&
+          inventoryField.dataType == requiredField.dataType &&
+          !CharVarcharUtils.getRawType(inventoryField.metadata).exists(_.isInstanceOf[CharType])
+      }
+    }
+    if (!hasRequiredFields) {
       throw DeltaErrors.invalidInventorySchema(INVENTORY_SCHEMA.treeString)
     }
 
@@ -862,8 +869,16 @@ trait VacuumCommandImpl extends DeltaCommand {
       eligibleEndCommitVersion: Long,
       relativizeIgnoreError: Option[Boolean]): Dataset[SerializableFileStatus] = {
     import org.apache.spark.sql.delta.implicits._
-    val allActions = new DeltaHistoryManager(snapshot.deltaLog)
-      .getAllCommittedFileActions(eligibleStartCommitVersion, eligibleEndCommitVersion, snapshot)
+    val manifestCommitVersionsHintOpt =
+      if (AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = false)) None
+      else Some(Set.empty[Long])
+    val allActions = snapshot.deltaLog.loadChangesDf(
+      eligibleStartCommitVersion,
+      eligibleEndCommitVersion,
+      snapshot,
+      failOnDataLoss = false,
+      skipNoDataChangeFileActions = false,
+      manifestCommitVersionsHintOpt = manifestCommitVersionsHintOpt)
     val nonCDFFiles = allActions
       .where("remove IS NOT NULL")
       .select(col("remove")
@@ -1078,7 +1093,7 @@ trait VacuumCommandImpl extends DeltaCommand {
 
   /**
    * Returns the protection-set paths for files removed within the retention window, sourced via
-   * [[DeltaHistoryManager.getRemoveFileActions]] rather than from the reconstructed checkpoint
+   * [[DeltaLog.loadChangesDf]] rather than from the reconstructed checkpoint
    * state. Used when
    * [[DeltaSQLConf.VACUUM_PROTECTION_SET_TOMBSTONES_FROM_COMMITS_ENABLED]] is set.
    *
@@ -1112,8 +1127,18 @@ trait VacuumCommandImpl extends DeltaCommand {
     // getValidFilesFromSnapshot. Existing tables may not store canonicalized paths, so check both.
     val canonicalizedBasePath = SparkPath.fromPathString(basePath).urlEncoded
 
-    val tombstones = new DeltaHistoryManager(snapshot.deltaLog)
-      .getRemoveFileActions(startVersion, endVersion, snapshot)
+    val manifestCommitVersionsHintOpt =
+      if (AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = false)) None
+      else Some(Set.empty[Long])
+    val tombstones = snapshot.deltaLog.loadChangesDf(
+        startVersion,
+        endVersion,
+        snapshot,
+        failOnDataLoss = false,
+        skipNoDataChangeFileActions = false,
+        manifestCommitVersionsHintOpt = manifestCommitVersionsHintOpt)
+      .where("remove IS NOT NULL")
+      .select(col("remove").as[RemoveFile])
       .filter(_.delTimestamp >= deleteBeforeTimestamp)
 
     tombstones.mapPartitions { removes =>
