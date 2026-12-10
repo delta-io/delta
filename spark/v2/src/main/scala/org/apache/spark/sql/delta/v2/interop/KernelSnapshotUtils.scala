@@ -78,7 +78,7 @@ private[delta] object KernelSnapshotUtils extends DeltaV2Logging {
       case None =>
         val scan = kernelSnapshot.getScanBuilder.build().asInstanceOf[ScanImpl]
         val scanFileBatches = scan.getScanFiles(engine, false /* includeStats */ )
-        // Kernel's close() can read on, so a failure in it must not replace the limit error.
+        // Kernel's close() can read another batch and fail; keep the limit error primary.
         Utils.tryWithSafeFinally {
           var numFiles = 0L
           while (scanFileBatches.hasNext) {

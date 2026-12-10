@@ -147,12 +147,12 @@ class DeltaV2InitialSnapshotMaxFilesSuite extends StreamTest with DeltaSQLComman
   private def latestVersion(path: String): Long = DeltaLog.forTable(spark, path).update().version
 
   /** Sets numFiles in the CRC file of the latest version, so a test can see which count is used. */
-  private def setCrcNumFiles(path: String, numFiles: Long): Unit = {
+  private def setCrcNumFiles(path: String, crcNumFiles: Long): Unit = {
     val log = DeltaLog.forTable(spark, path)
     val version = log.update().version
     val checksum = log.readChecksum(version).getOrElse(fail(s"No CRC file at version $version"))
     // Kernel rejects a CRC whose numFiles disagrees with its file list, so the list goes too.
-    val patched = JsonUtils.toJson(checksum.copy(numFiles = numFiles, allFiles = None))
+    val patched = JsonUtils.toJson(checksum.copy(numFiles = crcNumFiles, allFiles = None))
     log.store.write(
       FileNames.checksumFile(log.logPath, version), Iterator(patched), overwrite = true,
       log.newDeltaHadoopConf())
@@ -293,7 +293,7 @@ class DeltaV2InitialSnapshotMaxFilesSuite extends StreamTest with DeltaSQLComman
     test(s"a later snapshot with removes and deletion vectors - CRC: $withCrc") {
       withManyFileTable(withCrc, withRemovesAndDvs = true) { (dir, path) =>
         val activeFiles = numFiles - 2
-        assert(latestVersion(path) >= 3)
+        assert(latestVersion(path) == 3)
         val rows = spark.read.format("delta").load(path).count()
         withConnector("V2") {
           withSQLConf(maxFilesKey -> activeFiles.toString) {
@@ -309,12 +309,12 @@ class DeltaV2InitialSnapshotMaxFilesSuite extends StreamTest with DeltaSQLComman
 
   test("the CRC fast path skips the scan") {
     withManyFileTable() { (_, path) =>
-      // A CRC that claims one file: the check passes only if it does not count the 20 files.
-      setCrcNumFiles(path, numFiles = 1)
+      // A CRC that claims one file: the check passes only if it does not count all the files.
+      setCrcNumFiles(path, crcNumFiles = 1)
       val (kernelSnapshot, kernelContext) = loadKernelSnapshot(path)
       assert(kernelSnapshot.getCurrentCrcInfo.get.getNumFiles == 1)
       new DeltaV2Snapshot(kernelSnapshot, kernelContext).failIfMoreFilesThan(maxFiles = 10)
-      // Without the CRC, the scan counts the 20 files.
+      // Without the CRC, the scan counts all the files.
       new File(path, "_delta_log").listFiles().filter(_.getName.endsWith(".crc"))
         .foreach(f => assert(f.delete()))
       val (scannedSnapshot, scannedContext) = loadKernelSnapshot(path)
