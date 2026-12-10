@@ -138,6 +138,14 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
+  val ROW_COMMIT_TIMESTAMPS_ENABLED =
+    buildConf("rowCommitTimestamps.enabled")
+      .internal()
+      .doc("Enables row commit timestamp processing. When disabled, supporting tables do not " +
+        "validate, assign, or expose row commit timestamps.")
+      .booleanConf
+      .createWithDefault(false)
+
   val DELTA_USER_METADATA =
     buildConf("commitInfo.userMetadata")
       .doc("Arbitrary user-defined metadata to include in CommitInfo.")

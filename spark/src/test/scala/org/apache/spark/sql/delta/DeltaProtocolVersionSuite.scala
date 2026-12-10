@@ -160,10 +160,12 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
       assert(log.snapshot.protocol === Protocol(1, 1))
       log.upgradeProtocol(Action.supportedProtocolVersion(
         featuresToExclude =
-          Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features))
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features))
       assert(log.snapshot.protocol === Action.supportedProtocolVersion(
         featuresToExclude =
-          Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features))
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features))
     }
   }
 

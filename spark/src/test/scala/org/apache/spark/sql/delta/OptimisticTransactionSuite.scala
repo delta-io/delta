@@ -251,11 +251,13 @@ class OptimisticTransactionSuite
     concurrentWrites = Seq(
       Action.supportedProtocolVersion(
         featuresToExclude =
-          Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features)),
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features)),
     actions = Seq(
       Action.supportedProtocolVersion(
         featuresToExclude =
-          Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features)))
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features)))
 
   check(
     "taint whole table",
@@ -1112,7 +1114,8 @@ class OptimisticTransactionSuite
       deltaLog.withNewTransaction { txn =>
         val protocol = Action.supportedProtocolVersion(
           featuresToExclude =
-            Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features)
+            Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+              AdaptiveMetadataTableFeatureBase.features)
         val metadata = Metadata(
           schemaString = schema.json,
           partitionColumns = partitionColumns)

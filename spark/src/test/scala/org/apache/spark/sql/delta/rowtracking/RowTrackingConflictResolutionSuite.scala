@@ -190,7 +190,8 @@ class RowTrackingConflictResolutionSuite extends QueryTest
       Action.supportedProtocolVersion(
         // The AMT features are WIP; don't enable them by default in test tables.
         featuresToExclude =
-          Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features)
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features)
         .withFeature(RowTrackingFeature)
     )
 
