@@ -10,9 +10,11 @@ on:
   pull_request:
     branches: [master, branch-*]
 
-# Cancel previous runs when new commits are pushed
+# Cancel superseded runs on the same PR when new commits are pushed. Non-PR runs fall back to
+# the unique run_id and are never cancelled: a push run only diffs its own commits, so if a
+# docs-only push cancelled an in-flight run, that run's code changes would go untested.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 env:
