@@ -1020,7 +1020,7 @@ trait DeltaCDCStreamSuiteBase
       }
       if (rows.nonEmpty) {
         def changeType(row: Row): String = row.getAs[String](CDCReader.CDC_TYPE_COLUMN_NAME)
-        rows.filter(changeType(_) == CDCReader.CDC_TYPE_DELETE_STRING)
+        rows.filter(changeType(_) == CDCReader.CDC_TYPE_DELETE)
           .foreach(row => sinkTable.remove(row.getAs[Long]("id")))
         rows.filter(changeType(_) == CDCReader.CDC_TYPE_INSERT)
           .foreach(row => sinkTable(row.getAs[Long]("id")) = row.getAs[Long]("value"))
