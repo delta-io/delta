@@ -56,7 +56,7 @@ import org.apache.spark.sql.delta.schema.{SchemaMergingUtils, SchemaUtils, Unsup
 import org.apache.spark.sql.delta.sources.{DeltaSourceUtils, DeltaSQLConf}
 import org.apache.spark.sql.delta.stats._
 import org.apache.spark.sql.delta.stats.FileSizeHistogramUtils
-import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, JsonUtils, PartitionUtils, TransactionHelper}
+import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, PartitionUtils, TransactionHelper}
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 import org.apache.spark.sql.util.ScalaExtensions._
 import io.delta.storage.commit._
@@ -983,12 +983,8 @@ trait OptimisticTransactionImpl extends TransactionHelper
   /**
    * Updates the metadata of the target table in an effective REPLACE command. Note that replacing
    * a table is similar to dropping a table and then recreating it. However, the backing catalog
-   * object does not change. For now, for Coordinated Commit tables, this function retains the
-   * coordinator details (and other associated Coordinated Commits properties) from the original
-   * table during a REPLACE. And if the table had a coordinator, existing ICT properties are also
-   * retained; otherwise, default ICT properties are included.
-   * TODO (YumingxuanGuo): Remove this once the exact semantic on default Coordinated Commits
-   *   configurations is finalized.
+   * object does not change. Preserve its UC table ID.
+   * For catalog-managed tables, also retain the existing ICT properties.
    */
   def updateMetadataForNewTableInReplace(metadata: Metadata): Unit = {
     assert(!metadata.configuration.contains(UCCommitCoordinatorClient.UC_TABLE_ID_KEY),
@@ -998,12 +994,9 @@ trait OptimisticTransactionImpl extends TransactionHelper
       snapshot.metadata.configuration.filter { case (k, v) =>
         k == UCCommitCoordinatorClient.UC_TABLE_ID_KEY
       }
-    // Extract the existing Coordinated Commits configurations and ICT dependency configurations
-    // from the existing table metadata.
-    val existingCCConfs =
-      CoordinatedCommitsUtils.getExplicitCCConfigurations(snapshot.metadata.configuration)
+    // Extract the existing ICT dependency configurations from the existing table metadata.
     val existingICTConfs =
-      CoordinatedCommitsUtils.getExplicitICTConfigurations(snapshot.metadata.configuration)
+      CatalogManagedTableUtils.getExplicitICTConfigurations(snapshot.metadata.configuration)
     val existingQoLConfs =
       CoordinatedCommitsUtils.getExplicitQoLConfigurations(snapshot.metadata.configuration)
     val oldMappingMode = snapshot.metadata.columnMappingMode
@@ -1016,11 +1009,9 @@ trait OptimisticTransactionImpl extends TransactionHelper
     }
     // Update the metadata.
     updateMetadataForNewTable(metadata)
-    // Now the `txn.metadata` contains all the command-specified properties and all the default
-    // properties. The latter might still contain Coordinated Commits configurations, so we need
-    // to remove them and retain the Coordinated Commits configurations from the existing table.
-    val newConfsWithoutCC = newMetadata.get.configuration --
-      CoordinatedCommitsUtils.TABLE_PROPERTY_KEYS
+    val _newMetadata = newMetadata.getOrElse {
+      throw new IllegalStateException("newMetadata is empty after updateMetadataForNewTable")
+    }
     // An AMT table cannot keep a QoL feature that AMT is incompatible with (e.g. v2Checkpoint).
     val amtIncompatibleQoLKeys = if (AMTUtils.amtRequested(metadata.configuration)) {
       CatalogManagedTableUtils.QOL_TABLE_FEATURES_AND_PROPERTIES.collect {
@@ -1031,21 +1022,20 @@ trait OptimisticTransactionImpl extends TransactionHelper
       Set.empty[String]
     }
     val existingQoLConfsToRetain = existingQoLConfs.filterNot { case (key, _) =>
-      newConfsWithoutCC.contains(key) || amtIncompatibleQoLKeys.contains(key)
+      _newMetadata.configuration.contains(key) || amtIncompatibleQoLKeys.contains(key)
     }
     var newConfs: Map[String, String] =
-      newConfsWithoutCC ++ existingCCConfs ++ existingQoLConfsToRetain ++ existingUCTableIdConf
+      _newMetadata.configuration ++ existingQoLConfsToRetain ++ existingUCTableIdConf
     // We also need to retain the existing ICT dependency configurations, but only when the
-    // existing table does have Coordinated Commits configurations or Catalog-Managed enabled.
-    // Otherwise, we treat the ICT configurations the same as any other configurations,
-    // by merging them from the default.
+    // existing table is Catalog-managed. Otherwise, we treat the ICT configurations the same
+    // as any other configurations, by merging them from the default.
     val isCatalogManagedEnabledBeforeReplace = snapshot.protocol
       .readerAndWriterFeatureNames.contains(CatalogManagedTableFeature.name)
-    if (existingCCConfs.nonEmpty || isCatalogManagedEnabledBeforeReplace) {
-      val newConfsWithoutICT = newConfs -- CoordinatedCommitsUtils.ICT_TABLE_PROPERTY_KEYS
+    if (isCatalogManagedEnabledBeforeReplace) {
+      val newConfsWithoutICT = newConfs -- CatalogManagedTableUtils.ICT_TABLE_PROPERTY_KEYS
       newConfs = newConfsWithoutICT ++ existingICTConfs
     }
-    newMetadata = Some(newMetadata.get.copy(configuration = newConfs))
+    newMetadata = Some(_newMetadata.copy(configuration = newConfs))
   }
 
   /**
@@ -1146,9 +1136,8 @@ trait OptimisticTransactionImpl extends TransactionHelper
    */
   private def getMetadataWithDependentFeaturesEnabled(
       metadata: Metadata, protocols: Seq[Protocol]): Metadata = {
-    if (DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.fromMetaData(metadata).isDefined ||
-        protocols.exists(_.readerAndWriterFeatureNames.contains(CatalogManagedTableFeature.name))) {
-      // coordinated-commits/catalog-managed require ICT to be enabled as per the spec.
+    if (protocols.exists(_.readerAndWriterFeatureNames.contains(CatalogManagedTableFeature.name))) {
+      // Catalog-managed tables require ICT to be enabled as per the spec.
       // If ICT is just in Protocol and not in Metadata,
       // then it is in a 'supported' state but not enabled.
       // In order to enable ICT, we have to set the table property in Metadata.
@@ -2102,9 +2091,8 @@ trait OptimisticTransactionImpl extends TransactionHelper
         lastManifestCommit = AMTUtils.carriedLastManifestCommit(snapshot, protocol))
 
       val firstAttemptVersion = getFirstAttemptVersion
-      val metadataUpdatedWithCoordinatedCommitsInfo = updateMetadataWithCoordinatedCommitsConfs()
       val metadataUpdatedWithIctInfo = updateMetadataWithInCommitTimestamp(commitInfo)
-      if (metadataUpdatedWithIctInfo || metadataUpdatedWithCoordinatedCommitsInfo) {
+      if (metadataUpdatedWithIctInfo) {
         preparedActions = preparedActions.map {
           case _: Metadata => metadata
           case other => other
@@ -2195,47 +2183,6 @@ trait OptimisticTransactionImpl extends TransactionHelper
     true
   }
 
-  /**
-   * This method makes the necessary changes to Metadata based on coordinated-commits: If the table
-   * is being converted from file-system to coordinated commits, then it registers the table with
-   * the commit-coordinator and updates the Metadata with the necessary configuration information
-   * from the commit-coordinator.
-   *
-   * @return A boolean which represents whether we have updated the table Metadata with
-   *         coordinated-commits information. If no changed were made, returns false.
-   */
-  protected def updateMetadataWithCoordinatedCommitsConfs(): Boolean = {
-    validateCoordinatedCommitsConfInMetadata(newMetadata)
-    val newCoordinatedCommitsTableConfOpt =
-      registerTableForCoordinatedCommitsIfNeeded(metadata)
-    val newCoordinatedCommitsTableConf = newCoordinatedCommitsTableConfOpt.getOrElse {
-      return false
-    }
-
-    // FS to CC conversion
-    val finalMetadata = metadata
-    val coordinatedCommitsTableConfJson = JsonUtils.toJson(newCoordinatedCommitsTableConf)
-    val extraKVConf =
-      DeltaConfigs.COORDINATED_COMMITS_TABLE_CONF.key -> coordinatedCommitsTableConfJson
-    newMetadata = Some(finalMetadata.copy(
-      configuration = finalMetadata.configuration + extraKVConf))
-    true
-  }
-
-  protected def validateCoordinatedCommitsConfInMetadata(newMetadataOpt: Option[Metadata]): Unit = {
-    // Validate that the [[DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF]] is json parse-able.
-    // Also do this validation if this table property has changed.
-    newMetadataOpt
-      .filter { newMetadata =>
-        val newCoordinatedCommitsConf =
-          newMetadata.configuration.get(DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.key)
-        val oldCoordinatedCommitsConf =
-          snapshot.metadata.configuration.get(DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.key)
-        newCoordinatedCommitsConf != oldCoordinatedCommitsConf
-      }.foreach(DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.fromMetaData)
-  }
-
-
   /** Whether to skip recording the commit in DeltaLog */
   protected def skipRecordingEmptyCommitAllowed(isolationLevelToUse: IsolationLevel): Boolean = {
     if (!spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_SKIP_RECORDING_EMPTY_COMMITS)) {
@@ -2324,7 +2271,6 @@ trait OptimisticTransactionImpl extends TransactionHelper
         lastManifestCommit = AMTUtils.carriedLastManifestCommit(snapshot, protocol))
 
       val assertDeletionVectorWellFormed = getAssertDeletionVectorWellFormedFunc(spark, op)
-      updateMetadataWithCoordinatedCommitsConfs()
       updateMetadataWithInCommitTimestamp(commitInfo)
 
       // Precompute NOT NULL partition columns for validation during action processing
@@ -2567,70 +2513,6 @@ trait OptimisticTransactionImpl extends TransactionHelper
     t
   }
 
-  /**
-   * This method registers the table with the commit-coordinator via the [[CommitCoordinatorClient]]
-   * if the table is transitioning from file-system based table to coordinated-commits table.
-   * @param finalMetadata the effective [[Metadata]] of the table. Note that this refers to the
-   *                      new metadata if this commit is updating the table Metadata.
-   * @return The new coordinated-commits table metadata if the table is transitioning from
-   *         file-system based table to coordinated-commits table. Otherwise, None.
-   *         This metadata should be added to the [[Metadata.configuration]] before doing the
-   *         commit.
-   */
-  protected def registerTableForCoordinatedCommitsIfNeeded(
-      finalMetadata: Metadata): Option[Map[String, String]] = {
-    val (oldOwnerName, oldOwnerConf) =
-      CoordinatedCommitsUtils.getCoordinatedCommitsConfs(snapshot.metadata)
-    var newCoordinatedCommitsTableConf: Option[Map[String, String]] = None
-    if (finalMetadata.configuration != snapshot.metadata.configuration || snapshot.version == -1L) {
-      val newCommitCoordinatorClientOpt = CoordinatedCommitsUtils.getCommitCoordinatorClient(
-        spark, deltaLog, finalMetadata, failIfImplUnavailable = true)
-      (newCommitCoordinatorClientOpt, readSnapshotTableCommitCoordinatorClientOpt) match {
-        case (Some(newCommitCoordinatorClient), None) =>
-          // FS -> CC conversion
-          val (commitCoordinatorName, commitCoordinatorConf) =
-            CoordinatedCommitsUtils.getCoordinatedCommitsConfs(finalMetadata)
-          logInfo(log"Table ${MDC(DeltaLogKeys.PATH, logPath)} transitioning from " +
-            log"file-system based table to coordinated-commits table: " +
-            log"[commit-coordinator: ${MDC(DeltaLogKeys.COORDINATOR_NAME, commitCoordinatorName)}" +
-            log", conf: ${MDC(DeltaLogKeys.COORDINATOR_CONF, commitCoordinatorConf)}]")
-          val tableIdentifierOpt =
-            CoordinatedCommitsUtils.toCCTableIdentifier(catalogTable.map(_.identifier))
-          newCoordinatedCommitsTableConf = Some(newCommitCoordinatorClient.registerTable(
-            logPath,
-            tableIdentifierOpt,
-            readVersion,
-            finalMetadata,
-            protocol).asScala.toMap)
-        case (None, Some(readCommitCoordinatorClient)) =>
-          // CC -> FS conversion
-          val (newOwnerName, newOwnerConf) =
-            CoordinatedCommitsUtils.getCoordinatedCommitsConfs(snapshot.metadata)
-          logInfo(log"Table ${MDC(DeltaLogKeys.PATH, logPath)} transitioning from " +
-            log"coordinated-commits table to file-system table: " +
-            log"[commit-coordinator: ${MDC(DeltaLogKeys.COORDINATOR_NAME, newOwnerName)}, " +
-            log"conf: ${MDC(DeltaLogKeys.COORDINATOR_CONF, newOwnerConf)}]")
-        case (Some(newCommitCoordinatorClient), Some(readCommitCoordinatorClient))
-            if !readCommitCoordinatorClient.semanticsEquals(newCommitCoordinatorClient) =>
-          // CC1 -> CC2 conversion is not allowed.
-          // In order to transfer the table from one commit-coordinator to another, transfer the
-          // table from current commit-coordinator to filesystem first and then filesystem to the
-          // commit-coordinator.
-          val (newOwnerName, newOwnerConf) =
-            CoordinatedCommitsUtils.getCoordinatedCommitsConfs(finalMetadata)
-          val message = s"Transition of table ${logPath} from one commit-coordinator to" +
-            s" another commit-coordinator is not allowed: [old commit-coordinator: $oldOwnerName," +
-            s" new commit-coordinator: $newOwnerName, old commit-coordinator conf: $oldOwnerConf," +
-            s" new commit-coordinator conf: $newOwnerConf]."
-          throw new IllegalStateException(message)
-        case _ =>
-          // no owner change
-          ()
-      }
-    }
-    newCoordinatedCommitsTableConf
-  }
-
   /** Update the table now that the commit has been made, and write a checkpoint. */
   protected def updateAndCheckpoint(
       spark: SparkSession,
@@ -2775,15 +2657,9 @@ trait OptimisticTransactionImpl extends TransactionHelper
     // `assertMetadata` call above.
     performCdcColumnMappingCheck(finalActions, op)
 
-    // Ensure Commit Directory exists when coordinated commits is enabled on an existing table.
-    lazy val isFsToCcConversion = snapshot.metadata.coordinatedCommitsCoordinatorName.isEmpty &&
-      newMetadata.flatMap(_.coordinatedCommitsCoordinatorName).nonEmpty
-    val shouldCreateLogDirs = snapshot.version == -1 || isFsToCcConversion
-    if (shouldCreateLogDirs) {
-      deltaLog.createLogDirectoriesIfNotExists()
-    }
-
     if (snapshot.version == -1) {
+      // Ensure the log and staged-commit directories exist for every table's first commit.
+      deltaLog.createLogDirectoriesIfNotExists()
       // If this is the first commit and no protocol is specified, initialize the protocol version.
       if (!finalActions.exists(_.isInstanceOf[Protocol])) {
         finalActions = protocol +: finalActions
@@ -3048,9 +2924,6 @@ trait OptimisticTransactionImpl extends TransactionHelper
         amtSnapshotId,
         snapshot,
         currentTransactionInfo.op)
-      val isFsToCcCommit =
-        snapshot.metadata.coordinatedCommitsCoordinatorName.isEmpty &&
-          metadata.coordinatedCommitsCoordinatorName.nonEmpty
       val maxRetryAttempts = spark.conf.get(DeltaSQLConf.DELTA_MAX_RETRY_COMMIT_ATTEMPTS)
       val maxNonConflictRetryAttempts =
         spark.conf.get(DeltaSQLConf.DELTA_MAX_NON_CONFLICT_RETRY_COMMIT_ATTEMPTS)
@@ -3147,10 +3020,6 @@ trait OptimisticTransactionImpl extends TransactionHelper
           }
           return (commitVersion, postCommitSnapshot, updatedUnpreparedCurrentTransactionInfo)
         } catch {
-          case _: FileAlreadyExistsException if isFsToCcCommit =>
-            // Don't retry if this commit tries to upgrade the table from filesystem to managed
-            // commits and the first attempt failed due to a conflict.
-            throw DeltaErrors.concurrentWriteException(conflictingCommit = None)
           case _: FileAlreadyExistsException
             if readSnapshotTableCommitCoordinatorClientOpt.isEmpty =>
             // For filesystem based tables, we use LogStore to do the commit. On a conflict,
