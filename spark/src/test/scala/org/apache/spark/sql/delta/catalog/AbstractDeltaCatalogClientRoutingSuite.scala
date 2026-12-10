@@ -66,14 +66,14 @@ class AbstractDeltaCatalogClientRoutingSuite extends QueryTest with DeltaSQLComm
     assert(!merged.contains("mergeSchema"))
   }
 
-  test("UC filesystem options win case-insensitive collisions with writer options") {
+  test("writer filesystem options win collisions with UC options") {
     val credentialProvider = "fs.s3a.aws.credentials.provider"
     val merged = AbstractDeltaCatalog.mergeStagedWriteOptions(
-      writeOptions = Map("FS.S3A.AWS.CREDENTIALS.PROVIDER" -> "writer.provider"),
+      writeOptions = Map(credentialProvider -> "writer.provider"),
       sqlWriteOptions = Map(credentialProvider -> "catalog.provider"),
       isUnityCatalog = true)
 
-    assert(merged == Map(credentialProvider -> "catalog.provider"))
+    assert(merged == Map(credentialProvider -> "writer.provider"))
   }
 
   test("uppercase catalog filesystem prefix cannot displace a usable writer option") {

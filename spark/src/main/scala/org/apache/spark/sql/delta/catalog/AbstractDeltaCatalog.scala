@@ -1542,10 +1542,7 @@ object AbstractDeltaCatalog {
     val sqlFileSystemOptions = sqlWriteOptions.filter { case (key, _) =>
       isFileSystemOption(key)
     }
-    val sqlKeys = sqlFileSystemOptions.keySet.map(_.toLowerCase(Locale.ROOT))
-    writeOptions.filterNot { case (key, _) =>
-      sqlKeys.contains(key.toLowerCase(Locale.ROOT))
-    } ++ sqlFileSystemOptions
+    sqlFileSystemOptions ++ writeOptions
   }
 }
 
