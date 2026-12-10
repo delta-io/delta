@@ -22,6 +22,7 @@ import java.sql.Timestamp
 import org.apache.spark.sql.delta.DeltaLog
 
 import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
@@ -233,6 +234,102 @@ private[read] trait DeltaV2MetadataReadE2ETests {
             assertExpectedScan(dataOnly, s"$label user metadata columns")
           }
         }
+      }
+    }
+  }
+
+  /**
+   * Creates a row-tracking table with column mapping, inserts three rows into a single file and
+   * then updates one of them. Deletion vectors are disabled so the UPDATE rewrites the file and
+   * physically materializes the row id and row commit version columns for every surviving row.
+   * The body gets the row ids by `id` captured before the UPDATE and the commit version of the
+   * UPDATE.
+   */
+  private def withUpdatedRowTrackingTable(
+      table: String,
+      columnMappingMode: String)(body: (Map[Long, Long], Long) => Unit): Unit = {
+    withTable(table) {
+      withV1Mode {
+        sql(s"CREATE TABLE $table (id LONG, name STRING) USING $tableProvider " +
+          s"TBLPROPERTIES ('delta.enableRowTracking' = 'true', " +
+          s"'delta.enableDeletionVectors' = 'false', " +
+          s"'delta.columnMapping.mode' = '$columnMappingMode')")
+        withSQLConf("spark.sql.leafNodeDefaultParallelism" -> "1") {
+          sql(s"INSERT INTO $table VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Charlie')")
+        }
+      }
+      val rowIdsBeforeUpdate = withV1Mode {
+        sql(s"SELECT id, _metadata.row_id FROM $table").collect()
+          .map(row => row.getLong(0) -> row.getLong(1)).toMap
+      }
+      val updateVersion = withV1Mode {
+        sql(s"UPDATE $table SET name = 'Updated' WHERE id = 1")
+        sql(s"DESCRIBE HISTORY $table LIMIT 1").select("version").head().getLong(0)
+      }
+      DeltaLog.clearCache()
+      body(rowIdsBeforeUpdate, updateVersion)
+    }
+  }
+
+  // After an UPDATE the row id and row commit version are stored in the Parquet files instead of
+  // being derived from baseRowId / the default commit version. That exercises the materialized
+  // helper columns, which column mapping has to read by their physical names.
+  Seq("name", "id").foreach { columnMappingMode =>
+    test(s"row tracking fields after UPDATE match V1 with column mapping mode $columnMappingMode") {
+      val table = s"v2_scan_e2e_metadata_update_$columnMappingMode"
+      withUpdatedRowTrackingTable(table, columnMappingMode) { (rowIdsBeforeUpdate, updateVersion) =>
+        val query =
+          s"SELECT id, name, _metadata.row_id, _metadata.row_commit_version FROM $table"
+        val expected = withV1Mode(sql(query).collect().toSeq)
+        DeltaLog.clearCache()
+
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assertExpectedScan(df, s"row tracking after UPDATE with $columnMappingMode mapping")
+
+        // The values must also be right, not just equal to V1: row ids survive the UPDATE, only
+        // the updated row gets the new commit version and the others keep the old one.
+        val rows = df.collect().map(row => row.getLong(0) -> row).toMap
+        assert(rows.keySet == Set(1L, 2L, 3L))
+        rows.foreach { case (id, row) =>
+          assert(row.getLong(2) == rowIdsBeforeUpdate(id), s"row_id changed for id $id: $row")
+          val expectedVersion = if (id == 1L) updateVersion else updateVersion - 1
+          assert(row.getLong(3) == expectedVersion, s"unexpected row_commit_version: $row")
+        }
+        assert(rows(1L).getString(1) == "Updated")
+      }
+    }
+
+    test(s"streaming row tracking fields after UPDATE match V1 " +
+        s"with column mapping mode $columnMappingMode") {
+      val table = s"v2_scan_e2e_metadata_stream_$columnMappingMode"
+      withUpdatedRowTrackingTable(table, columnMappingMode) { (_, updateVersion) =>
+        // Start at the UPDATE commit so the stream reads the rewritten file, whose row tracking
+        // columns are materialized. ignoreChanges lets a stream consume a commit with removes.
+        def runStream(label: String): (Seq[Row], QueryExecution) = {
+          val queryName = s"v2_scan_e2e_metadata_stream_${columnMappingMode}_$label"
+          var result: (Seq[Row], QueryExecution) = null
+          withTempView(queryName) {
+            val stream = spark.readStream
+              .option("startingVersion", updateVersion.toString)
+              .option("ignoreChanges", "true")
+              .table(table)
+              .selectExpr("id", "name", "_metadata.row_id", "_metadata.row_commit_version")
+            result = runStreamToCompletion(stream, queryName)
+          }
+          result
+        }
+
+        val (v1Rows, _) = withV1Mode(runStream("v1"))
+        DeltaLog.clearCache()
+        val (v2Rows, v2Execution) = runStream("v2")
+
+        assert(v2Rows.size == 3, s"expected three rows, got $v2Rows")
+        assert(v2Rows.toSet == v1Rows.toSet, s"V2 $v2Rows did not match V1 $v1Rows")
+        assert(v2Rows.forall(row => !row.isNullAt(2) && !row.isNullAt(3)), s"got nulls: $v2Rows")
+        assertExpectedStreamingScan(
+          v2Execution,
+          s"streaming row tracking after UPDATE with $columnMappingMode mapping")
       }
     }
   }

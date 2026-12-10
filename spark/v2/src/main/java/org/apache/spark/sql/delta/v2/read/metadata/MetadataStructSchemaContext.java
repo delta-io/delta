@@ -165,9 +165,16 @@ public class MetadataStructSchemaContext implements Serializable {
     boolean rowCommitVersionRequested =
         containsField(prunedMetadata, ROW_COMMIT_VERSION_FIELD_NAME);
 
-    // The materialized helper columns are tagged with Delta's row-tracking column metadata so
-    // column mapping (name / id mode) treats them as internal fields instead of trying to resolve
-    // them against the table schema; they are always read by their physical name.
+    // Tag the materialized row-tracking helper columns with Delta's row-tracking column metadata.
+    //
+    // Why V2 needs this and V1 does not: V1 plans `_metadata.row_id` and
+    // `_metadata.row_commit_version` through Spark's FileSourceStrategy, which builds the helper
+    // attributes from RowTracking.createMetadataStructFields. Those attributes already carry the
+    // metadata, so DeltaColumnMapping.isInternalField recognizes them. V2 builds the Parquet read
+    // schema here itself, so the metadata must be attached explicitly. Without it, column mapping
+    // (name / id mode) tries to resolve the helper columns against the table schema and fails with
+    // DELTA_CANNOT_RESOLVE_COLUMN. With it, they are treated as internal fields and read directly
+    // by their physical names.
     StructType augmented = baseSchema;
     int materializedRowIdIdx = -1;
     int rowIndexIdx = -1;
