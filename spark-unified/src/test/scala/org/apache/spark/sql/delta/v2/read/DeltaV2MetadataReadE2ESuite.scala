@@ -300,35 +300,36 @@ private[read] trait DeltaV2MetadataReadE2ETests {
       }
     }
 
-    test(s"streaming row tracking fields after UPDATE match V1 " +
-        s"with column mapping mode $columnMappingMode") {
+    // V1 streaming does not expose `_metadata.row_id` (see DeltaV2SourceRowTrackingSuite), so there
+    // is nothing to compare against. The expected values are spelled out instead.
+    test(s"streaming row tracking fields after UPDATE with column mapping mode " +
+        s"$columnMappingMode") {
       val table = s"v2_scan_e2e_metadata_stream_$columnMappingMode"
-      withUpdatedRowTrackingTable(table, columnMappingMode) { (_, updateVersion) =>
+      withUpdatedRowTrackingTable(table, columnMappingMode) { (rowIdsBeforeUpdate, updateVersion) =>
         // Start at the UPDATE commit so the stream reads the rewritten file, whose row tracking
         // columns are materialized. ignoreChanges lets a stream consume a commit with removes.
-        def runStream(label: String): (Seq[Row], QueryExecution) = {
-          val queryName = s"v2_scan_e2e_metadata_stream_${columnMappingMode}_$label"
-          var result: (Seq[Row], QueryExecution) = null
-          withTempView(queryName) {
-            val stream = spark.readStream
-              .option("startingVersion", updateVersion.toString)
-              .option("ignoreChanges", "true")
-              .table(table)
-              .selectExpr("id", "name", "_metadata.row_id", "_metadata.row_commit_version")
-            result = runStreamToCompletion(stream, queryName)
-          }
-          result
+        val queryName = s"v2_scan_e2e_metadata_stream_${columnMappingMode}_sink"
+        var result: (Seq[Row], QueryExecution) = null
+        withTempView(queryName) {
+          val stream = spark.readStream
+            .option("startingVersion", updateVersion.toString)
+            .option("ignoreChanges", "true")
+            .table(table)
+            .selectExpr("id", "name", "_metadata.row_id", "_metadata.row_commit_version")
+          result = runStreamToCompletion(stream, queryName)
         }
+        val (rows, execution) = result
 
-        val (v1Rows, _) = withV1Mode(runStream("v1"))
-        DeltaLog.clearCache()
-        val (v2Rows, v2Execution) = runStream("v2")
-
-        assert(v2Rows.size == 3, s"expected three rows, got $v2Rows")
-        assert(v2Rows.toSet == v1Rows.toSet, s"V2 $v2Rows did not match V1 $v1Rows")
-        assert(v2Rows.forall(row => !row.isNullAt(2) && !row.isNullAt(3)), s"got nulls: $v2Rows")
+        // Row ids survive the UPDATE; only the updated row gets the new commit version.
+        val expected = Seq(
+          Row(1L, "Updated", rowIdsBeforeUpdate(1L), updateVersion),
+          Row(2L, "Bob", rowIdsBeforeUpdate(2L), updateVersion - 1),
+          Row(3L, "Charlie", rowIdsBeforeUpdate(3L), updateVersion - 1))
+        assert(
+          rows.sortBy(_.getLong(0)) == expected,
+          s"unexpected streaming rows: $rows, expected $expected")
         assertExpectedStreamingScan(
-          v2Execution,
+          execution,
           s"streaming row tracking after UPDATE with $columnMappingMode mapping")
       }
     }

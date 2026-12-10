@@ -25,8 +25,8 @@ import org.apache.spark.sql.Row
  * Covers the `CHANGES` (read-time CDF) read path on column-mapped, row-tracked tables.
  *
  * Spark's batch changelog post-processing reads `_metadata.row_id` and
- * `_metadata.row_commit_version` from the V2 scan to remove carry-over rows and to detect updates,
- * so those helper columns must be readable when column mapping is enabled.
+ * `_metadata.row_commit_version` from the V2 scan to remove carry-over rows, so those helper
+ * columns must be readable when column mapping is enabled.
  */
 class DeltaV2ChangesRowTrackingE2ESuite extends DeltaV2ScanE2ETestUtils {
 
@@ -49,16 +49,16 @@ class DeltaV2ChangesRowTrackingE2ESuite extends DeltaV2ScanE2ETestUtils {
 
         withSQLConf(DeltaSQLConf.DELTA_CHANGELOG_V2_ENABLED.key -> "true") {
           // The UPDATE rewrote all three rows, but only id = 1 changed. Spark drops the carry-over
-          // rows (ids 2 and 3) because their materialized row_commit_version is unchanged, and
-          // pairs the delete and insert of id = 1 into an update through the shared row_id.
+          // rows (ids 2 and 3) because their materialized row_commit_version is unchanged, which
+          // leaves the delete and insert of id = 1. Updates are not computed by default.
           val df = sql(
             s"SELECT id, name, _change_type, _commit_version " +
               s"FROM $table CHANGES FROM VERSION 2 TO VERSION 2")
           checkAnswer(
             df,
             Seq(
-              Row(1L, "Alice", "update_preimage", 2L),
-              Row(1L, "Updated", "update_postimage", 2L)))
+              Row(1L, "Alice", "delete", 2L),
+              Row(1L, "Updated", "insert", 2L)))
         }
       }
     }
