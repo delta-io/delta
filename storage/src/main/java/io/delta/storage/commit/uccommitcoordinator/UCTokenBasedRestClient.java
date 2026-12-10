@@ -265,12 +265,11 @@ public class UCTokenBasedRestClient implements UCClient {
     try {
       RestGetCommitsResponse restGetCommitsResponse =
         executeHttpRequest(httpRequest, getCommitsRequest, RestGetCommitsResponse.class);
-      Path basePath = CoordinatedCommitsUtils.commitDirPath(CoordinatedCommitsUtils.logDirPath(
-        new Path(tableUri)));
+      Path logPath = CoordinatedCommitsUtils.logDirPath(new Path(tableUri));
       List<Commit> commits = new ArrayList<>();
       if (restGetCommitsResponse.commits != null) {
         for (CommitInfo commitInfo : restGetCommitsResponse.commits) {
-          commits.add(CommitInfo.toCommit(commitInfo, basePath));
+          commits.add(CommitInfo.toCommit(commitInfo, logPath));
         }
       }
       return new GetCommitsResponse(commits, restGetCommitsResponse.latestTableVersion);
