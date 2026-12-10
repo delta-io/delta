@@ -1542,6 +1542,8 @@ object AbstractDeltaCatalog {
     val sqlFileSystemOptions = sqlWriteOptions.filter { case (key, _) =>
       isFileSystemOption(key)
     }
+    // UC filesystem options fill missing keys; an explicit writer option wins on exact-key
+    // collisions, matching DeltaFileSystemOptions.buildFsOptions.
     sqlFileSystemOptions ++ writeOptions
   }
 }
