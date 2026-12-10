@@ -31,7 +31,6 @@ import org.apache.spark.sql.delta.schema.SchemaMergingUtils
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
-import org.apache.spark.sql.delta.util.FileNames
 
 import org.apache.spark.internal.config.ConfigEntry
 import org.apache.spark.sql.{Dataset, SparkSession}
@@ -272,14 +271,15 @@ sealed trait RemovableFeature { self: TableFeature =>
     }
 
     // Check if commits between 0 version and toVersion contain any traces of the feature.
-    val allHistoricalDeltaFiles = deltaLog
-      .getChangeLogFiles(startVersion = 0, catalogTableOpt = table.catalogTable)
-      .takeWhile { case (version, _) => version <= toVersion }
-      .map { case (_, file) => file }
-      .filter(FileNames.isDeltaFile)
-      .toSeq
-    DeltaLogFileIndex(DeltaLogFileIndex.COMMIT_FILE_FORMAT, allHistoricalDeltaFiles)
-      .exists(i => containsFeatureTraces(deltaLog.loadIndex(i, Action.logSchema).as[SingleAction]))
+    containsFeatureTraces(deltaLog.loadChangesDf(
+      startVersion = 0,
+      endVersion = toVersion,
+      snapshot = downgradeTxnReadSnapshot,
+      failOnDataLoss = false,
+      skipNoDataChangeFileActions = false,
+      manifestCommitVersionsHintOpt = None)
+      .drop(DeltaLogFileIndex.COMMIT_VERSION_COLUMN)
+      .as[SingleAction])
   }
 
   /** Returns whether a dataset of actions contains any trace of this feature. */
