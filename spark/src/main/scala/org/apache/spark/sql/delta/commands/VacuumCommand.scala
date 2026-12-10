@@ -43,10 +43,11 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.MDC
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{Column, DataFrame, Dataset, Encoder, SparkSession}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.metric.SQLMetrics.createMetric
 import org.apache.spark.sql.functions.{col, count, lit, replace, startswith, substr, sum}
-import org.apache.spark.sql.types.{BooleanType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{BooleanType, CharType, LongType, StringType, StructField, StructType}
 import org.apache.spark.util.{Clock, SerializableConfiguration, SystemClock, Utils}
 
 /**
@@ -91,11 +92,17 @@ object VacuumCommand extends VacuumCommandImpl with Serializable {
     implicit val fileNameAndSizeEncoder: Encoder[SerializableFileStatus] =
       org.apache.spark.sql.Encoders.product[SerializableFileStatus]
 
-    // filter out required fields from provided inventory DF
-    val inventorySchema = StructType(
-        inventory.schema.fields.filter(f => INVENTORY_SCHEMA.fields.map(_.name).contains(f.name))
-      )
-    if (inventorySchema != INVENTORY_SCHEMA) {
+    // Only the names and types of the required columns matter. Nullability, comments and column
+    // order are ignored. CHAR columns are rejected: Spark reports them as plain strings, but pads
+    // the values with spaces, so the paths would not match the files on storage.
+    val hasRequiredFields = INVENTORY_SCHEMA.fields.forall { requiredField =>
+      inventory.schema.fields.exists { inventoryField =>
+        inventoryField.name == requiredField.name &&
+          inventoryField.dataType == requiredField.dataType &&
+          !CharVarcharUtils.getRawType(inventoryField.metadata).exists(_.isInstanceOf[CharType])
+      }
+    }
+    if (!hasRequiredFields) {
       throw DeltaErrors.invalidInventorySchema(INVENTORY_SCHEMA.treeString)
     }
 

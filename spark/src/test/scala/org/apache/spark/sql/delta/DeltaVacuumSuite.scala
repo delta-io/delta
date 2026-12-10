@@ -663,6 +663,116 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
     }
   }
 
+  test("inventory schema validation ignores nullability, metadata, and field order") {
+    withTempDir { tempDir =>
+      val basePath = new Path(tempDir.toURI).toString
+      val commentMetadata =
+        new MetadataBuilder().putString("comment", "inventory column").build()
+      // The four required columns, but reordered, not nullable and with a comment.
+      val inventorySchema = StructType(Seq(
+        StructField(
+          "modificationTime", LongType, nullable = false, metadata = commentMetadata),
+        StructField("path", StringType, nullable = false, metadata = commentMetadata),
+        StructField("isDir", BooleanType, nullable = false, metadata = commentMetadata),
+        StructField("length", LongType, nullable = false, metadata = commentMetadata)
+      ))
+      val inventory = spark.createDataFrame(
+        spark.sparkContext.parallelize(Seq(Row(111L, s"$basePath/a.parquet", false, 1001L))),
+        inventorySchema)
+
+      val files = VacuumCommand.getFilesFromInventory(
+        basePath,
+        partitionColumns = Seq.empty,
+        inventory = inventory,
+        shouldIcebergMetadataDirBeHidden = true).collect()
+
+      // Each value must still land in the right field after the reordering.
+      assert(files.length == 1)
+      assert(files.head.path == "a.parquet")
+      assert(files.head.length == 1001L)
+      assert(!files.head.isDir)
+      assert(files.head.modificationTime == 111L)
+    }
+  }
+
+  test("inventory schema validation rejects a required column with the wrong type") {
+    withTempDir { tempDir =>
+      val basePath = new Path(tempDir.toURI).toString
+      // The column names are right, but `length` is an int instead of a long.
+      val inventory = spark.createDataFrame(
+        spark.sparkContext.parallelize(Seq.empty[Row]), VacuumCommand.INVENTORY_SCHEMA)
+        .withColumn("length", lit(1))
+
+      val error = intercept[DeltaAnalysisException] {
+        VacuumCommand.getFilesFromInventory(
+          basePath,
+          partitionColumns = Seq.empty,
+          inventory = inventory,
+          shouldIcebergMetadataDirBeHidden = true)
+      }
+      assert(error.getErrorClass == "DELTA_INVALID_INVENTORY_SCHEMA")
+    }
+  }
+
+  test("inventory table with a CHAR path column is rejected, VARCHAR is accepted") {
+    withTempDir { tempDir =>
+      val basePath = new Path(tempDir.toURI).toString
+      withTable("char_inventory", "varchar_inventory") {
+        Seq("char" -> "CHAR(200)", "varchar" -> "VARCHAR(200)").foreach {
+          case (name, pathType) =>
+            sql(s"CREATE TABLE ${name}_inventory " +
+              s"(path $pathType, length LONG, isDir BOOLEAN, modificationTime LONG) USING delta")
+            sql(s"INSERT INTO ${name}_inventory VALUES ('$basePath/a.parquet', 1001, false, 111)")
+        }
+
+        // CHAR pads the path with spaces, so it would no longer match the real file.
+        val error = intercept[DeltaAnalysisException] {
+          VacuumCommand.getFilesFromInventory(
+            basePath,
+            partitionColumns = Seq.empty,
+            inventory = spark.table("char_inventory"),
+            shouldIcebergMetadataDirBeHidden = true)
+        }
+        assert(error.getErrorClass == "DELTA_INVALID_INVENTORY_SCHEMA")
+
+        // VARCHAR does not pad, so the path comes back exactly as it was written.
+        val files = VacuumCommand.getFilesFromInventory(
+          basePath,
+          partitionColumns = Seq.empty,
+          inventory = spark.table("varchar_inventory"),
+          shouldIcebergMetadataDirBeHidden = true).collect()
+        assert(files.map(_.path).toSeq == Seq("a.parquet"))
+      }
+    }
+  }
+
+  test("vacuum using an inventory query made of literal columns") {
+    withSQLConf(DeltaSQLConf.DELTA_VACUUM_RETENTION_CHECK_ENABLED.key -> "false") {
+      withTempDir { tempDir =>
+        val path = tempDir.getCanonicalPath
+        spark.range(1).write.format("delta").save(path)
+        val deltaLog = DeltaLog.forTable(spark, path)
+        val tablePath = deltaLog.dataPath.toString
+        // An inventory lists the real file path, not the URL-encoded path stored in the log.
+        val liveFile = deltaLog.update().allFiles.collect().head.absolutePath(deltaLog).toString
+
+        // Literal values are not nullable, and the columns are not in the documented order.
+        // One row is a file the table still uses, the other is not part of the table.
+        val result = sql(
+          s"""VACUUM delta.`$path` USING INVENTORY (
+             |  SELECT * FROM VALUES
+             |    (0L, '$liveFile', false, 100L),
+             |    (0L, '$tablePath/unused.parquet', false, 100L)
+             |  AS inventory(modificationTime, path, isDir, length)
+             |) RETAIN 0 HOURS DRY RUN""".stripMargin)
+
+        val deletable = result.collect().map(_.getString(0)).toSeq
+        assert(deletable.length == 1)
+        assert(deletable.head.endsWith("/unused.parquet"))
+      }
+    }
+  }
+
   test("run vacuum by using inventory dataframe") {
     withEnvironment { (tempDir, clock) =>
       val table = DeltaTableV2(spark, tempDir, clock)
