@@ -444,7 +444,7 @@ object TableFeature {
       TestUnsupportedWriterFeature)
   }
 
-  private val allDependentFeaturesMap: Map[TableFeature, Set[TableFeature]] = {
+  private def allDependentFeaturesMap: Map[TableFeature, Set[TableFeature]] = {
     val dependentFeatureTuples =
       allSupportedFeaturesMap.values.toSeq.flatMap(f => f.requiredFeatures.map(_ -> f))
     dependentFeatureTuples
@@ -1019,6 +1019,9 @@ object AdaptiveMetadataTableFeature
       metadata: Metadata,
       spark: SparkSession): Boolean =
     AMTUtils.amtPropertyValue(metadata.configuration).contains(true)
+
+  // Writers that read before the enablement commit convert their actions to the AMT form on rebase.
+  override def failConcurrentTransactionsAtUpgrade: Boolean = false
 }
 
 object AdaptiveMetadataTableFeatureBase {
