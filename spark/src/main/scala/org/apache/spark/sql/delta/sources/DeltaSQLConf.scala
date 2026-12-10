@@ -2284,6 +2284,19 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY =
+    buildConf("streaming.cdf.admitMixedCommitsAtomically.enabled")
+      .internal()
+      .doc("When true, a rate-limited streaming CDF read puts all files of a commit that has " +
+        "both AddFile and RemoveFile actions and no AddCDCFile actions (for example, " +
+        "INSERT OVERWRITE) into one micro-batch. When false, such a commit can be split " +
+        "across micro-batches, unless another rule already admits it as one unit (for " +
+        "example, when it has deletion vectors), so a sink that applies the batches in order " +
+        "can end with wrong data. A change applies only to micro-batches that are not " +
+        "planned yet.")
+      .booleanConf
+      .createWithDefault(true)
+
   val LOAD_FILE_SYSTEM_CONFIGS_FROM_DATAFRAME_OPTIONS =
     buildConf("loadFileSystemConfigsFromDataFrameOptions")
       .internal()

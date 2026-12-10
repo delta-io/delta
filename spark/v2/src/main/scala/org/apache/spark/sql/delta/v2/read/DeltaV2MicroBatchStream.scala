@@ -1207,14 +1207,31 @@ private[read] class DeltaV2MicroBatchStream(
     // Batch-admit all or nothing when we can't split the commit:
     //   - Explicit CDC: can't separate update_preimage/postimage
     //   - Inferred CDC with DVs: can't split add/remove pairs
+    //   - Inferred CDC with both adds and removes (for example, INSERT OVERWRITE): a sink that
+    //     applies batches in order would see the inserts and the deletes in separate batches
+    // scalastyle:off removeFile // Reads RemoveFiles; does not create any.
+    val hasAddsAndRemoves: Boolean =
+        dataFiles.stream().anyMatch(f => f._2 != null && f._2.getAddFile() != null) &&
+            dataFiles.stream().anyMatch(f => f._2 != null && f._2.getRemoveFile() != null)
+    // scalastyle:on removeFile
+    val admitMixedCommitAtomically: Boolean = hasAddsAndRemoves &&
+        sqlConf.getConf(DeltaSQLConf.STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY)
+    val hasCdcFilesOrDeletionVectors: Boolean = dataFiles.stream().anyMatch(f =>
+        f._2 != null && (f._2.isAddCDCFile() || f._2.hasDeletionVector()))
     val requiresBatchAdmission: Boolean =
-        dataFiles.stream().anyMatch(f =>
-          f._2 != null && (f._2.isAddCDCFile() || f._2.hasDeletionVector()))
+        admitMixedCommitAtomically || hasCdcFilesOrDeletionVectors
 
     var admittedData: List[(IndexedFile, CDCDataFile)] = null
     if (requiresBatchAdmission) {
       if (admissionLimits.admit(CollectionConverters.asScala(dataFiles).map(_._1).toList)) {
         admittedData = dataFiles
+        if (admitMixedCommitAtomically && !hasCdcFilesOrDeletionVectors &&
+            (admissionLimits.filesToTake < 0 || admissionLimits.bytesToTake < 0)) {
+          val numBytes: Long = dataFiles.stream().mapToLong(f => f._1.getFileSize).sum()
+          logger.info(s"Admitted the CDF commit at version $commitVersion, which has both adds " +
+            s"and removes, as one unit past the rate limit: numFiles=${dataFiles.size()}, " +
+            s"numBytes=$numBytes")
+        }
       } else {
         return Collections.emptyList()
       }
