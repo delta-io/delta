@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.delta.actions.{DeletionVectorDescriptor, RemoveFile}
+import org.apache.spark.sql.delta.amt.AMTDowngrade
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.{AlterTableSetPropertiesDeltaCommand, AlterTableUnsetPropertiesDeltaCommand, DeltaReorgTableCommand, DeltaReorgTableMode, DeltaReorgTableSpec}
 import org.apache.spark.sql.delta.commands.backfill.RowTrackingUnBackfillCommand
@@ -348,8 +349,11 @@ case class AdaptiveMetadataPreDowngradeCommand(table: DeltaTableV2, feature: Tab
   extends PreDowngradeTableFeatureCommand {
 
   override def removeFeatureTracesIfNeeded(spark: SparkSession): PreDowngradeStatus = {
-    throw new UnsupportedOperationException(
-      s"Dropping the ${feature.name} table feature is not yet supported.")
+    if (feature != AdaptiveMetadataTableFeature) {
+      throw new UnsupportedOperationException(
+        s"Dropping the ${feature.name} table feature is not yet supported.")
+    }
+    PreDowngradeStatus(performedChanges = AMTDowngrade.commitPreDowngrade(spark, table))
   }
 }
 

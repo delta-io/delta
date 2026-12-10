@@ -27,7 +27,7 @@ import com.databricks.spark.util.Log4jUsageLogger
 import org.apache.spark.sql.delta.DeltaOperations.Truncate
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions._
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogOwnedTableUtils, CatalogOwnedTestBaseSuite, InMemoryCommitCoordinator, TrackingCommitCoordinatorClient}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CatalogManagedTestBaseSuite, InMemoryCommitCoordinator, TrackingCommitCoordinatorClient}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
@@ -53,7 +53,7 @@ import org.apache.spark.util.Utils
 class DeltaLogSuite extends QueryTest
   with SharedSparkSession
   with DeltaSQLCommandTest
-  with CatalogOwnedTestBaseSuite
+  with CatalogManagedTestBaseSuite
   with DeltaCheckpointTestUtils
   with DeltaSQLTestUtils {
 
@@ -252,7 +252,7 @@ class DeltaLogSuite extends QueryTest
           FileNames.unsafeDeltaFile(log.logPath, 0L),
           Iterator(Action.supportedProtocolVersion(
             featuresToExclude =
-              Seq(CatalogOwnedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features),
+              Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features),
             Metadata(), add)
             .map(a => JsonUtils.toJson(a.wrap)),
           overwrite = false,
@@ -284,7 +284,7 @@ class DeltaLogSuite extends QueryTest
           FileNames.unsafeDeltaFile(log.logPath, 0L),
           Iterator(Action.supportedProtocolVersion(
             featuresToExclude =
-              Seq(CatalogOwnedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features),
+              Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features),
             Metadata(), add)
             .map(a => JsonUtils.toJson(a.wrap)),
           overwrite = false,
@@ -347,7 +347,7 @@ class DeltaLogSuite extends QueryTest
   }
 
   test("error - versions not contiguous") {
-    if (catalogOwnedCoordinatorBackfillBatchSize.contains(100L)) {
+    if (catalogManagedCoordinatorBackfillBatchSize.contains(100L)) {
       cancel("Backfill size of 100 is not compatible w/ the test.")
     }
     withTempDir { dir =>
@@ -406,7 +406,7 @@ class DeltaLogSuite extends QueryTest
     testDifferentCheckpoints(s"state reconstruction from checkpoint with" +
         s" missing $action should fail", quiet = true) { (_, _) =>
       withTempDir { tempDir =>
-        import testImplicits._
+        import deltaImplicits._
         val staleLog = DeltaLog.forTable(spark, tempDir)
         DeltaLog.clearCache()
 
@@ -517,12 +517,12 @@ class DeltaLogSuite extends QueryTest
           deltaLog.newDeltaHadoopConf())
         .filter(!_.getPath.getName.startsWith("_"))
         .foreach(f => fs.delete(f.getPath, true))
-      if (catalogOwnedDefaultCreationEnabledInTests) {
-        // For Catalog Owned table with a commit that is not backfilled, we can't use
+      if (catalogManagedDefaultCreationEnabledInTests) {
+        // For Catalog Managed table with a commit that is not backfilled, we can't use
         // 00000000002.json yet. Contact commit coordinator to get uuid file path to malform json
         // file.
-        val oc = getCatalogOwnedCommitCoordinatorClient(
-          catalogName = CatalogOwnedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING)
+        val oc = getCatalogManagedCommitCoordinatorClient(
+          catalogName = CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING)
         val tableDesc =
           new TableDescriptor(deltaLog.logPath, Optional.empty(), Map.empty[String, String].asJava)
         val commitResponse = oc.getCommits(tableDesc, 2, null)
@@ -551,9 +551,9 @@ class DeltaLogSuite extends QueryTest
           deltaLog.newDeltaHadoopConf())
         .filter(!_.getPath.getName.startsWith("_"))
         .foreach(f => fs.delete(f.getPath, true))
-      if (catalogOwnedDefaultCreationEnabledInTests) {
-        val oc = getCatalogOwnedCommitCoordinatorClient(
-          catalogName = CatalogOwnedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING)
+      if (catalogManagedDefaultCreationEnabledInTests) {
+        val oc = getCatalogManagedCommitCoordinatorClient(
+          catalogName = CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING)
         oc.asInstanceOf[TrackingCommitCoordinatorClient]
           .delegatingCommitCoordinatorClient
           .asInstanceOf[InMemoryCommitCoordinator]
@@ -629,12 +629,12 @@ class DeltaLogSuite extends QueryTest
 
       val log = DeltaLog.forTable(spark, path)
       var commitFilePath = FileNames.unsafeDeltaFile(log.logPath, 1L)
-      if (catalogOwnedDefaultCreationEnabledInTests) {
-        // For Catalog Owned table with a commit that is not backfilled, we can't use
+      if (catalogManagedDefaultCreationEnabledInTests) {
+        // For Catalog Managed table with a commit that is not backfilled, we can't use
         // 00000000001.json yet. Contact commit coordinator to get uuid file path to malform json
         // file.
-        val oc = getCatalogOwnedCommitCoordinatorClient(
-          catalogName = CatalogOwnedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING)
+        val oc = getCatalogManagedCommitCoordinatorClient(
+          catalogName = CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING)
         val tableDesc =
           new TableDescriptor(log.logPath, Optional.empty(), Map.empty[String, String].asJava)
         val commitResponse = oc.getCommits(tableDesc, 1, null)

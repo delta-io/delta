@@ -1,9 +1,17 @@
 package org.apache.spark.sql.delta.v2.read;
 
+import static org.apache.spark.sql.delta.v2.read.metadata.MetadataColumnTestUtils.metadataColumnStructField;
+import static org.apache.spark.sql.delta.v2.read.metadata.MetadataColumnTestUtils.renamedMetadataColumnStructField;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
-import io.delta.kernel.CommitRange;
-import io.delta.kernel.engine.Engine;
 import java.io.File;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -13,9 +21,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.OptionalLong;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.spark.sql.catalyst.TableIdentifier;
@@ -37,12 +43,11 @@ import org.apache.spark.sql.connector.read.streaming.ReadLimit;
 import org.apache.spark.sql.delta.Snapshot;
 import org.apache.spark.sql.delta.actions.AddFile;
 import org.apache.spark.sql.delta.sources.DeltaSQLConf;
-import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
+import org.apache.spark.sql.delta.stats.DeltaScan;
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext$;
-import org.apache.spark.sql.delta.v2.kernel.KernelContext;
-import org.apache.spark.sql.delta.v2.snapshot.PathBasedSnapshotManager;
+import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils;
 import org.apache.spark.sql.execution.datasources.FilePartition;
 import org.apache.spark.sql.execution.datasources.PartitionedFile;
@@ -52,24 +57,16 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
+import scala.Function0;
+import scala.Option;
 
-public class DeltaV2ScanTest extends DeltaV2TestBase {
-
-  private static String tablePath;
-  private static final String tableName = "deltatbl_partitioned";
+public class DeltaV2ScanTest extends DeltaV2PartitionedTableTestBase {
 
   @BeforeAll
   public static void setupPartitionedTable(@TempDir File tempDir) {
-    createPartitionedTable(tableName, tempDir.getAbsolutePath());
-    tablePath = tempDir.getAbsolutePath();
+    setUpSharedPartitionedTable("deltatbl_partitioned", tempDir);
   }
-
-  private final CaseInsensitiveStringMap options =
-      new CaseInsensitiveStringMap(new java.util.HashMap<>());
-
-  private final DeltaV2Table table =
-      new DeltaV2Table(
-          Identifier.of(new String[] {"spark_catalog", "default"}, tableName), tablePath, options);
 
   protected static final Predicate cityPredicate =
       new Predicate(
@@ -126,7 +123,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testColumnarSupportModeReturnsSupported() {
     // Table schema uses simple types (INT, STRING) which are batch-read-compatible
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     assertEquals(
         Scan.ColumnarSupportMode.SUPPORTED,
@@ -139,7 +136,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     // Calling columnarSupportMode() must NOT trigger file planning (the whole point of the
     // override is to avoid the early planInputPartitions() call that PARTITION_DEFINED causes).
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     // Call columnarSupportMode before any planning
     scan.columnarSupportMode();
@@ -177,7 +174,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
                         path,
                         options);
                 DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) mapTable.newScanBuilder(options);
-                DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+                DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
                 assertEquals(
                     Scan.ColumnarSupportMode.UNSUPPORTED,
@@ -197,7 +194,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
         "false",
         () -> {
           DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-          DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+          DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
           assertEquals(
               Scan.ColumnarSupportMode.UNSUPPORTED,
@@ -212,18 +209,81 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     StructType prunedSchema =
         new StructType()
             .add("name", DataTypes.StringType)
-            .add("_metadata", new StructType().add("file_path", DataTypes.StringType))
+            .add(metadataColumnStructField(new StructType().add("file_path", DataTypes.StringType)))
             .add("date", DataTypes.StringType)
             .add("city", DataTypes.StringType)
             .add("part", DataTypes.IntegerType);
     builder.pruneColumns(prunedSchema);
 
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     assertEquals(
         Scan.ColumnarSupportMode.UNSUPPORTED,
         scan.columnarSupportMode(),
         "columnarSupportMode should return UNSUPPORTED when _metadata is requested");
+  }
+
+  @Test
+  public void testColumnarSupportModeWithCollisionRenamedMetadataColumn() throws Exception {
+    withSQLConf(
+        "spark.sql.parquet.enableVectorizedReader",
+        "true",
+        () ->
+            withSQLConf(
+                "spark.sql.parquet.enableNestedColumnVectorizedReader",
+                "true",
+                () -> {
+                  // Omit a stored _metadata field so the old physical-name check cannot pass.
+                  DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
+                  StructType prunedSchema =
+                      new StructType()
+                          .add("name", DataTypes.StringType)
+                          .add(
+                              renamedMetadataColumnStructField(
+                                  "__metadata",
+                                  new StructType().add("file_path", DataTypes.StringType)))
+                          .add("date", DataTypes.StringType)
+                          .add("city", DataTypes.StringType)
+                          .add("part", DataTypes.IntegerType);
+                  builder.pruneColumns(prunedSchema);
+
+                  DeltaV2Scan scan = asDeltaV2Scan(builder.build());
+
+                  assertEquals(
+                      Scan.ColumnarSupportMode.UNSUPPORTED,
+                      scan.columnarSupportMode(),
+                      "Renamed metadata must disable columnar reads "
+                          + "even with vectorization enabled");
+                }));
+  }
+
+  @Test
+  public void testColumnarSupportModeWithUserMetadataColumnOnly() throws Exception {
+    // A user column literally named `_metadata` (no metadata-column marker) and no metadata struct
+    // must NOT be mistaken for the metadata column: columnarSupportMode stays SUPPORTED. This
+    // guards the false positive the old physical-name check produced.
+    withSQLConf(
+        "spark.sql.parquet.enableVectorizedReader",
+        "true",
+        () -> {
+          DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
+          StructType prunedSchema =
+              new StructType()
+                  .add("name", DataTypes.StringType)
+                  .add("_metadata", DataTypes.StringType)
+                  .add("date", DataTypes.StringType)
+                  .add("city", DataTypes.StringType)
+                  .add("part", DataTypes.IntegerType);
+          builder.pruneColumns(prunedSchema);
+
+          DeltaV2Scan scan = asDeltaV2Scan(builder.build());
+
+          assertEquals(
+              Scan.ColumnarSupportMode.SUPPORTED,
+              scan.columnarSupportMode(),
+              "columnarSupportMode should stay SUPPORTED for a user _metadata column "
+                  + "with no struct");
+        });
   }
 
   @Test
@@ -251,7 +311,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
                   dvPath,
                   options);
           DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) dvTable.newScanBuilder(options);
-          DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+          DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
           // DV-enabled table with simple types should still return SUPPORTED because the
           // DV column (ByteType) is batch-compatible
@@ -270,7 +330,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   @Test
   public void testGetDataSchemaPartitionSchemaReadDataSchemaOptionsConfiguration() {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     // Table schema: (part INT, date STRING, city STRING, name STRING, cnt INT)
     // Partition columns: (date STRING, city STRING, part INT)
@@ -321,7 +381,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   @Test
   public void testGetTablePathReturnsTablePath() {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     String retrievedPath = scan.getTablePath();
     assertNotNull(retrievedPath, "getTablePath should not return null");
@@ -343,7 +403,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     CaseInsensitiveStringMap optionsWithHadoopMap = new CaseInsensitiveStringMap(optionsWithHadoop);
 
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(optionsWithHadoopMap);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     Configuration configuration = scan.getConfiguration();
 
     assertEquals(
@@ -368,7 +428,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
             .add("part", DataTypes.IntegerType);
     builder.pruneColumns(prunedSchema);
 
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     StructType dataSchema = scan.getDataSchema();
     StructType readDataSchema = scan.getReadDataSchema();
@@ -510,7 +570,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     ScanBuilder newBuilder = table.newScanBuilder(scanOptions);
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) newBuilder;
     Scan scan = builder.build();
-    DeltaV2Scan deltaV2Scan = (DeltaV2Scan) scan;
+    DeltaV2Scan deltaV2Scan = asDeltaV2Scan(scan);
 
     List<PartitionedFile> beforeDppFiles = getPartitionedFiles(deltaV2Scan);
     // make a copy for comparison after DPP
@@ -564,7 +624,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   @Test
   public void testSelectedFilesTracksPlannedAndRuntimeFilteredFiles() throws Exception {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     List<PartitionedFile> plannedFiles = getPartitionedFiles(scan);
     List<AddFile> selectedFiles =
@@ -593,7 +653,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   @Test
   public void testPlannedSnapshotTriggersPlanningAndReturnsSameSnapshot() throws Exception {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     assertFalse(getPlanned(scan), "build() should leave file planning lazy");
 
     Snapshot plannedSnapshot = scan.preparedScan().scannedSnapshot();
@@ -668,7 +728,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
               "false",
               () -> {
                 DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-                DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+                DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
                 assertFalse(
                     isRowCountKnown(scan),
@@ -688,7 +748,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
         "true",
         () -> {
           DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-          DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+          DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
           assertFalse(
               isRowCountKnown(scan),
@@ -708,7 +768,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
         "true",
         () -> {
           DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-          DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+          DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
           scan.toBatch();
           assertEquals(5L, getTotalRows(scan), "5 rows before filtering");
@@ -734,7 +794,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
         "true",
         () -> {
           DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-          DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+          DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
           scan.filter(new Predicate[] {negativeCityPredicate}); // city=zz doesn't exist
 
@@ -780,7 +840,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
           () -> {
             DeltaV2ScanBuilder builder =
                 (DeltaV2ScanBuilder) mixedStatsTable.newScanBuilder(options);
-            DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+            DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
             assertFalse(
                 isRowCountKnown(scan), "rowCountKnown should be false when some files lack stats");
@@ -803,7 +863,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     CaseInsensitiveStringMap cdcOptionsMap = new CaseInsensitiveStringMap(cdcOptions);
 
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(cdcOptionsMap);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     StructType schema = scan.readSchema();
 
@@ -829,7 +889,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testReadSchema_nonCdcRead_returnsDataAndPartitionSchema() {
     // Without readChangeFeed, readSchema() returns readDataSchema + partitionSchema.
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     StructType schema = scan.readSchema();
 
@@ -863,7 +923,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
             .add("date", DataTypes.StringType);
     builder.pruneColumns(requiredSchema);
 
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     // readDataSchema reflects pruning: only "name" remains (cnt dropped, partition + CDC filtered)
     StructType readDataSchema = scan.getReadDataSchema();
@@ -888,7 +948,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     CaseInsensitiveStringMap cdcOptionsMap = new CaseInsensitiveStringMap(cdcOptions);
 
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(cdcOptionsMap);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     // Sanity: scan still advertises the CDC schema (this is needed for the streaming path).
     StructType advertised = scan.readSchema();
@@ -909,7 +969,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     CaseInsensitiveStringMap cdcOptionsMap = new CaseInsensitiveStringMap(cdcOptions);
 
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(cdcOptionsMap);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     assertEquals(8, scan.readSchema().fields().length);
     UnsupportedOperationException e =
@@ -935,7 +995,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     CaseInsensitiveStringMap nonCdcOptionsMap = new CaseInsensitiveStringMap(nonCdcOptions);
 
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(nonCdcOptionsMap);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     StructType schema = scan.readSchema();
     assertThrows(IllegalArgumentException.class, () -> schema.fieldIndex("_change_type"));
@@ -950,10 +1010,10 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testEqualsAndHashCode() {
     // Create two scans from the same table with same options
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
 
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     // Same table, same options should be equal
     assertEquals(scan1, scan2);
@@ -963,13 +1023,13 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   @Test
   public void testEqualsWithDifferentOptions() {
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
 
     Map<String, String> differentOptions = new HashMap<>();
     differentOptions.put("customOption", "value");
     CaseInsensitiveStringMap optionsMap = new CaseInsensitiveStringMap(differentOptions);
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(optionsMap);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     // Different options should not be equal and hashCodes should differ
     assertNotEquals(scan1, scan2);
@@ -978,8 +1038,8 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
 
   @Test
   public void testEqualsWithDifferentOriginalQueryContext() throws Exception {
-    DeltaV2Scan scan1 = (DeltaV2Scan) ((DeltaV2ScanBuilder) table.newScanBuilder(options)).build();
-    DeltaV2Scan scan2 = (DeltaV2Scan) ((DeltaV2ScanBuilder) table.newScanBuilder(options)).build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(((DeltaV2ScanBuilder) table.newScanBuilder(options)).build());
+    DeltaV2Scan scan2 = asDeltaV2Scan(((DeltaV2ScanBuilder) table.newScanBuilder(options)).build());
     assertEquals(scan1, scan2);
 
     CatalogTable catalogTable =
@@ -993,6 +1053,27 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   }
 
   @Test
+  public void testToMicroBatchStreamFailsLikeV1OnUnsupportedProtocol(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String tblName = "stream_unsupported_protocol";
+    withTable(
+        new String[] {tblName},
+        () -> {
+          spark.sql(
+              String.format("CREATE TABLE %s (id INT) USING delta LOCATION '%s'", tblName, path));
+          spark.sql(String.format("INSERT INTO %s VALUES (1)", tblName));
+          DeltaV2Table v2Table =
+              new DeltaV2Table(Identifier.of(new String[] {"default"}, tblName), path);
+          DeltaV2Scan scan = asDeltaV2Scan(v2Table.newScanBuilder(options).build());
+
+          // A stream (re)start loads the latest snapshot, whose reader version Kernel rejects.
+          assertFailsLikeV1OnUnsupportedProtocol(
+              tempDir, () -> scan.toMicroBatchStream(path + "/_checkpoint"));
+        });
+  }
+
+  @Test
   public void testToMicroBatchStreamPassesOriginalQueryContext() throws Exception {
     Map<String, String> streamingOptionsMap = new HashMap<>();
     streamingOptionsMap.put("startingVersion", "0");
@@ -1000,7 +1081,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
 
     // A path-backed scan carries a present query context with no catalog metadata.
     DeltaV2Scan pathScan =
-        (DeltaV2Scan) ((DeltaV2ScanBuilder) table.newScanBuilder(streamingOptions)).build();
+        asDeltaV2Scan(((DeltaV2ScanBuilder) table.newScanBuilder(streamingOptions)).build());
     assertStreamUsesOriginalQueryContext(pathScan, tablePath + "/path-checkpoint", false);
 
     // A catalog-backed scan must retain its original query context through the same execution seam.
@@ -1012,8 +1093,8 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
             catalogTable,
             Collections.emptyMap());
     DeltaV2Scan catalogScan =
-        (DeltaV2Scan)
-            ((DeltaV2ScanBuilder) catalogBackedTable.newScanBuilder(streamingOptions)).build();
+        asDeltaV2Scan(
+            ((DeltaV2ScanBuilder) catalogBackedTable.newScanBuilder(streamingOptions)).build());
     assertStreamUsesOriginalQueryContext(catalogScan, tablePath + "/catalog-checkpoint", true);
   }
 
@@ -1024,56 +1105,34 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     DeltaV2QueryContext expectedContext = (DeltaV2QueryContext) queryContextField.get(scan);
     assertEquals(expectCatalogTable, expectedContext.catalogTableOpt().isDefined());
 
-    RecordingPathBasedSnapshotManager manager =
-        new RecordingPathBasedSnapshotManager(
-            tablePath, createKernelContext(spark.sessionState().newHadoopConf()));
-    setSnapshotManager(scan, manager);
+    DeltaV2TableManager tableManager = spyTableManager(scan);
     DeltaV2MicroBatchStream stream =
         (DeltaV2MicroBatchStream) scan.toMicroBatchStream(checkpointLocation);
     try {
-      // Discard the scan's pre-construction snapshot load, then exercise snapshot-manager calls
-      // from the constructed stream. This fails if the constructor receives a different context.
-      manager.latestQueryContext = null;
-      manager.tableChangesQueryContext = null;
+      // Verify table-manager calls made by the constructed stream, excluding initialization.
+      clearInvocations(tableManager);
       Offset initialOffset = stream.initialOffset();
       stream.latestOffset(initialOffset, ReadLimit.allAvailable());
-      assertSame(expectedContext, manager.latestQueryContext);
-      assertSame(expectedContext, manager.tableChangesQueryContext);
+      ArgumentCaptor<DeltaV2QueryContext> contextCaptor =
+          ArgumentCaptor.forClass(DeltaV2QueryContext.class);
+      verify(tableManager, atLeastOnce()).loadLatestSnapshot(contextCaptor.capture());
+      for (DeltaV2QueryContext actualContext : contextCaptor.getAllValues()) {
+        assertSame(expectedContext, actualContext);
+      }
+      verify(tableManager, atLeastOnce())
+          .getSingleCommitIterator(anyLong(), any(), same(expectedContext), anyBoolean());
     } finally {
       stream.stop();
     }
   }
 
-  private static void setSnapshotManager(DeltaV2Scan scan, PathBasedSnapshotManager snapshotManager)
-      throws Exception {
-    Field snapshotManagerField = DeltaV2Scan.class.getDeclaredField("snapshotManager");
-    snapshotManagerField.setAccessible(true);
-    snapshotManagerField.set(scan, snapshotManager);
-  }
-
-  private static final class RecordingPathBasedSnapshotManager extends PathBasedSnapshotManager {
-    private DeltaV2QueryContext latestQueryContext;
-    private DeltaV2QueryContext tableChangesQueryContext;
-
-    private RecordingPathBasedSnapshotManager(String tablePath, KernelContext kernelContext) {
-      super(tablePath, kernelContext);
-    }
-
-    @Override
-    public Snapshot loadLatestSnapshot(DeltaV2QueryContext queryContext) {
-      latestQueryContext = queryContext;
-      return super.loadLatestSnapshot(queryContext);
-    }
-
-    @Override
-    public CommitRange getTableChanges(
-        Engine engine,
-        long startVersion,
-        Optional<Long> endVersion,
-        DeltaV2QueryContext queryContext) {
-      tableChangesQueryContext = queryContext;
-      return super.getTableChanges(engine, startVersion, endVersion, queryContext);
-    }
+  private static DeltaV2TableManager spyTableManager(DeltaV2Scan scan) throws Exception {
+    Field tableManagerField = DeltaV2Scan.class.getDeclaredField("tableManager");
+    tableManagerField.setAccessible(true);
+    DeltaV2TableManager tableManager =
+        spy((DeltaV2TableManager) ((Option<?>) tableManagerField.get(scan)).get());
+    tableManagerField.set(scan, Option.apply(tableManager));
+    return tableManager;
   }
 
   @Test
@@ -1081,11 +1140,11 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     // Both scans with equivalent filters created separately (not same instance)
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     pushFilters(builder1, new org.apache.spark.sql.sources.EqualTo("city", "hz"));
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
 
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     pushFilters(builder2, new org.apache.spark.sql.sources.EqualTo("city", "hz"));
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     // Same options and equivalent filters should be equal
     assertEquals(scan1, scan2);
@@ -1096,12 +1155,12 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testEqualsWithDifferentFilters() {
     // Scan without filters
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
 
     // Scan with filters pushed
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     pushFilters(builder2, new org.apache.spark.sql.sources.EqualTo("city", "hz"));
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     // Same options but different filters should not be equal and hashCodes should differ
     assertNotEquals(scan1, scan2);
@@ -1117,11 +1176,11 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
 
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     pushFilters(builder1, new org.apache.spark.sql.sources.Filter[] {cityEq, dateEq});
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
 
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     pushFilters(builder2, new org.apache.spark.sql.sources.Filter[] {dateEq, cityEq});
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     assertEquals(scan1, scan2);
     assertEquals(scan1.hashCode(), scan2.hashCode());
@@ -1140,11 +1199,11 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
 
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     pushFilters(builder1, new org.apache.spark.sql.sources.Filter[] {nameEq, cntGt});
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
 
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     pushFilters(builder2, new org.apache.spark.sql.sources.Filter[] {cntGt, nameEq});
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     // Sanity check that dataFilters is actually populated, otherwise this test would trivially
     // pass without exercising the dataFiltersSet path it's intended to cover.
@@ -1162,7 +1221,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   @Test
   public void testEstimatedSizeMatchesStatistics() throws Exception {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     long estimatedSizeFromStats = scan.estimateStatistics().sizeInBytes().getAsLong();
     long estimatedSizeFromSizeOnlyApi = scan.estimateSizeInBytes().getAsLong();
@@ -1173,7 +1232,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   @Test
   public void testUnfilteredOrdinaryStatisticsDoNotTriggerFilePlanning() throws Exception {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     int[] supplierCalls = instrumentDeltaScanSupplier(scan);
 
     OptionalLong sizeOnly = scan.estimateSizeInBytes();
@@ -1198,7 +1257,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testFilteredOrdinaryStatisticsPlanFilesOnce() throws Exception {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     pushFilters(builder, new org.apache.spark.sql.sources.EqualTo("city", "hz"));
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     int[] supplierCalls = instrumentDeltaScanSupplier(scan);
 
     OptionalLong sizeOnly = scan.estimateSizeInBytes();
@@ -1232,7 +1291,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
           DeltaV2Table tableWithoutChecksum = new DeltaV2Table(id, path);
           DeltaV2ScanBuilder builder =
               (DeltaV2ScanBuilder) tableWithoutChecksum.newScanBuilder(options);
-          DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+          DeltaV2Scan scan = asDeltaV2Scan(builder.build());
           int[] supplierCalls = instrumentDeltaScanSupplier(scan);
 
           OptionalLong sizeOnly = scan.estimateSizeInBytes();
@@ -1264,15 +1323,14 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   private static int[] instrumentDeltaScanSupplier(DeltaV2Scan scan) throws Exception {
     Field supplierField = DeltaV2Scan.class.getDeclaredField("deltaScanSupplier");
     supplierField.setAccessible(true);
-    Supplier<org.apache.spark.sql.delta.stats.DeltaScan> originalSupplier =
-        (Supplier<org.apache.spark.sql.delta.stats.DeltaScan>) supplierField.get(scan);
+    Function0<DeltaScan> originalSupplier = (Function0<DeltaScan>) supplierField.get(scan);
     int[] supplierCalls = new int[] {0};
     supplierField.set(
         scan,
-        (Supplier<org.apache.spark.sql.delta.stats.DeltaScan>)
+        (Function0<DeltaScan>)
             () -> {
               supplierCalls[0]++;
-              return originalSupplier.get();
+              return originalSupplier.apply();
             });
     return supplierCalls;
   }
@@ -1289,7 +1347,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
                 () -> {
                   DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
                   builder.pruneColumns(new StructType().add("name", DataTypes.StringType));
-                  DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+                  DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
                   long sizeInBytes = scan.estimateSizeInBytes().getAsLong();
                   assertFalse(getPlanned(scan), "size estimation must not plan Delta files");
@@ -1303,7 +1361,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
 
   @Test
   public void testStatisticsRequireSparkPostPushdownFilterAdjustment() {
-    DeltaV2Scan scan = (DeltaV2Scan) ((DeltaV2ScanBuilder) table.newScanBuilder(options)).build();
+    DeltaV2Scan scan = asDeltaV2Scan(((DeltaV2ScanBuilder) table.newScanBuilder(options)).build());
     assertFalse(scan.reflectsFullyPushedDownFilters());
   }
 
@@ -1311,7 +1369,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testEstimatedSizeZeroAfterFilteringOutAllFiles() throws Exception {
     // Test that filtering out all files results in zero for both sizes
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     // Apply filter that matches nothing
     scan.filter(new Predicate[] {negativeCityPredicate}); // city=zz doesn't exist
@@ -1336,9 +1394,9 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testEqualsAndHashCodeWithSameRuntimeFilter() {
     // Same filter applied to both scans (same instance)
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     scan1.filter(new Predicate[] {cityPredicate});
     scan2.filter(new Predicate[] {cityPredicate});
@@ -1351,9 +1409,9 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testEqualsAndHashCodeWithEquivalentRuntimeFilters() {
     // Equivalent filters (different instances)
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     scan1.filter(new Predicate[] {cityPredicate});
 
@@ -1373,9 +1431,9 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testEqualsAndHashCodeWithMultipleRuntimeFiltersInSameOrder() {
     // Multiple filters in same order
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     scan1.filter(new Predicate[] {cityPredicate, datePredicate});
     scan2.filter(new Predicate[] {cityPredicate, datePredicate});
@@ -1388,9 +1446,9 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testEqualsAndHashCodeWithIdempotentRuntimeFilters() {
     // Filter idempotency - applying same filter once vs twice
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     scan1.filter(new Predicate[] {cityPredicate});
     scan2.filter(new Predicate[] {cityPredicate});
@@ -1404,9 +1462,9 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testEqualsAndHashCodeWithSeparateRuntimeFilterCalls() {
     // Multiple separate filter() calls vs single call with multiple filters
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     scan1.filter(new Predicate[] {cityPredicate});
     scan1.filter(new Predicate[] {datePredicate});
@@ -1420,9 +1478,9 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testEqualsAndHashCodeWithRuntimeFiltersInDifferentOrder() {
     // Same filters in different order (order-independent)
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     scan1.filter(new Predicate[] {cityPredicate, datePredicate});
     scan2.filter(new Predicate[] {datePredicate, cityPredicate});
@@ -1436,9 +1494,9 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     // Non-partition column predicates should not affect equality
     // Only partition column predicates should be tracked
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     // cityPredicate is on partition column, dataPredicate is on non-partition column (cnt)
     scan1.filter(new Predicate[] {cityPredicate});
@@ -1453,9 +1511,9 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testNotEqualsWithDifferentRuntimeFilters() {
     // Different filters
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     scan1.filter(new Predicate[] {cityPredicate});
     scan2.filter(new Predicate[] {datePredicate});
@@ -1468,9 +1526,9 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testNotEqualsWithAndWithoutRuntimeFilter() {
     // One with filter, one without
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan1 = (DeltaV2Scan) builder1.build();
+    DeltaV2Scan scan1 = asDeltaV2Scan(builder1.build());
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan2 = (DeltaV2Scan) builder2.build();
+    DeltaV2Scan scan2 = asDeltaV2Scan(builder2.build());
 
     scan2.filter(new Predicate[] {cityPredicate});
 
@@ -1529,7 +1587,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     DeltaV2ScanBuilder builder =
         (DeltaV2ScanBuilder)
             sparkTable.newScanBuilder(new CaseInsensitiveStringMap(new HashMap<>()));
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     Statistics stats = scan.estimateStatistics();
 
     // Catalog rows and columns are returned without an explicit size so Spark can derive a
@@ -1574,7 +1632,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     DeltaV2ScanBuilder builder =
         (DeltaV2ScanBuilder)
             sparkTable.newScanBuilder(new CaseInsensitiveStringMap(new HashMap<>()));
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     Statistics stats = scan.estimateStatistics();
 
     assertTrue(stats.numRows().isPresent(), "numRows should be present");
@@ -1599,7 +1657,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     DeltaV2ScanBuilder builder =
         (DeltaV2ScanBuilder)
             sparkTable.newScanBuilder(new CaseInsensitiveStringMap(new HashMap<>()));
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     Statistics stats = scan.estimateStatistics();
 
     assertFalse(
@@ -1660,7 +1718,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     DeltaV2ScanBuilder builder =
         (DeltaV2ScanBuilder)
             sparkTable.newScanBuilder(new CaseInsensitiveStringMap(new HashMap<>()));
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     Statistics stats = scan.estimateStatistics();
 
     assertTrue(stats.numRows().isPresent(), "numRows should be present");
@@ -1720,7 +1778,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     StructType prunedSchema = new StructType().add("name", DataTypes.StringType);
     builder.pruneColumns(prunedSchema);
 
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     assertFalse(getPlanned(scan));
     assertEquals(OptionalLong.of(1024L), scan.estimateSizeInBytes());
     assertFalse(getPlanned(scan), "catalog size lookup should not plan Delta files");
@@ -1762,7 +1820,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     DeltaV2ScanBuilder builder =
         (DeltaV2ScanBuilder)
             sparkTable.newScanBuilder(new CaseInsensitiveStringMap(new HashMap<>()));
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
     assertFalse(getPlanned(scan));
     assertEquals(
@@ -1803,7 +1861,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   public void testLimitPushdown_descriptionIncludesLimit() {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     builder.pushLimit(10);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     assertTrue(
         scan.description().contains("PushedLimit: 10"),
         "description should include the pushed limit");
@@ -1812,7 +1870,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   @Test
   public void testLimitPushdown_descriptionOmitsLimitWhenAbsent() {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     assertFalse(
         scan.description().contains("PushedLimit"),
         "description should not mention PushedLimit when no limit is pushed");
@@ -1837,7 +1895,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   @Test
   public void testLimitPushdown_notEqualWithAndWithoutLimit() {
     DeltaV2Scan withoutLimit =
-        (DeltaV2Scan) ((DeltaV2ScanBuilder) table.newScanBuilder(options)).build();
+        asDeltaV2Scan(((DeltaV2ScanBuilder) table.newScanBuilder(options)).build());
     DeltaV2Scan withLimit = buildScanWithLimit(10);
     assertNotEquals(withoutLimit, withLimit);
     assertNotEquals(withoutLimit.hashCode(), withLimit.hashCode());
@@ -1846,7 +1904,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   @Test
   public void testLimitPushdown_noLimitPlansAllFiles() throws Exception {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+    DeltaV2Scan scan = asDeltaV2Scan(builder.build());
     // The shared partitioned test table has 5 single-row files.
     assertEquals(
         5, getPartitionedFiles(scan).size(), "all files should be planned without a limit");
@@ -1868,7 +1926,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
     assertEquals(1, files.size(), "LIMIT 1 over single-row files should plan exactly one file");
 
     DeltaV2Scan unlimited =
-        (DeltaV2Scan) ((DeltaV2ScanBuilder) table.newScanBuilder(options)).build();
+        asDeltaV2Scan(((DeltaV2ScanBuilder) table.newScanBuilder(options)).build());
     assertTrue(
         getTotalBytes(scan) <= getTotalBytes(unlimited),
         "planned bytes with a limit should not exceed the full-scan bytes");
@@ -1876,10 +1934,10 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
 
   @Test
   public void testLimitPushdown_getterReflectsBuilder() {
-    assertEquals(OptionalInt.of(7), buildScanWithLimit(7).getPushedLimit());
+    assertEquals(Option.apply(7), buildScanWithLimit(7).getPushedLimit());
     DeltaV2Scan noLimit =
-        (DeltaV2Scan) ((DeltaV2ScanBuilder) table.newScanBuilder(options)).build();
-    assertEquals(OptionalInt.empty(), noLimit.getPushedLimit());
+        asDeltaV2Scan(((DeltaV2ScanBuilder) table.newScanBuilder(options)).build());
+    assertEquals(Option.empty(), noLimit.getPushedLimit());
   }
 
   @Test
@@ -1912,7 +1970,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
               (DeltaV2ScanBuilder)
                   sparkTable.newScanBuilder(new CaseInsensitiveStringMap(new HashMap<>()));
           builder.pushLimit(0);
-          DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+          DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
           assertFalse(getPlanned(scan), "LIMIT 0 statistics should not plan Delta files");
           Statistics stats = scan.estimateStatistics();
@@ -1940,7 +1998,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
         () -> {
           // Without a limit, retaining numRecords does not populate an aggregate row count.
           DeltaV2Scan noLimit =
-              (DeltaV2Scan) ((DeltaV2ScanBuilder) table.newScanBuilder(options)).build();
+              asDeltaV2Scan(((DeltaV2ScanBuilder) table.newScanBuilder(options)).build());
           assertFalse(isRowCountKnown(noLimit), "missing aggregate row count should stay unknown");
           assertFalse(noLimit.estimateStatistics().numRows().isPresent());
 
@@ -2023,7 +2081,7 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
               Identifier.of(new String[] {"spark_catalog", "default"}, tblName), path, options);
       DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) tableWithoutStats.newScanBuilder(options);
       assertTrue(builder.pushLimit(1));
-      DeltaV2Scan scan = (DeltaV2Scan) builder.build();
+      DeltaV2Scan scan = asDeltaV2Scan(builder.build());
 
       assertEquals(
           2,
@@ -2037,6 +2095,6 @@ public class DeltaV2ScanTest extends DeltaV2TestBase {
   private DeltaV2Scan buildScanWithLimit(int limit) {
     DeltaV2ScanBuilder builder = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     builder.pushLimit(limit);
-    return (DeltaV2Scan) builder.build();
+    return asDeltaV2Scan(builder.build());
   }
 }

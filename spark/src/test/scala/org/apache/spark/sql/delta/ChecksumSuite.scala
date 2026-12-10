@@ -19,10 +19,10 @@ package org.apache.spark.sql.delta
 import java.io.File
 import java.util.TimeZone
 
-import com.databricks.spark.util.Log4jUsageLogger
+import com.databricks.spark.util.{Log4jUsageLogger, UsageRecord}
 import org.apache.spark.sql.delta.DeltaTestUtils._
-import org.apache.spark.sql.delta.actions.{LastManifestCommit, Metadata, Protocol}
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.actions.{DeletionVectorDescriptor, DomainMetadata, LastManifestCommit, Metadata, Protocol, SetTransaction}
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
@@ -31,6 +31,7 @@ import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.SaveMode
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.test.SharedSparkSession
@@ -41,7 +42,8 @@ class ChecksumSuite
   with DeltaTestUtilsBase
   with DeltaSQLCommandTest
   with DeltaSQLTestUtils
-  with CatalogOwnedTestBaseSuite {
+  with DeltaTableProvider
+  with CatalogManagedTestBaseSuite {
 
   override def sparkConf: SparkConf = super.sparkConf
     .set(DeltaSQLConf.INCREMENTAL_COMMIT_FORCE_VERIFY_IN_TESTS, false)
@@ -227,7 +229,7 @@ class ChecksumSuite
       // Explicitly create the table w/o any AddFile for the subsequent
       // DeltaLog construction.
       withTempTable(createTable = true) { tableName =>
-        import testImplicits._
+        import deltaImplicits._
         val numAddFiles = 10
 
         // Procedure:
@@ -557,6 +559,261 @@ class ChecksumSuite
         val fields = blob("mismatchingFields").asInstanceOf[Seq[String]].toSet
         assert(fields == Set("tableSizeBytes", "numFiles"))
       }
+    }
+  }
+
+  private val negativeChecksumFieldOpType = "delta.checksum.compute.negativeField"
+
+  private def withIncrementalCrcNoVerify(
+      skipChecksumOnNegativeField: Boolean = true)(f: => Unit): Unit = {
+    withSQLConf(
+      DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key -> "true",
+      DeltaSQLConf.INCREMENTAL_COMMIT_ENABLED.key -> "true",
+      DeltaSQLConf.INCREMENTAL_COMMIT_VERIFY.key -> "false",
+      DeltaSQLConf.DELTA_CHECKSUM_MISMATCH_IS_FATAL.key -> "false",
+      DeltaSQLConf.INCREMENTAL_COMMIT_SKIP_CHECKSUM_ON_NEGATIVE_FIELD.key ->
+        skipChecksumOnNegativeField.toString
+    )(f)
+  }
+
+  private def negativeFieldsFromUsageLog(blob: String): Map[String, Any] = {
+    val parsedBlob = JsonUtils.fromJson[Map[String, Any]](blob)
+    parsedBlob("negativeFields").asInstanceOf[Map[String, Any]]
+  }
+
+  test("incremental checksum with negative numFiles and tableSizeBytes is not written") {
+    withIncrementalCrcNoVerify() {
+      withTempTable(createTable = true) { tableName =>
+        val log = DeltaLog.forTable(spark, TableIdentifier(tableName))
+        assert(log.update().numOfFiles == 0)
+        // Removing a file that is not live drives the incremental counters below zero.
+        val notLiveRemove = createTestAddFile(encodedPath = "notLive", size = 100L)
+          .removeWithTimestamp()
+        val usageLogs = Log4jUsageLogger.track {
+          log.startTransaction().commit(Seq(notLiveRemove), DeltaOperations.Truncate())
+        }
+        val version = log.update().version
+
+        val negativeFieldLogs = filterUsageRecords(usageLogs, negativeChecksumFieldOpType)
+        assert(negativeFieldLogs.nonEmpty)
+        val blob = JsonUtils.fromJson[Map[String, Any]](negativeFieldLogs.head.blob)
+        assert(blob("attemptVersion").toString.toLong == version)
+        assert(blob("skippedChecksumWrite") == true)
+        val negativeFields = negativeFieldsFromUsageLog(negativeFieldLogs.head.blob)
+        assert(negativeFields("numFiles").toString.toLong == -1L)
+        assert(negativeFields("tableSizeBytes").toString.toLong == -100L)
+
+        // The post-commit hook falls back to state reconstruction, so the CRC carries the true
+        // (empty) state rather than the negative incremental one.
+        val crc = log.readChecksum(version)
+        assert(crc.isDefined)
+        assert(crc.get.numFiles == 0L)
+        assert(crc.get.tableSizeBytes == 0L)
+
+        // The next incremental checksum builds on the reconstructed CRC, not the drifted one.
+        val nextFile = createTestAddFile(encodedPath = "next", size = 7L)
+        log.startTransaction().commit(Seq(nextFile), DeltaOperations.Write(SaveMode.Append))
+        val nextCrc = log.readChecksum(log.update().version)
+        assert(nextCrc.isDefined)
+        assert(nextCrc.get.numFiles == 1L)
+        assert(nextCrc.get.tableSizeBytes == 7L)
+      }
+    }
+  }
+
+  /** Derives the checksum for removing a non-live file from an empty table, tracking logs. */
+  private def deriveChecksumForNotLiveRemove(
+      tableName: String): (Either[String, VersionChecksum], Seq[UsageRecord]) = {
+    val testDeltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
+    val oldVersion = testDeltaLog.update().version
+    val oldCrc = testDeltaLog.readChecksum(oldVersion)
+    assert(oldCrc.exists(_.numFiles == 0L))
+    val notLiveRemove = createTestAddFile(encodedPath = "notLive", size = 100L)
+      .removeWithTimestamp()
+    val testSpark = spark
+    var result: Either[String, VersionChecksum] = null
+    val usageLogs = Log4jUsageLogger.track {
+      result = new RecordChecksum {
+        override val deltaLog: DeltaLog = testDeltaLog
+        override protected def spark: SparkSession = testSpark
+      }.incrementallyDeriveChecksum(
+        testSpark,
+        testDeltaLog,
+        versionToCompute = oldVersion + 1,
+        actions = Seq(notLiveRemove),
+        metadataOpt = None,
+        protocolOpt = None,
+        operationName = DeltaOperations.Truncate().name,
+        txnIdOpt = None,
+        previousVersionState = Right(oldCrc.get),
+        mustIncludeFileSizeHistogram = false,
+        includeAddFilesInCrc = false)
+    }
+    (result, filterUsageRecords(usageLogs, negativeChecksumFieldOpType))
+  }
+
+  test("incrementallyDeriveChecksum returns NEGATIVE_CHECKSUM_FIELD for negative fields") {
+    withIncrementalCrcNoVerify() {
+      withTempTable(createTable = true) { tableName =>
+        val (result, negativeFieldLogs) = deriveChecksumForNotLiveRemove(tableName)
+        assert(result == Left("NEGATIVE_CHECKSUM_FIELD"))
+        assert(negativeFieldLogs.size == 1)
+        val blob = JsonUtils.fromJson[Map[String, Any]](negativeFieldLogs.head.blob)
+        assert(blob("skippedChecksumWrite") == true)
+      }
+    }
+  }
+
+  test("negative incremental checksum is only logged when skipping the write is disabled") {
+    withIncrementalCrcNoVerify(skipChecksumOnNegativeField = false) {
+      withTempTable(createTable = true) { tableName =>
+        val (result, negativeFieldLogs) = deriveChecksumForNotLiveRemove(tableName)
+        assert(result.isRight)
+        assert(result.toOption.get.numFiles == -1L)
+        assert(result.toOption.get.tableSizeBytes == -100L)
+        assert(negativeFieldLogs.size == 1)
+        val blob = JsonUtils.fromJson[Map[String, Any]](negativeFieldLogs.head.blob)
+        assert(blob("skippedChecksumWrite") == false)
+        val negativeFields = negativeFieldsFromUsageLog(negativeFieldLogs.head.blob)
+        assert(negativeFields("numFiles").toString.toLong == -1L)
+        assert(negativeFields("tableSizeBytes").toString.toLong == -100L)
+      }
+    }
+  }
+
+  test("incremental checksum with negative deletion vector metrics is not written") {
+    withIncrementalCrcNoVerify() {
+      withSQLConf(DeltaSQLConf.DELTA_CHECKSUM_DV_METRICS_ENABLED.key -> "true") {
+        withTempTable(createTable = false) { tableName =>
+          sql(s"CREATE TABLE $tableName (id LONG) USING $tableProvider " +
+            s"TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')")
+          val log = DeltaLog.forTable(spark, TableIdentifier(tableName))
+          val addFile = createTestAddFile(encodedPath = "file1", size = 10L)
+          log.startTransaction().commit(Seq(addFile), DeltaOperations.Write(SaveMode.Append))
+          assert(log.update().checksumOpt.flatMap(_.numDeletedRecordsOpt).contains(0L))
+
+          // The file is live but never had a DV, so subtracting this DV underflows DV metrics
+          // while numFiles and tableSizeBytes stay non-negative.
+          val removeWithUnknownDv = addFile
+            .copy(deletionVector = DeletionVectorDescriptor.inlineInLog(Array[Byte](1, 2), 3L))
+            .removeWithTimestamp()
+          val usageLogs = Log4jUsageLogger.track {
+            log.startTransaction()
+              .commit(Seq(removeWithUnknownDv), DeltaOperations.Truncate())
+          }
+          val version = log.update().version
+
+          val negativeFieldLogs = filterUsageRecords(usageLogs, negativeChecksumFieldOpType)
+          assert(negativeFieldLogs.nonEmpty)
+          val negativeFields = negativeFieldsFromUsageLog(negativeFieldLogs.head.blob)
+          assert(negativeFields("numDeletedRecords").toString.toLong == -3L)
+          assert(negativeFields("numDeletionVectors").toString.toLong == -1L)
+          assert(!negativeFields.contains("numFiles"))
+          assert(!negativeFields.contains("tableSizeBytes"))
+
+          // Files are keyed by (path, DV id), so the remove does not match the live file and
+          // reconstruction still sees it. The CRC reflects that true state.
+          val crc = log.readChecksum(version)
+          assert(crc.isDefined)
+          assert(crc.get.numFiles == 1L)
+          assert(crc.get.tableSizeBytes == 10L)
+          assert(crc.get.numDeletedRecordsOpt.forall(_ == 0L))
+          assert(crc.get.numDeletionVectorsOpt.forall(_ == 0L))
+        }
+      }
+    }
+  }
+
+  test("valid incremental checksum does not report negative fields") {
+    withIncrementalCrcNoVerify() {
+      withTempTable(createTable = true) { tableName =>
+        val log = DeltaLog.forTable(spark, TableIdentifier(tableName))
+        val files = (1 to 3).map(i => createTestAddFile(encodedPath = i.toString, size = 10L))
+        log.startTransaction().commit(files, DeltaOperations.Write(SaveMode.Append))
+        val usageLogs = Log4jUsageLogger.track {
+          log.startTransaction()
+            .commit(files.map(_.removeWithTimestamp()), DeltaOperations.Truncate())
+        }
+        val version = log.update().version
+
+        assert(filterUsageRecords(usageLogs, negativeChecksumFieldOpType).isEmpty)
+        val crc = log.readChecksum(version)
+        assert(crc.isDefined)
+        assert(crc.get.numFiles == 0L)
+        assert(crc.get.tableSizeBytes == 0L)
+      }
+    }
+  }
+
+  /** `snapshot` served from `checksum` instead of its own checksum. */
+  private def withChecksum(snapshot: Snapshot, checksum: VersionChecksum): Snapshot =
+    new Snapshot(
+      path = snapshot.path,
+      version = snapshot.version,
+      logSegment = snapshot.logSegment,
+      deltaLog = snapshot.deltaLog,
+      checksumOpt = Some(checksum)
+    )
+
+  test("Snapshot.setTransactions and Snapshot.domainMetadata reject duplicated keys") {
+    withCrcTable { tableName =>
+      spark.range(1).write.format("delta").saveAsTable(tableName)
+      val snapshot = freshSnapshot(tableName)
+      val checksum = snapshot.checksumOpt.getOrElse(snapshot.computeChecksum)
+      // app1 and domain1 appear twice in the checksum the snapshot is served from.
+      val txns = Seq(
+        SetTransaction("app1", 1L, Some(1L)),
+        SetTransaction("app2", 1L, Some(1L)),
+        SetTransaction("app1", 2L, Some(2L)))
+      val domains = Seq(
+        DomainMetadata("domain1", "{}", removed = false),
+        DomainMetadata("domain2", "{}", removed = false),
+        DomainMetadata("domain1", """{"a":1}""", removed = false))
+      val duplicated = withChecksum(snapshot,
+        checksum.copy(setTransactions = Some(txns), domainMetadata = Some(domains)))
+
+      def assertRejected(kind: String, key: String, read: () => Any): Unit = {
+        val logs = Log4jUsageLogger.track {
+          val error = intercept[DeltaIllegalStateException](read())
+          checkError(
+            exception = error,
+            condition = "INTERNAL_ERROR",
+            sqlState = Some("XX000"),
+            parameters = Map("message" ->
+              s"The snapshot at version ${snapshot.version} has 1 duplicated keys in its $kind."))
+          assert(!error.getMessage.contains(key), error)
+        }
+        val records = filterUsageRecords(logs, "delta.assertions.snapshot.duplicateTxnOrDomainKeys")
+        assert(records.size == 1)
+        assert(!records.head.blob.contains(key), records.head.blob)
+      }
+      val reads = Seq(
+        ("setTransactions", "app1", () => duplicated.setTransactions),
+        ("domainMetadata", "domain1", () => duplicated.domainMetadata))
+
+      // A rejected result is never remembered as checked: every read fails again.
+      reads.foreach { case (kind, key, read) =>
+        assertRejected(kind, key, read)
+        assertRejected(kind, key, read)
+      }
+
+      // With the check off, the duplicated keys are returned as they are.
+      withSQLConf(
+          DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS.key -> "false") {
+        assert(duplicated.setTransactions == txns)
+        assert(duplicated.domainMetadata == domains)
+      }
+      // A read with the check off does not count as checked: with the check on again, it fails.
+      reads.foreach { case (kind, key, read) => assertRejected(kind, key, read) }
+
+      // Results without duplicated keys pass the check.
+      val unique = withChecksum(snapshot, checksum.copy(
+        setTransactions = Some(txns.take(2)), domainMetadata = Some(domains.take(2))))
+      assert(unique.setTransactions == txns.take(2))
+      assert(unique.domainMetadata == domains.take(2))
+      // A result that passed is checked once per snapshot: later reads return the same object.
+      assert(unique.setTransactions eq unique.setTransactions)
+      assert(unique.domainMetadata eq unique.domainMetadata)
     }
   }
 }

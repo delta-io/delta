@@ -27,7 +27,7 @@ import scala.concurrent.duration._
 import org.apache.spark.sql.delta.DeltaTestUtils.{modifyCommitTimestamp, BOOLEAN_DOMAIN}
 import org.apache.spark.sql.delta.cdc.CDCEnabled
 import org.apache.spark.sql.delta.commands.cdc.CDCReader._
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
@@ -50,11 +50,11 @@ abstract class DeltaCDCSuiteBase
   with SharedSparkSession
   with CheckCDCAnswer
   with DeltaSQLCommandTest
-  with CatalogOwnedTestBaseSuite
+  with CatalogManagedTestBaseSuite
   with DeltaSQLTestUtils
   with CDFNondeterministicFilterTests {
 
-  import testImplicits._
+  import deltaImplicits._
 
   /** Represents path or metastore table name */
   abstract case class TblId(id: String)
@@ -361,9 +361,10 @@ abstract class DeltaCDCSuiteBase
 
       val ts0 = dateFormat.format(new Date(1000))
       val ts1 = dateFormat.format(new Date(3000))
-      intercept[AnalysisException] {
+      val error = intercept[AnalysisException] {
         cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingTimestamp(ts1)).collect()
-      }.getMessage.contains("before the earliest version")
+      }
+      assert(error.getMessage.contains("before the earliest version"))
     }
   }
 
@@ -421,10 +422,14 @@ abstract class DeltaCDCSuiteBase
 
       val ts0 = dateFormat.format(new Date(3000))
       val ts1 = dateFormat.format(new Date(1000))
-      intercept[DeltaIllegalArgumentException] {
+      val error = intercept[DeltaIllegalArgumentException] {
         cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingTimestamp(ts1))
           .collect()
-      }.getErrorClass === "DELTA_INVALID_CDC_RANGE"
+      }
+      checkError(
+        exception = error,
+        condition = "DELTA_INVALID_CDC_RANGE",
+        parameters = Map("start" -> "1", "end" -> "0"))
     }
   }
 
@@ -439,10 +444,14 @@ abstract class DeltaCDCSuiteBase
 
       val ts0 = dateFormat.format(new Date(5000))
       val ts1 = dateFormat.format(new Date(3000))
-      intercept[DeltaIllegalArgumentException] {
+      val error = intercept[DeltaIllegalArgumentException] {
         cdcRead(new TableName(tableName), StartingTimestamp(ts0), EndingTimestamp(ts1))
           .collect()
-      }.getErrorClass === "DELTA_INVALID_CDC_RANGE"
+      }
+      checkError(
+        exception = error,
+        condition = "DELTA_INVALID_CDC_RANGE",
+        parameters = Map("start" -> "2", "end" -> "0"))
     }
   }
 
@@ -1285,7 +1294,7 @@ class DeltaCDCScalaWithCatalogOwnedBatch100Suite extends DeltaCDCScalaSuite {
  *
  * STRICT mode is scoped to the read only. Path-based reads register the path as a named
  * (unmanaged) table so resolution goes through the configured V2 spark_catalog (returns a
- * SparkTable); a bare `delta.`path`` would resolve to a V1 DeltaTableV2 and be rejected by
+ * DeltaV2Table); a bare `delta.`path`` would resolve to a V1 DeltaTableV2 and be rejected by
  * ChangelogSupport.
  */
 trait ChangelogV2CdcReadMixin extends DeltaCDCSuiteBase with ChangelogSyntaxSupportedShim {
@@ -1339,8 +1348,8 @@ trait ChangelogV2CdcReadMixin extends DeltaCDCSuiteBase with ChangelogSyntaxSupp
 
   // Filter by name in a test() override and ignore() the matches; everything else runs. The V2
   // changelog read path uses the `SELECT ... CHANGES` clause, which only the Spark 4.2 parser
-  // supports; supportsChangelogSyntax is a compile-time shim (true on spark-4.2, false on
-  // spark-4.0-4.1) so tests cancel on older versions.
+  // supports; supportsChangelogSyntax is a compile-time shim (true on spark-4.2+, false on
+  // spark-4.1) so tests cancel on older versions.
   override protected def test(testName: String, testTags: org.scalatest.Tag*)(testFun: => Any)(
       implicit pos: org.scalactic.source.Position): Unit = {
     if (excludedV2Exact.contains(testName) || excludedV2Prefixes.exists(testName.startsWith)) {

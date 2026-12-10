@@ -18,15 +18,28 @@ package org.apache.spark.sql.delta.amt
 
 import java.sql.Timestamp
 
-import org.apache.spark.sql.delta.{DeltaConfigs, DeltaFileProviderUtils, DeltaLog, DeltaOperations, DeltaSingleCommit, SingleCommit}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaFileProviderUtils, DeltaLog, DeltaLogFileIndex, DeltaOperations, DeltaSingleCommit, SingleCommit, TypeWideningTableFeatureBase}
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
-import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, Checkpoint, CommitInfo, FileAction, RemoveFile}
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, Checkpoint, CommitInfo, FileAction, RemoveFile, SingleAction}
+import org.apache.spark.sql.delta.amt.AMTManifestReader.AMTInlineManifestCommit
+import org.apache.spark.sql.delta.catalog.DeltaTableV2
+import org.apache.spark.sql.delta.implicits.singleActionEncoder
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.shims.GridTestShim
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames}
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.internal.SQLConf
+
+private object RemoveFileHistoryFeature extends TypeWideningTableFeatureBase("testRemoveFile") {
+  override def actionUsesFeature(action: Action): Boolean = action match {
+    case remove: RemoveFile => remove.path == "part-00001.parquet"
+    case _ => false
+  }
+}
 
 /**
  * Tests for DeltaSingleCommit handling with log and manifest commits.
@@ -77,23 +90,6 @@ class AMTSingleCommitSuite extends AMTIncrementalWriteTestBase with GridTestShim
       assert(commit.timestamp === expectedTimestamp)
       assert(commit.getActionsIterator().processAndClose(_.toList) === actions.toList)
     }
-  }
-
-  /** Removes inline AddFile and RemoveFile actions while preserving every other JSON action. */
-  private def stripInlineAddAndRemoveActions(
-      deltaLog: DeltaLog,
-      version: Long): Seq[Action] = {
-    val commitPath =
-      DeltaCommitFileProvider(deltaLog.unsafeVolatileSnapshot).deltaFile(version)
-    val hadoopConf = deltaLog.newDeltaHadoopConf()
-    val retainedJson = deltaLog.store.readAsIterator(commitPath, hadoopConf).filter { json =>
-      Action.fromJson(json) match {
-        case _: AddFile | _: RemoveFile => false
-        case _ => true
-      }
-    }.toSeq
-    deltaLog.store.write(commitPath, retainedJson.iterator, overwrite = true, hadoopConf)
-    retainedJson.map(Action.fromJson)
   }
 
   test("getActionsIterator returns the commit's actions and matches getChanges") {
@@ -565,6 +561,29 @@ class AMTSingleCommitSuite extends AMTIncrementalWriteTestBase with GridTestShim
     }
   }
 
+  test("feature history contains RemoveFile from an inline manifest commit") {
+    withSQLConf(
+        DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> "true",
+        DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "10") {
+      withTable("amt_feature_history") {
+        createAMTTable("amt_feature_history", checkpointInterval = Int.MaxValue)
+        val deltaLog = deltaLogForName("amt_feature_history")
+        val table = DeltaTableV2(spark, TableIdentifier("amt_feature_history"), "DROP FEATURE")
+        setupAmt(deltaLog, entriesPerLeaf = 10, initialIdRangeInLeaf = 1 to 11)
+        assert(!RemoveFileHistoryFeature.historyContainsFeature(spark, table, deltaLog.update()))
+
+        val version = deltaLog.update().version + 1
+        withInline {
+          commitAmt(deltaLog, Seq(removeOf(deltaLog, 1).copy(dataChange = false)))
+        }
+        assert(checkpointAt(deltaLog, version).isDefined)
+        val snapshot = deltaLog.update()
+        stripInlineAddAndRemoveActions(deltaLog, version)
+        assert(RemoveFileHistoryFeature.historyContainsFeature(spark, table, snapshot))
+      }
+    }
+  }
+
   test("getChanges reconstructs AddFile and RemoveFile while preserving inline actions") {
     withSQLConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "10") {
       withAmtTable { amtDeltaLog =>
@@ -579,6 +598,9 @@ class AMTSingleCommitSuite extends AMTIncrementalWriteTestBase with GridTestShim
 
         val retainedInlineActions = stripInlineAddAndRemoveActions(amtDeltaLog, version)
         val actions = amtDeltaLog.getChanges(version).next()._2
+        val iteratorActions = commitAt(amtDeltaLog, version)
+          .getActionsIterator()
+          .processAndClose(_.toSeq)
 
         assert(actions.collect { case action: AddFile => action.path } === Seq(add.path))
         assert(actions.collect { case action: RemoveFile => action.path } === Seq(remove.path))
@@ -596,7 +618,8 @@ class AMTSingleCommitSuite extends AMTIncrementalWriteTestBase with GridTestShim
           case _ => true
         } === retainedInlineActions)
         // Re-reading the commit reconstructs exactly the same actions.
-        assert(amtDeltaLog.getChanges(version).next()._2.toSet === actions.toSet)
+        assert(amtDeltaLog.getChanges(version).next()._2 === actions)
+        assert(iteratorActions === actions)
         // The commit changed data, so skipping file actions that change no data keeps them all,
         // including the AddCDCFile, whose dataChange is always false.
         assert(amtDeltaLog.getChanges(
@@ -604,7 +627,183 @@ class AMTSingleCommitSuite extends AMTIncrementalWriteTestBase with GridTestShim
           version,
           catalogTableOpt = None,
           failOnDataLoss = false,
-          skipNoDataChangeFileActions = true).next()._2.toSet === actions.toSet)
+          skipNoDataChangeFileActions = true).next()._2 === actions)
+      }
+    }
+  }
+
+  test("getActionsIterator reconstructs a manifest commit deterministically after rewind") {
+    withSQLConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "10") {
+      withAmtTable { amtDeltaLog =>
+        setupAmt(amtDeltaLog, entriesPerLeaf = 10, initialIdRangeInLeaf = 1 to 30)
+        val leaves = leafToAddFileMap(amtDeltaLog).values.toSeq
+        assert(leaves.size >= 2, "scenario needs at least two leaves.")
+        val version = amtDeltaLog.update().version + 1
+        val add = fakeAdd(100)
+        val removes = Seq(leaves(0).head.remove, leaves(1).head.remove)
+        val changes: Seq[Action] = removes :+ add
+        withInline { commitAmt(amtDeltaLog, changes) }
+        stripInlineAddAndRemoveActions(amtDeltaLog, version)
+
+        // Zero disables the raw commit's in-memory replay path, so rewind must reopen both the
+        // commit JSON and its deterministic AMT action stream.
+        val actions = commitAt(amtDeltaLog, version)
+          .getActionsIterator(maxInMemoryFileSizeBytes = 0)
+        try {
+          val firstPass = actions.processAndClose(_.toSeq)
+          actions.rewind()
+          val secondPass = actions.processAndClose(_.toSeq)
+
+          assert(secondPass === firstPass)
+          assert(firstPass.collect { case action: AddFile => action.path } === Seq(add.path))
+          assert(firstPass.collect { case action: RemoveFile => action.path }.toSet ===
+            removes.map(_.path).toSet)
+          assert(firstPass.exists(_.isInstanceOf[Checkpoint]))
+        } finally {
+          actions.close()
+        }
+      }
+    }
+  }
+
+  test("getActions and getActionsIterator list a manifest commit's file actions in one order") {
+    withSQLConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "10") {
+      withAmtTable { amtDeltaLog =>
+        val (version, changes) = commitAcrossRootAndLeaves(amtDeltaLog)
+
+        // getActions collects the commit in one job; getActionsIterator streams it.
+        val commit = commitAt(amtDeltaLog, version)
+        val collected = commit.getActions()
+        val streamed = commit.getActionsIterator().processAndClose(_.toList)
+        assert(streamed === collected)
+        assert(collected.count(_.isInstanceOf[FileAction]) === changes.size)
+      }
+    }
+  }
+
+  test("reconstructFileActionsIterator streams the actions of reconstructFileActions in order") {
+    withSQLConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "10") {
+      withAmtTable { amtDeltaLog =>
+        val (version, _) = commitAcrossRootAndLeaves(amtDeltaLog)
+        val provider = providerAt(amtDeltaLog, version)
+        val collected =
+          provider.reconstructFileActions(
+            spark, amtDeltaLog, dataChange = true, commitTimestamp = 0L)
+        // The iterator pulls the sorted actions one partition at a time, so spread them out.
+        withSQLConf(
+            SQLConf.SHUFFLE_PARTITIONS.key -> "7",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+          assert(provider.reconstructFileActionsIterator(
+            spark, amtDeltaLog, dataChange = true, commitTimestamp = 0L).toList === collected)
+        }
+      }
+    }
+  }
+
+  test("getActionsIterator reads a log commit as written") {
+    withTable("amt_log_commit_iterator") {
+      val deltaLog = createLogCommitTable("amt_log_commit_iterator", numVersions = 3)
+      assert(checkpointAt(deltaLog, 2L).isEmpty, "v2 must be a log commit for this test")
+      assert(commitAt(deltaLog, 2L).getActionsIterator().processAndClose(_.toList) ===
+        actionsAt(deltaLog, 2L))
+    }
+  }
+
+  test("getActionsIterator reads the log file as written with single-commit read off") {
+    withSQLConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "10") {
+      withAmtTable { amtDeltaLog =>
+        setupAmt(amtDeltaLog, entriesPerLeaf = 10, initialIdRangeInLeaf = 1 to 30)
+        val version = amtDeltaLog.update().version + 1
+        withInline { commitAmt(amtDeltaLog, Seq(removeOf(amtDeltaLog, 1), fakeAdd(100))) }
+        // Without its inline file actions, only the tree records the commit's file actions.
+        val retainedInlineActions = stripInlineAddAndRemoveActions(amtDeltaLog, version)
+        val commit = commitAt(amtDeltaLog, version)
+
+        withSQLConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> "false") {
+          val actions = commit.getActionsIterator()
+          try {
+            assert(actions.toList === retainedInlineActions)
+            actions.rewind()
+            assert(actions.toList === retainedInlineActions)
+          } finally {
+            actions.close()
+          }
+          assert(DeltaFileProviderUtils.parallelReadAndParseDeltaFilesAsSeq(spark, Seq(commit)) ===
+            Seq(retainedInlineActions))
+        }
+        withSQLConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> "true") {
+          val actions = commit.getActionsIterator().processAndClose(_.toList)
+          assert(actions.exists(_.isInstanceOf[AddFile]))
+          assert(actions.exists(_.isInstanceOf[RemoveFile]))
+          assert(DeltaFileProviderUtils.parallelReadAndParseDeltaFilesAsSeq(spark, Seq(commit)) ===
+            Seq(commit.getActions()))
+        }
+      }
+    }
+  }
+
+  /**
+   * Commits leaf deletes, a leaf DV update (an add and a remove of one path), a root delete and
+   * inserts out of path order, so the commit's changes span the root and several leaves. Returns
+   * the commit's version and its file actions.
+   */
+  private def commitAcrossRootAndLeaves(amtDeltaLog: DeltaLog): (Long, Seq[Action]) = {
+    setupAmt(
+      amtDeltaLog,
+      entriesPerLeaf = entriesPerLeaf,
+      initialIdRangeInLeaf = 1 to leafPackedFiles)
+    val rootFileId = leafPackedFiles + 1
+    withInline { commitAmt(amtDeltaLog, Seq(fakeAdd(rootFileId))) }
+    val leaves = leafToAddFileMap(amtDeltaLog).values.toSeq
+    assert(leaves.size >= 2, "scenario needs at least two leaves.")
+    val version = amtDeltaLog.update().version + 1
+    val changes =
+      Seq[Action](
+        leaves(0).head.remove, leaves(1).head.remove, removeOf(amtDeltaLog, rootFileId)) ++
+        removeAndReAddWithDV(amtDeltaLog, Right(leaves(0)(1))) ++
+        Seq(fakeAdd(101), fakeAdd(100))
+    withInline { commitAmt(amtDeltaLog, changes) }
+    (version, changes)
+  }
+
+  /** The provider of the tree the inline manifest commit at `version` wrote. */
+  private def providerAt(deltaLog: DeltaLog, version: Long): AMTCheckpointProvider = {
+    val checkpoint = checkpointAt(deltaLog, version)
+      .getOrElse(fail(s"expected a manifest commit at v$version"))
+    AMTCheckpointProvider.fromCheckpoint(spark, deltaLog, checkpoint, version)
+  }
+
+  test("getChanges orders a manifest commit's reconstructed file actions by manifest position") {
+    withSQLConf(leafPackingConfs: _*) {
+      withAmtTable { amtDeltaLog =>
+        val (version, changes) = commitAcrossRootAndLeaves(amtDeltaLog)
+        def fileActions(): Seq[FileAction] = amtDeltaLog.getChanges(version).next()._2
+          .collect { case action: FileAction => action }
+
+        val ordered = fileActions()
+        assert(ordered.size === changes.size)
+        // The actions follow the manifest path, then the position, of the entries recording them.
+        val provider = providerAt(amtDeltaLog, version)
+        val byManifestPosition = provider.manifestReader
+          .loadFilteredChangeEntries(spark, amtDeltaLog, provider.changeManifests)
+          .select("leafPath", "pos", "add.path", AMTManifestReader.REMOVED_COLUMN)
+          .collect()
+          .sortBy(row => (row.getString(0), row.getLong(1)))
+          .map(row => (row.getString(2), row.getBoolean(3)))
+          .toSeq
+        assert(ordered.map {
+          case add: AddFile => (add.path, false)
+          case remove: RemoveFile => (remove.path, true)
+          case action => fail(s"unexpected file action $action")
+        } === byManifestPosition)
+        // Re-reading lists them in the same order, however many partitions the sort uses.
+        Seq("1", "7").foreach { numShufflePartitions =>
+          withSQLConf(
+              SQLConf.SHUFFLE_PARTITIONS.key -> numShufflePartitions,
+              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+            assert(fileActions() === ordered)
+          }
+        }
       }
     }
   }
@@ -664,6 +863,179 @@ class AMTSingleCommitSuite extends AMTIncrementalWriteTestBase with GridTestShim
             assert(actions.collect { case action: AddFile => action.path } === Seq(add.path))
             assert(actions.collect { case action: RemoveFile => action.path } === Seq(remove.path))
           }
+      }
+    }
+  }
+
+  /** The (is AddFile, file identity) keys of the AddFile and RemoveFile actions in `actions`. */
+  private def fileActionKeys(deltaLog: DeltaLog, actions: Seq[Action]): Set[(Boolean, String)] =
+    actions.collect {
+      case add: AddFile => add
+      case remove: RemoveFile => remove
+    }.map { action =>
+      (action.isInstanceOf[AddFile],
+        action.toUniqueFileActionTuple(deltaLog.dataPath, useObjectIdentity = true).toString)
+    }.toSet
+
+  /**
+   * Commits two inline manifest commits around a log commit, which both delete a file of the same
+   * leaf, so that both trees list that leaf. The second also updates the DV of a file of another
+   * leaf. Needs `AMT_ENTRIES_PER_LEAF` set to 10.
+   *
+   * @return The versions of the two manifest commits, and the location of the leaf both list.
+   */
+  private def commitManifestCommitsSharingALeaf(amtDeltaLog: DeltaLog): (Long, Long, String) = {
+    setupAmt(amtDeltaLog, entriesPerLeaf = 10, initialIdRangeInLeaf = 1 to 30)
+    val leafLocations = leafToAddFileMap(amtDeltaLog).keys.toSeq.sorted
+    assert(leafLocations.size >= 2, "scenario needs at least two leaves.")
+    val (firstLeaf, secondLeaf) = (leafLocations(0), leafLocations(1))
+
+    // A manifest commit that deletes a file of the first leaf and inserts a file.
+    val firstManifestCommit = amtDeltaLog.update().version + 1
+    withInline {
+      commitAmt(
+        amtDeltaLog,
+        Seq(leafToAddFileMap(amtDeltaLog)(firstLeaf).head.remove, fakeAdd(100)))
+    }
+    // A log commit.
+    commitAmt(amtDeltaLog, Seq(fakeAdd(101)))
+    // A manifest commit that deletes another file of the first leaf, so that both trees list
+    // that leaf, and updates the DV of a file of the second leaf.
+    val secondManifestCommit = amtDeltaLog.update().version + 1
+    val liveFilesByLeaf = leafToAddFileMap(amtDeltaLog)
+    withInline {
+      commitAmt(
+        amtDeltaLog,
+        Seq[Action](liveFilesByLeaf(firstLeaf).head.remove, fakeAdd(102)) ++
+          removeAndReAddWithDV(amtDeltaLog, Right(liveFilesByLeaf(secondLeaf).head)))
+    }
+    Seq(firstManifestCommit, secondManifestCommit).foreach { version =>
+      assert(checkpointAt(amtDeltaLog, version).exists(_.contentRoot.version == version),
+        s"v$version must be an inline manifest commit")
+    }
+    (firstManifestCommit, secondManifestCommit, firstLeaf)
+  }
+
+  test("loadActionsFromAMTManifestCommits stamps each tree's actions with its commit") {
+    withSQLConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "10") {
+      withAmtTable { amtDeltaLog =>
+        val (firstManifestCommit, secondManifestCommit, _) =
+          commitManifestCommitsSharingALeaf(amtDeltaLog)
+        val manifestCommitVersions = Seq(firstManifestCommit, secondManifestCommit)
+        val manifestCommits = manifestCommitVersions.map { version =>
+          val commitInfo = actionsAt(amtDeltaLog, version)
+            .collectFirst { case commitInfo: CommitInfo => commitInfo }
+            .getOrElse(fail(s"v$version must have a CommitInfo"))
+          AMTInlineManifestCommit(
+            providerAt(amtDeltaLog, version),
+            commitInfo.dataChange.get,
+            commitInfo.inCommitTimestamp.get)
+        }
+        val treeActions = AMTManifestReader
+          .loadActionsFromAMTManifestCommits(spark, amtDeltaLog, manifestCommits)
+          .getOrElse(fail("expected the file actions of the manifest commits"))
+        manifestCommits.foreach { manifestCommit =>
+          val version = manifestCommit.provider.manifestCommitVersion
+          val actions = treeActions
+            .where(col(DeltaLogFileIndex.COMMIT_VERSION_COLUMN) === version)
+            .drop(DeltaLogFileIndex.COMMIT_VERSION_COLUMN)
+            .as[SingleAction](singleActionEncoder)
+            .collect()
+            .map(_.unwrap)
+            .toSeq
+          assert(fileActionKeys(amtDeltaLog, actions) ===
+            fileActionKeys(amtDeltaLog, actionsAt(amtDeltaLog, version)), s"v$version")
+          actions.foreach {
+            case add: AddFile =>
+              assert(add.dataChange === manifestCommit.dataChange, s"v$version: $add")
+            case remove: RemoveFile =>
+              assert(remove.dataChange === manifestCommit.dataChange, s"v$version: $remove")
+              assert(remove.deletionTimestamp === Some(manifestCommit.commitTimestamp),
+                s"v$version: $remove")
+            case action => fail(s"v$version: unexpected $action")
+          }
+        }
+      }
+    }
+  }
+
+  test("loadChangesDf reconstructs the file actions of several manifest commits") {
+    withSQLConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "10") {
+      withAmtTable { amtDeltaLog =>
+        val (firstManifestCommit, secondManifestCommit, _) =
+          commitManifestCommitsSharingALeaf(amtDeltaLog)
+        val versions = firstManifestCommit to secondManifestCommit
+        val inlineKeys = versions.map { version =>
+          version -> fileActionKeys(amtDeltaLog, actionsAt(amtDeltaLog, version))
+        }.toMap
+        // Only the trees can supply the file actions of the manifest commits from now on.
+        stripInlineAddAndRemoveActions(amtDeltaLog, firstManifestCommit)
+        stripInlineAddAndRemoveActions(amtDeltaLog, secondManifestCommit)
+
+        val logicalActions = amtDeltaLog.loadChangesDf(
+          firstManifestCommit,
+          secondManifestCommit,
+          catalogTableOpt = None,
+          failOnDataLoss = true,
+          skipNoDataChangeFileActions = false)
+        versions.foreach { version =>
+          val actions = logicalActions
+            .where(col(DeltaLogFileIndex.COMMIT_VERSION_COLUMN) === version)
+            .drop(DeltaLogFileIndex.COMMIT_VERSION_COLUMN)
+            .as[SingleAction](singleActionEncoder)
+            .collect()
+            .map(_.unwrap)
+            .toSeq
+          assert(fileActionKeys(amtDeltaLog, actions) === inlineKeys(version), s"v$version")
+          assert(actions.exists(_.isInstanceOf[CommitInfo]), s"v$version must keep its CommitInfo")
+        }
+
+      }
+    }
+  }
+
+  test("loadChangesDf skips the file actions of a manifest commit that changes no data") {
+    withSQLConf(
+        DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "10",
+        DeltaSQLConf.DELTA_COMMIT_INFO_DATA_CHANGE_READ_ENABLED.key -> "true") {
+      withAmtTable { amtDeltaLog =>
+        setupAmt(amtDeltaLog, entriesPerLeaf = 10, initialIdRangeInLeaf = 1 to 30)
+        val version = amtDeltaLog.update().version + 1
+        // A compaction style commit: its tree records a delete and an insert, and its CommitInfo
+        // has dataChange = false.
+        withInline {
+          commitAmt(amtDeltaLog, Seq[Action](
+            removeOf(amtDeltaLog, 1).copy(dataChange = false),
+            fakeAdd(200, dataChange = false)))
+        }
+
+        val isFileAction = col("add").isNotNull || col("remove").isNotNull
+        val allFileActions = amtDeltaLog
+          .loadChangesDf(
+            version,
+            version,
+            catalogTableOpt = None,
+            failOnDataLoss = true,
+            skipNoDataChangeFileActions = false)
+          .where(isFileAction)
+          .drop(DeltaLogFileIndex.COMMIT_VERSION_COLUMN)
+          .as[SingleAction](singleActionEncoder)
+          .collect()
+          .map(_.unwrap.asInstanceOf[FileAction])
+          .toSeq
+        assert(allFileActions.count(_.isInstanceOf[AddFile]) === 1, allFileActions)
+        assert(allFileActions.count(_.isInstanceOf[RemoveFile]) === 1, allFileActions)
+        assert(allFileActions.forall(!_.dataChange), allFileActions)
+
+        val dataChangingFileActions = amtDeltaLog
+          .loadChangesDf(
+            version,
+            version,
+            catalogTableOpt = None,
+            failOnDataLoss = true,
+            skipNoDataChangeFileActions = true)
+          .where(isFileAction)
+        assert(dataChangingFileActions.isEmpty)
       }
     }
   }

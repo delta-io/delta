@@ -25,7 +25,7 @@ import scala.jdk.CollectionConverters._
 
 import io.delta.kernel.data.{ColumnarBatch, ColumnVector}
 import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch
-import io.delta.kernel.defaults.internal.data.vector.{DefaultIntVector, DefaultStructVector}
+import io.delta.kernel.defaults.internal.data.vector.{DefaultConstantVector, DefaultIntVector, DefaultStructVector}
 import io.delta.kernel.defaults.utils.DefaultKernelTestUtils.getValueAsObject
 import io.delta.kernel.expressions._
 import io.delta.kernel.expressions.AlwaysFalse.ALWAYS_FALSE
@@ -287,6 +287,76 @@ class DefaultExpressionEvaluatorSuite extends AnyFunSuite with ExpressionSuiteBa
     val expOutputVector3 = booleanVector(Seq[BooleanJ](true, false, true, null))
     val actOutputVector3 = evaluator(schema, coalesceEpxr3, BooleanType.BOOLEAN).eval(batch)
     checkBooleanVectors(actOutputVector3, expOutputVector3)
+  }
+
+  test("evaluate expression: VOID values are typed nulls") {
+    val VOID = VoidType.VOID
+    val BOOL = BooleanType.BOOLEAN
+    val INT = IntegerType.INTEGER
+    val schema = new StructType().add("v", VOID).add("i", INT)
+    val batch = new DefaultColumnarBatch(
+      3,
+      schema,
+      Array(new DefaultConstantVector(VOID, 3, null), intVector(Seq[IntegerJ](1, null, 3))))
+    def eval(expr: Expression, outputType: DataType): ColumnVector =
+      evaluator(schema, expr, outputType).eval(batch)
+    val (v, i, voidNull) = (new Column("v"), new Column("i"), ofNull(VOID))
+    val utf8Binary = Some(SPARK_UTF8_BINARY)
+    def coalesce(children: Expression*): ScalarExpression =
+      new ScalarExpression("COALESCE", children.asJava)
+    val nulls = Seq(null, null, null)
+
+    // (expression, output type, expected value of each row)
+    val cases: Seq[(Expression, DataType, Seq[Any])] = Seq(
+      (voidNull, VOID, nulls),
+      // Null-safe equality is true only where the other operand is null too.
+      (comparator("IS NOT DISTINCT FROM", v, voidNull), BOOL, Seq(true, true, true)),
+      (comparator("IS NOT DISTINCT FROM", i, v), BOOL, Seq(false, true, false)),
+      // With the supported explicit collation, VOID is a null STRING.
+      (comparator("=", v, ofString("x"), utf8Binary), BOOL, nulls),
+      (comparator("=", ofString("x"), v, utf8Binary), BOOL, nulls),
+      (
+        comparator("IS NOT DISTINCT FROM", ofString("x"), v, utf8Binary),
+        BOOL,
+        Seq(false, false, false)),
+      (comparator("IS NOT DISTINCT FROM", v, voidNull, utf8Binary), BOOL, Seq(true, true, true)),
+      // COALESCE skips VOID arguments and has the type of the other arguments.
+      (coalesce(v, ofInt(3)), INT, Seq(3, 3, 3)),
+      (coalesce(v, i), INT, Seq(1, null, 3)),
+      (coalesce(i, voidNull, ofInt(7)), INT, Seq(1, 7, 3)),
+      (coalesce(v, voidNull), VOID, nulls)) ++
+      // Other comparisons with VOID return null, with VOID on either side or both.
+      Seq("=", "<", "<=", ">", ">=").flatMap { op =>
+        Seq[(Expression, Expression)](
+          (v, ofInt(1)),
+          (ofInt(1), v),
+          (i, voidNull),
+          (voidNull, ofString("a")),
+          (v, voidNull)).map { case (left, right) => (comparator(op, left, right), BOOL, nulls) }
+      }
+    cases.foreach { case (expr, outputType, expected) =>
+      val actual = eval(expr, outputType)
+      assert(actual.getDataType === outputType, expr)
+      assert(actual.getSize === expected.size, expr)
+      expected.zipWithIndex.foreach { case (value, rowId) =>
+        assert(actual.isNullAt(rowId) === (value == null), s"$expr, row $rowId")
+        if (value != null) {
+          assert(getValueAsObject(actual, rowId) === value, s"$expr, row $rowId")
+        }
+      }
+    }
+
+    Seq(
+      (comparator("=", v, ofString("x"), Some(SPARK_UTF8_LCASE)), BOOL, "Unsupported collation"),
+      (comparator("=", v, ofInt(1), utf8Binary), BOOL, "expects STRING type inputs"),
+      (
+        coalesce(v, i, ofString("a")),
+        INT,
+        "Coalesce is only supported for arguments of the same type")).foreach {
+      case (expr, outputType, message) =>
+        val e = intercept[UnsupportedOperationException](eval(expr, outputType))
+        assert(e.getMessage.contains(message), expr)
+    }
   }
 
   test("evaluate expression: coalesce (long columns)") {

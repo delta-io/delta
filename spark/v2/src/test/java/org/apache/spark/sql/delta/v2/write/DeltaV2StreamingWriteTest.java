@@ -23,7 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
-import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
@@ -35,6 +36,8 @@ import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.catalyst.TableIdentifier;
+import org.apache.spark.sql.catalyst.catalog.CatalogTable;
 import org.apache.spark.sql.connector.write.DataWriter;
 import org.apache.spark.sql.connector.write.LogicalWriteInfo;
 import org.apache.spark.sql.connector.write.WriterCommitMessage;
@@ -45,10 +48,7 @@ import org.apache.spark.sql.delta.shims.VariantShreddingShims;
 import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
 import org.apache.spark.sql.delta.v2.InternalRowTestUtils;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext;
-import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext$;
-import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager;
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
-import org.apache.spark.sql.delta.v2.utils.ScalaUtils;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
@@ -130,16 +130,21 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
     assertEquals("Dave", rows.get(3).getString(1));
   }
 
+  /**
+   * Each epoch reloads the latest snapshot from the table manager with a query context that carries
+   * the write's catalog table, and never asks for a snapshot manager.
+   */
   @Test
   public void testCommit_loadsLatestSnapshotWithQueryContext(@TempDir File tempDir)
       throws Exception {
-    String path = createTable(tempDir, "streaming_query_context");
+    String tableName = "streaming_query_context";
+    String path = createTable(tempDir, tableName);
+    CatalogTable catalogTable =
+        spark.sessionState().catalog().getTableMetadata(new TableIdentifier(tableName));
+    // A spy on the real manager, used only to observe the context each epoch's reload receives.
     DeltaV2TableManager tableManager = spy(WriteTestUtils.tableManager(spark, path));
-    DeltaV2SnapshotManager snapshotManager =
-        spy(tableManager.snapshotManager(ScalaUtils.toScalaOption(Optional.empty())));
-    doReturn(snapshotManager).when(tableManager).snapshotManager(any());
     Snapshot snapshot = WriteTestUtils.latestSnapshot(tableManager);
-    DeltaV2QueryContext queryContext = DeltaV2QueryContext$.MODULE$.empty();
+    clearInvocations(tableManager);
     LogicalWriteInfo info =
         WriteTestUtils.logicalWriteInfo(TABLE_SCHEMA, CaseInsensitiveStringMap.empty());
     DeltaV2StreamingWrite write =
@@ -149,21 +154,25 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
                     spark.sessionState().newHadoopConf(),
                     path,
                     snapshot,
-                    Optional.empty(),
+                    Optional.of(catalogTable),
                     tableManager,
                     TABLE_SCHEMA,
                     new StructType(),
                     info,
-                    false,
-                    queryContext)
+                    /* variantShreddingEnabled */ false)
                 .toStreaming();
 
     write.commit(0L, new WriterCommitMessage[] {writeEpoch(write, 0L, 1, "Alice")});
+    write.commit(1L, new WriterCommitMessage[] {writeEpoch(write, 1L, 2, "Bob")});
 
-    ArgumentCaptor<DeltaV2QueryContext> observedContext =
+    ArgumentCaptor<DeltaV2QueryContext> contexts =
         ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-    verify(snapshotManager, atLeastOnce()).loadLatestSnapshot(observedContext.capture());
-    assertSame(queryContext, observedContext.getValue());
+    verify(tableManager, atLeastOnce()).loadLatestSnapshot(contexts.capture());
+    verify(tableManager, never()).snapshotManager(any());
+    for (DeltaV2QueryContext context : contexts.getAllValues()) {
+      assertSame(catalogTable, context.catalogTableOpt().get());
+    }
+    assertEquals(2, spark.read().format("delta").load(path).count());
   }
 
   /**
@@ -655,8 +664,7 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
             TABLE_SCHEMA,
             new StructType(),
             info,
-            variantShreddingEnabled,
-            DeltaV2QueryContext$.MODULE$.apply(Optional.empty()));
+            variantShreddingEnabled);
     return (DeltaV2StreamingWrite) write.toStreaming();
   }
 
@@ -720,8 +728,7 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
             VARIANT_TABLE_SCHEMA,
             new StructType(),
             info,
-            variantShreddingEnabled,
-            DeltaV2QueryContext$.MODULE$.empty());
+            variantShreddingEnabled);
     return (DeltaV2StreamingWrite) write.toStreaming();
   }
 
@@ -763,8 +770,7 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
             PARTITIONED_DATA_SCHEMA,
             PARTITIONED_PART_SCHEMA,
             info,
-            /* variantShreddingEnabled */ false,
-            DeltaV2QueryContext$.MODULE$.apply(Optional.empty()));
+            /* variantShreddingEnabled */ false);
     return (DeltaV2StreamingWrite) write.toStreaming();
   }
 

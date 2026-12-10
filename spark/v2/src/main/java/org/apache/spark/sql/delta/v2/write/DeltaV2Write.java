@@ -88,7 +88,6 @@ class DeltaV2Write implements Write, RequiresDistributionAndOrdering {
   private final Snapshot initialSnapshot;
   private final Optional<CatalogTable> catalogTable;
   private final DeltaV2TableManager tableManager;
-  private final DeltaV2QueryContext queryContext;
   private final StructType dataSchema;
   private final StructType partitionSchema;
   /**
@@ -104,10 +103,9 @@ class DeltaV2Write implements Write, RequiresDistributionAndOrdering {
    * @param initialSnapshot the batch's planned snapshot the write state is built from (and the
    *     streaming guard's schema/protocol baseline)
    * @param catalogTable the catalog table containing table metadata
-   * @param tableManager supplies the shared snapshot manager for batch and streaming commits
+   * @param tableManager loads the snapshots that batch and streaming commits build on
    * @param dataSchema the non-partition columns (the Parquet file body)
    * @param partitionSchema the partition columns in partition order (empty when unpartitioned)
-   * @param queryContext request-scoped catalog inputs used when reloading streaming snapshots
    */
   DeltaV2Write(
       Engine engine,
@@ -119,15 +117,13 @@ class DeltaV2Write implements Write, RequiresDistributionAndOrdering {
       StructType dataSchema,
       StructType partitionSchema,
       LogicalWriteInfo writeInfo,
-      boolean variantShreddingEnabled,
-      DeltaV2QueryContext queryContext) {
+      boolean variantShreddingEnabled) {
     this.engine = requireNonNull(engine, "engine is null");
     this.hadoopConf = requireNonNull(hadoopConf, "hadoopConf is null");
     this.tablePath = requireNonNull(tablePath, "tablePath is null");
     this.initialSnapshot = requireNonNull(initialSnapshot, "initialSnapshot is null");
     this.catalogTable = requireNonNull(catalogTable, "catalogTable is null");
     this.tableManager = requireNonNull(tableManager, "tableManager is null");
-    this.queryContext = requireNonNull(queryContext, "queryContext is null");
     this.dataSchema = requireNonNull(dataSchema, "dataSchema is null");
     this.partitionSchema = requireNonNull(partitionSchema, "partitionSchema is null");
     this.writeInfo = requireNonNull(writeInfo, "writeInfo is null");
@@ -179,10 +175,9 @@ class DeltaV2Write implements Write, RequiresDistributionAndOrdering {
             partitionSchema,
             writeInfo,
             variantShreddingEnabled);
-    return new DeltaV2StreamingWrite(
-        tableManager.snapshotManager(ScalaUtils.toScalaOption(catalogTable)),
-        context,
-        queryContext);
+    DeltaV2QueryContext queryContext =
+        new DeltaV2QueryContext(ScalaUtils.toScalaOption(catalogTable));
+    return new DeltaV2StreamingWrite(tableManager, context, queryContext);
   }
 
   /**

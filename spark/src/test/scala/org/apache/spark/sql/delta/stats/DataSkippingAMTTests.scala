@@ -34,8 +34,8 @@ trait DataSkippingAMTBase extends DataSkippingDeltaTestsBase
 
   import testImplicits._
 
-  // AMT requires the catalogManaged feature. `catalogOwnedCoordinatorBackfillBatchSize = Some(1)`
-  // registers the in-memory commit coordinator (and enables catalog-owned-by-default) so
+  // AMT requires the catalogManaged feature. `catalogManagedCoordinatorBackfillBatchSize = Some(1)`
+  // registers the in-memory commit coordinator (and enables catalog-managed-by-default) so
   // catalog-managed AMT tables can be created locally, backfilling every commit immediately.
   override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(1)
 
@@ -47,6 +47,17 @@ trait DataSkippingAMTBase extends DataSkippingDeltaTestsBase
       // tree (root + leaf pointers) instead of a single promoted manifest, exercising the tree
       // reconstruction path.
       .set(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key, "2")
+
+  // Name prefixes of the two tests `testSkipping` registers per corpus case. They are defs, not
+  // vals: the corpus calls `testSkipping` while its own trait initializes, before this trait's vals
+  // are set.
+  /** Name prefix of the corpus cases run on an AMT checkpoint alone. */
+  protected final def amtCheckpointTestPrefix: String =
+    "data skipping by stats using AMT checkpoint"
+
+  /** Name prefix of the corpus cases run on an AMT checkpoint with delta removes on top. */
+  protected final def amtCheckpointAndDeltaRemovesTestPrefix: String =
+    s"$amtCheckpointTestPrefix and delta removes"
 
   protected def amtExcludedTests: Seq[String] = Seq(
     // Column mapping mode conflict: AMT forces `id`, but these create the table in `name`/`none`
@@ -63,9 +74,9 @@ trait DataSkippingAMTBase extends DataSkippingDeltaTestsBase
     // DELTA_ADAPTIVE_METADATA_REQUIRES_DEPENDENT_FEATURE_ENABLED at create.
     "base_row_id filter throws FIELD_NOT_FOUND when row tracking is disabled",
     "default_row_commit_version filter throws FIELD_NOT_FOUND when row tracking is disabled",
-    // AMT writes Iceberg's file-level `tight_stats` as false rather than carrying Delta's
-    // `tightBounds` over (see `AMTContentStats`), so a file served from an AMT checkpoint reads
-    // back with tightBounds=false, and this test's exact comparison of the stats JSON fails.
+    // AMT keeps `tightStats` but drops Delta's legacy `tightBounds` (see `AMTContentStats`), so a
+    // file served from an AMT checkpoint of these tables reads back with tightBounds=false, and
+    // this test's exact comparison of the stats JSON fails.
     "data skipping get specific files with Stats API"
   )
 
@@ -74,7 +85,7 @@ trait DataSkippingAMTBase extends DataSkippingDeltaTestsBase
    * running (e.g. "... on TimestampType" vs "... on TimestampType with ANSI mode off").
    */
   protected def amtExcludedExactTests: Set[String] = timestampSkippingCases.flatMap { name =>
-    val testName = s"data skipping by stats using AMT checkpoint - $name"
+    val testName = s"$amtCheckpointTestPrefix - $name"
     Seq(testName, s"$testName - old behavior with DataFrame schema")
   }.toSet
 
@@ -155,7 +166,7 @@ trait DataSkippingAMTBase extends DataSkippingDeltaTestsBase
       DeltaLog.forTable(spark, TableIdentifier(t))
     }
 
-    test(s"data skipping by stats using AMT checkpoint - $name") {
+    test(s"$amtCheckpointTestPrefix - $name") {
       withSQLConf(allConfs: _*) {
         val t = "ds_amt_checkpoint"
         withTable(t) {
@@ -167,7 +178,7 @@ trait DataSkippingAMTBase extends DataSkippingDeltaTestsBase
       }
     }
 
-    test(s"data skipping by stats using AMT checkpoint and delta removes - $name") {
+    test(s"$amtCheckpointAndDeltaRemovesTestPrefix - $name") {
       withSQLConf(allConfs: _*) {
         val t = "ds_amt_checkpoint_and_delta_removes"
         withTable(t) {

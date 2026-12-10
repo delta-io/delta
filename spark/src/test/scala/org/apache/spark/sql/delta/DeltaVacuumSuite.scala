@@ -30,7 +30,7 @@ import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, Metadata, Remove
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.VacuumCommand
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.fuzzer.{OptimisticTransactionPhases, PhaseLockingTransactionExecutionObserver => TransactionObserver}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
@@ -63,7 +63,7 @@ trait DeltaVacuumSuiteBase extends QueryTest
   with DeltaSQLTestUtils
   with DeletionVectorsTestUtils
   with DeltaTestUtilsForTempViews
-  with CatalogOwnedTestBaseSuite {
+  with CatalogManagedTestBaseSuite {
 
   private def executeWithEnvironment(file: File)(f: (File, ManualClock) => Unit): Unit = {
     val clock = new ManualClock()
@@ -199,7 +199,7 @@ trait DeltaVacuumSuiteBase extends QueryTest
   }
 
   protected def gcTest(table: DeltaTableV2, clock: ManualClock)(actions: Operation*): Unit = {
-    import testImplicits._
+    import deltaImplicits._
     val basePath = table.deltaLog.dataPath.toString
     val fs = new Path(basePath).getFileSystem(table.deltaLog.newDeltaHadoopConf())
     actions.foreach {
@@ -506,7 +506,7 @@ trait DeltaVacuumSuiteBase extends QueryTest
 
 class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
   with TransactionExecutionTestMixin with PhaseLockingTestMixin {
-  import testImplicits._
+  import deltaImplicits._
 
   override def sparkConf: SparkConf = {
     super.sparkConf.set("spark.sql.sources.parallelPartitionDiscovery.parallelism", "2")
@@ -530,7 +530,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
     val tableName = "deltaTable"
     withEnvironment { (_, _) =>
       withTable(tableName) {
-        import testImplicits._
+        import deltaImplicits._
         spark.emptyDataset[Int].write.format("delta").saveAsTable(tableName)
         val table = DeltaTableV2(spark, new TableIdentifier(tableName))
         vacuumSQLTest(table, tableName)
@@ -543,7 +543,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
     val viewName = "v"
     withEnvironment { (_, _) =>
       withTable(tableName) {
-        import testImplicits._
+        import deltaImplicits._
         spark.emptyDataset[Int].write.format("delta").saveAsTable(tableName)
         createTempViewFromTable(tableName, isSQLTempView)
         val table = DeltaTableV2(spark, new TableIdentifier(tableName))
@@ -557,7 +557,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
 
   test("basic case - Scala on path-based table") {
     withEnvironment { (tempDir, _) =>
-      import testImplicits._
+      import deltaImplicits._
       spark.emptyDataset[Int].write.format("delta").save(tempDir.getAbsolutePath)
       val deltaTable = io.delta.tables.DeltaTable.forPath(tempDir.getAbsolutePath)
       vacuumScalaTest(deltaTable, tempDir.getAbsolutePath)
@@ -569,7 +569,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
     withEnvironment { (tempDir, _) =>
       withTable(tableName) {
         // Initialize the table so that we can create the DeltaTable object
-        import testImplicits._
+        import deltaImplicits._
         spark.emptyDataset[Int].write.format("delta").saveAsTable(tableName)
         val deltaTable = io.delta.tables.DeltaTable.forName(tableName)
         val tablePath =
@@ -663,6 +663,116 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
     }
   }
 
+  test("inventory schema validation ignores nullability, metadata, and field order") {
+    withTempDir { tempDir =>
+      val basePath = new Path(tempDir.toURI).toString
+      val commentMetadata =
+        new MetadataBuilder().putString("comment", "inventory column").build()
+      // The four required columns, but reordered, not nullable and with a comment.
+      val inventorySchema = StructType(Seq(
+        StructField(
+          "modificationTime", LongType, nullable = false, metadata = commentMetadata),
+        StructField("path", StringType, nullable = false, metadata = commentMetadata),
+        StructField("isDir", BooleanType, nullable = false, metadata = commentMetadata),
+        StructField("length", LongType, nullable = false, metadata = commentMetadata)
+      ))
+      val inventory = spark.createDataFrame(
+        spark.sparkContext.parallelize(Seq(Row(111L, s"$basePath/a.parquet", false, 1001L))),
+        inventorySchema)
+
+      val files = VacuumCommand.getFilesFromInventory(
+        basePath,
+        partitionColumns = Seq.empty,
+        inventory = inventory,
+        shouldIcebergMetadataDirBeHidden = true).collect()
+
+      // Each value must still land in the right field after the reordering.
+      assert(files.length == 1)
+      assert(files.head.path == "a.parquet")
+      assert(files.head.length == 1001L)
+      assert(!files.head.isDir)
+      assert(files.head.modificationTime == 111L)
+    }
+  }
+
+  test("inventory schema validation rejects a required column with the wrong type") {
+    withTempDir { tempDir =>
+      val basePath = new Path(tempDir.toURI).toString
+      // The column names are right, but `length` is an int instead of a long.
+      val inventory = spark.createDataFrame(
+        spark.sparkContext.parallelize(Seq.empty[Row]), VacuumCommand.INVENTORY_SCHEMA)
+        .withColumn("length", lit(1))
+
+      val error = intercept[DeltaAnalysisException] {
+        VacuumCommand.getFilesFromInventory(
+          basePath,
+          partitionColumns = Seq.empty,
+          inventory = inventory,
+          shouldIcebergMetadataDirBeHidden = true)
+      }
+      assert(error.getErrorClass == "DELTA_INVALID_INVENTORY_SCHEMA")
+    }
+  }
+
+  test("inventory table with a CHAR path column is rejected, VARCHAR is accepted") {
+    withTempDir { tempDir =>
+      val basePath = new Path(tempDir.toURI).toString
+      withTable("char_inventory", "varchar_inventory") {
+        Seq("char" -> "CHAR(200)", "varchar" -> "VARCHAR(200)").foreach {
+          case (name, pathType) =>
+            sql(s"CREATE TABLE ${name}_inventory " +
+              s"(path $pathType, length LONG, isDir BOOLEAN, modificationTime LONG) USING delta")
+            sql(s"INSERT INTO ${name}_inventory VALUES ('$basePath/a.parquet', 1001, false, 111)")
+        }
+
+        // CHAR pads the path with spaces, so it would no longer match the real file.
+        val error = intercept[DeltaAnalysisException] {
+          VacuumCommand.getFilesFromInventory(
+            basePath,
+            partitionColumns = Seq.empty,
+            inventory = spark.table("char_inventory"),
+            shouldIcebergMetadataDirBeHidden = true)
+        }
+        assert(error.getErrorClass == "DELTA_INVALID_INVENTORY_SCHEMA")
+
+        // VARCHAR does not pad, so the path comes back exactly as it was written.
+        val files = VacuumCommand.getFilesFromInventory(
+          basePath,
+          partitionColumns = Seq.empty,
+          inventory = spark.table("varchar_inventory"),
+          shouldIcebergMetadataDirBeHidden = true).collect()
+        assert(files.map(_.path).toSeq == Seq("a.parquet"))
+      }
+    }
+  }
+
+  test("vacuum using an inventory query made of literal columns") {
+    withSQLConf(DeltaSQLConf.DELTA_VACUUM_RETENTION_CHECK_ENABLED.key -> "false") {
+      withTempDir { tempDir =>
+        val path = tempDir.getCanonicalPath
+        spark.range(1).write.format("delta").save(path)
+        val deltaLog = DeltaLog.forTable(spark, path)
+        val tablePath = deltaLog.dataPath.toString
+        // An inventory lists the real file path, not the URL-encoded path stored in the log.
+        val liveFile = deltaLog.update().allFiles.collect().head.absolutePath(deltaLog).toString
+
+        // Literal values are not nullable, and the columns are not in the documented order.
+        // One row is a file the table still uses, the other is not part of the table.
+        val result = sql(
+          s"""VACUUM delta.`$path` USING INVENTORY (
+             |  SELECT * FROM VALUES
+             |    (0L, '$liveFile', false, 100L),
+             |    (0L, '$tablePath/unused.parquet', false, 100L)
+             |  AS inventory(modificationTime, path, isDir, length)
+             |) RETAIN 0 HOURS DRY RUN""".stripMargin)
+
+        val deletable = result.collect().map(_.getString(0)).toSeq
+        assert(deletable.length == 1)
+        assert(deletable.head.endsWith("/unused.parquet"))
+      }
+    }
+  }
+
   test("run vacuum by using inventory dataframe") {
     withEnvironment { (tempDir, clock) =>
       val table = DeltaTableV2(spark, tempDir, clock)
@@ -714,7 +824,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
   test("vacuum using inventory delta table and should not touch hidden files") {
     withSQLConf(DeltaSQLConf.DELTA_VACUUM_RETENTION_CHECK_ENABLED.key -> "false") {
       withEnvironment { (tempDir, clock) =>
-        import testImplicits._
+        import deltaImplicits._
         val path = s"""${tempDir.getCanonicalPath}_data"""
         val inventoryPath = s"""${tempDir.getCanonicalPath}_inventory"""
 
@@ -765,7 +875,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
   test("vacuum using inventory query and should not touch hidden files") {
     withSQLConf(DeltaSQLConf.DELTA_VACUUM_RETENTION_CHECK_ENABLED.key -> "false") {
       withEnvironment { (tempDir, clock) =>
-        import testImplicits._
+        import deltaImplicits._
         val path = s"""${tempDir.getCanonicalPath}_data"""
         val reservoirPath = s"""${tempDir.getCanonicalPath}_reservoir"""
 
@@ -812,6 +922,47 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
           CheckFiles(Seq("_underscore_col_=10/test.txt", "_underscore_col_=10/test2.txt"))
         )
       }
+    }
+  }
+
+  test("vacuum using inventory does not touch files in a nested hidden directory") {
+    withEnvironment { (tempDir, clock) =>
+      val table = DeltaTableV2(spark, tempDir, clock)
+      val txn = table.startTransaction()
+      val schema = new StructType()
+        .add("p", IntegerType).add("_q", IntegerType).add("n", IntegerType)
+      // `_q=2` is a partition directory, so it is not hidden even though it starts with `_`.
+      val metadata = Metadata(schemaString = schema.json, partitionColumns = Seq("p", "_q"))
+      val version = txn.commitActions(
+        DeltaOperations.CreateTable(metadata, isManaged = true), metadata)
+      setCommitClock(table, version, clock)
+      val dataPath = table.deltaLog.dataPath
+      val committedFile = "p=1/_q=2/file1.txt"
+      val visibleFiles = Seq("file2.txt", "p=1/_q=2/file3.txt")
+      // Each of these has a hidden segment below the first one: a hidden directory under a
+      // partition directory, or a hidden file name. Inventory VACUUM used to check the whole
+      // relative path as one name, so it deleted all of them; the filesystem listing never did.
+      val hiddenFiles = Seq(
+        "p=1/_hidden/file4.txt",
+        "p=1/.hidden/file5.txt",
+        "p=1/_q=2/_hidden/nested/file6.txt",
+        "p=1/_q=2/.file7.txt")
+      val data = (committedFile +: (visibleFiles ++ hiddenFiles)).map { file =>
+        Row(s"$dataPath/$file", 300000L, false, 0L)
+      } :+ Row(s"$dataPath", 300000L, true, 0L)
+      val inventory = spark.createDataFrame(spark.sparkContext.parallelize(data),
+        VacuumCommand.INVENTORY_SCHEMA)
+      val operations: Seq[Operation] =
+        Seq(CreateFile(committedFile, commitToActionLog = true, Map("p" -> "1", "_q" -> "2"))) ++
+          (visibleFiles ++ hiddenFiles).map(CreateFile(_, commitToActionLog = false)) ++
+          Seq(
+            AdvanceClock(defaultTombstoneInterval + 1000),
+            GCByInventory(dryRun = true, expectedDf = visibleFiles.map(f => s"$dataPath/$f"),
+              inventory = Some(inventory)),
+            GCByInventory(dryRun = false, expectedDf = Seq(tempDir), inventory = Some(inventory)),
+            CheckFiles(committedFile +: hiddenFiles),
+            CheckFiles(visibleFiles, exist = false))
+      gcTest(table, clock)(operations: _*)
     }
   }
 
@@ -1024,7 +1175,7 @@ class DeltaVacuumSuite extends DeltaVacuumSuiteBase with DeltaSQLCommandTest
 
   test("vacuum for a partition path") {
     withEnvironment { (tempDir, _) =>
-      import testImplicits._
+      import deltaImplicits._
       val path = tempDir.getCanonicalPath
       Seq((1, "a"), (2, "b")).toDF("v1", "v2")
         .write

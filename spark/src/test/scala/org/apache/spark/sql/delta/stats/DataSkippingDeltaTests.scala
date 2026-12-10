@@ -20,7 +20,7 @@ import java.io.File
 
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions.AddFile
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.metering.ScanReport
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -48,13 +48,13 @@ trait DataSkippingDeltaTestsBase extends QueryTest
     with DataSkippingDeltaTestsUtils
     with GivenWhenThen
     with ScanReportHelper
-    with CatalogOwnedTestBaseSuite
+    with CatalogManagedTestBaseSuite
     with DeltaSQLTestUtils {
 
   val defaultNumIndexedCols = DeltaConfigs.DATA_SKIPPING_NUM_INDEXED_COLS.fromString(
     DeltaConfigs.DATA_SKIPPING_NUM_INDEXED_COLS.defaultValue)
 
-  import testImplicits._
+  import deltaImplicits._
 
   protected def checkpointAndCreateNewLogIfNecessary(log: DeltaLog): DeltaLog = log
 
@@ -84,13 +84,50 @@ trait DataSkippingDeltaTestsBase extends QueryTest
       deltaLog: DeltaLog,
       predicate: String,
       checkEmptyUnusedFilters: Boolean = false): Int =
-    super.filesRead(spark, deltaLog, predicate, checkEmptyUnusedFilters)
+    // Not `super.`: a `super` call skips any override of the four-argument variant.
+    filesRead(spark, deltaLog, predicate, checkEmptyUnusedFilters)
 
   protected def getFilesRead(
       deltaLog: DeltaLog,
       predicate: String,
       checkEmptyUnusedFilters: Boolean = false): Seq[AddFile] =
-    super.getFilesRead(spark, deltaLog, predicate, checkEmptyUnusedFilters)
+    // Not `super.`: a `super` call skips any override of the four-argument variant.
+    getFilesRead(spark, deltaLog, predicate, checkEmptyUnusedFilters)
+
+  /**
+   * Runs `body`, which plans the reads whose files, scan reports or results a test checks. A suite
+   * that tests another connector overrides this to plan those reads on that connector. Only the
+   * planning has to happen in `body`: a DataFrame keeps the relation it was analyzed with.
+   */
+  protected def withMeasuredReads[T](body: => T): T = body
+
+  /**
+   * Returns the snapshot whose file selection a test calls directly, for example with
+   * `filesForScan`, in place of `snapshot`. A suite that tests another connector overrides this
+   * to return its snapshot of the same table.
+   */
+  protected def skippingSnapshot(snapshot: Snapshot): Snapshot = snapshot
+
+  /**
+   * Returns the file selection that the scan of the table behind `deltaLog` makes in `df`, for
+   * the filters of its optimized plan. `df` must read only that table.
+   */
+  protected def selectedDeltaScan(deltaLog: DeltaLog, df: DataFrame): DeltaScan = {
+    val predicates = df.queryExecution.optimizedPlan.collect {
+      case Filter(condition, _) => condition
+    }.flatMap(splitConjunctivePredicates)
+    skippingSnapshot(deltaLog.update()).filesForScan(predicates)
+  }
+
+  /**
+   * Asserts that `scan` reports some of `filters` as unused because it cannot skip with them. A
+   * connector that never receives some filters overrides this.
+   */
+  protected def assertScanReportsUnusedFilters(
+      scan: DeltaScan,
+      filters: Seq[Expression],
+      clue: String): Unit =
+    assert(scan.unusedFilters.nonEmpty, clue)
 
   protected def checkResultsWithPartitions(
     tableName: String,
@@ -100,7 +137,7 @@ trait DataSkippingDeltaTestsBase extends QueryTest
     expNumFiles: Long): Unit = {
     require(!tableName.contains("/"), s"expected a table name, got a path: $tableName")
     Given(predicate)
-    val df = spark.read.table(tableName).where(predicate)
+    val df = withMeasuredReads(spark.read.table(tableName).where(predicate))
     checkAnswer(df, expResults.toDF())
 
     val files = getFilesRead(DeltaLog.forTable(spark, TableIdentifier(tableName)), predicate)
@@ -112,7 +149,7 @@ trait DataSkippingDeltaTestsBase extends QueryTest
   }
 
   protected def getStatsDf(deltaLog: DeltaLog, columns: Column*): DataFrame = {
-    deltaLog.snapshot.withStats.select("stats.*").select(columns: _*)
+    skippingSnapshot(deltaLog.snapshot).withStats.select("stats.*").select(columns: _*)
   }
 
   protected def expectedStatsForFile(index: Int, colName: String, deltaLog: DeltaLog): String = {
@@ -171,9 +208,8 @@ trait DataSkippingDeltaTestsBase extends QueryTest
         failPretty(s"Expected miss but got hit for $predicate", predicate, data)
       }
     }
-    val schemaDiff = SchemaUtils.reportDifferences(
-      log.snapshot.statsSchema.asNullable,
-      log.snapshot.statsSchema)
+    val statsSchema = skippingSnapshot(log.snapshot).statsSchema
+    val schemaDiff = SchemaUtils.reportDifferences(statsSchema.asNullable, statsSchema)
     if (schemaDiff.nonEmpty) {
       fail(s"The stats schema should be nullable. Differences:\n${schemaDiff.mkString("\n")}")
     }
@@ -246,7 +282,7 @@ trait DataSkippingDeltaTestsBase extends QueryTest
 
 trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
 {
-  import testImplicits._
+  import deltaImplicits._
 
   testSkipping(
     "top level, single 1",
@@ -1060,7 +1096,7 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
   }
 
   test("data skipping stats before and after optimize") {
-      assume(!catalogOwnedDefaultCreationEnabledInTests,
+      assume(!catalogManagedDefaultCreationEnabledInTests,
         "OPTIMIZE is blocked on catalog-managed tables")
       val t = "ds_stats_before_after_optimize"
       withTable(t) {
@@ -1135,7 +1171,7 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
       // and stats.minValues, the query complexity is amplified in the data skipping expression.
       // This fix was to simply apply a distinct() on stats column references before generating
       // the data skipping expression.
-      sql(s"select col_0 from table $whereClause").collect
+      withMeasuredReads(sql(s"select col_0 from table $whereClause")).collect
     }
   }
 
@@ -1210,14 +1246,15 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
         val data = spark.range(10).toDF("col1")
           .withColumn("col2", 'col1./(3).cast(DataTypes.IntegerType))
         data.write.format("delta").partitionBy("col1").saveAsTable(t)
-        spark.table(t).createTempView("t1")
+        // The view keeps the relation that it was analyzed with.
+        withMeasuredReads(spark.table(t).createTempView("t1"))
         val deltaLog = DeltaLog.forTable(spark, TableIdentifier(t))
 
         val query = "SELECT * from t1 where col1 > 5"
         val Seq(r1) = getScanReport {
           assert(sql(query).collect().length == 4)
         }
-        val inputFiles = spark.sql(query).inputFiles
+        val inputFiles = withMeasuredReads(spark.sql(query)).inputFiles
         assert(deltaLog.snapshot.numOfFiles - inputFiles.length == 6)
 
         val allQuery = "SELECT * from t1"
@@ -1957,8 +1994,9 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
 
         sql(s"DELETE FROM delta.`$table2Dir` WHERE part = 0 and id < 65")
 
-        val query = sql(s"SELECT * FROM delta.`$table1Dir` WHERE part = 0 AND id2 < 85 AND " +
-          s"id NOT IN (SELECT id FROM delta.`$table2Dir` WHERE part = 0 AND id2 < 85)")
+        val query = withMeasuredReads(sql(
+          s"SELECT * FROM delta.`$table1Dir` WHERE part = 0 AND id2 < 85 AND " +
+            s"id NOT IN (SELECT id FROM delta.`$table2Dir` WHERE part = 0 AND id2 < 85)"))
 
         checkAnswer(
           query,
@@ -1973,7 +2011,8 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
       Seq("aaa").toDF().write.format("delta").saveAsTable(t)
       val (log, snapshot) = DeltaLog.forTableWithSnapshot(spark, TableIdentifier(t))
       val addFile = snapshot.allFiles.collect().head
-      val fileWithStat = snapshot.getSpecificFilesWithStats(Seq(addFile.path)).head
+      val fileWithStat =
+        skippingSnapshot(snapshot).getSpecificFilesWithStats(Seq(addFile.path)).head
       // Ensure the stats has actual stats, not {}
       assert(fileWithStat.stats.size > 2)
       log.startTransaction().commitManually(addFile.copy(stats = "{}"))
@@ -1981,8 +2020,8 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
       // Delta dedup should always keep AddFile from newer version so
       // getSpecificFilesWithStats should return the AddFile with empty stats
       log.update()
-      val newfileWithStat =
-        log.unsafeVolatileSnapshot.getSpecificFilesWithStats(Seq(addFile.path)).head
+      val newfileWithStat = skippingSnapshot(log.unsafeVolatileSnapshot)
+        .getSpecificFilesWithStats(Seq(addFile.path)).head
       assert(newfileWithStat.stats === "{}")
     }
   }
@@ -2254,7 +2293,8 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
       // different files
 
       // Case-1: all passes files to the API exists in the snapshot
-      val result1 = deltaLog.snapshot.getSpecificFilesWithStats(Seq(file1, file2))
+      val result1 = skippingSnapshot(deltaLog.snapshot)
+        .getSpecificFilesWithStats(Seq(file1, file2))
         .map(addFile => (addFile.path, addFile)).toMap
       assert(result1.size == 2)
       assert(result1.keySet == Set(file1, file2))
@@ -2262,16 +2302,19 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
       assert(result1(file2).stats === expectedStatsForFile(2, "x", deltaLog))
 
       // Case-2: few passes files exists in the snapshot and few don't exists
-      val result2 = deltaLog.snapshot.getSpecificFilesWithStats(Seq(file1, file2, file3))
+      val result2 = skippingSnapshot(deltaLog.snapshot)
+        .getSpecificFilesWithStats(Seq(file1, file2, file3))
         .map(addFile => (addFile.path, addFile)).toMap
       assert(result1 == result2)
 
       // Case-3: all passed files don't exists in the snapshot
-      val result3 = deltaLog.snapshot.getSpecificFilesWithStats(Seq(file3, "xyz"))
+      val result3 = skippingSnapshot(deltaLog.snapshot)
+        .getSpecificFilesWithStats(Seq(file3, "xyz"))
       assert(result3.isEmpty)
 
       // Case-4: file3 doesn't exist and file6 exists in the latest commit
-      val result4 = deltaLog.snapshot.getSpecificFilesWithStats(Seq(file3, file6))
+      val result4 = skippingSnapshot(deltaLog.snapshot)
+        .getSpecificFilesWithStats(Seq(file3, file6))
         .map(addFile => (addFile.path, addFile)).toMap
       assert(result4.size == 1)
       assert(result4(file6).stats == expectedStatsForFile(6, "x", deltaLog))
@@ -2291,15 +2334,16 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
       }
 
       val query = "SELECT count(*) FROM tbl WHERE rand(0) < 0.25"
-      val result = sql(query).collect().head.getLong(0)
+      val queryDf = withMeasuredReads(sql(query))
+      val result = queryDf.collect().head.getLong(0)
       assert(result > 150, s"Expected around 250 rows (~0.25 * 1000), got: $result")
 
-      val predicates = sql(query).queryExecution.optimizedPlan.collect {
+      val predicates = queryDf.queryExecution.optimizedPlan.collect {
         case Filter(condition, _) => condition
       }.flatMap(splitConjunctivePredicates)
-      val scanResult = DeltaLog.forTable(spark, TableIdentifier("tbl"))
-        .update().filesForScan(predicates)
-      assert(scanResult.unusedFilters.nonEmpty)
+      val log = DeltaLog.forTable(spark, TableIdentifier("tbl"))
+      val scanResult = selectedDeltaScan(log, queryDf)
+      assertScanReportsUnusedFilters(scanResult, predicates, "")
     }
   }
 
@@ -2323,20 +2367,21 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
 
       // Run query with a nondeterministic filter.
       val query = "SELECT count(*) FROM tbl_partitioned WHERE rand(0) < 0.25"
-      val result = sql(query).collect().head.getLong(0)
+      val queryDf = withMeasuredReads(sql(query))
+      val result = queryDf.collect().head.getLong(0)
       // Assert that the row count is as expected (e.g., roughly 25% of rows).
       assert(result > 150, s"Expected a reasonable number of rows, got: $result")
 
-      val predicates = sql(query).queryExecution.optimizedPlan.collect {
+      val predicates = queryDf.queryExecution.optimizedPlan.collect {
         case Filter(condition, _) => condition
       }.flatMap(splitConjunctivePredicates)
-      val scanResult = DeltaLog.forTable(spark, TableIdentifier("tbl_partitioned"))
-        .update().filesForScan(predicates)
-      assert(scanResult.unusedFilters.nonEmpty)
+      val log = DeltaLog.forTable(spark, TableIdentifier("tbl_partitioned"))
+      val scanResult = selectedDeltaScan(log, queryDf)
+      assertScanReportsUnusedFilters(scanResult, predicates, "")
 
       // Assert that entries are fetched from all 10 partitions
       val distinctPartitions =
-        sql("SELECT DISTINCT p FROM tbl_partitioned WHERE rand(0) < 0.25")
+        withMeasuredReads(sql("SELECT DISTINCT p FROM tbl_partitioned WHERE rand(0) < 0.25"))
         .collect()
         .length
       assert(distinctPartitions == 10)
@@ -2350,18 +2395,17 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
       sql("insert into t values (1), (2), (3)")
       sql("insert into t values (4), (5), (6)")
       val (fileName, fileCount) = {
-        val dataFilesDF = sql("select distinct _metadata.file_name from t")
+        val dataFilesDF = withMeasuredReads(sql("select distinct _metadata.file_name from t"))
         (dataFilesDF.first().getString(0), dataFilesDF.count())
       }
       // Filter rows by _metadata.file_name
-      val df = sql(s"select * from t where _metadata.file_name = '$fileName'")
+      val df = withMeasuredReads(sql(s"select * from t where _metadata.file_name = '$fileName'"))
       // Verify the predicate is not used for data skipping
       val predicates = df.queryExecution.optimizedPlan.collect {
         case Filter(condition, _) => condition
       }.flatMap(splitConjunctivePredicates)
-      val scanResult = DeltaLog.forTable(spark, TableIdentifier("t")).update()
-        .filesForScan(predicates)
-      assert(scanResult.unusedFilters.nonEmpty,
+      val scanResult = selectedDeltaScan(DeltaLog.forTable(spark, TableIdentifier("t")), df)
+      assertScanReportsUnusedFilters(scanResult, predicates,
         "Expected predicate to be ineligible for data skipping")
     }
   }
@@ -2376,7 +2420,7 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
 trait DataSkippingDeltaV1Tests
   extends DataSkippingDeltaTests
 {
-  import testImplicits._
+  import deltaImplicits._
 
   test("data skipping flags") {
     val t = "ds_flags"

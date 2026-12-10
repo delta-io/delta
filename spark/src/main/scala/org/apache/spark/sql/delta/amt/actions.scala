@@ -50,7 +50,8 @@ import org.apache.spark.sql.types.{MetadataBuilder, StructField, StructType}
  * @param file_size_in_bytes On-disk size of `location` in bytes.
  * @param content_stats Column-level statistics for the file.
  * @param tight_stats Whether `content_stats` are exact for the file's live rows; absent means not
- *                    tight. AMT always sets it, as `false` for now.
+ *                    tight. It holds the file's `tightStats` (see [[AMTContentStats]]). An entry
+ *                    without stats, or of a table whose stats have no `tightStats`, keeps `false`.
  * @param manifest_info Manifest stats plus inline DV; set iff content_type is DATA_MANIFEST.
  * @param key_metadata Encryption key metadata for the file, if encrypted.
  * @param split_offsets Row-group split offsets (Iceberg field 132); Delta does not generate or
@@ -446,7 +447,8 @@ sealed trait AMTAction {
  * @param sort_order_id Id of the sort order the file was written with.
  * @param content_stats Column-level statistics for the file.
  * @param tight_stats Whether `content_stats` are exact for the file's live rows; absent means not
- *                    tight. AMT always sets it, as `false` for now.
+ *                    tight. It holds the file's `tightStats` (see [[AMTContentStats]]). An entry
+ *                    without stats, or of a table whose stats have no `tightStats`, keeps `false`.
  * @param key_metadata Encryption key metadata for the file, if encrypted.
  * @param split_offsets Row-group split offsets (Iceberg field 132); Delta does not generate or
  *                      consume these, but the field is kept in the schema to carry it forward
@@ -719,29 +721,45 @@ object AMTSnapshotId {
       actions: Iterator[Action],
       snapshotId: Long): Iterator[Action] = {
     require(snapshotId >= 0L, s"AMT snapshot ID must be non-negative: $snapshotId.")
-    if (!AMTUtils.amtEnabled(metadata, protocol)) {
+    if (!AMTUtils.amtEnabled(metadata, protocol, isPreviewCompatible = true)) {
       return actions
     }
 
     actions.map {
-      case add: AddFile =>
-        // If an AddFile carries modification metadata (for example, a DV or column updates) and
-        // both snapshot IDs are missing, initialize both to the current snapshotId. This can happen
-        // in RESTORE / CLONE when a file is introduced with an existing DV or column file.
-        add.copy(
-          snapshotId = add.snapshotId.orElse(Some(snapshotId)),
-          modifiedSnapshotId =
-            add.modifiedSnapshotId.orElse(
-              if (hasModificationMetadata(add)) Some(snapshotId) else None))
-
-      case remove: RemoveFile =>
-        remove.copy(
-          snapshotId = remove.snapshotId.orElse(Some(snapshotId)),
-          modifiedSnapshotId =
-            remove.modifiedSnapshotId.orElse(
-              if (hasModificationMetadata(remove)) Some(snapshotId) else None))
-
+      case add: AddFile => assignIfMissing(add, snapshotId)
+      case remove: RemoveFile => assignIfMissing(remove, snapshotId)
       case action => action
+    }
+  }
+
+  /**
+   * `add` with `snapshotId` for each snapshot ID it is missing. A file with modification metadata
+   * (for example, a DV or column updates) also gets `modifiedSnapshotId`. RESTORE and CLONE add
+   * such a file with an existing DV or column file.
+   */
+  def assignIfMissing(add: AddFile, snapshotId: Long): AddFile = {
+    val modifiedSnapshotId =
+      add.modifiedSnapshotId.orElse(
+        if (hasModificationMetadata(add)) Some(snapshotId) else None)
+    if (add.snapshotId.isDefined && modifiedSnapshotId == add.modifiedSnapshotId) {
+      add
+    } else {
+      add.copy(
+        snapshotId = add.snapshotId.orElse(Some(snapshotId)),
+        modifiedSnapshotId = modifiedSnapshotId)
+    }
+  }
+
+  private def assignIfMissing(remove: RemoveFile, snapshotId: Long): RemoveFile = {
+    val modifiedSnapshotId =
+      remove.modifiedSnapshotId.orElse(
+        if (hasModificationMetadata(remove)) Some(snapshotId) else None)
+    if (remove.snapshotId.isDefined && modifiedSnapshotId == remove.modifiedSnapshotId) {
+      remove
+    } else {
+      remove.copy(
+        snapshotId = remove.snapshotId.orElse(Some(snapshotId)),
+        modifiedSnapshotId = modifiedSnapshotId)
     }
   }
 }

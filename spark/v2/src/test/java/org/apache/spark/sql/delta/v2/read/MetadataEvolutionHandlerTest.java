@@ -15,14 +15,18 @@
  */
 package org.apache.spark.sql.delta.v2.read;
 
+import static org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamUtils.sentinel;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
-import io.delta.kernel.CommitRange;
-import io.delta.kernel.engine.Engine;
-import io.delta.kernel.internal.DeltaHistoryManager;
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.*;
 import java.util.stream.Stream;
+import org.apache.hadoop.fs.Path;
+import org.apache.spark.sql.delta.DeltaLog;
 import org.apache.spark.sql.delta.DeltaOptions;
 import org.apache.spark.sql.delta.DeltaRuntimeException;
 import org.apache.spark.sql.delta.Snapshot;
@@ -32,16 +36,19 @@ import org.apache.spark.sql.delta.actions.Metadata;
 import org.apache.spark.sql.delta.actions.Protocol;
 import org.apache.spark.sql.delta.actions.Protocol$;
 import org.apache.spark.sql.delta.sources.DeltaSQLConf;
+import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport$;
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog;
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset;
 import org.apache.spark.sql.delta.sources.DeltaStreamUtils;
+import org.apache.spark.sql.delta.sources.IndexedFile;
 import org.apache.spark.sql.delta.sources.PersistedMetadata;
 import org.apache.spark.sql.delta.storage.ClosableIterator;
 import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
-import org.apache.spark.sql.delta.v2.exception.VersionNotFoundException;
+import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext$;
-import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager;
 import org.apache.spark.sql.delta.v2.snapshot.PathBasedSnapshotManager;
+import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
+import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManagerCache$;
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils;
 import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 import org.junit.jupiter.api.Test;
@@ -49,12 +56,18 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import scala.Option;
 import scala.collection.immutable.Seq;
 import scala.collection.immutable.Seq$;
 
 /** Unit tests for {@link MetadataEvolutionHandler}. */
 public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
+
+  @Override
+  protected boolean clearTableManagerCacheAfterEach() {
+    return true;
+  }
 
   // ---------------------------------------------------------------------------
   // Shared test fixtures
@@ -68,6 +81,9 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
   private static final scala.collection.immutable.Map<String, String> EMPTY_SCALA_MAP =
       scala.collection.immutable.Map$.MODULE$.empty();
 
+  private static final DeltaV2QueryContext EMPTY_QUERY_CONTEXT =
+      DeltaV2QueryContext$.MODULE$.empty();
+
   private static final Metadata DEFAULT_METADATA =
       new Metadata(
           "test-id",
@@ -80,41 +96,6 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
           Option.empty());
 
   private static final Protocol DEFAULT_PROTOCOL = Protocol$.MODULE$.apply(1, 2);
-
-  /**
-   * A no-op snapshot manager that throws on any call. Used for tests that only exercise handler
-   * logic (tracking state, offset arithmetic, iterator manipulation) without hitting the delta log.
-   */
-  private static final DeltaV2SnapshotManager THROWING_SNAPSHOT_MANAGER =
-      new DeltaV2SnapshotManager() {
-        @Override
-        public Snapshot loadLatestSnapshot() {
-          throw new UnsupportedOperationException("not expected in this test");
-        }
-
-        @Override
-        public Snapshot loadSnapshotAt(long version) {
-          throw new UnsupportedOperationException("not expected in this test");
-        }
-
-        @Override
-        public DeltaHistoryManager.Commit getActiveCommitAtTime(
-            long ts, boolean last, boolean recreatable, boolean earliest) {
-          throw new UnsupportedOperationException("not expected in this test");
-        }
-
-        @Override
-        public void checkVersionExists(long version, boolean recreatable, boolean allowOOR)
-            throws VersionNotFoundException {
-          throw new UnsupportedOperationException("not expected in this test");
-        }
-
-        @Override
-        public CommitRange getTableChanges(
-            Engine engine, long startVersion, Optional<Long> endVersion) {
-          throw new UnsupportedOperationException("not expected in this test");
-        }
-      };
 
   // ---------------------------------------------------------------------------
   // Builder helpers
@@ -136,28 +117,42 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
     return new DeltaOptions(EMPTY_SCALA_MAP, spark.sessionState().conf());
   }
 
+  private DeltaV2TableManager tableManagerForPath(String tablePath) {
+    return DeltaV2TableManagerCache$.MODULE$.forTable(
+        spark, tablePath, Collections.emptyMap(), Option.empty());
+  }
+
   /**
-   * Build a lightweight handler that uses {@link #THROWING_SNAPSHOT_MANAGER}. Suitable for tests
-   * that only exercise tracking state, offset arithmetic, or iterator manipulation — NOT for tests
-   * that call private helpers like collectMetadataAtVersion.
+   * Build a lightweight handler that throws on table access. Suitable for tests that only exercise
+   * tracking state, offset arithmetic, or iterator manipulation — NOT for tests that call private
+   * helpers like collectMetadataAtVersion.
    */
   private MetadataEvolutionHandler buildLightweightHandler(
       Option<DeltaSourceMetadataTrackingLog> trackingLog,
       DeltaStreamUtils.SchemaReadOptions readOptions) {
+    DeltaV2TableManager tableManager =
+        mock(
+            DeltaV2TableManager.class,
+            invocation -> {
+              throw new UnsupportedOperationException("not expected in this test");
+            });
+    SnapshotDescriptor readSnapshot = mock(SnapshotDescriptor.class);
+    when(readSnapshot.metadata()).thenReturn(DEFAULT_METADATA);
+    when(readSnapshot.protocol()).thenReturn(DEFAULT_PROTOCOL);
     return new MetadataEvolutionHandler(
         spark,
         "test-table-id",
-        THROWING_SNAPSHOT_MANAGER,
         new DeltaV2StreamingBackend(
-            THROWING_SNAPSHOT_MANAGER, DeltaV2QueryContext$.MODULE$.empty()),
-        defaultEngine,
+            tableManager,
+            EMPTY_QUERY_CONTEXT,
+            /* snapshotVersionAtSourceInit= */ 0L,
+            spark,
+            emptyDeltaOptions()),
         emptyDeltaOptions(),
         readOptions,
         trackingLog,
-        DEFAULT_METADATA,
-        DEFAULT_PROTOCOL,
-        "/tmp/fake-table/_delta_log/_streaming_metadata",
-        DeltaV2QueryContext$.MODULE$.empty());
+        readSnapshot,
+        "/tmp/fake-table/_delta_log/_streaming_metadata");
   }
 
   /**
@@ -201,20 +196,20 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
       trackingLog.writeNewMetadata(entry, false);
     }
 
+    DeltaV2TableManager tableManager =
+        DeltaV2TableManagerCache$.MODULE$.forTable(
+            spark, tablePath, Collections.emptyMap(), Option.empty());
     MetadataEvolutionHandler handler =
         new MetadataEvolutionHandler(
             spark,
             "test-table-id",
-            snapshotManager,
-            new DeltaV2StreamingBackend(snapshotManager, DeltaV2QueryContext$.MODULE$.empty()),
-            defaultEngine,
+            new DeltaV2StreamingBackend(
+                tableManager, EMPTY_QUERY_CONTEXT, initVersion, spark, emptyDeltaOptions()),
             emptyDeltaOptions(),
             schemaReadOptions(/* allowUnsafeColumnMappingRead= */ false),
             Option.apply(trackingLog),
-            tableMetadata,
-            tableProtocol,
-            tablePath + "/_delta_log/_streaming_metadata",
-            DeltaV2QueryContext$.MODULE$.empty());
+            snapshot,
+            tablePath + "/_delta_log/_streaming_metadata");
 
     return new HandlerWithLog(handler, trackingLog);
   }
@@ -294,30 +289,45 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
   }
 
   // ---------------------------------------------------------------------------
-  // shouldTrackMetadataChange / shouldInitializeMetadataTrackingEagerly
+  // shouldTrackMetadataChange, with the V1 eager-initialization check
   //
-  // These two methods share the same preconditions (tracking log state + unsafe
-  // read flag), so we test them together for each configuration.
+  // The handler's check and the V1 eager-initialization check that the stream shares through
+  // DeltaSourceOffsetLogic have the same preconditions (tracking log state + unsafe read flag),
+  // so we test them together for each configuration.
   // ---------------------------------------------------------------------------
+
+  private void assertTrackingState(
+      Option<DeltaSourceMetadataTrackingLog> trackingLog,
+      boolean allowUnsafeColumnMappingRead,
+      boolean expectTracking,
+      boolean expectEagerInit) {
+    DeltaStreamUtils.SchemaReadOptions options = schemaReadOptions(allowUnsafeColumnMappingRead);
+    assertEquals(
+        expectTracking, buildLightweightHandler(trackingLog, options).shouldTrackMetadataChange());
+    assertEquals(
+        expectEagerInit,
+        DeltaSourceMetadataEvolutionSupport$.MODULE$.shouldInitializeMetadataTrackingEagerly(
+            options, trackingLog));
+  }
 
   /** Both should be false when unsafe column mapping reads bypass tracking entirely. */
   @Test
   public void testTrackingState_disabledWhenUnsafeColumnMappingReadAllowed() {
-    MetadataEvolutionHandler handler =
-        buildLightweightHandler(
-            Option.empty(), schemaReadOptions(/* allowUnsafeColumnMappingRead= */ true));
-    assertFalse(handler.shouldTrackMetadataChange());
-    assertFalse(handler.shouldInitializeMetadataTrackingEagerly());
+    assertTrackingState(
+        Option.empty(),
+        /* allowUnsafeColumnMappingRead= */ true,
+        /* expectTracking= */ false,
+        /* expectEagerInit= */ false);
   }
 
   /** Both should be false when no tracking log is provided (Option.empty). */
   @Test
   public void testTrackingState_disabledWhenNoTrackingLog() {
-    MetadataEvolutionHandler handler =
-        buildLightweightHandler(
-            Option.empty(), schemaReadOptions(/* allowUnsafeColumnMappingRead= */ false));
-    assertFalse(handler.shouldTrackMetadataChange());
-    assertFalse(handler.shouldInitializeMetadataTrackingEagerly());
+    assertTrackingState(
+        Option.empty(),
+        /* allowUnsafeColumnMappingRead= */ false,
+        /* expectTracking= */ false,
+        /* expectEagerInit= */ false);
   }
 
   /**
@@ -326,13 +336,11 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
    */
   @Test
   public void testTrackingState_emptyLog_notTrackingButReadyToInitialize(@TempDir File tempDir) {
-    DeltaSourceMetadataTrackingLog emptyLog =
-        createStandaloneTrackingLog(tempDir, /* seedWithDefaultEntry= */ false);
-    MetadataEvolutionHandler handler =
-        buildLightweightHandler(
-            Option.apply(emptyLog), schemaReadOptions(/* allowUnsafeColumnMappingRead= */ false));
-    assertFalse(handler.shouldTrackMetadataChange());
-    assertTrue(handler.shouldInitializeMetadataTrackingEagerly());
+    assertTrackingState(
+        Option.apply(createStandaloneTrackingLog(tempDir, /* seedWithDefaultEntry= */ false)),
+        /* allowUnsafeColumnMappingRead= */ false,
+        /* expectTracking= */ false,
+        /* expectEagerInit= */ true);
   }
 
   /**
@@ -341,13 +349,11 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
    */
   @Test
   public void testTrackingState_seededLog_trackingActiveAndInitComplete(@TempDir File tempDir) {
-    DeltaSourceMetadataTrackingLog seededLog =
-        createStandaloneTrackingLog(tempDir, /* seedWithDefaultEntry= */ true);
-    MetadataEvolutionHandler handler =
-        buildLightweightHandler(
-            Option.apply(seededLog), schemaReadOptions(/* allowUnsafeColumnMappingRead= */ false));
-    assertTrue(handler.shouldTrackMetadataChange());
-    assertFalse(handler.shouldInitializeMetadataTrackingEagerly());
+    assertTrackingState(
+        Option.apply(createStandaloneTrackingLog(tempDir, /* seedWithDefaultEntry= */ true)),
+        /* allowUnsafeColumnMappingRead= */ false,
+        /* expectTracking= */ true,
+        /* expectEagerInit= */ false);
   }
 
   // ---------------------------------------------------------------------------
@@ -365,10 +371,7 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
             Option.empty(), schemaReadOptions(/* allowUnsafeColumnMappingRead= */ true));
 
     List<IndexedFile> inputFiles =
-        Arrays.asList(
-            IndexedFile.sentinel(1L, 0L),
-            IndexedFile.sentinel(1L, 1L),
-            IndexedFile.sentinel(1L, 2L));
+        Arrays.asList(sentinel(1L, 0L), sentinel(1L, 1L), sentinel(1L, 2L));
 
     List<IndexedFile> result =
         drainIndexedFiles(
@@ -387,20 +390,20 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
     long barrierIndex = DeltaSourceOffset.METADATA_CHANGE_INDEX();
     List<IndexedFile> inputFiles =
         Arrays.asList(
-            IndexedFile.sentinel(1L, 0L),
-            IndexedFile.sentinel(1L, 1L),
-            IndexedFile.sentinel(1L, barrierIndex),
-            IndexedFile.sentinel(1L, 3L),
-            IndexedFile.sentinel(1L, 4L));
+            sentinel(1L, 0L),
+            sentinel(1L, 1L),
+            sentinel(1L, barrierIndex),
+            sentinel(1L, 3L),
+            sentinel(1L, 4L));
 
     List<IndexedFile> result =
         drainIndexedFiles(
             handler.stopIndexedFileIteratorAtSchemaChangeBarrier(
                 ScalaUtils.toClosableIterator(inputFiles.iterator())));
     assertEquals(3, result.size());
-    assertEquals(0L, result.get(0).getIndex());
-    assertEquals(1L, result.get(1).getIndex());
-    assertEquals(barrierIndex, result.get(2).getIndex());
+    assertEquals(0L, result.get(0).index());
+    assertEquals(1L, result.get(1).index());
+    assertEquals(barrierIndex, result.get(2).index());
   }
 
   /** Empty input produces empty output. */
@@ -470,8 +473,8 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
             handler.getMetadataOrProtocolChangeIndexedFileIterator(
                 DEFAULT_METADATA, upgradedProtocol, 5L));
     assertEquals(1, result.size());
-    assertEquals(5L, result.get(0).getVersion());
-    assertEquals(DeltaSourceOffset.METADATA_CHANGE_INDEX(), result.get(0).getIndex());
+    assertEquals(5L, result.get(0).version());
+    assertEquals(DeltaSourceOffset.METADATA_CHANGE_INDEX(), result.get(0).index());
     assertFalse(result.get(0).hasFileAction());
   }
 
@@ -505,8 +508,8 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
             handler.getMetadataOrProtocolChangeIndexedFileIterator(
                 metadataWithNewColumn, DEFAULT_PROTOCOL, 7L));
     assertEquals(1, result.size());
-    assertEquals(7L, result.get(0).getVersion());
-    assertEquals(DeltaSourceOffset.METADATA_CHANGE_INDEX(), result.get(0).getIndex());
+    assertEquals(7L, result.get(0).version());
+    assertEquals(DeltaSourceOffset.METADATA_CHANGE_INDEX(), result.get(0).index());
     assertFalse(result.get(0).hasFileAction());
   }
 
@@ -538,8 +541,8 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
             handler.getMetadataOrProtocolChangeIndexedFileIterator(
                 metadataWithNewConfig, DEFAULT_PROTOCOL, 3L));
     assertEquals(1, result.size());
-    assertEquals(3L, result.get(0).getVersion());
-    assertEquals(DeltaSourceOffset.METADATA_CHANGE_INDEX(), result.get(0).getIndex());
+    assertEquals(3L, result.get(0).version());
+    assertEquals(DeltaSourceOffset.METADATA_CHANGE_INDEX(), result.get(0).index());
     assertFalse(result.get(0).hasFileAction());
   }
 
@@ -969,11 +972,10 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
         spark,
         snapshot,
         options,
-        snapshotManager,
-        defaultEngine,
+        tableManagerForPath(tablePath),
         Option.empty(),
         /* mergeConsecutiveSchemaChanges= */ false,
-        DeltaV2QueryContext$.MODULE$.empty());
+        EMPTY_QUERY_CONTEXT);
   }
 
   /** No schema-tracking option → Option.empty. */
@@ -1107,12 +1109,7 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
         new PathBasedSnapshotManager(tablePath, createKernelContext());
     Snapshot snapshot = snapshotManager.loadLatestSnapshot();
     return MetadataEvolutionHandler.getPersistedMetadataForMicroBatchStream(
-        spark,
-        snapshot,
-        options,
-        snapshotManager,
-        defaultEngine,
-        DeltaV2QueryContext$.MODULE$.empty());
+        spark, snapshot, options, tableManagerForPath(tablePath), EMPTY_QUERY_CONTEXT);
   }
 
   /** Schema-tracking set but the log has no entry → empty. */
@@ -1151,11 +1148,10 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
                       spark,
                       dsv1Snapshot,
                       options,
-                      snapshotManager,
-                      defaultEngine,
+                      tableManagerForPath(tablePath),
                       Option.empty(),
                       /* mergeConsecutiveSchemaChanges= */ false,
-                      DeltaV2QueryContext$.MODULE$.empty())
+                      EMPTY_QUERY_CONTEXT)
                   .get();
           // Use a non-zero version so it's distinct from a default-init entry.
           long seededVersion = 42L;
@@ -1173,9 +1169,8 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
                   spark,
                   dsv1Snapshot,
                   options,
-                  snapshotManager,
-                  defaultEngine,
-                  DeltaV2QueryContext$.MODULE$.empty());
+                  tableManagerForPath(tablePath),
+                  EMPTY_QUERY_CONTEXT);
           assertTrue(result.isPresent());
           assertEquals(seededVersion, result.get().deltaCommitVersion());
         });
@@ -1396,11 +1391,7 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
 
     Option<PersistedMetadata> result =
         MetadataEvolutionHandler.getMergedConsecutiveMetadataChanges(
-            current,
-            snapshotManager,
-            defaultEngine,
-            tablePath,
-            DeltaV2QueryContext$.MODULE$.empty());
+            current, tableManagerForPath(tablePath), EMPTY_QUERY_CONTEXT);
 
     if (expectedMergedVersion == EXPECTED_NO_MERGE) {
       assertTrue(result.isEmpty());
@@ -1423,6 +1414,79 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
     assertEquals(expected.dataSchema(), result.get().dataSchema());
     assertEquals(expected.partitionSchema(), result.get().partitionSchema());
     assertEquals(expected.protocolJson(), result.get().protocolJson());
+  }
+
+  @ParameterizedTest(name = "firstRemainingCommitHasFiles={0}")
+  @ValueSource(booleans = {false, true})
+  public void testGetMergedConsecutive_missingTrackedVersion(
+      boolean firstRemainingCommitHasFiles, @TempDir File tempDir) throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "t_" + UUID.randomUUID().toString().replace('-', '_');
+    createPartitionedColumnMappingTable(tablePath, tableName);
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(tablePath, createKernelContext());
+    PersistedMetadata current = buildCurrentMetadataAtV0(tablePath, snapshotManager);
+
+    spark.sql(
+        String.format(
+            firstRemainingCommitHasFiles
+                ? "INSERT INTO %s VALUES (1, 'Alice')"
+                : "ALTER TABLE %s ADD COLUMNS (c3 INT)",
+            tableName));
+    // Keep the earliest remaining snapshot reconstructable after removing the tracked commit.
+    DeltaLog.forTable(spark, new Path(tablePath)).createCheckpointAtVersion(1L);
+    spark.sql(String.format("ALTER TABLE %s RENAME COLUMN id TO id_renamed", tableName));
+    Snapshot expected = snapshotManager.loadSnapshotAt(2L);
+    Files.delete(Paths.get(tablePath, "_delta_log", "00000000000000000000.json"));
+
+    Option<PersistedMetadata> result =
+        MetadataEvolutionHandler.getMergedConsecutiveMetadataChanges(
+            current, tableManagerForPath(tablePath), EMPTY_QUERY_CONTEXT);
+
+    if (firstRemainingCommitHasFiles) {
+      assertTrue(result.isEmpty());
+    } else {
+      assertTrue(result.isDefined());
+      assertEquals(2L, result.get().deltaCommitVersion());
+      assertEquals(expected.metadata().schema(), result.get().dataSchema());
+      assertEquals(expected.metadata().partitionSchema(), result.get().partitionSchema());
+      assertEquals(
+          PersistedMetadata.toProtocolJson(expected.protocol()), result.get().protocolJson().get());
+    }
+  }
+
+  @Test
+  public void testGetMergedConsecutive_cdcFileWithoutAddOrRemove(@TempDir File tempDir)
+      throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "t_" + UUID.randomUUID().toString().replace('-', '_');
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (id INT) USING delta LOCATION '%s' "
+                + "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true', "
+                + "'delta.enableInCommitTimestamps' = 'false')",
+            tableName, tablePath));
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(tablePath, createKernelContext());
+    PersistedMetadata current = buildCurrentMetadataAtV0(tablePath, snapshotManager);
+    spark.sql(String.format("ALTER TABLE %s ADD COLUMNS (c3 INT)", tableName));
+    Snapshot expected = snapshotManager.loadSnapshotAt(1L);
+
+    // Include metadata so ignoring CDC would merge this commit instead of stopping for no change.
+    Files.write(
+        Paths.get(tablePath, "_delta_log", "00000000000000000002.json"),
+        List.of(
+            expected.metadata().json(),
+            "{\"cdc\":{\"path\":\"_change_data/cdc.parquet\",\"partitionValues\":{},"
+                + "\"size\":0,\"dataChange\":false}}"));
+
+    Option<PersistedMetadata> result =
+        MetadataEvolutionHandler.getMergedConsecutiveMetadataChanges(
+            current, tableManagerForPath(tablePath), EMPTY_QUERY_CONTEXT);
+
+    assertTrue(result.isDefined());
+    assertEquals(1L, result.get().deltaCommitVersion());
+    assertEquals(expected.metadata().schema(), result.get().dataSchema());
   }
 
   /**
@@ -1463,11 +1527,7 @@ public class MetadataEvolutionHandlerTest extends DeltaV2TestBase {
 
     Option<PersistedMetadata> result =
         MetadataEvolutionHandler.getMergedConsecutiveMetadataChanges(
-            current,
-            snapshotManager,
-            defaultEngine,
-            tablePath,
-            DeltaV2QueryContext$.MODULE$.empty());
+            current, tableManagerForPath(tablePath), EMPTY_QUERY_CONTEXT);
 
     // v3 is metadata-only → merge advances to v3. v4 has file actions → stop.
     assertTrue(result.isDefined());

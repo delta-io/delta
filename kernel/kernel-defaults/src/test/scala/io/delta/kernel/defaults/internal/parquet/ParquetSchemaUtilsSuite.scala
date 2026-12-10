@@ -19,7 +19,7 @@ import io.delta.kernel.defaults.internal.parquet.ParquetSchemaUtils.pruneSchema
 import io.delta.kernel.defaults.utils.TestUtils
 import io.delta.kernel.internal.util.ColumnMapping
 import io.delta.kernel.internal.util.ColumnMapping.PARQUET_FIELD_NESTED_IDS_METADATA_KEY
-import io.delta.kernel.types.{ArrayType, DoubleType, FieldMetadata, GeographyType, GeometryType, MapType, StructType}
+import io.delta.kernel.types.{ArrayType, DoubleType, FieldMetadata, GeographyType, GeometryType, MapType, StructType, VoidType}
 import io.delta.kernel.types.IntegerType.INTEGER
 import io.delta.kernel.types.LongType.LONG
 
@@ -529,5 +529,64 @@ class ParquetSchemaUtilsSuite extends AnyFunSuite with TestUtils {
     builder
       .putFieldMetadata(PARQUET_FIELD_NESTED_IDS_METADATA_KEY, nestedFiledMetadata.build())
       .build()
+  }
+
+  test("pruneSchema keeps one leaf column of a struct with no stored requested field") {
+    val fileSchema = MessageTypeParser.parseMessageType(
+      """message fileSchema {
+        |  optional group s {
+        |    optional group t {
+        |      optional int32 x;
+        |      optional int32 y;
+        |    }
+        |    optional int32 k;
+        |  }
+        |  optional group s2 {
+        |    optional group l (LIST) {
+        |      repeated group list {
+        |        optional int32 element;
+        |      }
+        |    }
+        |    optional int32 k;
+        |  }
+        |  optional group s3 {
+        |    optional group m (MAP) {
+        |      repeated group key_value {
+        |        required binary key (STRING);
+        |        optional int32 value;
+        |      }
+        |    }
+        |    optional int32 k;
+        |  }
+        |}""".stripMargin)
+    val readSchema = new StructType()
+      .add("s", new StructType().add("v", VoidType.VOID).add("added", INTEGER))
+      .add("s2", new StructType().add("added", INTEGER))
+      .add("s3", new StructType().add("v", VoidType.VOID))
+    // A plain group is followed down to its first leaf; LIST and MAP groups are kept whole.
+    val expectedSchema = MessageTypeParser.parseMessageType(
+      """message fileSchema {
+        |  optional group s {
+        |    optional group t {
+        |      optional int32 x;
+        |    }
+        |  }
+        |  optional group s2 {
+        |    optional group l (LIST) {
+        |      repeated group list {
+        |        optional int32 element;
+        |      }
+        |    }
+        |  }
+        |  optional group s3 {
+        |    optional group m (MAP) {
+        |      repeated group key_value {
+        |        required binary key (STRING);
+        |        optional int32 value;
+        |      }
+        |    }
+        |  }
+        |}""".stripMargin)
+    assert(pruneSchema(fileSchema, readSchema) === expectedSchema)
   }
 }

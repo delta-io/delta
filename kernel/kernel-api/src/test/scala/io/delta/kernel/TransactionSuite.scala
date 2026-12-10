@@ -23,13 +23,17 @@ import scala.collection.JavaConverters._
 
 import io.delta.kernel.PartitionKeyType
 import io.delta.kernel.Transaction.{generateAppendActions, getWriteContext, transformLogicalData}
+import io.delta.kernel.commit.{CommitMetadata, CommitResponse, Committer}
 import io.delta.kernel.data._
+import io.delta.kernel.engine.Engine
 import io.delta.kernel.exceptions.KernelException
-import io.delta.kernel.expressions.{Column, Literal}
-import io.delta.kernel.internal.{DataWriteContextImpl, TableConfig, TransactionImpl}
+import io.delta.kernel.expressions.{Column, Literal, Predicate}
+import io.delta.kernel.internal.{DataWriteContextImpl, SnapshotImpl, TableConfig, TransactionImpl}
 import io.delta.kernel.internal.TableConfig.{COLUMN_MAPPING_MODE, ICEBERG_COMPAT_V2_ENABLED, ICEBERG_COMPAT_V3_ENABLED}
-import io.delta.kernel.internal.actions.{Format, Metadata, Protocol}
-import io.delta.kernel.internal.data.TransactionStateRow
+import io.delta.kernel.internal.actions.{Format, Metadata, Protocol, SingleAction}
+import io.delta.kernel.internal.data.{GenericRow, TransactionStateRow}
+import io.delta.kernel.internal.files.ParsedPublishedDeltaData
+import io.delta.kernel.internal.fs.Path
 import io.delta.kernel.internal.tablefeatures.TableFeatures
 import io.delta.kernel.internal.types.DataTypeJsonSerDe
 import io.delta.kernel.internal.util.ColumnMapping
@@ -37,9 +41,10 @@ import io.delta.kernel.internal.util.Utils.toCloseableIterator
 import io.delta.kernel.internal.util.VectorUtils
 import io.delta.kernel.internal.util.VectorUtils.stringStringMapValue
 import io.delta.kernel.statistics.DataFileStatistics
-import io.delta.kernel.test.{MockEngineUtils, VectorTestUtils}
+import io.delta.kernel.test.{BaseMockJsonHandler, MockEngineUtils, MockFileSystemClientUtils, MockListFromFileSystemClient, VectorTestUtils}
 import io.delta.kernel.types.{DoubleType, FieldMetadata, FloatType, IntegerType, LongType, StringType, StructField, StructType, TimestampType, VariantType}
-import io.delta.kernel.utils.{CloseableIterator, DataFileStatus}
+import io.delta.kernel.types.StringType.STRING
+import io.delta.kernel.utils.{CloseableIterable, CloseableIterator, DataFileStatus, FileStatus}
 
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -384,6 +389,83 @@ class TransactionSuite extends AnyFunSuite with VectorTestUtils with MockEngineU
     }
     assert(ex.getMessage.contains(
       "Transforming logical data with variant data is currently unsupported"))
+  }
+
+  test("commit: a commit without AddFiles does not parse the table schema") {
+    val schemaString = """{"type":"struct","fields":[""" +
+      """{"name":"y","type":"future_test_type","nullable":true,"metadata":{}}]}"""
+    val metadataValues = new java.util.HashMap[Integer, Object]()
+    metadataValues.put(0, "id")
+    metadataValues.put(1, "name")
+    metadataValues.put(2, "description")
+    metadataValues.put(3, new Format("parquet", java.util.Collections.emptyMap()).toRow)
+    metadataValues.put(4, schemaString)
+    metadataValues.put(5, VectorUtils.buildArrayValue(java.util.Collections.emptyList(), STRING))
+    metadataValues.put(6, null) // createdTime
+    metadataValues.put(7, stringStringMapValue(java.util.Collections.emptyMap()))
+    val metadata = Metadata.fromRow(new GenericRow(Metadata.FULL_SCHEMA, metadataValues))
+
+    val tablePath = MockFileSystemClientUtils.dataPath.toString
+    var numCommittedActions = 0
+    var numCommittedAddFiles = 0
+    val committer = new Committer {
+      override def commit(
+          engine: Engine,
+          finalizedActions: CloseableIterator[Row],
+          commitMetadata: CommitMetadata): CommitResponse = {
+        finalizedActions.forEachRemaining { action =>
+          numCommittedActions += 1
+          if (!action.isNullAt(SingleAction.FULL_SCHEMA.indexOf("add"))) {
+            numCommittedAddFiles += 1
+          }
+        }
+        new CommitResponse(ParsedPublishedDeltaData.forFileStatus(
+          MockFileSystemClientUtils.deltaFileStatus(2)))
+      }
+    }
+    // The engine lists the delta files of versions 0 and 1, which contain no actions. Its other
+    // components throw when used.
+    val deltaFiles = MockFileSystemClientUtils.deltaFileStatuses(Seq(0L, 1L))
+    val engine = mockEngine(
+      fileSystemClient = new MockListFromFileSystemClient(_ => deltaFiles),
+      jsonHandler = new BaseMockJsonHandler {
+        override def readJsonFiles(
+            fileIter: CloseableIterator[FileStatus],
+            physicalSchema: StructType,
+            predicate: Optional[Predicate]): CloseableIterator[ColumnarBatch] =
+          toCloseableIterator(Seq.empty[ColumnarBatch].iterator.asJava)
+      })
+    val snapshot = TableManager.loadSnapshot(tablePath)
+      .atVersion(1)
+      .withCommitter(committer)
+      .withProtocolAndMetadata(new Protocol(1, 1), metadata)
+      .build(engine)
+    // Built directly: the transaction builders check metadata-enabled table features, which
+    // parses the schema.
+    val txn = new TransactionImpl(
+      false, /* isCreateOrReplace */
+      new Path(tablePath),
+      Optional.of(snapshot.asInstanceOf[SnapshotImpl]),
+      "test-engine",
+      Operation.WRITE,
+      false, /* isBlindAppend */
+      Optional.empty(), /* newProtocol */
+      Optional.empty(), /* newMetadata */
+      committer,
+      Optional.empty(), /* setTxnOpt */
+      Optional.empty(), /* newClusteringColumnsOpt */
+      Optional.empty(), /* maxRetriesOpt */
+      0, /* logCompactionInterval */
+      () => 0L)
+
+    txn.commit(engine, CloseableIterable.emptyIterable())
+
+    assert(numCommittedActions > 0) // the CommitInfo action
+    assert(numCommittedAddFiles === 0)
+    val e = intercept[IllegalArgumentException] {
+      metadata.getSchema
+    }
+    assert(e.getMessage.contains("future_test_type is not a supported delta data type"))
   }
 }
 

@@ -16,20 +16,31 @@
 
 package org.apache.spark.sql.delta.amt
 
-import java.io.File
+import java.io.{File, FilterOutputStream, InterruptedIOException, IOException, OutputStream}
+import java.net.{SocketTimeoutException, URI}
+import java.util.{Map => JavaMap}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions, UsageRecord}
-import org.apache.spark.sql.delta.{Checkpoints, CommitStats, DeltaLog, DeltaOperations, LastCheckpointInfo, RowId}
-import org.apache.spark.sql.delta.actions.{Action, AddFile, Checkpoint, ContentRoot, DomainMetadata, SetTransaction, SingleAction}
+import org.apache.spark.sql.delta.{Checkpoints, CommitStats, DeltaColumnMapping, DeltaLog, DeltaOperations, LastCheckpointInfo, RowId, Snapshot}
+import org.apache.spark.sql.delta.DeltaTestUtils.countSparkJobs
+import org.apache.spark.sql.delta.actions.{Action, AddFile, Checkpoint, ContentRoot, DeletionVectorDescriptor, DomainMetadata, SetTransaction, SingleAction}
 import org.apache.spark.sql.delta.coordinatedcommits.TrackingInMemoryCommitCoordinatorBuilder
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames, JsonUtils}
 import io.delta.storage.commit.CoordinatedCommitsUtils.getBackfilledDeltaFilePath
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.{FileAlreadyExistsException, FSDataOutputStream, Path, RawLocalFileSystem}
+import org.apache.hadoop.mapreduce.TaskAttemptID
+import org.apache.hadoop.util.Progressable
+import org.apache.parquet.format.converter.ParquetMetadataConverter
+import org.apache.parquet.hadoop.{MemoryManager, ParquetFileReader, ParquetOutputFormat}
 
+import org.apache.spark.SparkNumberFormatException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
 
 class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
@@ -500,7 +511,7 @@ class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
       assert(leafLoc.contains("leaf with space.parquet") && !leafLoc.contains("%20"))
 
       val provider = AMTCheckpointProvider.fromCheckpoint(
-        deltaLog, checkpoint, manifestCommitVersion = checkpoint.version)
+        spark, deltaLog, checkpoint, manifestCommitVersion = checkpoint.version)
       // The provider resolves the spaced pointers to absolute, raw paths under the table root.
       assert(provider.liveLeafManifestAbsolutePaths.forall(p =>
         p.isAbsolute && p.toString.contains("leaf with space.parquet") &&
@@ -1052,6 +1063,310 @@ class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
     }
   }
 
+  /** Writes `rows` to a new root manifest of `deltaLog`, returning its path and cached rows. */
+  private def writeManifest(
+      deltaLog: DeltaLog,
+      snapshot: Snapshot,
+      rows: Seq[AMTSingleAction],
+      onDriver: Boolean,
+      cacheRows: Boolean = true): (Path, Option[AMTRows]) =
+    withSQLConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER.key -> onDriver.toString) {
+      val file = FileNames.newAMTRootManifestFile(FileNames.amtMetadataDirPath(deltaLog.dataPath))
+      file -> AMTWriteHelper.writeAMTParquet(spark, deltaLog.newDeltaHadoopConf(), file,
+        snapshot.metadata, snapshot.protocol, rows, cacheRows = cacheRows)
+    }
+
+  /** The rows of a manifest file, in file order: an entry's position is part of the manifest. */
+  private def manifestFileRows(file: Path): Seq[Row] =
+    allowReadWithinDeltaLog(spark.read.parquet(file.toString).collect().toSeq)
+
+  /** How many writers Parquet's memory manager holds; a writer leaves it when it closes. */
+  private def parquetWritersInMemoryManager: Int = {
+    val writerList = classOf[MemoryManager].getDeclaredMethod("getWriterList")
+    writerList.setAccessible(true)
+    Option(ParquetOutputFormat.getMemoryManager)
+      .map(writerList.invoke(_).asInstanceOf[JavaMap[_, _]].size).getOrElse(0)
+  }
+
+  /**
+   * Writes `rows` on the driver to `file` through [[FailingWriteFileSystem]], whose next `failures`
+   * files fail with `failure` at `failurePoint`.
+   */
+  private def writeThroughFailingStorage(
+      file: Path,
+      deltaLog: DeltaLog,
+      snapshot: Snapshot,
+      rows: Seq[AMTSingleAction],
+      cacheRows: Boolean,
+      failures: Int,
+      failure: String => IOException = new IOException(_),
+      failDeletes: Boolean = false,
+      deleteFailure: String => IOException = new IOException(_),
+      failurePoint: String = "flush"): Unit = {
+    val hadoopConf = deltaLog.newDeltaHadoopConf()
+    hadoopConf.set(
+      s"fs.${FailingWriteFileSystem.scheme}.impl", classOf[FailingWriteFileSystem].getName)
+    hadoopConf.setBoolean(s"fs.${FailingWriteFileSystem.scheme}.impl.disable.cache", true)
+    hadoopConf.setBoolean(FailingWriteFileSystem.failDeletesConf, failDeletes)
+    hadoopConf.set(FailingWriteFileSystem.failurePointConf, failurePoint)
+    FailingWriteFileSystem.taskAttempts.set(Vector.empty)
+    FailingWriteFileSystem.remainingFailures.set(failures)
+    FailingWriteFileSystem.failure.set(failure)
+    FailingWriteFileSystem.deleteFailure.set(deleteFailure)
+    try {
+      withSQLConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER.key -> "true") {
+        AMTWriteHelper.writeAMTParquet(spark, hadoopConf,
+          new Path(FailingWriteFileSystem.scheme, null, file.toUri.getPath),
+          snapshot.metadata, snapshot.protocol, rows, cacheRows = cacheRows)
+      }
+    } finally {
+      FailingWriteFileSystem.remainingFailures.set(0)
+      FailingWriteFileSystem.failure.set(new IOException(_))
+      FailingWriteFileSystem.deleteFailure.set(new IOException(_))
+      FailingWriteFileSystem.failedStreams.getAndSet(Vector.empty).foreach(_.close())
+    }
+  }
+
+  /** `adds` as the manifest rows of ADDED data entries. */
+  private def dataEntryRows(deltaLog: DeltaLog, adds: Seq[AddFile]): Seq[AMTSingleAction] =
+    adds.map(DataEntry.fromAddFile(_, AMTWriteHelper.addedTrackingForDataEntry(), deltaLog.dataPath)
+      .wrap)
+
+  test("a manifest written on the driver is the one a Spark job writes") {
+    withAllTypesTable("amt_driver_manifest") { deltaLog =>
+      appendRowsAsSeparateFiles(
+        "amt_driver_manifest", numFiles = leafPackedFiles, columnExprs = allTypesTableColumnExprs)
+      commitCheckpoint(deltaLog, incremental = false)
+      val snapshot = deltaLog.update()
+      val leaves = amtProvider(snapshot).getOrElse(fail("expected an AMT-backed snapshot")).leaves
+      val add = liveAddFiles(snapshot).head
+      def physicalName(column: String): String =
+        DeltaColumnMapping.getPhysicalName(snapshot.metadata.schema(column))
+      val rows = leaves.map(_.wrap) ++ dataEntryRows(deltaLog, Seq(
+        add,
+        add.copy(path = "no-column-stats.parquet", stats = """{"numRecords":1}"""),
+        add.copy(path = "null-partitions.parquet",
+          partitionValues = add.partitionValues.map { case (name, _) => name -> null }),
+        add.copy(path = "missing-partition-value.parquet",
+          partitionValues = add.partitionValues - physicalName("p_int")),
+        add.copy(path = "local-timestamp-partition.parquet", partitionValues =
+          add.partitionValues + (physicalName("p_ts") -> "2026-07-25 01:02:03.456")),
+        add.copy(path = "dv.parquet", tags = Map("tag" -> "value"), deletionVector =
+          DeletionVectorDescriptor.onDiskWithAbsolutePath(
+            path = "file:/tmp/dvs/dv.bin", sizeInBytes = 40, cardinality = 2L, offset = Some(1)))))
+
+      def footerSchema(file: Path): String = ParquetFileReader
+        .readFooter(deltaLog.newDeltaHadoopConf(), file, ParquetMetadataConverter.NO_FILTER)
+        .getFileMetaData.getSchema.toString
+      // The timestamp partition value has no zone, so it is read in this session time zone, which
+      // is not the JVM default.
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "Asia/Tokyo") {
+        for (cacheRows <- Seq(true, false)) {
+          val (jobFile, jobRows) =
+            writeManifest(deltaLog, snapshot, rows, onDriver = false, cacheRows)
+          val (driverFile, driverRows) =
+            writeManifest(deltaLog, snapshot, rows, onDriver = true, cacheRows)
+          assert(footerSchema(driverFile) == footerSchema(jobFile))
+          assert(manifestFileRows(driverFile) == manifestFileRows(jobFile))
+          assert(driverRows == jobRows)
+        }
+      }
+    }
+  }
+
+  test("a manifest written on the driver runs no Spark job") {
+    withAllTypesTable("amt_driver_manifest_jobs") { deltaLog =>
+      appendRowsAsSeparateFiles(
+        "amt_driver_manifest_jobs", numFiles = 2, columnExprs = allTypesTableColumnExprs)
+      val snapshot = deltaLog.update()
+      val rows = dataEntryRows(deltaLog, liveAddFiles(snapshot))
+      def numJobs(onDriver: Boolean): Int = countSparkJobs(spark.sparkContext, {
+        writeManifest(deltaLog, snapshot, rows, onDriver)
+      })
+      assert(numJobs(onDriver = false) > 0)
+      assert(numJobs(onDriver = true) == 0)
+    }
+  }
+
+  test("a conversion error fails a driver manifest write and leaves no file") {
+    withAllTypesTable("amt_driver_manifest_failure") { deltaLog =>
+      appendRowsAsSeparateFiles(
+        "amt_driver_manifest_failure", numFiles = 1, columnExprs = allTypesTableColumnExprs)
+      val snapshot = deltaLog.update()
+      val add = liveAddFiles(snapshot).head
+      val pInt = DeltaColumnMapping.getPhysicalName(snapshot.metadata.schema("p_int"))
+      val rows = dataEntryRows(deltaLog, Seq(
+        add, add.copy(path = "bad.parquet", partitionValues = add.partitionValues + (pInt -> "x"))))
+      val hadoopConf = deltaLog.newDeltaHadoopConf()
+      val file = FileNames.newAMTRootManifestFile(FileNames.amtMetadataDirPath(deltaLog.dataPath))
+      val error = withSQLConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER.key -> "true") {
+        intercept[SparkNumberFormatException] {
+          AMTWriteHelper.writeAMTParquet(
+            spark, hadoopConf, file, snapshot.metadata, snapshot.protocol, rows)
+        }
+      }
+      checkError(
+        exception = error,
+        condition = "CAST_INVALID_INPUT",
+        sqlState = "22018",
+        parameters = Map(
+          "expression" -> "'x'",
+          "sourceType" -> "\"STRING\"",
+          "ansiConfig" -> "\"spark.sql.ansi.enabled\"",
+          "targetType" -> "\"INT\""),
+        context = ExpectedContext("", -1, -1))
+      assert(!file.getFileSystem(hadoopConf).exists(file))
+    }
+  }
+
+  test("a driver manifest write retries storage failures with all of its rows") {
+    val name = "amt_driver_manifest_retry"
+    withTable(name) {
+      createAMTTable(name)
+      appendRowsAsSeparateFiles(name, numFiles = 3)
+      val deltaLog = deltaLogForName(name)
+      val snapshot = deltaLog.update()
+      val rows = dataEntryRows(deltaLog, liveAddFiles(snapshot))
+      val (expectedFile, _) = writeManifest(deltaLog, snapshot, rows, onDriver = true)
+      val expectedRows = manifestFileRows(expectedFile)
+      val writersBefore = parquetWritersInMemoryManager
+      var previousJobId: Option[String] = None
+      def checkRetries(): Unit = {
+        val cases = Seq(
+          ("flush", true), ("flush", false), ("initialize", false), ("header", false))
+        for ((failurePoint, cacheRows) <- cases) {
+          val file = FileNames.newAMTRootManifestFile(
+            FileNames.amtMetadataDirPath(deltaLog.dataPath))
+          val failures = if (failurePoint == "flush") 2 else 1
+          FailingWriteFileSystem.injectedFailures.set(0)
+          def retryWrite(): Unit =
+            writeThroughFailingStorage(file, deltaLog, snapshot, rows, cacheRows, failures,
+              failurePoint = failurePoint)
+          retryWrite()
+          assert(FailingWriteFileSystem.injectedFailures.get == failures)
+          assert(parquetWritersInMemoryManager == writersBefore)
+          assert(manifestFileRows(file) == expectedRows)
+          val attempts = FailingWriteFileSystem.taskAttempts.get()
+          val expectedAttempts = if (failurePoint == "initialize") Seq(1) else 0 to failures
+          assert(attempts.map(_.getId) == expectedAttempts)
+          assert(attempts.map(_.getTaskID).distinct.size == 1)
+          val jobId = attempts.head.getJobID
+          assert(jobId.getJtIdentifier.startsWith("amt-"))
+          assert(!previousJobId.contains(jobId.toString))
+          previousJobId = Some(jobId.toString)
+        }
+      }
+      checkRetries()
+    }
+  }
+
+  test("a driver manifest write preserves its first I/O failure after retries") {
+    withAllTypesTable("amt_driver_manifest_retries_exhausted") { deltaLog =>
+      appendRowsAsSeparateFiles(
+        "amt_driver_manifest_retries_exhausted", numFiles = 1,
+        columnExprs = allTypesTableColumnExprs)
+      val snapshot = deltaLog.update()
+      val rows = dataEntryRows(deltaLog, liveAddFiles(snapshot))
+      for ((failDeletes, reuseFailure) <- Seq((true, false), (false, false), (false, true))) {
+        val file = FileNames.newAMTRootManifestFile(FileNames.amtMetadataDirPath(deltaLog.dataPath))
+        val firstFailure = new IOException(FailingWriteFileSystem.failureMessage)
+        val writeFailures = if (reuseFailure) Seq.fill(3)(firstFailure) else Seq(
+          firstFailure,
+          new IOException("Second write failure"),
+          new IOException("Third write failure"))
+        val failures = writeFailures.iterator
+        FailingWriteFileSystem.injectedFailures.set(0)
+        val error = intercept[IOException] {
+          writeThroughFailingStorage(file, deltaLog, snapshot, rows, cacheRows = false,
+            failures = 3, failure = _ => failures.next(), failDeletes = failDeletes)
+        }
+        withClue(s"failDeletes=$failDeletes, reuseFailure=$reuseFailure: ") {
+          assert(error eq firstFailure, s"Original failure replaced by $error")
+          if (failDeletes) {
+            assert(FailingWriteFileSystem.injectedFailures.get == 1)
+            assert(error.getSuppressed.exists(
+              _.getMessage == FailingWriteFileSystem.deleteFailureMessage))
+            assert(error.getSuppressed.count(_.isInstanceOf[FileAlreadyExistsException]) == 2)
+          } else {
+            assert(FailingWriteFileSystem.injectedFailures.get == 3)
+            val expected = if (reuseFailure) Seq.empty else writeFailures.tail
+            assert(error.getSuppressed.toSeq == expected)
+          }
+          val fs = file.getFileSystem(deltaLog.newDeltaHadoopConf())
+          assert(fs.exists(file) == failDeletes)
+          fs.delete(file, false)
+        }
+      }
+    }
+  }
+
+  test("a driver manifest write retries a socket timeout but not an interrupt") {
+    withAllTypesTable("amt_driver_manifest_interrupt") { deltaLog =>
+      appendRowsAsSeparateFiles(
+        "amt_driver_manifest_interrupt", numFiles = 1, columnExprs = allTypesTableColumnExprs)
+      val snapshot = deltaLog.update()
+      val rows = dataEntryRows(deltaLog, liveAddFiles(snapshot))
+      val metadataDir = FileNames.amtMetadataDirPath(deltaLog.dataPath)
+
+      val timedOutFile = FileNames.newAMTRootManifestFile(metadataDir)
+      FailingWriteFileSystem.injectedFailures.set(0)
+      writeThroughFailingStorage(timedOutFile, deltaLog, snapshot, rows, cacheRows = false,
+        failures = 1, failure = new SocketTimeoutException(_))
+      assert(FailingWriteFileSystem.injectedFailures.get == 1)
+      assert(manifestFileRows(timedOutFile).size == rows.size)
+
+      for (priorFailures <- Seq(0, 1); interruptThread <- Seq(false, true)) {
+        val file = FileNames.newAMTRootManifestFile(metadataDir)
+        val interrupt = if (interruptThread) {
+          new IOException("Interrupted write")
+        } else {
+          new InterruptedIOException("Interrupted write")
+        }
+        val failures = Iterator.fill(priorFailures)(new IOException("Earlier write failure")) ++
+          Iterator(interrupt)
+        FailingWriteFileSystem.injectedFailures.set(0)
+        try {
+          val error = intercept[IOException] {
+            writeThroughFailingStorage(file, deltaLog, snapshot, rows, cacheRows = false,
+              failures = 3, failure = _ => {
+                val failure = failures.next()
+                if (interruptThread && (failure eq interrupt)) Thread.currentThread().interrupt()
+                failure
+              })
+          }
+          assert(error eq interrupt)
+        } finally {
+          Thread.interrupted()
+        }
+        assert(FailingWriteFileSystem.injectedFailures.get == priorFailures + 1)
+        assert(!file.getFileSystem(deltaLog.newDeltaHadoopConf()).exists(file))
+      }
+
+      // An interrupt thrown by the cleanup of a failed attempt ends the write too, although it
+      // leaves no interrupt flag on the thread.
+      val cleanupFile = FileNames.newAMTRootManifestFile(metadataDir)
+      FailingWriteFileSystem.injectedFailures.set(0)
+      val error = intercept[IOException] {
+        writeThroughFailingStorage(cleanupFile, deltaLog, snapshot, rows, cacheRows = false,
+          failures = 3, failDeletes = true, deleteFailure = new InterruptedIOException(_))
+      }
+      assert(error.getMessage == FailingWriteFileSystem.failureMessage)
+      assert(error.getSuppressed.exists(_.isInstanceOf[InterruptedIOException]))
+      assert(FailingWriteFileSystem.injectedFailures.get == 1)
+      cleanupFile.getFileSystem(deltaLog.newDeltaHadoopConf()).delete(cleanupFile, false)
+    }
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "manifests written in a Spark job reconstruct the checkpoint",
+      "amt_job_manifest_checkpoint",
+      sqlConfs = leafPackingConfs :+ (DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER.key -> "false"))(
+      setup = name => appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(s"INSERT INTO $name VALUES (100)"))
+      ) { context =>
+    assertLiveAddFilesRoundTrip(context)
+  }
+
   /** An ADDED tracking envelope with no lineage/sequence numbers, matching the AMT writer. */
   private def addedTracking: Tracking = Tracking(
     status = Tracking.Status.Added,
@@ -1078,4 +1393,101 @@ class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
     modified_rows_count = 0L,
     min_sequence_number = 0L,
     dv = None)
+}
+
+/**
+ * A local file system that fails initialization, header creation, or buffered-data flush.
+ */
+class FailingWriteFileSystem extends RawLocalFileSystem {
+  override def getScheme: String = FailingWriteFileSystem.scheme
+  override def getUri: URI = FailingWriteFileSystem.uri
+
+  override def initialize(uri: URI, conf: Configuration): Unit = {
+    super.initialize(uri, conf)
+    if (conf.get(FailingWriteFileSystem.failurePointConf) == "initialize" &&
+        FailingWriteFileSystem.failNextFile()) {
+      FailingWriteFileSystem.failWrite()
+    }
+  }
+
+  override def create(
+      path: Path,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val attemptId = TaskAttemptID.forName(getConf.get("mapreduce.task.attempt.id"))
+    assert(attemptId.getJobID.toString == getConf.get("mapreduce.job.id"))
+    assert(attemptId.getTaskID.toString == getConf.get("mapreduce.task.id"))
+    FailingWriteFileSystem.taskAttempts.getAndUpdate(_ :+ attemptId)
+    val out = super.create(path, overwrite, bufferSize, replication, blockSize, progress)
+    if (getConf.get(FailingWriteFileSystem.failurePointConf) != "initialize" &&
+        FailingWriteFileSystem.failNextFile()) {
+      // A failed writer or constructor can leave its storage stream open.
+      FailingWriteFileSystem.failedStreams.getAndUpdate(_ :+ out)
+      val threshold = if (getConf.get(FailingWriteFileSystem.failurePointConf) == "header") {
+        0
+      } else {
+        4
+      }
+      new FSDataOutputStream(new FailingWriteFileSystem.FailingStream(out, threshold), null)
+    } else {
+      out
+    }
+  }
+
+  override def delete(path: Path, recursive: Boolean): Boolean = {
+    if (getConf.getBoolean(FailingWriteFileSystem.failDeletesConf, false)) {
+      throw FailingWriteFileSystem.deleteFailure.get()(FailingWriteFileSystem.deleteFailureMessage)
+    }
+    super.delete(path, recursive)
+  }
+
+}
+
+object FailingWriteFileSystem {
+  val scheme = "failing-write"
+  val uri: URI = URI.create(s"$scheme:///")
+  val failureMessage = "Injected write failure"
+  val deleteFailureMessage = "Injected delete failure"
+  val failDeletesConf = s"fs.$scheme.failDeletes"
+  val failurePointConf = s"fs.$scheme.failurePoint"
+  val taskAttempts = new AtomicReference(Vector.empty[TaskAttemptID])
+  val failedStreams = new AtomicReference(Vector.empty[OutputStream])
+  val remainingFailures = new AtomicInteger(0)
+  val injectedFailures = new AtomicInteger(0)
+  val failure = new AtomicReference[String => IOException](new IOException(_))
+  val deleteFailure = new AtomicReference[String => IOException](new IOException(_))
+
+  private def failNextFile(): Boolean =
+    remainingFailures.getAndUpdate(n => math.max(n - 1, 0)) > 0
+
+  private def failWrite(): Nothing = {
+    injectedFailures.incrementAndGet()
+    throw failure.get()(failureMessage)
+  }
+
+  private class FailingStream(out: OutputStream, threshold: Int) extends FilterOutputStream(out) {
+    private var written = 0L
+    private var failed = false
+
+    override def write(b: Int): Unit = {
+      count(1)
+      out.write(b)
+    }
+
+    override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+      count(len)
+      out.write(b, off, len)
+    }
+
+    private def count(len: Int): Unit = {
+      written += len
+      if (!failed && written > threshold) {
+        failed = true
+        failWrite()
+      }
+    }
+  }
 }

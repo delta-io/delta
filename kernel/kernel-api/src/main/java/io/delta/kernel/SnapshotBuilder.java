@@ -51,6 +51,19 @@ public interface SnapshotBuilder {
   SnapshotBuilder atVersion(long version);
 
   /**
+   * Sets the number of versions searched per batch when finding a checkpoint for a snapshot.
+   *
+   * <p>Smaller batches can reduce listing work for tables with frequent or multipart checkpoints.
+   * Larger batches can avoid extra listing calls when checkpoints are sparse. If a batch has no
+   * complete checkpoint, Kernel continues searching older batches. The default batch size is 1000
+   * versions.
+   *
+   * @param batchSize the number of versions per search batch; must be positive
+   * @return this builder configured with the search batch size
+   */
+  SnapshotBuilder withCheckpointSearchBatchSize(int batchSize);
+
+  /**
    * Configures the builder to resolve the table at a specific timestamp.
    *
    * <p>This returns a Snapshot for the latest version of the table that was committed before or at
@@ -96,8 +109,9 @@ public interface SnapshotBuilder {
    * Provides parsed log data to optimize table resolution.
    *
    * <p>When log data is provided, Kernel can avoid reading from the filesystem for information that
-   * is already available in the parsed data, improving performance. Currently, only ratified staged
-   * commits are supported.
+   * is already available in the parsed data, improving performance. Currently, only file-based
+   * ratified catalog commits are supported, sorted and contiguous by version. Each commit may be
+   * staged or already published.
    *
    * @param logData the parsed log data to use for optimization
    * @return a new builder instance with the provided log data

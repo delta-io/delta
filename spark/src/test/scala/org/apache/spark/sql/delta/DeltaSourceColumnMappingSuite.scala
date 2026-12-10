@@ -24,7 +24,7 @@ import scala.collection.JavaConverters._
 import org.apache.spark.sql.delta.actions.TableFeatureProtocolUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.Relocated.StreamExecution
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.{DeltaSource, DeltaSQLConf}
 import org.apache.spark.sql.delta.test.DeltaColumnMappingSelectedTestMixin
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
@@ -107,7 +107,7 @@ trait ColumnMappingStreamingTestUtils extends StreamTest with DeltaColumnMapping
 trait ColumnMappingStreamingBlockedWorkflowSuiteBase extends ColumnMappingStreamingTestUtils {
   self: DeltaSourceConnectorTrait with DeltaSQLCommandTest =>
 
-  import testImplicits._
+  import deltaImplicits._
 
   // Start a streaming read on the configured connector (V1 vs V2). MAX_FILES_PER_TRIGGER=1
   // ensures we catch failures ASAP; CDC_READ_OPTION is layered in for CDC variants.

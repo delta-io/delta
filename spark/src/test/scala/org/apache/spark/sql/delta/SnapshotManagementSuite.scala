@@ -22,15 +22,13 @@ import java.util.concurrent.CountDownLatch
 import scala.collection.mutable
 
 import com.databricks.spark.util.{Log4jUsageLogger, UsageRecord}
-import org.apache.spark.sql.delta.DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME
 import org.apache.spark.sql.delta.DeltaTestUtils.{verifyBackfilled, verifyUnbackfilled, BOOLEAN_DOMAIN}
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogOwnedTestBaseSuite, CommitCoordinatorBuilder, CommitCoordinatorProvider, CoordinatedCommitsUsageLogs, InMemoryCommitCoordinator}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedCommitCoordinatorBuilder, CatalogManagedCommitCoordinatorProvider, CatalogManagedTableUtils, CatalogManagedTestBaseSuite, CoordinatedCommitsUsageLogs, InMemoryCommitCoordinator}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.storage.LogStore.logStoreClassConfKey
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
-import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames, JsonUtils}
 import io.delta.storage.LogStore
 import io.delta.storage.commit.{Commit, CommitCoordinatorClient, GetCommitsResponse, TableDescriptor}
@@ -44,11 +42,12 @@ import org.apache.spark.SparkConf
 import org.apache.spark.SparkException
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.storage.StorageLevel
 
 class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with SharedSparkSession
-  with DeltaSQLCommandTest with CatalogOwnedTestBaseSuite {
+  with DeltaSQLCommandTest with CatalogManagedTestBaseSuite {
 
   protected override def sparkConf = {
     // Disable loading protocol and metadata from checksum file. Otherwise, creating a Snapshot
@@ -97,7 +96,7 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
   private def deleteDeltaJsonFiles(path: String): Unit = {
     val deltaLogDir = new File(path, "_delta_log")
     deltaLogDir.listFiles().filter(_.getName.endsWith(".json")).foreach(_.delete())
-    if (catalogOwnedDefaultCreationEnabledInTests) {
+    if (catalogManagedDefaultCreationEnabledInTests) {
       val stagedCommitsDir = new File(deltaLogDir, "_staged_commits")
       Option(stagedCommitsDir.listFiles()).getOrElse(Array.empty)
         .filter(_.getName.endsWith(".json"))
@@ -116,7 +115,7 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
     testQuietly(name) {
       // CatalogManaged tables enable V2 checkpoints by default.
       // These tests intentionally create and mutate classic checkpoint files.
-      withClassicCheckpointPolicyForCatalogOwned {
+      withClassicCheckpointPolicyForCatalogManaged {
         withSQLConf(DeltaSQLConf.DELTA_CHECKPOINT_PART_SIZE.key -> "1") {
           f(Some(1))
           f(Some(2))
@@ -285,7 +284,7 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
   test("should throw a clear exception when checkpoint exists but its corresponding delta file " +
     "doesn't exist") {
     // This test expects recovery from a classic checkpoint after deleting delta JSON files.
-    withClassicCheckpointPolicyForCatalogOwned {
+    withClassicCheckpointPolicyForCatalogManaged {
       withTempDir { tempDir =>
         val path = tempDir.getCanonicalPath
         val staleLog = DeltaLog.forTable(spark, path)
@@ -295,10 +294,12 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
         DeltaLog.forTable(spark, path).checkpoint()
         // Delete delta files
         deleteDeltaJsonFiles(path)
-        val e = intercept[IllegalStateException] {
+        val e = intercept[DeltaFileNotFoundException] {
           staleLog.update()
         }
-        assert(e.getMessage.contains("Could not find any delta files for version 0"))
+        checkError(e, "DELTA_LOG_FILE_NOT_FOUND", Some("42K03"),
+          Map("version" -> "LATEST", "checkpointVersion" -> "0",
+            "logPath" -> staleLog.logPath.toString))
       }
     }
   }
@@ -321,7 +322,7 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
   test("should throw a clear exception when the checkpoint is corrupt " +
     "but could not find any delta files") {
     // This test corrupts a classic checkpoint file directly.
-    withClassicCheckpointPolicyForCatalogOwned {
+    withClassicCheckpointPolicyForCatalogManaged {
       withTempDir { tempDir =>
         val path = tempDir.getCanonicalPath
         val staleLog = DeltaLog.forTable(spark, path)
@@ -332,10 +333,12 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
         // Delete delta files
         deleteDeltaJsonFiles(path)
         makeCorruptCheckpointFile(path, checkpointVersion = 0, shouldBeEmpty = false)
-        val e = intercept[IllegalStateException] {
+        val e = intercept[DeltaFileNotFoundException] {
           staleLog.update()
         }
-        assert(e.getMessage.contains("Could not find any delta files for version 0"))
+        checkError(e, "DELTA_LOG_FILE_NOT_FOUND", Some("42K03"),
+          Map("version" -> "LATEST", "checkpointVersion" -> "0",
+            "logPath" -> staleLog.logPath.toString))
       }
     }
   }
@@ -500,7 +503,7 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
     //    and `cachedSnapshot`.
     withTempDir { dir =>
       val path = dir.getCanonicalPath
-      import testImplicits._
+      import deltaImplicits._
       // Commit 0 - to trigger the initial snapshot construction for version 0
       Seq(1).toDF().write.format("delta").mode("overwrite").save(path)
       val snapshot = DeltaLog.forTable(spark, path).update()
@@ -611,10 +614,10 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
       }
       val latestSnapshot = log.update()
       val versionOneIsBackfilledByCatalogManagedBatch =
-        catalogOwnedCoordinatorBackfillBatchSize.exists(_ <= 1)
+        catalogManagedCoordinatorBackfillBatchSize.exists(_ <= 1)
       // This test appends version 1, and CatalogManaged batch sizes above 1 keep it staged.
       // Without a commit-coordinator client, this path-based refresh lists only filesystem deltas.
-      if (!catalogOwnedDefaultCreationEnabledInTests ||
+      if (!catalogManagedDefaultCreationEnabledInTests ||
           latestSnapshot.tableCommitCoordinatorClientOpt.nonEmpty ||
           versionOneIsBackfilledByCatalogManagedBatch) {
         assert(log.getLogSegmentAfterCommit(
@@ -684,7 +687,7 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
   testQuietly("checkpoint/json not found when executor restart " +
     "after expired checkpoints in the snapshot cache are cleaned up") {
     // This test deletes a classic checkpoint file by version.
-    withClassicCheckpointPolicyForCatalogOwned {
+    withClassicCheckpointPolicyForCatalogManaged {
       withTempDir { tempDir =>
         // Create checkpoint 1 and 3
         val path = tempDir.getCanonicalPath
@@ -771,7 +774,7 @@ class CountDownLatchLogStore(sparkConf: SparkConf, hadoopConf: Configuration)
   }
 }
 object CountDownLatchLogStore {
-  val listFromCalled = new CountDownLatch(1)
+  @volatile var listFromCalled = new CountDownLatch(1)
 }
 
 case class ConcurrentBackfillCommitCoordinatorClient(
@@ -811,14 +814,21 @@ object ConcurrentBackfillCommitCoordinatorClient {
   var beginConcurrentBackfills = false
 }
 
-object ConcurrentBackfillCommitCoordinatorBuilder extends CommitCoordinatorBuilder {
+object ConcurrentBackfillCommitCoordinatorBuilder extends CatalogManagedCommitCoordinatorBuilder {
   val batchSize = 5
-  private lazy val concurrentBackfillCommitCoordinatorClient =
+  private var concurrentBackfillCommitCoordinatorClient =
     ConcurrentBackfillCommitCoordinatorClient(synchronousBackfillThreshold = 2, batchSize)
+  def resetClient(): Unit = {
+    concurrentBackfillCommitCoordinatorClient =
+      ConcurrentBackfillCommitCoordinatorClient(synchronousBackfillThreshold = 2, batchSize)
+  }
   override def getName: String = "awaiting-commit-coordinator"
   override def build(spark: SparkSession, conf: Map[String, String]): CommitCoordinatorClient = {
     concurrentBackfillCommitCoordinatorClient
   }
+  override def buildForCatalog(
+      spark: SparkSession,
+      catalogName: String): CommitCoordinatorClient = concurrentBackfillCommitCoordinatorClient
 }
 
 /**
@@ -842,27 +852,38 @@ class SnapshotManagementParallelListingSuite extends QueryTest
     with SharedSparkSession
     with DeltaSQLCommandTest {
 
+  private val testTableIdentifier = TableIdentifier(
+    "snapshot_listing_catalog_managed",
+    Some("default"),
+    Some(CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING))
+  private val qualifiedTableName = testTableIdentifier.unquotedString
+
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(logStoreClassConfKey, classOf[CountDownLatchLogStore].getName)
 
   override protected def beforeEach(): Unit = {
     super.beforeEach()
-    CommitCoordinatorProvider.clearNonDefaultBuilders()
-    CommitCoordinatorProvider.registerBuilder(ConcurrentBackfillCommitCoordinatorBuilder)
+    ConcurrentBackfillCommitCoordinatorBuilder.resetClient()
+    CatalogManagedCommitCoordinatorProvider.clearBuilders()
+    CatalogManagedCommitCoordinatorProvider.registerBuilder(
+      CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
+      ConcurrentBackfillCommitCoordinatorBuilder)
     ConcurrentBackfillCommitCoordinatorClient.beginConcurrentBackfills = false
     ConcurrentBackfillCommitCoordinatorClient.deferBackfills = false
+    CountDownLatchLogStore.listFromCalled = new CountDownLatch(1)
   }
 
-  private def writeDeltaData(path: String, endVersion: Long): Unit = {
-    spark.range(10).write.format("delta").save(path)
+  private def writeDeltaData(tableName: String, endVersion: Long): Unit = {
+    val featureKey = s"delta.feature.${CatalogManagedTableFeature.name}"
+    spark.range(10).write.format("delta").option(featureKey, "supported").saveAsTable(tableName)
     (1L to endVersion).foreach(
-      _ => spark.range(10).write.format("delta").mode("append").save(path))
+      _ => spark.range(10).write.format("delta").mode("append").saveAsTable(tableName))
   }
 
-  private def captureUsageRecordsAndGetSnapshot(dataPath: Path): (Snapshot, Seq[UsageRecord]) = {
+  private def captureUsageRecordsAndGetSnapshot(): (Snapshot, Seq[UsageRecord]) = {
     var snapshot: Snapshot = null
     val records = Log4jUsageLogger.track {
-      snapshot = DeltaLog.forTable(spark, dataPath).update()
+      snapshot = DeltaLog.forTable(spark, testTableIdentifier).update()
     }
     (snapshot, records)
   }
@@ -900,20 +921,17 @@ class SnapshotManagementParallelListingSuite extends QueryTest
         val batchSize = ConcurrentBackfillCommitCoordinatorBuilder.batchSize
         val endVersion = if (tryIncludeGapAtTheEnd) { batchSize } else { batchSize + 3 }
         withSQLConf(
-            COORDINATED_COMMITS_COORDINATOR_NAME.defaultTablePropertyKey ->
-              ConcurrentBackfillCommitCoordinatorBuilder.getName,
             DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_READS.key -> "false") {
-          withTempDir { tempDir =>
-            val path = tempDir.getCanonicalPath
-            val dataPath = new Path(path)
-
-            writeDeltaData(path, endVersion)
+          withTable(qualifiedTableName) {
+            writeDeltaData(qualifiedTableName, endVersion)
+            val deltaLog = DeltaLog.forTable(spark, testTableIdentifier)
+            assert(deltaLog.update().isCatalogManaged)
 
             // Invalidate cache to ensure re-listing.
-            DeltaLog.invalidateCache(spark, dataPath)
+            DeltaLog.invalidateCache(spark, deltaLog.dataPath)
             ConcurrentBackfillCommitCoordinatorClient.beginConcurrentBackfills = true
 
-            val (snapshot, records) = captureUsageRecordsAndGetSnapshot(dataPath)
+            val (snapshot, records) = captureUsageRecordsAndGetSnapshot()
             val expectedNeedAdditionalFsListingCount = if (concurrentBackfills) { 1 } else { 0 }
             verifyUsageRecords(records, expectedNeedAdditionalFsListingCount)
             verifySnapshotBackfills(snapshot, backfillUntilInclusive = batchSize)
@@ -927,26 +945,21 @@ class SnapshotManagementParallelListingSuite extends QueryTest
     val batchSize = ConcurrentBackfillCommitCoordinatorBuilder.batchSize
     val endVersion = batchSize + 3
     withSQLConf(
-        COORDINATED_COMMITS_COORDINATOR_NAME.defaultTablePropertyKey ->
-          ConcurrentBackfillCommitCoordinatorBuilder.getName,
         DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_READS.key -> "false") {
-      withTempDir { tempDir =>
-        val path = tempDir.getCanonicalPath
-        val dataPath = new Path(path)
-
-        writeDeltaData(path, endVersion)
+      withTable(qualifiedTableName) {
+        writeDeltaData(qualifiedTableName, endVersion)
+        val deltaLog = DeltaLog.forTable(spark, testTableIdentifier)
+        assert(deltaLog.update().isCatalogManaged)
 
         // Delete 5.json to create a permanent gap between file-system i.e. [0, 4] and
         // commit-store [6, 8] which would even an additional listing won't be able to reconcile.
-        val deltaLog = DeltaLog.forTable(spark, dataPath)
         deltaLog.logPath.getFileSystem(deltaLog.newDeltaHadoopConf()).delete(
           FileNames.unsafeDeltaFile(deltaLog.logPath, batchSize), true)
 
         // Invalidate cache to ensure re-listing.
-        DeltaLog.invalidateCache(spark, dataPath)
-
+        DeltaLog.invalidateCache(spark, deltaLog.dataPath)
         val e = intercept[IllegalStateException] {
-          DeltaLog.forTable(spark, dataPath).update()
+          DeltaLog.forTable(spark, testTableIdentifier).update()
         }
         assert(e.getMessage.contains("unexpectedly still requires additional file-system listing"))
       }

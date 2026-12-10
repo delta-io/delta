@@ -1052,7 +1052,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
    * Verifies that pre-seeded persisted metadata (older snapshot, fewer columns) overrides the
    * current snapshot schema (which has been evolved with ALTER TABLE).
    */
-  private void verifyPersistedEntryDrivesSparkTableSchema(
+  private void verifyPersistedEntryDrivesDeltaV2TableSchema(
       File tempDir, String optionKey, String tableNameSuffix, boolean usePathBasedConstructor) {
     String tablePath = new File(tempDir, "table").getAbsolutePath();
     String schemaLogPath = new File(tempDir, "schema_log").getAbsolutePath();
@@ -1142,7 +1142,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
   /** Persisted entry overrides the snapshot schema when SCHEMA_TRACKING_LOCATION is set. */
   @Test
   public void testSchemaTracking_persistedEntryOverridesSnapshotSchema(@TempDir File tempDir) {
-    verifyPersistedEntryDrivesSparkTableSchema(
+    verifyPersistedEntryDrivesDeltaV2TableSchema(
         tempDir,
         DeltaOptions.SCHEMA_TRACKING_LOCATION(),
         "primary_key",
@@ -1153,7 +1153,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
   @Test
   public void testSchemaTracking_persistedEntryOverridesSnapshotSchemaWithAliasKey(
       @TempDir File tempDir) {
-    verifyPersistedEntryDrivesSparkTableSchema(
+    verifyPersistedEntryDrivesDeltaV2TableSchema(
         tempDir,
         DeltaOptions.SCHEMA_TRACKING_LOCATION_ALIAS(),
         "alias_key",
@@ -1164,7 +1164,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
   @Test
   public void testSchemaTracking_persistedEntryOverridesSnapshotSchemaWithPathBasedConstructor(
       @TempDir File tempDir) {
-    verifyPersistedEntryDrivesSparkTableSchema(
+    verifyPersistedEntryDrivesDeltaV2TableSchema(
         tempDir,
         DeltaOptions.SCHEMA_TRACKING_LOCATION(),
         "path_based_constructor",
@@ -1198,6 +1198,26 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
           assertEquals(
               "Schema tracking location is not supported for Delta streaming source",
               ex.getMessage());
+        });
+  }
+
+  /**
+   * A table whose reader version Kernel does not support fails at construction with V1's error, so
+   * a new query on it fails like V1 before a stream starts.
+   */
+  @Test
+  public void testConstructorFailsLikeV1OnUnsupportedProtocol(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String tableName = "unsupported_protocol_table";
+    withTable(
+        new String[] {tableName},
+        () -> {
+          spark.sql(
+              String.format("CREATE TABLE %s (id INT) USING delta LOCATION '%s'", tableName, path));
+          spark.sql(String.format("INSERT INTO %s VALUES (1)", tableName));
+          Identifier identifier = Identifier.of(new String[] {"default"}, tableName);
+          assertFailsLikeV1OnUnsupportedProtocol(tempDir, () -> new DeltaV2Table(identifier, path));
         });
   }
 

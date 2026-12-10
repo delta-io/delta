@@ -17,7 +17,7 @@ package org.apache.spark.sql.delta.v2.tablemanager
 
 import java.io.File
 import java.net.URI
-import java.util.{Collections, Optional}
+import java.util.Collections
 import java.util.concurrent.{
   ConcurrentLinkedQueue,
   CopyOnWriteArrayList,
@@ -35,13 +35,16 @@ import scala.util.control.NonFatal
 // scalastyle:off import.ordering.wrongOrderInGroup
 import org.apache.spark.sql.delta.storage.LogStore
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table
+import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager.GetTableChangesParam
 import org.apache.spark.sql.delta.v2.interop.{
   DeltaV2QueryContext,
   DeltaV2SnapshotManager
 }
 import org.apache.spark.sql.delta.v2.kernel.{KernelContext, KernelEngineFactory}
 import org.apache.spark.sql.delta.v2.snapshot.SnapshotManagerFactory
-import org.mockito.Mockito.mockStatic
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.doAnswer
+import org.mockito.MockitoSugar.withObjectSpied
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 import io.delta.kernel.exceptions.KernelException
@@ -92,10 +95,14 @@ class CachedSnapshotManagerSuite
     spark.range(numRows).write.format("delta").mode("append").save(dir.getCanonicalPath)
   }
 
+  private def createManager(dir: File): CachedSnapshotManager =
+    createManager(
+      dir,
+      KernelContext(Map.empty, LogStore.createLogStore(spark)))
+
   private def createManager(
       dir: File,
-      kernelContext: KernelContext = KernelContext(Map.empty, LogStore.createLogStore(spark))
-  ): CachedSnapshotManager = {
+      kernelContext: KernelContext): CachedSnapshotManager = {
     new CachedSnapshotManager(
       new Path(dir.getCanonicalPath),
       kernelContext,
@@ -151,22 +158,19 @@ class CachedSnapshotManagerSuite
         storage = CatalogStorageFormat.empty,
         schema = new StructType())
       val observedCatalogTables = new ConcurrentLinkedQueue[Option[CatalogTable]]()
-      val factoryMock = mockStatic(
-        classOf[SnapshotManagerFactory],
+      withSnapshotManagerFactoryMock(
         new Answer[DeltaV2SnapshotManager] {
           override def answer(invocation: InvocationOnMock): DeltaV2SnapshotManager = {
-            val catalogTable = invocation.getArgument[Optional[CatalogTable]](2)
-            observedCatalogTables.add(
-              if (catalogTable.isPresent) Some(catalogTable.get()) else None)
+            val catalogTable = invocation.getArgument[Option[CatalogTable]](2)
+            observedCatalogTables.add(catalogTable)
             throw new IllegalStateException("recorded catalog metadata")
           }
-        })
-      val tableManager = new DeltaV2TableManagerImpl(
-        new Path(dir.getCanonicalPath),
-        Map.empty,
-        Some(legacyCatalogTable))
-      val manager = tableManager.snapshotManager(Some(legacyCatalogTable))
-      try {
+        }) {
+        val tableManager = new DeltaV2TableManagerImpl(
+          new Path(dir.getCanonicalPath),
+          Map.empty,
+          Some(legacyCatalogTable))
+        val manager = tableManager.snapshotManager(Some(legacyCatalogTable))
         val queryContext = DeltaV2QueryContext(Some(queryCatalogTable))
         val kernelEngine = tableManager.kernelContext.getDefaultEngine()
 
@@ -183,16 +187,18 @@ class CachedSnapshotManagerSuite
           () => manager.loadSnapshotAt(0L),
           () => manager.getActiveCommitAtTime(0L, false, false, false),
           () => manager.checkVersionExists(0L, false, false),
-          () => manager.getTableChanges(kernelEngine, 0L, Optional.empty()))
+          () => manager.getTableChanges(kernelEngine, GetTableChangesParam(0L, None)))
         legacyOperations.foreach(operation =>
           assertRoutesWith(Some(legacyCatalogTable))(operation()))
 
         def contextualOperations(context: DeltaV2QueryContext): Seq[() => Any] = Seq(
+          () => tableManager.getSingleCommitIterator(0L, None, context),
           () => tableManager.loadLatestSnapshot(context),
           () => tableManager.loadSnapshotAt(0L, context),
           () => tableManager.getActiveCommitAtTime(0L, false, false, false, context),
           () => tableManager.checkVersionExists(0L, false, false, context),
-          () => tableManager.getTableChanges(kernelEngine, 0L, Optional.empty(), context))
+          () => tableManager.getTableChanges(
+            kernelEngine, GetTableChangesParam(0L, None), context))
 
         contextualOperations(queryContext).foreach(operation =>
           assertRoutesWith(Some(queryCatalogTable))(operation()))
@@ -201,8 +207,6 @@ class CachedSnapshotManagerSuite
         legacyOperations.foreach(operation =>
           assertRoutesWith(Some(legacyCatalogTable))(operation()))
         assert(observedCatalogTables.isEmpty)
-      } finally {
-        factoryMock.close()
       }
     }
   }
@@ -228,16 +232,14 @@ class CachedSnapshotManagerSuite
           val laterCatalogTable = spark.sessionState.catalog
             .getTableMetadata(TableIdentifier(laterTableName))
           val observedCatalogTables = new ConcurrentLinkedQueue[Option[CatalogTable]]()
-          val factoryMock = mockStatic(
-            classOf[SnapshotManagerFactory],
+          withSnapshotManagerFactoryMock(
             new Answer[DeltaV2SnapshotManager] {
               override def answer(invocation: InvocationOnMock): DeltaV2SnapshotManager = {
-                val catalogTable = invocation.getArgument[Optional[CatalogTable]](2)
-                observedCatalogTables.add(
-                  if (catalogTable.isPresent) Some(catalogTable.get()) else None)
+                val catalogTable = invocation.getArgument[Option[CatalogTable]](2)
+                observedCatalogTables.add(catalogTable)
                 invocation.callRealMethod().asInstanceOf[DeltaV2SnapshotManager]
               }
-            })
+            }) {
           DeltaV2TableManagerCache.clearCache()
           try {
             val originalTable = new DeltaV2Table(
@@ -266,11 +268,20 @@ class CachedSnapshotManagerSuite
             assert(observations.forall(
               _.exists(_.identifier == originalCatalogTable.identifier)))
           } finally {
-            factoryMock.close()
             DeltaV2TableManagerCache.clearCache()
+          }
           }
         }
       }
+    }
+  }
+
+  private def withSnapshotManagerFactoryMock(
+      answer: Answer[DeltaV2SnapshotManager])(f: => Unit): Unit = {
+    withObjectSpied[SnapshotManagerFactory.type] {
+      doAnswer(answer).when(SnapshotManagerFactory).create(
+        any[String](), any[KernelContext](), any[Option[CatalogTable]]())
+      f
     }
   }
 
@@ -380,7 +391,9 @@ class CachedSnapshotManagerSuite
         SparkSession.setActiveSession(constructionSession)
         setRecordingMarkers(constructionSession, "construction")
         val kernelContext =
-          KernelContext(invariantOptions, LogStore.createLogStore(constructionSession))
+          KernelContext(
+            invariantOptions,
+            LogStore.createLogStore(constructionSession))
         manager = createManager(dir, kernelContext)
 
         SparkSession.setActiveSession(firstOperationSession)
@@ -549,25 +562,25 @@ class CachedSnapshotManagerSuite
     }
   }
 
-  test("older loadSnapshotAt refreshes a stale cached latest snapshot") {
-    withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "0") {
-      withTempDir { dir =>
-        createDeltaTable(dir)
+  test("older loadSnapshotAt does not refresh a stale cached latest snapshot") {
+    withTempDir { dir =>
+      createDeltaTable(dir)
+      appendToDeltaTable(dir)
+      val mgr = createManager(dir)
+      try {
+        val cachedLatest = mgr.loadLatestSnapshot()
         appendToDeltaTable(dir)
-        val mgr = createManager(dir)
-        try {
-          val cachedLatest = mgr.loadLatestSnapshot()
-          appendToDeltaTable(dir)
 
-          val versioned = mgr.loadSnapshotAt(0L)
-          val latestAgain = mgr.loadLatestSnapshot()
-          assert(versioned.version == 0L)
-          assert(latestAgain.version == 2L)
-          assert(latestAgain ne versioned)
-          assert(latestAgain ne cachedLatest)
-        } finally {
-          mgr.retire()
+        // With no staleness allowed, cached version 1 is stale, but it is an upper bound for 0.
+        withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "0") {
+          assert(mgr.loadSnapshotAt(0L).version == 0L)
         }
+        // A refresh would have cached version 2. With staleness allowed, the cache is returned.
+        withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "1h") {
+          assert(mgr.loadLatestSnapshot() eq cachedLatest)
+        }
+      } finally {
+        mgr.retire()
       }
     }
   }
@@ -752,7 +765,7 @@ class CachedSnapshotManagerSuite
         val kernelEngine =
           KernelEngineFactory.createDefaultEngine(spark.sessionState.newHadoopConf())
         // scalastyle:on deltahadoopconfiguration
-        val changes = mgr.getTableChanges(kernelEngine, 0L, Optional.empty())
+        val changes = mgr.getTableChanges(kernelEngine, GetTableChangesParam(0L, None))
         assert(changes != null)
       } finally {
         mgr.retire()

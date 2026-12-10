@@ -32,6 +32,7 @@ import com.databricks.spark.util.TagDefinitions._
 import org.apache.spark.sql.delta.DataFrameUtils
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.actions._
+import org.apache.spark.sql.delta.amt.AMTManifestReader
 import org.apache.spark.sql.delta.commands.WriteIntoDelta
 import org.apache.spark.sql.delta.coordinatedcommits.CoordinatedCommitsUtils
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
@@ -54,6 +55,7 @@ import org.apache.spark.sql.catalyst.plans.logical.AnalysisHelper
 import org.apache.spark.sql.catalyst.util.FailFastMode
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.expressions.UserDefinedFunction
+import org.apache.spark.sql.functions.{coalesce, col}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
 import org.apache.spark.sql.types.{StructField, StructType}
@@ -405,6 +407,148 @@ class DeltaLog private(
   }
 
   /**
+   * All actions over [startVersion, endVersion] (both inclusive) as a [[DataFrame]] of
+   * [[Action.logSchema]] columns plus [[DeltaLogFileIndex.COMMIT_VERSION_COLUMN]], the distributed
+   * counterpart of [[getChanges]]. When [[DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED]] is enabled,
+   * the AddFile and RemoveFile actions of an inline AMT manifest commit come from its tree, not
+   * from its log file.
+   *
+   * @param startVersion the first version to read.
+   * @param endVersion the last version to read.
+   * @param catalogTableOpt the table's catalog entry, needed to list a catalog-managed table's
+   *                        commits.
+   * @param failOnDataLoss whether to throw when a version after `startVersion` is missing.
+   * @param skipNoDataChangeFileActions whether to omit the AddFile and RemoveFile actions that
+   *                                    `dataChange = false`.
+   * @param manifestCommitVersionsHintOpt a hint of the versions of all the inline manifest commits
+   *                                      in the range. When defined, only the log files of these
+   *                                      commits are read to find the trees. Callers should only
+   *                                      pass in this parameter when they know AMT and the
+   *                                      versions of all the inline manifest commits in the range.
+   */
+  def loadChangesDf(
+      startVersion: Long,
+      endVersion: Long,
+      catalogTableOpt: Option[CatalogTable],
+      failOnDataLoss: Boolean,
+      skipNoDataChangeFileActions: Boolean,
+      manifestCommitVersionsHintOpt: Option[Set[Long]] = None): DataFrame = {
+    val commitFiles = getChangeLogFiles(startVersion, endVersion, catalogTableOpt, failOnDataLoss)
+    loadChangesDf(commitFiles, skipNoDataChangeFileActions, manifestCommitVersionsHintOpt)
+  }
+
+  /**
+   * All actions over [startVersion, endVersion] (both inclusive) as a [[DataFrame]] of
+   * [[Action.logSchema]] columns plus [[DeltaLogFileIndex.COMMIT_VERSION_COLUMN]], the distributed
+   * counterpart of [[getChanges]]. When [[DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED]] is enabled,
+   * the AddFile and RemoveFile actions of an inline AMT manifest commit come from its tree, not
+   * from its log file.
+   *
+   * Lists backfilled commits from `_delta_log/` and accepted unbackfilled commits from `snapshot`.
+   * Requires `endVersion <= snapshot.version` and does not refresh the table.
+   *
+   * @param startVersion the first version to read.
+   * @param endVersion the last version to read.
+   * @param snapshot the snapshot that identifies accepted unbackfilled commits.
+   * @param failOnDataLoss whether to throw when a version after `startVersion` is missing.
+   * @param skipNoDataChangeFileActions whether to omit the AddFile and RemoveFile actions that
+   *                                    `dataChange = false`.
+   * @param manifestCommitVersionsHintOpt a hint of the versions of all the inline manifest commits
+   *                                      in the range. When defined, only the log files of these
+   *                                      commits are read to find the trees. Callers should only
+   *                                      pass in this parameter when they know AMT and the
+   *                                      versions of all the inline manifest commits in the range.
+   */
+  def loadChangesDf(
+      startVersion: Long,
+      endVersion: Long,
+      snapshot: Snapshot,
+      failOnDataLoss: Boolean,
+      skipNoDataChangeFileActions: Boolean,
+      manifestCommitVersionsHintOpt: Option[Set[Long]]): DataFrame = {
+    require(startVersion <= endVersion,
+      s"startVersion ($startVersion) must be <= endVersion ($endVersion)")
+    require(endVersion <= snapshot.version,
+      s"endVersion ($endVersion) must be <= the snapshot version (${snapshot.version})")
+
+    // Backfilled commits in `_delta_log/`. A recursive LogStore listing also surfaces the files
+    // under `_staged_commits/`; `BackfilledDeltaFile` leaves those out, so a staged file is read
+    // only when the snapshot's log segment names it.
+    val backfilled = store.listFrom(listingPrefix(logPath, startVersion), newDeltaHadoopConf())
+      .collect { case BackfilledDeltaFile(file, version) => (file, version) }
+      .takeWhile(_._2 <= endVersion)
+      .toSeq
+    val backfilledVersions = backfilled.map(_._2).toSet
+
+    // Unbackfilled commits, taken from the staged commit files the catalog accepted, as recorded
+    // in the snapshot's log segment. A checkpoint is only written once every commit up to it is
+    // backfilled, so the log segment covers every unbackfilled commit in the range. A commit may
+    // have been backfilled after the snapshot was loaded and then appears in both lists; the
+    // backfilled copy wins.
+    val unbackfilled = snapshot.logSegment.unbackfilledDeltas.collect {
+      case (file, version, _) if version >= startVersion && version <= endVersion &&
+          !backfilledVersions.contains(version) => (file, version)
+    }
+    var lastSeenVersion = startVersion - 1
+    val commitFiles = (backfilled ++ unbackfilled).sortBy(_._2).iterator.map {
+      case (file, version) =>
+        if (failOnDataLoss && version > lastSeenVersion + 1) {
+          throw DeltaErrors.failOnDataLossException(lastSeenVersion + 1, version)
+        }
+        lastSeenVersion = version
+        (version, file)
+    }
+    loadChangesDf(commitFiles, skipNoDataChangeFileActions, manifestCommitVersionsHintOpt)
+  }
+
+  private def loadChangesDf(
+      commitFiles: Iterator[(Long, FileStatus)],
+      skipNoDataChangeFileActions: Boolean,
+      manifestCommitVersionsHintOpt: Option[Set[Long]]): DataFrame = {
+    val singleCommitRead =
+      spark.sessionState.conf.getConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED)
+    val isFileAction = col("add").isNotNull || col("remove").isNotNull
+    val actions = if (singleCommitRead) {
+      val commits = commitFiles.map { case (version, file) =>
+        SingleCommit(this, version, file).asInstanceOf[SingleCommit]
+      }.toSeq
+      val commitJsonActions = loadIndex(SingleCommit.logFileIndex(commits), Action.logSchema)
+      val manifestCommitCandidates = manifestCommitVersionsHintOpt match {
+        case Some(versions) => commits.filter(commit => versions.contains(commit.version))
+        case None => commits
+      }
+      val manifestCommits =
+        DeltaFileProviderUtils.parallelReadDeltaFiles(spark, manifestCommitCandidates) { commit =>
+          commit.asInstanceOf[SingleCommit].toAMTManifestCommit()
+        }.flatten
+      val manifestCommitVersions = manifestCommits.map(_.provider.manifestCommitVersion)
+      val manifestCommitsWithDataChange =
+        if (skipNoDataChangeFileActions) manifestCommits.filter(_.dataChange)
+        else manifestCommits
+      // Drop the inline manifest commits' file actions from the log files; the trees supply them.
+      val filter =
+        col(DeltaLogFileIndex.COMMIT_VERSION_COLUMN).isin(manifestCommitVersions: _*) &&
+          isFileAction
+      val logActions = commitJsonActions.where(!filter)
+      AMTManifestReader
+        .loadActionsFromAMTManifestCommits(spark, this, manifestCommitsWithDataChange)
+        .map(logActions.unionByName(_))
+        .getOrElse(logActions)
+    } else {
+      val logFiles = commitFiles.map(_._2).toArray
+      val index = DeltaLogFileIndex(DeltaLogFileIndex.COMMIT_FILE_FORMAT, logFiles)
+      loadIndex(index, Action.logSchema)
+    }
+    // Filter out the data changing file actions still present at this point.
+    // This is for those actions in JSON commits.
+    if (skipNoDataChangeFileActions) {
+      actions.where(!isFileAction || coalesce(col("add.dataChange"), col("remove.dataChange")))
+    } else {
+      actions
+    }
+  }
+
+  /**
    * Lazily get all commits starting from "startVersion" (inclusive) as [[DeltaSingleCommit]]
    * handles, without exposing the underlying log files. If startVersion doesn't exist, return an
    * empty Iterator. This is the streaming counterpart of [[getChanges]]
@@ -540,98 +684,6 @@ class DeltaLog private(
    * --------------------- */
 
   /**
-   * Asserts the highest protocol supported by this client is not less than what required by the
-   * table for performing read or write operations. This ensures the client to support a
-   * greater-or-equal protocol versions and recognizes/supports all features enabled by the table.
-   *
-   * The operation type to be checked is passed as a string in `readOrWrite`. Valid values are
-   * `read` and `write`.
-   */
-  private def protocolCheck(tableProtocol: Protocol, readOrWrite: String): Unit = {
-    val unsupportedTestFeatures =
-      if (spark.conf.get(DeltaSQLConf.UNSUPPORTED_TESTING_FEATURES_ENABLED)) {
-        TableFeature.testUnsupportedFeatures.toSeq
-      } else {
-        Seq.empty
-      }
-
-    // Spark 4.0 does not support the parquet variant logical type annotation. When
-    // the config is enabled, treat the variant table features as unsupported to block
-    // all interactions with variant tables on Spark 4.0 clients.
-    val unsupportedVariantFeatures =
-      if (org.apache.spark.SPARK_VERSION.startsWith("4.0") &&
-          spark.conf.get(DeltaSQLConf.DISABLE_VARIANT_TABLE_FEATURE_FOR_SPARK_40)) {
-        Seq(
-          VariantTypeTableFeature,
-          VariantTypePreviewTableFeature,
-          VariantShreddingTableFeature,
-          VariantShreddingPreviewTableFeature)
-      } else {
-        Seq.empty
-      }
-
-    val clientSupportedProtocol =
-      Action.supportedProtocolVersion(
-        featuresToExclude = unsupportedTestFeatures ++ unsupportedVariantFeatures)
-    // Depending on the operation, pull related protocol versions out of Protocol objects.
-    // `getEnabledFeatures` is a pointer to pull reader/writer features out of a Protocol.
-    val (clientSupportedVersions, tableRequiredVersion, getEnabledFeatures) = readOrWrite match {
-      case "read" => (
-        Action.supportedReaderVersionNumbers,
-        tableProtocol.minReaderVersion,
-        (f: Protocol) => f.readerFeatureNames)
-      case "write" => (
-        Action.supportedWriterVersionNumbers,
-        tableProtocol.minWriterVersion,
-        (f: Protocol) => f.writerFeatureNames)
-      case _ =>
-        throw new IllegalArgumentException("Table operation must be either `read` or `write`.")
-    }
-
-    // Check is complete when both the protocol version and all referenced features are supported.
-    val clientSupportedFeatureNames = getEnabledFeatures(clientSupportedProtocol)
-    val tableEnabledFeatureNames = getEnabledFeatures(tableProtocol)
-    if (tableEnabledFeatureNames.subsetOf(clientSupportedFeatureNames) &&
-      clientSupportedVersions.contains(tableRequiredVersion)) {
-      return
-    }
-
-    // Otherwise, either the protocol version, or few features referenced by the table, is
-    // unsupported.
-    val clientUnsupportedFeatureNames =
-      tableEnabledFeatureNames.diff(clientSupportedFeatureNames)
-    // Prepare event log constants and the appropriate error message handler.
-    val (opType, versionKey, unsupportedFeaturesException) = readOrWrite match {
-      case "read" => (
-          "delta.protocol.failure.read",
-          "minReaderVersion",
-          DeltaErrors.unsupportedReaderTableFeaturesInTableException _)
-      case "write" => (
-          "delta.protocol.failure.write",
-          "minWriterVersion",
-          DeltaErrors.unsupportedWriterTableFeaturesInTableException _)
-    }
-    recordDeltaEvent(
-      this,
-      opType,
-      data = Map(
-        "clientVersion" -> clientSupportedVersions.max,
-        versionKey -> tableRequiredVersion,
-        "clientFeatures" -> clientSupportedFeatureNames.mkString(","),
-        "clientUnsupportedFeatures" -> clientUnsupportedFeatureNames.mkString(",")))
-    if (!clientSupportedVersions.contains(tableRequiredVersion)) {
-      throw new InvalidProtocolVersionException(
-        dataPath.toString(),
-        tableProtocol.minReaderVersion,
-        tableProtocol.minWriterVersion,
-        Action.supportedReaderVersionNumbers.toSeq,
-        Action.supportedWriterVersionNumbers.toSeq)
-    } else {
-      throw unsupportedFeaturesException(dataPath.toString(), clientUnsupportedFeatureNames)
-    }
-  }
-
-  /**
    * Asserts that the table's protocol enabled all features that are active in the metadata.
    *
    * A mismatch shouldn't happen when the table has gone through a proper write process because we
@@ -652,20 +704,17 @@ class DeltaLog private(
     }
   }
 
-  /**
-   * Asserts that the client is up to date with the protocol and allowed to read the table that is
-   * using the given `protocol`.
-   */
   def protocolRead(protocol: Protocol): Unit = {
-    protocolCheck(protocol, "read")
+    Protocol.protocolRead(spark, protocol, dataPath.toString, this)
   }
+
 
   /**
    * Asserts that the client is up to date with the protocol and allowed to write to the table
    * that is using the given `protocol`.
    */
   def protocolWrite(protocol: Protocol): Unit = {
-    protocolCheck(protocol, "write")
+    Protocol.protocolCheck(spark, protocol, "write", dataPath.toString, this)
   }
 
   /* ---------------------------------------- *
@@ -1336,6 +1385,15 @@ object DeltaLog extends DeltaLogging {
       .fromMetaData(metadata)
       .map(DeltaConfigs.getMilliSeconds)
   }
+
+  /**
+   * The timestamp before which [[SetTransaction]]s expire under the txn retention of `metadata`,
+   * measured from the current time of `clock`. None when `metadata` sets no txn retention.
+   */
+  def minSetTransactionRetentionTimestamp(metadata: Metadata, clock: Clock): Option[Long] = {
+    minSetTransactionRetentionInterval(metadata).map(clock.getTimeMillis() - _)
+  }
+
   /** How long to keep around logically deleted files before physically deleting them. */
   def tombstoneRetentionMillis(metadata: Metadata): Long = {
     DeltaConfigs.getMilliSeconds(DeltaConfigs.TOMBSTONE_RETENTION.fromMetaData(metadata))

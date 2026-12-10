@@ -1,6 +1,7 @@
 package org.apache.spark.sql.delta.v2.read.changelog;
 
 import io.delta.kernel.CommitRange;
+import scala.Option;
 import org.apache.spark.sql.delta.Snapshot;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.internal.SnapshotImpl;
@@ -8,16 +9,15 @@ import org.apache.spark.sql.delta.RowTracking$;
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table;
 import org.apache.spark.sql.delta.v2.kernel.KernelEngineFactory;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot$;
+import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager.GetTableChangesParam$;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager;
 import org.apache.spark.sql.delta.v2.utils.SchemaUtils;
 import java.util.Objects;
-import java.util.Optional;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.connector.read.ScanBuilder;
 import org.apache.spark.sql.delta.DeltaErrors;
-import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 
@@ -52,7 +52,9 @@ class DeltaV2ChangelogScanBuilder implements ScanBuilder {
     Engine engine = KernelEngineFactory.createDefaultEngine(hadoopConf);
     DeltaV2SnapshotManager snapshotManager = deltaV2Table.getSnapshotManager();
     CommitRange commitRange =
-        snapshotManager.getTableChanges(engine, startVersion, Optional.of(endVersion));
+        snapshotManager.getTableChanges(
+            engine,
+            GetTableChangesParam$.MODULE$.apply(startVersion, Option.apply(endVersion)));
     // Boundary checks: both endpoints must already carry the schema + RT state that
     // DeltaV2ChangelogBatch will validate each in-range Metadata action against. Without these,
     // an RT-disabled boundary with no in-range toggle commit would surface as a raw
@@ -74,12 +76,7 @@ class DeltaV2ChangelogScanBuilder implements ScanBuilder {
       DeltaErrors.throwChangelogRowTrackingDisabledInRange(startVersion);
     }
 
-    StructType cdcSchema =
-        endSchema
-            .add(DeltaV2Changelog.METADATA_COLUMN, DeltaV2Changelog.METADATA_STRUCT, false)
-            .add("_change_type", DataTypes.StringType, false)
-            .add("_commit_version", DataTypes.LongType, false)
-            .add("_commit_timestamp", DataTypes.TimestampType, false);
+    StructType cdcSchema = DeltaV2Changelog.changelogSchema(endSchema);
     return new DeltaV2ChangelogScan(
         cdcSchema,
         commitRange,

@@ -48,6 +48,13 @@ class DeltaV2SourceSuite extends DeltaSourceSuite with V2ForceTest {
     )
   }
 
+  /**
+   * V1 cannot parse a reader version of 3 or more without reader features, so V2 writes its own
+   * protocol, which Kernel rejects by version.
+   */
+  override protected def unsupportedReaderProtocolJson: String =
+    """{"protocol":{"minReaderVersion":4,"minWriterVersion":2}}"""
+
   override protected def shouldPassTests: Set[String] = DeltaV2SourceSuite.PassingTests
 
   override protected def shouldFailTests: Set[String] = DeltaV2SourceSuite.FailingTests
@@ -100,6 +107,7 @@ object DeltaV2SourceSuite {
     "incremental: first commit file missing, fails",
     "incremental: commit file gap between versions, fails",
     "incremental: first commit file missing, failOnDataLoss=false succeeds",
+    "incremental: commit file gap between versions, failOnDataLoss=false succeeds",
     "initial snapshot: commit file missing but checkpoint intact, succeeds",
     "initial snapshot: checkpoint missing but all commit files intact, succeeds",
     "initial snapshot: both checkpoint and commit file missing, fails",
@@ -128,6 +136,9 @@ object DeltaV2SourceSuite {
     "maxFilesPerTrigger",
     "maxBytesPerTrigger: process at least one file",
     "maxFilesPerTrigger: change and restart",
+    "restart reruns a planned but uncommitted first batch, then reads the rest",
+    "restart reruns an uncommitted first batch with startingVersion, then reads the rest",
+    "Trigger.AvailableNow with startingVersion, then a restart reads only the new version",
     "maxFilesPerTrigger: invalid parameter",
     "maxFilesPerTrigger: ignored when using Trigger.Once",
     "maxFilesPerTrigger: Trigger.AvailableNow respects read limits",
@@ -183,10 +194,6 @@ object DeltaV2SourceSuite {
     // nullability change fails instead of adopting the current table schema.
     "handling nullability schema changes",
 
-    // === Data Loss Detection ===
-    // V2 only tolerates missing start versions with failOnDataLoss=false; mid-log gaps still
-    // throw InvalidTableException because non-contiguous versions are not a log-retention scenario.
-    "incremental: commit file gap between versions, failOnDataLoss=false succeeds",
     // These tests directly use DeltaSource, not applicable to the v2 path.
     "fail on missing trailing commit - trailing commit disappears between latestOffset and" +
       " getBatch readChangeFeed=true midVersionEndOffset=true",

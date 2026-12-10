@@ -21,7 +21,7 @@ import java.sql.Timestamp
 
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeatureBase, CatalogOwnedTableFeature, DeltaHistoryManager, DeltaLog, OptimisticTransaction, Snapshot, TableFeature}
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeatureBase, CatalogManagedTableFeature, DeltaHistoryManager, DeltaLog, OptimisticTransaction, Snapshot, TableFeature}
 import org.apache.spark.sql.delta.DeltaOperations.{ManualUpdate, Operation, Write}
 import org.apache.spark.sql.delta.SnapshotDescriptor
 import org.apache.spark.sql.delta.actions.{Action, AddFile, Metadata, Protocol, TableFeatureProtocolUtils}
@@ -75,13 +75,13 @@ object DeltaTestImplicits {
             // The AMT features are WIP. Don't enable them by default in test tables.
             val featuresToExclude =
               ArrayBuffer[TableFeature](AdaptiveMetadataTableFeatureBase.features: _*)
-            val enableCatalogOwnedByDefault = SparkSession.active.conf.getOption(
-              TableFeatureProtocolUtils.defaultPropertyKey(CatalogOwnedTableFeature))
+            val enableCatalogManagedByDefault = SparkSession.active.conf.getOption(
+              TableFeatureProtocolUtils.defaultPropertyKey(CatalogManagedTableFeature))
                 .contains("supported")
-            if (!enableCatalogOwnedByDefault) {
-              // CatalogOwnedTableFeature is enabled by protocol only without metadata, and should
+            if (!enableCatalogManagedByDefault) {
+              // CatalogManagedTableFeature is enabled by protocol only without metadata, and should
               // not be enabled by default.
-              featuresToExclude += CatalogOwnedTableFeature
+              featuresToExclude += CatalogManagedTableFeature
             }
             txn.updateProtocol(
               Action.supportedProtocolVersion(featuresToExclude = featuresToExclude.toSeq))
