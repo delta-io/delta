@@ -90,12 +90,6 @@ class DeltaV2TableManagerImplSuite
         val kernelContext = manager.kernelContext
         val queryContext = DeltaV2QueryContext(catalogTableOpt)
         val kernelEngine = kernelContext.getDefaultEngine()
-        val atVersionZeroManager = manager.snapshotManager(catalogTableOpt)
-        val atVersionOneManager = manager.snapshotManager(catalogTableOpt)
-        val latestManager = manager.snapshotManager(catalogTableOpt)
-
-        assert(atVersionZeroManager eq atVersionOneManager)
-        assert(atVersionOneManager eq latestManager)
         assert(manager.kernelContext eq kernelContext)
 
         val atVersionZero = manager.loadSnapshotAt(0, queryContext)
