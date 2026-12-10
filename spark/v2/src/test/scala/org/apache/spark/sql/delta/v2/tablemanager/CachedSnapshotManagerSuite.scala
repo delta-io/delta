@@ -142,13 +142,8 @@ class CachedSnapshotManagerSuite
       s"Wall clock did not advance beyond $timestampMs")
   }
 
-  test("contextual APIs use query catalog metadata, not the initial catalog metadata") {
+  test("contextual APIs use the query's catalog metadata") {
     withTempDir { dir =>
-      val initialCatalogTable = CatalogTable(
-        identifier = TableIdentifier("initial_table"),
-        tableType = CatalogTableType.EXTERNAL,
-        storage = CatalogStorageFormat.empty,
-        schema = new StructType())
       val queryCatalogTable = CatalogTable(
         identifier = TableIdentifier("query_table"),
         tableType = CatalogTableType.EXTERNAL,
@@ -165,8 +160,7 @@ class CachedSnapshotManagerSuite
         }) {
         val tableManager = new DeltaV2TableManagerImpl(
           new Path(dir.getCanonicalPath),
-          Map.empty,
-          Some(initialCatalogTable))
+          Map.empty)
         val queryContext = DeltaV2QueryContext(Some(queryCatalogTable))
         val kernelEngine = tableManager.kernelContext.getDefaultEngine()
 

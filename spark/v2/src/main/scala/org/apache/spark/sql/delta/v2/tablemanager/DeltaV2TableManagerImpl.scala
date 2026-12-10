@@ -32,7 +32,6 @@ import io.delta.kernel.exceptions.{
 import io.delta.kernel.internal.{DeltaHistoryManager => KernelDeltaHistoryManager}
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.util.Utils
 
 /**
@@ -43,13 +42,10 @@ import org.apache.spark.util.Utils
  * @param qualifiedTableDataPath the fully-qualified table data directory (parent of `_delta_log`).
  * @param sessionInvariantFsOptions filesystem-prefixed credential options (`fs.*`, `dfs.*`) that
  *   were used to resolve the table path. Retained for downstream engine construction.
- * @param initialCatalogTableOpt the catalog table supplied by the first caller that loaded this
- *   entry, if any.
  */
 private[tablemanager] class DeltaV2TableManagerImpl(
     val qualifiedTableDataPath: Path,
-    val sessionInvariantFsOptions: Map[String, String],
-    val initialCatalogTableOpt: Option[CatalogTable])
+    val sessionInvariantFsOptions: Map[String, String])
     extends DeltaV2TableManager
     with DeltaV2Logging
     with LogStoreProvider
