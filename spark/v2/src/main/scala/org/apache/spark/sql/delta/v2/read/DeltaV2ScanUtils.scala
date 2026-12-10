@@ -56,7 +56,6 @@ object DeltaV2ScanUtils {
       initialSnapshot = initialSnapshot,
       kernelEngine = kernelEngine,
       catalogTable = catalogTable,
-      snapshotManager = tableManager.snapshotManager(catalogTable),
       tableManager = Some(tableManager),
       dataSchema = dataSchema,
       partitionSchema = partitionSchema,

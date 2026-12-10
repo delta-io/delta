@@ -36,7 +36,7 @@ object DeltaSharingDeltaLogBuilder extends Logging {
    * A built synthetic Delta log with its [[CachedTableManager]] registration deferred to
    * [[registerPreSignedUrls]]. Pure data: it carries exactly what that call hands to
    * `CachedTableManager.register`, already computed. Splitting registration out lets the DSV2 path
-   * build the Kernel scan first and anchor the cache entry to the scan's snapshot manager (see
+   * build the Kernel scan first and anchor the cache entry to the scan's lifetime anchor (see
    * [[DeltaSharingDSV2Utils.buildScan]]); safe to defer because nothing between building the log
    * and executor read consults the presigned-url cache.
    *
@@ -194,8 +194,8 @@ object DeltaSharingDeltaLogBuilder extends Logging {
    * refresh) become collectable once `anchor` is unreachable.
    *
    * @param anchor a per-query object bounding the cache entry: V1 passes its
-   *   [[DeltaSharingFileIndex]], DSV2 the scan's snapshot manager. A per-table object (e.g. a
-   *   catalog-cached `Table`) would outlive the query and pin stale URLs.
+   *   [[DeltaSharingFileIndex]], DSV2 the lifetime anchor its scan holds. A per-table object
+   *   (e.g. a catalog-cached `Table`) would outlive the query and pin stale URLs.
    */
   def registerPreSignedUrls(unregistered: UnregisteredSnapshotDeltaLog, anchor: AnyRef): Unit = {
     CachedTableManager.INSTANCE.register(
