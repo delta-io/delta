@@ -128,7 +128,7 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
       case Literal(nul, NullType) => Literal(nul, dataType)
       case otherExpr =>
         (fromExpression.dataType, dataType) match {
-          case (ArrayType(fromEt: StructType, fromNullable),
+          case (from @ ArrayType(fromEt: StructType, fromNullable),
               to @ ArrayType(toEt: StructType, toNullable))
               if !(DataTypeUtils.sameType(fromEt, toEt) && fromNullable == toNullable) =>
             fromExpression match {
@@ -171,26 +171,7 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
                 ArrayDistinct(castedExpr)
 
               case _ =>
-                // generate a lambda function to cast each array item into to element struct type.
-                val structConverter: (Expression, Expression) => Expression = (_, i) =>
-                  castIfNeeded(
-                  GetArrayItem(fromExpression, i), toEt, castingBehavior, columnName)
-                val transformLambdaFunc = {
-                  val elementVar = NamedLambdaVariable("elementVar", toEt, toNullable)
-                  val indexVar = NamedLambdaVariable("indexVar", IntegerType, false)
-                  LambdaFunction(structConverter(elementVar, indexVar), Seq(elementVar, indexVar))
-                }
-                // Transforms every element in the array using the lambda function.
-                // Because castIfNeeded is called recursively for array elements, which
-                // generates nullable expression, ArrayTransform will generate an ArrayType with
-                // containsNull as true. Thus, the ArrayType to be casted to need to have
-                // containsNull as true to avoid casting failures.
-                cast(
-                  ArrayTransform(fromExpression, transformLambdaFunc),
-                  to.asNullable,
-                  castingBehavior,
-                  columnName
-                )
+                castArrayByName(fromExpression, from, to, castingBehavior, columnName)
             }
           case (from: ArrayType, to: ArrayType)
               if from != to &&
@@ -323,7 +304,7 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
     }
   }
 
-  /** Convert uncovered array shapes while retaining each descendant collection's controls. */
+  /** Convert an array element by element, retaining each descendant collection's controls. */
   private def castArrayByName(
       fromExpression: Expression,
       from: ArrayType,
