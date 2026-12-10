@@ -2,11 +2,18 @@
 # Tests for detect-changes.sh. Builds throwaway git repos and checks the run=true|false
 # decision for each case. Needs only bash and git. Usage: bash test-detect-changes.sh
 # shellcheck disable=SC2046  # $(pr ...) is meant to split into env assignments
-set -uo pipefail
+#
+# Any failure while building fixtures aborts the run (non-zero), including failures inside
+# `$(...)` (inherit_errexit), so a broken fixture can't pass through the run=true fail-safe.
+# Detector invocations under test run in an `if` condition, where a failure is recorded as
+# "error" instead of aborting.
+set -Eeuo pipefail
+shopt -s inherit_errexit
 
 DETECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/detect-changes.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+trap 'echo "ABORT: fixture setup failed (line $LINENO): $BASH_COMMAND" >&2' ERR
 pass=0
 fail=0
 
@@ -98,6 +105,23 @@ h="$(commit_files docs/a.md)"
 expect "negation ordering: later positive glob wins" true $(pr "$h") -- paths '!**/*.md' 'docs/**'
 expect "negation ordering: later negative glob wins" false $(pr "$h") -- paths 'docs/**' '!**/*.md'
 
+# --- glob semantics: `*` stays within one directory, `**` crosses directories
+h="$(commit_files B.scala)"
+expect "glob: '*.scala' matches root B.scala" true $(pr "$h") -- paths '*.scala'
+h="$(commit_files spark/nested/B.scala)"
+expect "glob: '*.scala' does not match spark/nested/B.scala" false $(pr "$h") -- paths '*.scala'
+expect "glob: 'spark/*.scala' does not match spark/nested/B.scala" false $(pr "$h") -- paths 'spark/*.scala'
+expect "glob: 'spark/*/B.scala' matches spark/nested/B.scala" true $(pr "$h") -- paths 'spark/*/B.scala'
+expect "glob: '**.scala' matches spark/nested/B.scala" true $(pr "$h") -- paths '**.scala'
+expect "glob: 'spark/**' matches spark/nested/B.scala" true $(pr "$h") -- paths 'spark/**'
+h="$(commit_files docs/a.md)"
+expect "glob: paths-ignore '*.md' only ignores root .md" true $(pr "$h") -- paths-ignore '*.md'
+h="$(commit_files README.md)"
+expect "glob: paths-ignore '*.md' ignores root README.md" false $(pr "$h") -- paths-ignore '*.md'
+h="$(commit_files spark/BXscala)"
+expect "glob: '.' is literal ('spark/B.scala' does not match spark/BXscala)" false $(pr "$h") \
+  -- paths 'spark/B.scala'
+
 # --- PR uses the merge-base, not the base tip
 docs_head="$(commit_files README.md)"
 g checkout -q -b moved "$BASE"
@@ -126,7 +150,8 @@ renamed="$(g rev-parse HEAD)"
 expect "push: rename code -> .md (old path counts)" true \
   EVENT_NAME=push PUSH_BEFORE="$moved" PUSH_AFTER="$renamed" -- paths-ignore "${IGNORE[@]}"
 g commit -q --allow-empty -m empty
-expect "push: empty commit" true EVENT_NAME=push PUSH_BEFORE="$renamed" PUSH_AFTER="$(g rev-parse HEAD)" \
+empty="$(g rev-parse HEAD)"
+expect "push: empty commit" true EVENT_NAME=push PUSH_BEFORE="$renamed" PUSH_AFTER="$empty" \
   -- paths-ignore "${IGNORE[@]}"
 expect "workflow_dispatch" true EVENT_NAME=workflow_dispatch -- paths-ignore "${IGNORE[@]}"
 
@@ -135,4 +160,4 @@ expect "unsupported glob character" error EVENT_NAME=workflow_dispatch -- paths 
 expect "'!' in paths-ignore" error EVENT_NAME=workflow_dispatch -- paths-ignore '!a'
 
 echo "detect-changes tests: $pass passed, $fail failed"
-[[ "$fail" -eq 0 ]]
+if [[ "$fail" -ne 0 ]]; then exit 1; fi
