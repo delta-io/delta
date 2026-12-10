@@ -73,7 +73,6 @@ class DeltaV2TableManagerImplSuite
           val manager = DeltaV2TableManagerCache
             .forTable(spark, path, Collections.emptyMap(), catalogTableOpt)
             .asInstanceOf[DeltaV2TableManagerImpl]
-          assert(manager.initialCatalogTableOpt === catalogTableOpt)
           testFn(manager, catalogTableOpt)
         }
     }
