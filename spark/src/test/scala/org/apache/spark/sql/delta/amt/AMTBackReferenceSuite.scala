@@ -20,7 +20,7 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 
 import org.apache.spark.sql.delta.{CurrentTransactionInfo, DeletionVectorsTestUtils, DeltaLog, DeltaLogFileIndex, DeltaMinorCompactionTestUtils, DeltaOperations, IsolationLevel, OptimisticTransaction, Snapshot, WinningCommitMetrics}
-import org.apache.spark.sql.delta.actions.{Action, AddFile, BackReference, InMemoryLogReplay, RemoveFile}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, BackReference, DeletionVectorDescriptor, InMemoryLogReplay, RemoveFile}
 import org.apache.spark.sql.delta.deletionvectors.RoaringBitmapArray
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.FileNames
@@ -869,6 +869,148 @@ class AMTBackReferenceSuite
         sql(s"CREATE TABLE $tgt $cloneType CLONE $src")
       }
 
+    }
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "CLONE target DML consumes target leaf back references with deletion vectors",
+      "amt_clone_dv_mutation_src",
+      sqlConfs = leafPackingConfs ++ Seq(
+        DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true",
+        DeltaSQLConf.UPDATE_USE_PERSISTENT_DELETION_VECTORS.key -> "true",
+        DeltaSQLConf.AMT_LARGE_COMMIT_ACTIONS_COUNT_THRESHOLD_FOR_INLINE_MANIFEST_COMMIT.key ->
+          Long.MaxValue.toString))(
+      setup = name => {
+        appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles, rowsPerFile = 4)
+        val deltaLog = deltaLogForName(name)
+        commitCheckpoint(deltaLog, incremental = false)
+        assert(liveAddFiles(deltaLog.update()).forall(_.backReference.isDefined))
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"DELETE FROM $name WHERE id % 4 = 0"))) { context =>
+    val src = context.tableName
+    val srcLog = context.postCheckpointSnapshot.deltaLog
+    val srcVersion = context.postCheckpointSnapshot.version
+    val srcRoot = context.checkpoint.contentRoot
+    val srcLeaves = context.provider.leaves.map(_.location).toSet
+    val srcFiles = liveAddFiles(context.postCheckpointSnapshot)
+    val sourceRows = (0 until leafPackedFiles * 4).filter(_ % 4 != 0)
+    assert(srcLeaves.size >= 2, s"expected a multi-leaf source tree, got ${srcLeaves.size} leaves")
+    assert(srcFiles.size == leafPackedFiles)
+    srcFiles.foreach { add =>
+      assert(add.backReference.isDefined && add.deletionVector != null,
+        s"source file ${add.path} must be leaf-resident with a deletion vector")
+      assert(add.deletionVector.cardinality == 1L,
+        s"source file ${add.path} must hold exactly the trigger's deleted row, " +
+          s"got cardinality ${add.deletionVector.cardinality}")
+      assert(add.deletionVector.storageType == DeletionVectorDescriptor.RELATIVE_DV_MARKER,
+        s"source file ${add.path} must carry a table-root-relative DV, " +
+          s"got storageType ${add.deletionVector.storageType}")
+    }
+
+    Seq("SHALLOW").foreach { cloneType =>
+      val tgt = s"${src}_${cloneType.toLowerCase(java.util.Locale.ROOT)}_tgt"
+      withClue(s"$cloneType: ") {
+        withTable(tgt) {
+          sql(s"CREATE TABLE $tgt $cloneType CLONE $src")
+          val tgtLog = deltaLogForName(tgt)
+          assert(tgtLog.update().protocol.isFeatureSupported(amtTableFeature))
+          commitCheckpoint(tgtLog, incremental = false)
+
+          DeltaLog.clearCache()
+          val targetSnapshot = deltaLogForName(tgt).update()
+          val targetProvider = amtProvider(targetSnapshot).getOrElse(
+            fail("the clone target must read its full tree"))
+          assert(targetProvider.checkpointAction.contentRoot.isIncremental.contains(false))
+          val targetLeaves = targetProvider.leaves.map(_.location).toSet
+          // The full rewrite packs the files into leaves by hash of path, so the exact leaf count
+          // varies with the file names; only the multi-leaf shape is deterministic.
+          assert(targetLeaves.size >= 2,
+            s"expected a multi-leaf target tree, got ${targetLeaves.size} leaves")
+          assert(targetLeaves.intersect(srcLeaves).isEmpty)
+          val targetFiles = liveAddFiles(targetSnapshot)
+          assert(targetFiles.size == leafPackedFiles)
+          targetFiles.foreach { add =>
+            assert(add.backReference.isDefined && add.deletionVector != null,
+              s"clone target file ${add.path} must be leaf-resident with a deletion vector")
+          }
+          val targetBackRefs = stampedBackRefs(targetFiles)
+          val targetLeafLocations = leafLocationByBackRef(targetSnapshot)
+          if (cloneType == "SHALLOW") {
+            targetFiles.foreach { add =>
+              assert(new Path(add.path).isAbsolute)
+              assert(add.absolutePath(tgtLog).toString.startsWith(s"${srcLog.dataPath}/"))
+              assert(add.deletionVector.storageType == DeletionVectorDescriptor.PATH_DV_MARKER)
+              assert(add.deletionVector.absolutePath(tgtLog.dataPath).toString
+                .startsWith(s"${srcLog.dataPath}/"))
+            }
+          }
+          checkAnswer(spark.table(tgt), sourceRows.toDF("id"))
+
+          val beforeDml = targetSnapshot.version
+          sql(s"DELETE FROM $tgt WHERE id = 1")
+          sql(s"UPDATE $tgt SET id = -5 WHERE id = 5")
+          val dmlActions = actionsAfter(deltaLogForName(tgt), beforeDml)
+          val removes = dmlActions.collect { case remove: RemoveFile => remove }
+          assert(removes.size == 2)
+          assert(removes.map(_.path).distinct.size == 2)
+          removes.foreach { remove =>
+            val backRef = remove.backReference.getOrElse(
+              fail(s"target DML must retain the target leaf back reference for ${remove.path}"))
+            assert(!srcLeaves.contains(backRef.manifest),
+              s"the DML remove of ${remove.path} must reference a target leaf, not a source leaf")
+            assert(targetLeafLocations.get((backRef.manifest, backRef.pos.toLong))
+              .contains(remove.path),
+              s"the back reference of ${remove.path} must point at its own target leaf entry")
+            assert(remove.deletionVector != null && remove.deletionVector.cardinality == 1L,
+              s"the DML remove of ${remove.path} must keep the clone's single-row DV, " +
+                s"got ${remove.deletionVector}")
+          }
+          val supersedingAdds = dmlActions.collect {
+            case add: AddFile if targetBackRefs.contains(add.path) => add
+          }
+          assert(supersedingAdds.size == 2,
+            s"expected one superseding add per mutated target file, " +
+              s"got ${supersedingAdds.map(_.path)}")
+          supersedingAdds.foreach { add =>
+            assert(add.deletionVector != null && add.deletionVector.cardinality == 2L,
+              s"the superseding add of ${add.path} must merge its deleted row into the " +
+                s"clone's DV, got ${add.deletionVector}")
+          }
+          // The helper owns the back-reference contract: every pre-DML path keeps its stamped
+          // back reference on the RemoveFile, and each superseding add carries none.
+          assert(assertBackRefsPropagated(deltaLogForName(tgt), beforeDml, targetBackRefs) == 2,
+            "both target removes must keep their stamped back references and " +
+              "their superseding adds none")
+
+          val targetLog = deltaLogForName(tgt)
+          commitCheckpoint(targetLog, incremental = true)
+          val manifestVersion = targetLog.update().version
+          DeltaLog.clearCache()
+          val coldTarget = deltaLogForName(tgt).update()
+          val incrementalProvider = amtProvider(coldTarget).getOrElse(
+            fail("the clone target must cold-load its incremental tree"))
+          assert(incrementalProvider.manifestCommitVersion == manifestVersion)
+          assert(incrementalProvider.checkpointAction.contentRoot.isIncremental.contains(true))
+          removes.foreach { remove =>
+            val backRef = remove.backReference.get
+            val leaf = incrementalProvider.leaves.find(_.location == backRef.manifest).getOrElse(
+              fail(s"the incremental tree must reuse target leaf ${backRef.manifest}"))
+            val (bytes, _) = leaf.manifestDV.getOrElse(fail("the target leaf must have an MDV"))
+            assert(AMTUtils.deserializeMdv(bytes).contains(backRef.pos))
+          }
+          val expectedRows = sourceRows.filter(_ != 1).map(id => if (id == 5) -5 else id)
+          checkAnswer(spark.table(tgt), expectedRows.toDF("id"))
+
+          val coldSource = deltaLogForName(src).update()
+          assert(coldSource.version == srcVersion)
+          val sourceProvider = amtProvider(coldSource).getOrElse(
+            fail("the source must retain its tree"))
+          assert(sourceProvider.checkpointAction.contentRoot == srcRoot)
+          assertLeavesEqual(sourceProvider.leaves, context.provider.leaves)
+          checkAnswer(spark.table(src), sourceRows.toDF("id"))
+        }
+      }
     }
   }
 

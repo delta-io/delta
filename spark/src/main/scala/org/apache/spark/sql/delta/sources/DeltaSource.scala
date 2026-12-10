@@ -448,7 +448,7 @@ case class DeltaSource(
   with DeltaSourceCDCSupport
   with DeltaSourceMetadataEvolutionSupport {
 
-  private val shouldValidateOffsets =
+  protected val shouldValidateOffsets =
     spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
 
   // Deprecated. Please use `skipChangeCommits` from now on.
@@ -541,20 +541,6 @@ case class DeltaSource(
     }
   }
 
-  private def getStartingOffset(
-      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
-
-    val (version, isInitialSnapshot) = getStartingVersion match {
-      case Some(v) => (v, false)
-      case None => (snapshotAtSourceInit.version, true)
-    }
-    if (version < 0) {
-      return None
-    }
-
-    getStartingOffsetFromSpecificDeltaVersion(version, isInitialSnapshot, limits)
-  }
-
   override def getDefaultReadLimit: ReadLimit = {
     DeltaSource.AdmissionLimits.toReadLimit(options)
   }
@@ -573,31 +559,6 @@ case class DeltaSource(
     val deltaStartOffset = Option(startOffset).map(toDeltaSourceOffset)
     initForTriggerAvailableNowIfNeeded(deltaStartOffset)
     latestOffsetInternal(deltaStartOffset, limit).orNull
-  }
-
-  override protected def latestOffsetInternal(
-    startOffset: Option[DeltaSourceOffset], limit: ReadLimit): Option[DeltaSourceOffset] = {
-    val limits = DeltaSource.AdmissionLimits(options, limit)
-
-    val endOffset = startOffset.map(getNextOffsetFromPreviousOffset(_, limits))
-      .getOrElse(getStartingOffset(limits))
-
-    val startVersion = startOffset.map(_.reservoirVersion).getOrElse(-1L)
-    val endVersion = endOffset.map(_.reservoirVersion).getOrElse(-1L)
-    lazy val offsetRangeInfo = "(latestOffsetInternal)startOffset -> endOffset:" +
-      s" $startOffset -> $endOffset"
-    if (endVersion - startVersion > 1000L) {
-      // Improve the log level if the source is processing a large batch.
-      logInfo(offsetRangeInfo)
-    } else {
-      logDebug(offsetRangeInfo)
-    }
-    if (shouldValidateOffsets && startOffset.isDefined) {
-      endOffset.foreach { endOffset =>
-        DeltaSourceOffset.validateOffsets(startOffset.get, endOffset)
-      }
-    }
-    endOffset
   }
 
   override def getOffset: Option[Offset] = {

@@ -160,6 +160,7 @@ class DeletedRecordCountsHistogramSimpleCrcSuite extends AnyFunSuite with WriteU
       Optional.of(snapshot),
       "test",
       Operation.MANUAL_UPDATE,
+      false, /* isBlindAppend */
       Optional.of(new Protocol(1, 2)),
       Optional.of(
         snapshot.getMetadata.withConfigurationKeysUnset(disabled.properties.keySet.asJava)),

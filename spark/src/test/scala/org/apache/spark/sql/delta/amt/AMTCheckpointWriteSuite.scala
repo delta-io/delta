@@ -38,7 +38,6 @@ import org.apache.parquet.hadoop.{MemoryManager, ParquetFileReader, ParquetOutpu
 
 import org.apache.spark.SparkNumberFormatException
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
@@ -1070,11 +1069,11 @@ class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
       snapshot: Snapshot,
       rows: Seq[AMTSingleAction],
       onDriver: Boolean,
-      cacheRows: Boolean = true): (Path, Option[(StructType, Seq[InternalRow])]) =
+      cacheRows: Boolean = true): (Path, Option[AMTRows]) =
     withSQLConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER.key -> onDriver.toString) {
       val file = FileNames.newAMTRootManifestFile(FileNames.amtMetadataDirPath(deltaLog.dataPath))
       file -> AMTWriteHelper.writeAMTParquet(spark, deltaLog.newDeltaHadoopConf(), file,
-        snapshot.metadata, snapshot.protocol, rows, cacheRows)
+        snapshot.metadata, snapshot.protocol, rows, cacheRows = cacheRows)
     }
 
   /** The rows of a manifest file, in file order: an entry's position is part of the manifest. */
@@ -1118,7 +1117,7 @@ class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
       withSQLConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER.key -> "true") {
         AMTWriteHelper.writeAMTParquet(spark, hadoopConf,
           new Path(FailingWriteFileSystem.scheme, null, file.toUri.getPath),
-          snapshot.metadata, snapshot.protocol, rows, cacheRows)
+          snapshot.metadata, snapshot.protocol, rows, cacheRows = cacheRows)
       }
     } finally {
       FailingWriteFileSystem.remainingFailures.set(0)

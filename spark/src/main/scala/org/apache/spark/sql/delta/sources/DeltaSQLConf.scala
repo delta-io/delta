@@ -783,8 +783,8 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValues(AMTBinaryJsonCompressionPolicy.VALUES)
       .createWithDefault(AMTBinaryJsonCompressionPolicy.IF_BENEFICIAL)
 
-  val AMT_BINARY_JSON_FORMAT_VERSION =
-    buildConf("amt.binaryJson.formatVersion")
+  val AMT_BINARY_JSON_Z85_FORMAT_VERSION =
+    buildConf("amt.binaryJson.z85.formatVersion")
       .internal()
       .doc("Envelope format version used to write AMT binary payloads as Z85 JSON strings. " +
         "Readers use the stored version byte, independently of this writer setting.")
@@ -830,6 +830,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .intConf
       .checkValue(_ > 0, "maxEntriesPerSidecar must be positive.")
       .createWithDefault(50000)
+
+  val AMT_NON_CONTENT_SIDECAR_PARALLEL_WRITE_ENABLED =
+    buildConf("amt.nonContentSidecar.parallelWrite.enabled")
+      .internal()
+      .doc("When enabled, an AMT manifest commit writes its non-content sidecars on a " +
+        "background thread while it writes the content manifest tree, and waits for both " +
+        "before it builds the checkpoint. When disabled, the sidecars are written after the " +
+        "content manifest tree. The checkpoint is the same either way.")
+      .booleanConf
+      .createWithDefault(true)
 
   val UNSUPPORTED_TESTING_FEATURES_ENABLED =
     buildConf("tableFeatures.dev.unsupportedTableFeatures.enabled")
@@ -1071,6 +1081,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .doc("Internal flag covering a fix for a regression in schema evolution inside nested " +
         "structs in MERGE. Disabling this fix may cause MERGE operations to fail when a new " +
         "field is added to a struct that is omitted in at least one MATCHED clause.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val DELTA_MERGE_SCHEMA_EVOLUTION_NEW_FIELDS_NULLABLE =
+    buildConf("merge.schemaEvolution.newFieldsNullable.enabled")
+      .internal()
+      .doc("When true, MERGE with schema evolution adds new columns and new nested fields as " +
+        "nullable during analysis, as they are stored, instead of keeping the NOT NULL, " +
+        "containsNull and valueContainsNull of the source. Null values can then be assigned " +
+        "to new ARRAY, STRUCT and MAP fields. Existing target fields keep their nullability."
+      )
       .booleanConf
       .createWithDefault(true)
 
@@ -1868,6 +1889,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .longConf
       .createWithDefault(10)
 
+  val DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS =
+    buildConf("snapshot.rejectDuplicateTxnAndDomainKeys.enabled")
+      .internal()
+      .doc("When enabled, Snapshot.setTransactions and Snapshot.domainMetadata fail with an " +
+        "internal error if their result holds two SetTransactions with the same appId or two " +
+        "DomainMetadatas with the same domain. The check runs on the driver over the result " +
+        "only and reads nothing.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_ALL_FILES_IN_CRC_THRESHOLD_FILES =
     buildConf("allFilesInCrc.thresholdNumFiles")
       .internal()
@@ -2642,6 +2673,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .doc("If true, allow Delta tables with GeometryType/GeographyType columns to use " +
         "IcebergCompatV3 (Uniform/DBI). Defaults to false until geospatial Uniform support " +
         "is fully validated.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val DELTA_UNIFORM_ICEBERG_QUOTE_TYPED_LITERAL_DEFAULTS_ENABLED =
+    buildConf("uniform.iceberg.quoteTypedLiteralDefaults.enabled")
+      .internal()
+      .doc("If true, IcebergCompatV3 and later accept a column default that is a typed literal " +
+        "of the column type, such as TIMESTAMP '1970-01-01 00:00:00', and store it as a quoted " +
+        "string. If false, they reject such a default.")
       .booleanConf
       .createWithDefault(false)
 
@@ -3866,6 +3906,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "on the sharing server, passing that version to the wrapped DeltaSource. When false, the " +
         "wrapped DeltaSource resolves the timestamp again on the local delta log, where an empty " +
         "version range fails with DELTA_TIMESTAMP_GREATER_THAN_COMMIT.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
+  val DELTA_SHARING_SNAPSHOT_DELTA_LOG_REUSE_ENABLED =
+    buildConf("spark.sql.delta.sharing.snapshotDeltaLogReuse.enabled")
+      .doc("If true, a Delta Sharing V1 snapshot query reuses the delta log and pre-signed urls " +
+        "of an identical earlier query on this cluster, skipping the queryTable RPC. Needs " +
+        "spark.delta.sharing.client.sparkParquetIOCache.enabled.")
       .internal()
       .booleanConf
       .createWithDefault(false)

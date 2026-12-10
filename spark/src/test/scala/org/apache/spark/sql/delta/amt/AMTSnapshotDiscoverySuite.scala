@@ -22,11 +22,12 @@ import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 
-import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, Snapshot}
+import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.DeltaTestUtils.countSparkJobs
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, ContentRoot, LastManifestCommit}
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
 import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedCommitCoordinatorProvider, CatalogManagedTableUtils, PredictableUuidInMemoryCommitCoordinatorClient, TrackingCommitCoordinatorClient, TrackingInMemoryCommitCoordinatorBuilder}
+import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames, JsonUtils}
 import io.delta.storage.LogStore
@@ -35,11 +36,12 @@ import org.apache.commons.io.IOUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.execution.metric.SQLMetrics
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.sql.streaming.{StreamingQueryException, Trigger}
+import org.apache.spark.util.{ThreadUtils, Utils}
 
 class AMTSnapshotDiscoverySuite
   extends AMTCheckpointTestBase
@@ -169,7 +171,7 @@ class AMTSnapshotDiscoverySuite
               checkpoint,
               checkpointProvider.leaves)
 
-            assert(root.hasCachedRows == (canCacheRoot && belowThreshold))
+            assert(root.hasCachedRootRows == (canCacheRoot && belowThreshold))
             assertLeavesEqual(root.leaves, checkpointProvider.leaves)
             assert(CheckpointInstance(uninitializedProvider).numParts.contains(expectedNumLeaves))
             assert(
@@ -205,7 +207,7 @@ class AMTSnapshotDiscoverySuite
         context.manifestCommitVersion, checkpoint,
         context.provider.leaves, deltaLog.dataPath)
       val expected = uncached.loadActionsForStateReconstruction(spark, deltaLog).get.collect()
-      val expectedRootFiles = uncached.readLiveRootDataEntries(spark, deltaLog)
+      val expectedRootFiles = readLiveRootAddFiles(uncached, deltaLog)
       if (layout == "empty") {
         assert(expectedRootFiles.isEmpty)
       } else if (layout == "root-only") {
@@ -234,7 +236,7 @@ class AMTSnapshotDiscoverySuite
                 deltaLog, checkpoint, context.manifestCommitVersion)
               root = uninitialized.nonFateSharingCheckpointReadFuture.get(Duration.Inf)
             })
-            assert(root.hasCachedRows == shouldCache)
+            assert(root.hasCachedRootRows == shouldCache)
             assert(root.toDF(spark).isDefined == shouldCache)
             assert(root.leaves == context.provider.leaves)
 
@@ -262,8 +264,11 @@ class AMTSnapshotDiscoverySuite
                   assert(actions.sparkSession eq session)
                   assert(!actions.inputFiles.map(new Path(_)).contains(rootPath))
                   checkCheckpointActions(actions, expected.toSeq, checkRDD = sessionIndex == 0)
-                  assert(new BaseAMTCheckpointActionsProvider(session, deltaLog, provider)
-                    .load().fileActionsFromRoot == expectedRootFiles)
+                  val base =
+                    new BaseAMTCheckpointActionsProvider(session, deltaLog, provider).load()
+                  assert(AMTCheckpointProvider.decodeRootDataRows(
+                    session, base.liveRootDataRows, base.metadata, base.protocol)
+                    .map(_.toAddFile(deltaLog.dataPath)) == expectedRootFiles)
                 }
               } finally {
                 assert(fs.rename(savedRoot, rootPath))
@@ -275,7 +280,7 @@ class AMTSnapshotDiscoverySuite
                 assert(actions.inputFiles.map(new Path(_)).contains(rootPath) == !shouldCache)
                 val checkRDD = threshold == numRootEntries
                 checkCheckpointActions(actions, expected.toSeq, checkRDD)
-                assert(provider.readLiveRootDataEntries(spark, deltaLog) == expectedRootFiles)
+                assert(readLiveRootAddFiles(provider, deltaLog) == expectedRootFiles)
               }
             }
           }
@@ -328,7 +333,7 @@ class AMTSnapshotDiscoverySuite
         context.checkpoint,
         context.provider.leaves,
         deltaLog.dataPath)
-      val expectedRootFiles = uncached.readLiveRootDataEntries(spark, deltaLog)
+      val expectedRootFiles = readLiveRootAddFiles(uncached, deltaLog)
       val expectedActions =
         uncached.loadActionsForStateReconstruction(spark, deltaLog).get.collect()
       if (layout == "root-only") assert(expectedRootFiles.nonEmpty)
@@ -337,7 +342,7 @@ class AMTSnapshotDiscoverySuite
       val fs = rootPath.getFileSystem(deltaLog.newDeltaHadoopConf())
       assert(fs.rename(rootPath, savedRoot))
       try {
-        assert(context.provider.readLiveRootDataEntries(spark, deltaLog) == expectedRootFiles)
+        assert(readLiveRootAddFiles(context.provider, deltaLog) == expectedRootFiles)
         val actions = context.provider.loadActionsForStateReconstruction(spark, deltaLog).get
         assert(!actions.inputFiles.map(new Path(_)).contains(rootPath))
         checkAnswer(actions, expectedActions.toSeq)
@@ -1278,6 +1283,58 @@ class AMTSnapshotDiscoverySuite
     }
   }
 
+  testAcrossAMTCheckpointScenarios(
+    "a stream restarted inside its initial snapshot reads each file once after a new AMT",
+    "amt_stream_initial_snapshot_restart")(
+    setup = name => appendRowsAsSeparateFiles(name, numFiles = 10)) { context =>
+    val name = context.tableName
+    val deltaLog = deltaLogForName(name)
+    appendRowsAsSeparateFiles(name, numFiles = 10, startId = 10)
+    val snapshotVersion = deltaLog.update().version
+
+    var readIds = Seq.empty[Int]
+    def runStream(checkpointDir: String, failedBatchId: Option[Long]): Unit = {
+      val query = spark.readStream
+        .option("maxFilesPerTrigger", 10)
+        .table(name)
+        .writeStream
+        .option("checkpointLocation", checkpointDir)
+        .foreachBatch { (batch: DataFrame, batchId: Long) =>
+          if (failedBatchId.contains(batchId)) {
+            throw new IllegalStateException(s"Batch $batchId fails")
+          }
+          readIds ++= batch.collect().map(_.getInt(0))
+        }
+        .trigger(Trigger.AvailableNow())
+        .start()
+      try {
+        query.awaitTermination()
+      } finally {
+        query.stop()
+      }
+    }
+
+    // The initial snapshot orders its files by (modificationTime, path). Files read from an AMT
+    // have modificationTime 0, and files read from a log commit keep theirs.
+    withTempDir { dir =>
+      // Batch 0 reads the 10 files of the AMT. Batch 1 fails before it reads the other 10.
+      val error = intercept[StreamingQueryException] {
+        runStream(dir.getCanonicalPath, failedBatchId = Some(1L))
+      }
+      val cause = Utils.getRootCause(error)
+      assert(cause.isInstanceOf[IllegalStateException])
+      assert(cause.getMessage == "Batch 1 fails")
+      assert(readIds.sorted === (0 until 10))
+      // A new AMT describes the snapshot version. The restart must still rebuild that version
+      // from the AMT of its lastManifestCommit, or the files change order.
+      commitCheckpoint(deltaLog, incremental = context.scenario.isIncremental)
+      assert(checkpointAt(deltaLog, snapshotVersion + 1)
+        .exists(_.contentRoot.version == snapshotVersion))
+      runStream(dir.getCanonicalPath, failedBatchId = None)
+    }
+    assert(readIds.sorted === (0 until 20))
+  }
+
   testInline("[time travel] resolves the content root discoverable as of each target version") {
     withTable("amt_tt_inline") {
       val name = "amt_tt_inline"
@@ -1336,6 +1393,57 @@ class AMTSnapshotDiscoverySuite
         expectedProviderVersion = Some(5L),
         expectedTrailingDeltas = Seq.empty,
         expectedLmc = Some(lmcAtV5))
+    }
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "[time travel] TIMESTAMP AS OF resolves to the last commit at or before the timestamp",
+      "amt_tt_timestamp_resolve")(
+      setup = name => (1 to 3).foreach(i => sql(s"INSERT INTO $name VALUES ($i)")),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (4)"))) { context =>
+    val name = context.tableName
+    val deltaLog = deltaLogForName(name)
+    val catalogTable = catalogTableFor(name)
+    // Commit times are in-commit timestamps, so read them from the history of every version.
+    val history = sql(s"DESCRIBE HISTORY $name")
+      .select("version", "timestamp", "operation").collect().sortBy(_.getLong(0)).toSeq
+    val commits = history.map(row => row.getLong(0) -> row.getTimestamp(1).getTime)
+    val writeVersions = history.filter(_.getString(2) == "WRITE").map(_.getLong(0))
+    assert(writeVersions.size == 4)
+    assert(commits.last._1 == deltaLog.unsafeVolatileSnapshot.version)
+
+    def idsOf(df: DataFrame): Seq[Int] = df.collect().map(_.getInt(0)).sorted.toSeq
+
+    def checkTimestampResolves(epochMillis: Long): Unit = {
+      val expectedVersion = commits.collect { case (version, ts) if ts <= epochMillis => version }
+        .max
+      val resolved = deltaLog.history.getActiveCommitAtTime(
+        new java.sql.Timestamp(epochMillis),
+        catalogTableOpt = Some(catalogTable),
+        canReturnLastCommit = false).version
+      assert(resolved == expectedVersion,
+        s"At $epochMillis the history resolves v$resolved; the last commit at or before it is " +
+          s"v$expectedVersion.")
+      // An epoch-based expression is independent of the session time zone.
+      val timestampQuery =
+        sql(s"SELECT id FROM $name TIMESTAMP AS OF timestamp_millis($epochMillis)")
+      // Rows alone cannot tell apart versions with the same rows, such as an OPTIMIZE CHECKPOINT
+      // commit and the commit before it. The analyzed scan records the version it reads.
+      val scannedVersion = timestampQuery.queryExecution.analyzed.collectFirst {
+        case DeltaTable(index: TahoeLogFileIndex) => index.versionToUse
+      }.flatten
+      assert(scannedVersion.contains(expectedVersion),
+        s"TIMESTAMP AS OF at $epochMillis scans $scannedVersion; expected v$expectedVersion.")
+      val expectedIds = (1 to writeVersions.count(_ <= expectedVersion)).toSeq
+      assert(idsOf(timestampQuery) == expectedIds,
+        s"TIMESTAMP AS OF at $epochMillis must return $expectedIds at v$expectedVersion.")
+    }
+
+    commits.foreach { case (_, ts) => checkTimestampResolves(ts) }
+    // A time strictly between two commits needs a gap of at least 2 ms.
+    commits.zip(commits.tail).foreach { case ((_, ts), (_, nextTs)) =>
+      if (nextTs >= ts + 2) checkTimestampResolves(ts + 1)
     }
   }
 
@@ -1558,6 +1666,38 @@ class AMTSnapshotDiscoverySuite
         assert(postCommitSnapshot.version == version + 1)
         assert(amtProvider(postCommitSnapshot).map(_.version) == Some(version + 1))
       }
+    }
+  }
+
+  test("[post-commit] updateAfterCommit rejects an AMT provider on an idempotent retry") {
+    val name = "amt_post_commit_idempotent_retry_rejects_provider"
+    withTable(name) {
+      createAMTTable(name, checkpointInterval = Int.MaxValue)
+      sql(s"INSERT INTO $name VALUES (0)")
+      val deltaLog = deltaLogForName(name)
+      commitCheckpoint(deltaLog, incremental = false)
+      val snapshot = deltaLog.update()
+      val provider = amtProvider(snapshot)
+      assert(provider.isDefined)
+      val e = intercept[SparkException] {
+        deltaLog.updateAfterCommit(
+          committedVersion = snapshot.version + 1,
+          commitOpt = None,
+          newChecksumOpt = None,
+          preCommitLogSegment = snapshot.logSegment,
+          catalogTableOpt = Some(catalogTableFor(name)),
+          amtCheckpointProviderForPostCommitSnapshot = provider,
+          isIdempotentRetry = true)
+      }
+      checkError(
+        exception = e,
+        condition = "INTERNAL_ERROR",
+        sqlState = "XX000",
+        parameters = Map("message" ->
+          ("An idempotent retry must not supply an AMT checkpoint provider for the " +
+            "post-commit snapshot.")))
+      // The rejected call leaves the installed snapshot unchanged.
+      assert(deltaLog.unsafeVolatileSnapshot eq snapshot)
     }
   }
 

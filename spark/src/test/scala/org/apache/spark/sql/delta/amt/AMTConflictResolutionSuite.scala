@@ -16,17 +16,33 @@
 
 package org.apache.spark.sql.delta.amt
 
+import java.util.concurrent.atomic.AtomicLong
+
 import scala.concurrent.Future
 import scala.concurrent.duration.Duration
 
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions}
-import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, ConcurrentAMTCheckpointLandedException, ConcurrentWriteException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, FullAMTWriteFailedWithConflict, TableFeature}
-import org.apache.spark.sql.delta.actions.{SetTransaction, SidecarFile, SidecarType}
+import org.apache.spark.sql.delta.{
+  AdaptiveMetadataTableFeature,
+  ConcurrentAMTCheckpointLandedException,
+  ConcurrentDeleteReadException,
+  ConcurrentWriteException,
+  DeltaLog,
+  DeltaMinorCompactionTestUtils,
+  DeltaOperations,
+  FullAMTWriteFailedWithConflict,
+  TableFeature,
+  WinningCommitSummary}
+import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile, SetTransaction, SidecarFile, SidecarType}
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedCommitCoordinatorProvider, CatalogManagedTableUtils, PredictableUuidInMemoryCommitCoordinatorClient, TrackingCommitCoordinatorClient, TrackingInMemoryCommitCoordinatorBuilder}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.DeltaStatistics.{TIGHT_BOUNDS, TIGHT_STATS}
-import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
+import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames, JsonUtils}
 import org.apache.spark.sql.delta.util.DeltaTestBarrier
+import io.delta.storage.LogStore
+import io.delta.storage.commit.{CommitFailedException, CommitResponse, TableDescriptor, UpdatedActions}
+import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.Row
@@ -875,6 +891,99 @@ class AMTConflictResolutionSuite
         allLogWinnersPreserveLosingTree = Some(false))
       assert(amtProvider(deltaLog.update()).isDefined,
         "the table must remain AMT-backed after the winner's commit.")
+    }
+  }
+
+  test("Winning Commit [inline manifest commit, file actions only in its tree] vs Losing commit " +
+      "[reads the whole table] - ConcurrentDeleteReadException") {
+    val name = "amt_conflict_tree_only_winner"
+    withConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> "true") {
+      withTable(name) {
+        val deltaLog = setupAMTTable(name)
+        val losingTxn = deltaLog.startTransaction(Some(catalogTableFor(name)))
+        losingTxn.filterFiles()
+        val newFiles = losingTxn.writeFiles(spark.range(1).selectExpr("CAST(100 AS INT) AS id"))
+        val winningVersion = deltaLog.update().version + 1
+        withInline { sql(s"DELETE FROM $name WHERE id = 1") }
+        assert(checkpointAt(deltaLog, winningVersion).isDefined)
+        stripInlineAddAndRemoveActions(deltaLog, winningVersion)
+        intercept[ConcurrentDeleteReadException] {
+          losingTxn.commit(newFiles, DeltaOperations.ManualUpdate)
+        }
+      }
+    }
+  }
+
+  test("a winning inline manifest commit's summary reads its file actions from its tree") {
+    val name = "amt_conflict_tree_only_winner_summary"
+    withConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> "true") {
+      withTable(name) {
+        val deltaLog = setupAMTTable(name)
+        val version = deltaLog.update().version + 1
+        withInline { sql(s"UPDATE $name SET id = 10 WHERE id = 1") }
+        val committed = actionsAt(deltaLog, version)
+        val committedRemoves = committed.collect { case r: RemoveFile => r.path }.sorted
+        val committedAdds = committed.collect { case a: AddFile => a.path }.sorted
+        assert(committedRemoves.nonEmpty && committedAdds.nonEmpty)
+        stripInlineAddAndRemoveActions(deltaLog, version)
+        val commitPath =
+          DeltaCommitFileProvider(deltaLog.unsafeVolatileSnapshot).deltaFile(version)
+        val commitFile =
+          commitPath.getFileSystem(deltaLog.newDeltaHadoopConf()).getFileStatus(commitPath)
+        val summary = WinningCommitSummary.createFromFileStatus(deltaLog, commitFile)
+        assert(summary.removedFiles.map(_.path).sorted === committedRemoves)
+        assert(summary.addedFiles.map(_.path).sorted === committedAdds)
+      }
+    }
+  }
+
+  test("an idempotent retry of an inline manifest commit passes the prepared actions check") {
+    // The coordinator commits the inline manifest commit but reports a retryable conflict, so
+    // the retry finds this transaction's own commit, whose file actions are read from its tree.
+    val lostAckVersion = new AtomicLong(-1L)
+    val coordinator = new PredictableUuidInMemoryCommitCoordinatorClient(
+        batchSize = catalogOwnedCoordinatorBackfillBatchSize.get) {
+      override def commit(
+          logStore: LogStore,
+          hadoopConf: Configuration,
+          tableDesc: TableDescriptor,
+          commitVersion: Long,
+          actions: java.util.Iterator[String],
+          updatedActions: UpdatedActions): CommitResponse = {
+        val response =
+          super.commit(logStore, hadoopConf, tableDesc, commitVersion, actions, updatedActions)
+        if (lostAckVersion.compareAndSet(commitVersion, -1L)) {
+          throw new CommitFailedException(true, true, "Lost commit response")
+        }
+        response
+      }
+    }
+    CatalogManagedCommitCoordinatorProvider.clearBuilders()
+    CatalogManagedCommitCoordinatorProvider.registerBuilder(
+      CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
+      TrackingInMemoryCommitCoordinatorBuilder(
+        batchSize = catalogOwnedCoordinatorBackfillBatchSize.get,
+        defaultCommitCoordinatorClientOpt = Some(new TrackingCommitCoordinatorClient(coordinator))))
+    val name = "amt_conflict_idempotent_inline_retry"
+    withConf(
+        DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_COMMIT_IDEMPOTENCY_CHECK_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_COMMIT_IDEMPOTENCY_CHECK_VALIDATE_PREPARED_ACTIONS_ENABLED.key ->
+          "true") {
+      withTable(name) {
+        val deltaLog = setupAMTTable(name)
+        val version = deltaLog.update().version + 1
+        lostAckVersion.set(version)
+        val events = Log4jUsageLogger.track {
+          withInline { sql(s"UPDATE $name SET id = 10 WHERE id = 1") }
+        }
+        assert(lostAckVersion.get == -1L, "The coordinator did not drop the commit response.")
+        assert(events.count(e => e.metric == MetricDefinitions.EVENT_TAHOE.name &&
+          e.tags.get("opType").contains("delta.commit.idempotentSelfCommitDetected")) == 1)
+        assert(checkpointAt(deltaLog, version).isDefined)
+        assert(deltaLog.update().version == version)
+        checkAnswer(spark.table(name), Seq(Row(2), Row(3), Row(10)))
+      }
     }
   }
 

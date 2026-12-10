@@ -20,7 +20,7 @@ import java.util.Locale
 
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions._
-import org.apache.spark.sql.delta.amt.AMTUtils
+import org.apache.spark.sql.delta.amt.{AMTDowngrade, AMTUtils}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.backfill.RowTrackingBackfillCommand
@@ -31,7 +31,6 @@ import org.apache.spark.sql.delta.schema.SchemaMergingUtils
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
-import org.apache.spark.sql.delta.util.FileNames
 
 import org.apache.spark.internal.config.ConfigEntry
 import org.apache.spark.sql.{Dataset, SparkSession}
@@ -272,14 +271,15 @@ sealed trait RemovableFeature { self: TableFeature =>
     }
 
     // Check if commits between 0 version and toVersion contain any traces of the feature.
-    val allHistoricalDeltaFiles = deltaLog
-      .getChangeLogFiles(startVersion = 0, catalogTableOpt = table.catalogTable)
-      .takeWhile { case (version, _) => version <= toVersion }
-      .map { case (_, file) => file }
-      .filter(FileNames.isDeltaFile)
-      .toSeq
-    DeltaLogFileIndex(DeltaLogFileIndex.COMMIT_FILE_FORMAT, allHistoricalDeltaFiles)
-      .exists(i => containsFeatureTraces(deltaLog.loadIndex(i, Action.logSchema).as[SingleAction]))
+    containsFeatureTraces(deltaLog.loadChangesDf(
+      startVersion = 0,
+      endVersion = toVersion,
+      snapshot = downgradeTxnReadSnapshot,
+      failOnDataLoss = false,
+      skipNoDataChangeFileActions = false,
+      manifestCommitVersionsHintOpt = None)
+      .drop(DeltaLogFileIndex.COMMIT_VERSION_COLUMN)
+      .as[SingleAction])
   }
 
   /** Returns whether a dataset of actions contains any trace of this feature. */
@@ -444,7 +444,7 @@ object TableFeature {
       TestUnsupportedWriterFeature)
   }
 
-  private val allDependentFeaturesMap: Map[TableFeature, Set[TableFeature]] = {
+  private def allDependentFeaturesMap: Map[TableFeature, Set[TableFeature]] = {
     val dependentFeatureTuples =
       allSupportedFeaturesMap.values.toSeq.flatMap(f => f.requiredFeatures.map(_ -> f))
     dependentFeatureTuples
@@ -983,9 +983,25 @@ sealed abstract class AdaptiveMetadataTableFeatureBase(name: String)
   override def preDowngradeCommand(table: DeltaTableV2): PreDowngradeTableFeatureCommand =
     AdaptiveMetadataPreDowngradeCommand(table, this)
 
-  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = true
+  // The pre-downgrade commit sets the property to false; the drop commit removes it.
+  override def tablePropertiesToRemoveAtDowngradeCommit: Seq[String] =
+    Seq(DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key)
 
-  override def actionUsesFeature(action: Action): Boolean = false
+  // The drop commit removes AMT only when:
+  // 1. AMT writes are off: the pre-downgrade commit set the AMT property to false.
+  // 2. The latest checkpoint is not a tree, because readers without AMT start from it.
+  //    The slow path does not fail when a barrier checkpoint fails, so the latest checkpoint
+  //    can still be the tree.
+  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean =
+    (AMTUtils.amtState(snapshot.metadata, snapshot.protocol) == AMTUtils.Downgrading) &&
+      !AMTUtils.startsFromTree(snapshot)
+
+  // A drop with history truncation fails while a retained commit has a file action that clients
+  // without AMT read wrong.
+  override def actionUsesFeature(action: Action): Boolean = action match {
+    case f: FileAction with HasNumRecords => AMTDowngrade.unreadableWithoutAMT(f)
+    case _ => false
+  }
 }
 
 object AdaptiveMetadataPreviewTableFeature
@@ -1003,6 +1019,9 @@ object AdaptiveMetadataTableFeature
       metadata: Metadata,
       spark: SparkSession): Boolean =
     AMTUtils.amtPropertyValue(metadata.configuration).contains(true)
+
+  // Writers that read before the enablement commit convert their actions to the AMT form on rebase.
+  override def failConcurrentTransactionsAtUpgrade: Boolean = false
 }
 
 object AdaptiveMetadataTableFeatureBase {

@@ -180,14 +180,19 @@ trait AMTManifestReaderImpl {
    * Adds the entry context of root entry rows, which the AddFile columns read instead of the
    * manifest a row was read from: root entries have no parent, so they keep their own tracking and
    * carry no back reference.
+   *
+   * @param manifestColumns Manifest path and position columns for prefetched rows, which have no
+   *                        file scan metadata.
    */
-  private[amt] def withRootEntryContext(entries: DataFrame): DataFrame =
-    entries.select(col("*") +: Seq(
+  private[amt] def withRootEntryContext(
+      entries: DataFrame,
+      manifestColumns: Seq[Column] = Seq.empty): DataFrame =
+    entries.select((Seq(col("*")) ++ manifestColumns ++ Seq(
       lit(true).as(IS_ROOT_ENTRY_COLUMN),
       lit(null).cast(StringType).as(MANIFEST_LOCATION_COLUMN),
       lit(null).cast(LongType).as(PARENT_SNAPSHOT_ID_COLUMN),
       lit(null).cast(LongType).as(PARENT_FILE_SEQUENCE_NUMBER_COLUMN),
-      lit(null).cast(LongType).as(PARENT_FIRST_ROW_ID_COLUMN)): _*)
+      lit(null).cast(LongType).as(PARENT_FIRST_ROW_ID_COLUMN))): _*)
 
   /**
    * Adds the entry context of entry rows read from `leaves`: the location of the leaf a row was
@@ -223,21 +228,22 @@ trait AMTManifestReaderImpl {
   }
 
   /**
-   * `entries` with the AddFile of each in an `add` column (see [[addFileStruct]]), failing the read
-   * if an entry is malformed.
+   * Selects `columns` built from each entry's AddFile (see [[addFileStruct]]), failing the read if
+   * an entry is malformed.
    *
    * @param baseRowId The entry's first row ID; leaf entries may inherit it from their parent.
    */
-  private[amt] def addFileEntries(
+  private[amt] def selectAddFileEntries(
       entries: DataFrame,
       baseRowId: Column,
-      statsOverride: Option[Column] = None): DataFrame = {
+      statsOverride: Option[Column] = None)(
+      columns: Column => Seq[Column]): DataFrame = {
     val validEntry = entryChecks.foldRight(lit(true)) {
       case ((malformed, error), valid) =>
         when(coalesce(malformed, lit(false)), error).otherwise(valid)
     }
     entries.where(validEntry)
-      .withColumn("add", addFileStruct(entries.sparkSession, baseRowId, statsOverride))
+      .select(columns(addFileStruct(entries.sparkSession, baseRowId, statsOverride)): _*)
   }
 
   /** The `first_row_id` of a leaf entry row, inheriting its parent's plus the row-ID prefix. */
@@ -247,7 +253,7 @@ trait AMTManifestReaderImpl {
 
   /**
    * The AddFile of a DATA entry row with its entry context (see [[withRootEntryContext]] and
-   * [[withLeafEntryContext]]). Common entry checks run in [[addFileEntries]].
+   * [[withLeafEntryContext]]). Common entry checks run in [[selectAddFileEntries]].
    *
    * @param baseRowId The entry's first row ID; leaf entries may inherit it from their parent.
    */
@@ -268,7 +274,7 @@ trait AMTManifestReaderImpl {
   }
 
   /**
-   * The entry checks of [[addFileEntries]]. Direct callers of [[addFileColumn]] get only the
+   * The entry checks of [[selectAddFileEntries]]. Direct callers of [[addFileColumn]] get only the
    * checks of the fields they read.
    */
   private lazy val entryChecks: Seq[(Column, Column)] = {
@@ -460,15 +466,16 @@ trait AMTManifestReaderImpl {
 
   /**
    * The change entries of `entries`: the manifest path (`leafPath`) and position (`pos`) of each
-   * entry, which order them, its AddFile (see [[addFileEntries]]), and whether the commit
+   * entry, which order them, its AddFile (see [[selectAddFileEntries]]), and whether the commit
    * `removed` the file.
    *
    * @param baseRowId The entry's first row ID; leaf entries may inherit it from their parent.
    */
   private def projectChangeEntries(
       entries: DataFrame, baseRowId: Column, removed: Column): DataFrame =
-    addFileEntries(entries, baseRowId)
-      .select(col("leafPath"), col("pos"), col("add"), removed.as(REMOVED_COLUMN))
+    selectAddFileEntries(entries, baseRowId) { addFile =>
+      Seq(col("leafPath"), col("pos"), addFile.as("add"), removed.as(REMOVED_COLUMN))
+    }
 
   /**
    * The AddFile and RemoveFile actions of `changeEntries`, which [[loadFilteredChangeEntries]]

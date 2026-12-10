@@ -71,7 +71,6 @@ import org.apache.hadoop.conf.Configuration
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
-import org.apache.spark.SparkException
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.read.InputPartition
@@ -134,10 +133,6 @@ private[read] class DeltaV2MicroBatchStream(
 
   /** One-shot flag for {@link #validateCDFEnabledOnTable}. */
   @volatile private var cdfEnabledOnStreamStartValidated: Boolean = false
-
-  // Cached starting version to ensure idempotent behavior for "latest" starting version.
-  // getStartingVersion() must return the same value across multiple calls.
-  @volatile private var cachedStartingVersion: Optional[java.lang.Long] = null
 
   // A metadata snapshot when starting the query.
   private var initialSnapshot: DeltaSourceSnapshot = null
@@ -218,7 +213,7 @@ private[read] class DeltaV2MicroBatchStream(
     }
   }
 
-  private val shouldValidateOffsets: Boolean =
+  override protected val shouldValidateOffsets: Boolean =
       spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
   private val excludeRegex: Option[Regex] = options.excludeRegex
 
@@ -296,13 +291,13 @@ private[read] class DeltaV2MicroBatchStream(
       return cachedInitialOffset
     }
 
-    val startingVersionOpt: Optional[java.lang.Long] = getStartingVersion()
+    val startingVersionOpt: Option[Long] = getStartingVersion
     var version: Long = 0L
     var isInitialSnapshot: Boolean = false
     isFirstBatch = true
 
-    if (startingVersionOpt.isPresent()) {
-      version = startingVersionOpt.get()
+    if (startingVersionOpt.isDefined) {
+      version = startingVersionOpt.get
       isInitialSnapshot = false
     } else {
       // No starting version specified in the options, use snapshot captured
@@ -336,13 +331,19 @@ private[read] class DeltaV2MicroBatchStream(
 
     try {
       val deltaStartOffset: DeltaSourceOffset = DeltaSourceOffset.apply(tableId, startOffset)
-      initForTriggerAvailableNowIfNeeded(
-          Some(deltaStartOffset))
+      // V1 gets no start offset for the first batch; V2 gets initialOffset(). Spark also calls
+      // initialOffset() when it reruns an uncommitted first batch, so compare with it.
+      // With startingVersion=latest and no new commit, the new initialOffset() can equal the end
+      // offset of the rerun batch 0, so the next batch still takes this branch.
+      val startOffsetOpt: Option[DeltaSourceOffset] =
+          if (isFirstBatch && deltaStartOffset == cachedInitialOffset) None
+          else Some(deltaStartOffset)
+      startOffsetOpt.foreach(initMetadataTrackingAndCheckSchemaOnRestart)
+      initForTriggerAvailableNowIfNeeded(startOffsetOpt)
       // latestOffsetInternal yields None (null here) for an empty first batch, and the start
       // offset for an empty later batch or a continuation after a batch 0 rerun.
       val endOffset: DeltaSourceOffset =
-          latestOffsetInternal(
-              Some(deltaStartOffset), limit).orNull
+          latestOffsetInternal(startOffsetOpt, limit).orNull
       if (endOffset != null) {
         isFirstBatch = false
       }
@@ -352,43 +353,6 @@ private[read] class DeltaV2MicroBatchStream(
       // Translate Kernel's protocol-version error into Delta's InvalidProtocolVersionException.
       throw StreamingHelper.toInvalidProtocolVersionError(e).orElse(e)
     }
-  }
-
-  /**
-   * Internal implementation of latestOffset using DeltaSourceOffset directly, without null checks
-   * and state management.
-   */
-  override protected def latestOffsetInternal(
-      startOffset: Option[DeltaSourceOffset], limit: ReadLimit): Option[DeltaSourceOffset] = {
-    // V2 always has a start offset: Spark passes initialOffset() to the first latestOffset call.
-    val deltaStartOffset: DeltaSourceOffset = startOffset.getOrElse(
-        throw SparkException.internalError("V2 latestOffsetInternal requires a start offset"))
-    val limits: Option[DeltaSource.AdmissionLimits] =
-        DeltaSource.AdmissionLimits.apply(options, limit
-        )
-    // V1 gets no start offset for the first batch; V2 gets initialOffset(). Spark also calls
-    // initialOffset() when it reruns an uncommitted first batch, so compare with it.
-    // With startingVersion=latest and no new commit, the new initialOffset() can equal the end
-    // offset of the rerun batch 0, so the next batch still takes this branch.
-    val endOffset: Option[DeltaSourceOffset] =
-        if (isFirstBatch && deltaStartOffset == cachedInitialOffset) {
-          getStartingOffsetFromSpecificDeltaVersion(
-              deltaStartOffset.reservoirVersion,
-              deltaStartOffset.isInitialSnapshot,
-              limits)
-        } else {
-          initMetadataTrackingAndCheckSchemaOnRestart(deltaStartOffset)
-          getNextOffsetFromPreviousOffset(
-              deltaStartOffset,
-              limits
-          )
-        }
-
-    if (shouldValidateOffsets && endOffset.isDefined) {
-      DeltaSourceOffset.validateOffsets(deltaStartOffset, endOffset.get)
-    }
-
-    endOffset
   }
 
   override def deserializeOffset(json: String): Offset = {
@@ -585,21 +549,12 @@ private[read] class DeltaV2MicroBatchStream(
    * Extracts whether users provided the option to time travel a relation. If a query restarts from
    * a checkpoint and the checkpoint has recorded the offset, this method should never be called.
    *
-   * <p>Returns Optional.empty() if no starting version is provided.
-   *
-   * <p>Delegates to the shared {@code DeltaSource.getStartingVersionFromOptions} and caches the
-   * result in {@code cachedStartingVersion}, so that "latest" resolves to one version.
+   * <p>Returns None if no starting version is provided. A lazy val, so that "latest" resolves to
+   * one version.
    */
-  private[read] def getStartingVersion(): Optional[java.lang.Long] = synchronized {
-    if (cachedStartingVersion == null) {
-      cachedStartingVersion =
-          ScalaUtils.toJavaOptional(
-                  DeltaSource.getStartingVersionFromOptions(
-                      spark, options, streamingBackend, snapshotAtSourceInit))
-              .map(version => java.lang.Long.valueOf(version))
-    }
-    cachedStartingVersion
-  }
+  override protected lazy val getStartingVersion: Option[Long] =
+      DeltaSource.getStartingVersionFromOptions(
+          spark, options, streamingBackend, snapshotAtSourceInit)
 
   ////////////////////
   // getFileChanges //

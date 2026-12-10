@@ -18,10 +18,11 @@ package org.apache.spark.sql.delta.amt
 
 import java.sql.Timestamp
 
-import org.apache.spark.sql.delta.{DeltaConfigs, DeltaFileProviderUtils, DeltaLog, DeltaLogFileIndex, DeltaOperations, DeltaSingleCommit, SingleCommit}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaFileProviderUtils, DeltaLog, DeltaLogFileIndex, DeltaOperations, DeltaSingleCommit, SingleCommit, TypeWideningTableFeatureBase}
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, Checkpoint, CommitInfo, FileAction, RemoveFile, SingleAction}
 import org.apache.spark.sql.delta.amt.AMTManifestReader.AMTInlineManifestCommit
+import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.implicits.singleActionEncoder
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.shims.GridTestShim
@@ -29,8 +30,16 @@ import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames}
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
+
+private object RemoveFileHistoryFeature extends TypeWideningTableFeatureBase("testRemoveFile") {
+  override def actionUsesFeature(action: Action): Boolean = action match {
+    case remove: RemoveFile => remove.path == "part-00001.parquet"
+    case _ => false
+  }
+}
 
 /**
  * Tests for DeltaSingleCommit handling with log and manifest commits.
@@ -81,23 +90,6 @@ class AMTSingleCommitSuite extends AMTIncrementalWriteTestBase with GridTestShim
       assert(commit.timestamp === expectedTimestamp)
       assert(commit.getActionsIterator().processAndClose(_.toList) === actions.toList)
     }
-  }
-
-  /** Removes inline AddFile and RemoveFile actions while preserving every other JSON action. */
-  private def stripInlineAddAndRemoveActions(
-      deltaLog: DeltaLog,
-      version: Long): Seq[Action] = {
-    val commitPath =
-      DeltaCommitFileProvider(deltaLog.unsafeVolatileSnapshot).deltaFile(version)
-    val hadoopConf = deltaLog.newDeltaHadoopConf()
-    val retainedJson = deltaLog.store.readAsIterator(commitPath, hadoopConf).filter { json =>
-      Action.fromJson(json) match {
-        case _: AddFile | _: RemoveFile => false
-        case _ => true
-      }
-    }.toSeq
-    deltaLog.store.write(commitPath, retainedJson.iterator, overwrite = true, hadoopConf)
-    retainedJson.map(Action.fromJson)
   }
 
   test("getActionsIterator returns the commit's actions and matches getChanges") {
@@ -565,6 +557,29 @@ class AMTSingleCommitSuite extends AMTIncrementalWriteTestBase with GridTestShim
         assert(allFileActions.count(_.isInstanceOf[AddFile]) === 1)
         assert(allFileActions.count(_.isInstanceOf[RemoveFile]) === 1)
         assert(allFileActions.forall(!_.dataChange), allFileActions)
+      }
+    }
+  }
+
+  test("feature history contains RemoveFile from an inline manifest commit") {
+    withSQLConf(
+        DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> "true",
+        DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "10") {
+      withTable("amt_feature_history") {
+        createAMTTable("amt_feature_history", checkpointInterval = Int.MaxValue)
+        val deltaLog = deltaLogForName("amt_feature_history")
+        val table = DeltaTableV2(spark, TableIdentifier("amt_feature_history"), "DROP FEATURE")
+        setupAmt(deltaLog, entriesPerLeaf = 10, initialIdRangeInLeaf = 1 to 11)
+        assert(!RemoveFileHistoryFeature.historyContainsFeature(spark, table, deltaLog.update()))
+
+        val version = deltaLog.update().version + 1
+        withInline {
+          commitAmt(deltaLog, Seq(removeOf(deltaLog, 1).copy(dataChange = false)))
+        }
+        assert(checkpointAt(deltaLog, version).isDefined)
+        val snapshot = deltaLog.update()
+        stripInlineAddAndRemoveActions(deltaLog, version)
+        assert(RemoveFileHistoryFeature.historyContainsFeature(spark, table, snapshot))
       }
     }
   }

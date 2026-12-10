@@ -1569,12 +1569,14 @@ trait SnapshotManagement { self: DeltaLog =>
    * @param preCommitLogSegment the log segment of the table prior to commit
    * @param catalogTableOpt the current catalog table
    * @param amtCheckpointProviderForPostCommitSnapshot the authoritative AMT checkpoint provider to
-   *                                                   install on the post-commit snapshot. Ignored
-   *                                                   on an idempotent retry, whose post-commit
+   *                                                   install on the post-commit snapshot. When
+   *                                                   empty on an AMT table, the post-commit
    *                                                   snapshot reconciles its provider with the
-   *                                                   last manifest commit.
+   *                                                   last manifest commit. Must be empty on an
+   *                                                   idempotent retry.
    * @param isIdempotentRetry when true, this is an idempotent retry of a commit that already
-   *                          landed
+   *                          landed; `amtCheckpointProviderForPostCommitSnapshot` must then be
+   *                          empty
    */
   def updateAfterCommit(
       committedVersion: Long,
@@ -1585,6 +1587,13 @@ trait SnapshotManagement { self: DeltaLog =>
       amtCheckpointProviderForPostCommitSnapshot: Option[AMTCheckpointProvider] = None,
       isIdempotentRetry: Boolean = false
   ): Snapshot = {
+    // An idempotent retry reuses the pre-commit log segment, which is not AMT aware, so its
+    // post-commit snapshot always reconciles the AMT provider and a supplied one is never used.
+    if (isIdempotentRetry && amtCheckpointProviderForPostCommitSnapshot.isDefined) {
+      throw SparkException.internalError(
+        "An idempotent retry must not supply an AMT checkpoint provider for the post-commit " +
+          "snapshot.")
+    }
     var previousSnapshot: Snapshot = null
     recordDeltaOperation(this, "delta.log.updateAfterCommit") {
       val updatedSnapshot = withSnapshotLockInterruptibly {
@@ -1648,10 +1657,11 @@ trait SnapshotManagement { self: DeltaLog =>
           throw DeltaErrors.invalidCommittedVersion(committedVersion, segment.version)
         }
 
-        // The supplied provider is the latest checkpoint through committedVersion.
+        // A supplied provider is the latest checkpoint through committedVersion; without one
+        // (always the case on an idempotent retry) the provider is reconciled.
         val shouldReconcileAMTCheckpointProvider =
           AMTUtils.amtSupported(previousSnapshot.protocol, isPreviewCompatible = true) &&
-          (amtCheckpointProviderForPostCommitSnapshot.isEmpty || isIdempotentRetry)
+          amtCheckpointProviderForPostCommitSnapshot.isEmpty
         val newSnapshot = createSnapshotAfterCommit(
           segment,
           newChecksumOpt,
