@@ -456,7 +456,7 @@ Summary information for `content_type` = DATA_MANIFEST entries. Includes the man
 
 MDVs track which entries in a leaf manifest are not live. The `dv` field in `manifest_info` contains all invalidated positions (cumulative, used for reading). The `deleted_positions` and `replaced_positions` fields in `tracking` represent what changed in the current commit only (used for CDF). All three bitmaps are encoded using the [Mumbling bitmap](https://iceberg.apache.org/mumbling-spec/) spec:
 
-- **`manifest_info.dv`**: Cumulative set of all invalidated positions. Grows monotonically. Used by readers to skip entries. A `DELETED` entry excludes the positions its own commit removed (see [Removing a Leaf Manifest](#removing-a-leaf-manifest)).
+- **`manifest_info.dv`**: Cumulative set of all invalidated positions. Grows monotonically. Used by readers to skip entries.
 - **`tracking.deleted_positions`**: Positions newly deleted in this commit (for CDF).
 - **`tracking.replaced_positions`**: Positions newly replaced in this commit (for CDF).
 
@@ -609,7 +609,7 @@ Writers should trigger manifest commits to limit the number of JSON log files an
 
 Manifest commits have the following characteristics:
 
-1. **File actions**: An inline manifest commit's tree records the commit's own file actions (its `add` and `remove` actions), so its commit file may omit them (see [File Actions in the Delta Log](#file-actions-in-the-delta-log)). A deferred manifest commit's tree does not include the commit's own file actions, so its commit file must contain all of them. Checkpoint versions must be non-decreasing across all checkpoint actions in the log.
+1. **File actions**: An inline manifest commit's tree records the commit's own file actions (its `add` and `remove` actions), so its [commit file](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#delta-log-entries) may omit them (see [File Actions in the Delta Log](#file-actions-in-the-delta-log)). A deferred manifest commit's tree does not include the commit's own file actions, so its commit file must contain all of them. Checkpoint versions must be non-decreasing across all checkpoint actions in the log.
 
 2. **Non-file actions**: Non-file actions (`metaData`, `protocol`, `txn`, `domainMetadata`, `commitInfo`) are never stored in the metadata tree. A manifest commit's `checkpoint` action already carries the current `protocol`, `metaData`, `domainMetadata`, and `txn`s (see [Checkpoint Action](#checkpoint-action)), so a checkpoint-based reader needs nothing else to reconstruct the table state up to `checkpointMetadata.version`. When one of these values changes, the commit that changes it must write a *separate* top-level non-file action, following standard Delta commit semantics.
 
@@ -623,7 +623,7 @@ A standalone checkpoint uses the classic single-file checkpoint naming (`n.check
 
 ### File Actions in the Delta Log
 
-A commit's **file actions** are the `add` and `remove` actions it applies to the table state. The commit file of every commit must contain either all of the commit's file actions or none of them, and a reader that finds any file action in a commit file treats the file actions it finds as the complete set for that commit. Writers may omit the file actions only in an inline manifest commit, whose tree records them (see [Commit Changes in a Tree](#commit-changes-in-a-tree)). Log commits and deferred manifest commits must contain all of their file actions; a deferred manifest commit may have no file actions, for example when it only carries the `checkpoint` action.
+A commit's **file actions** are the `add` and `remove` actions it applies to the table state. The commit file of every commit must contain either all of the commit's file actions or none of them. Writers may omit the file actions only in an inline manifest commit, whose tree records them (see [Commit Changes in a Tree](#commit-changes-in-a-tree)). Log commits and deferred manifest commits must contain all of their file actions; a deferred manifest commit may have no file actions, for example when it only carries the `checkpoint` action.
 
 | Commit type | `contentRoot.version` relative to the commit version | File actions in the commit file |
 |---|---|---|
@@ -659,7 +659,7 @@ In this example, a reader at version 44 takes the tree referenced by the `checkp
 
 ### Commit Changes in a Tree
 
-Besides the table state, an inline manifest commit's tree records that commit's own file actions as changes, and no other commit's. Entries carried over from earlier commits, including log commits folded into the tree, have status `EXISTING`, and removes from those commits only add positions to `manifest_info.dv` (see [Tracking](#tracking) and [Manifest Deletion Vectors (MDVs)](#manifest-deletion-vectors-mdvs)).
+Besides the table state, an inline manifest commit's tree records that commit's own file actions as changes. Entries carried over from earlier commits, including log commits folded into the tree, have status `EXISTING`, and removes from those commits only add positions to `manifest_info.dv` (see [Tracking](#tracking) and [Manifest Deletion Vectors (MDVs)](#manifest-deletion-vectors-mdvs)).
 
 A reader derives an inline manifest commit's file actions from its tree as follows:
 
