@@ -27,7 +27,7 @@ import scala.collection.JavaConverters._
 import scala.math.min
 import scala.util.control.NonFatal
 import org.apache.spark.sql.delta._
-import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, FileAction, RemoveFile, SingleAction}
+import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, FileAction, RemoveFile}
 import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
@@ -862,8 +862,16 @@ trait VacuumCommandImpl extends DeltaCommand {
       eligibleEndCommitVersion: Long,
       relativizeIgnoreError: Option[Boolean]): Dataset[SerializableFileStatus] = {
     import org.apache.spark.sql.delta.implicits._
-    val allActions = new DeltaHistoryManager(snapshot.deltaLog)
-      .getAllCommittedFileActions(eligibleStartCommitVersion, eligibleEndCommitVersion, snapshot)
+    val manifestCommitVersionsHintOpt =
+      if (AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = false)) None
+      else Some(Set.empty[Long])
+    val allActions = snapshot.deltaLog.loadChangesDf(
+      eligibleStartCommitVersion,
+      eligibleEndCommitVersion,
+      snapshot,
+      failOnDataLoss = false,
+      skipNoDataChangeFileActions = false,
+      manifestCommitVersionsHintOpt = manifestCommitVersionsHintOpt)
     val nonCDFFiles = allActions
       .where("remove IS NOT NULL")
       .select(col("remove")
@@ -1078,7 +1086,7 @@ trait VacuumCommandImpl extends DeltaCommand {
 
   /**
    * Returns the protection-set paths for files removed within the retention window, sourced via
-   * [[DeltaHistoryManager.getRemoveFileActions]] rather than from the reconstructed checkpoint
+   * [[DeltaLog.loadChangesDf]] rather than from the reconstructed checkpoint
    * state. Used when
    * [[DeltaSQLConf.VACUUM_PROTECTION_SET_TOMBSTONES_FROM_COMMITS_ENABLED]] is set.
    *
@@ -1112,8 +1120,18 @@ trait VacuumCommandImpl extends DeltaCommand {
     // getValidFilesFromSnapshot. Existing tables may not store canonicalized paths, so check both.
     val canonicalizedBasePath = SparkPath.fromPathString(basePath).urlEncoded
 
-    val tombstones = new DeltaHistoryManager(snapshot.deltaLog)
-      .getRemoveFileActions(startVersion, endVersion, snapshot)
+    val manifestCommitVersionsHintOpt =
+      if (AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = false)) None
+      else Some(Set.empty[Long])
+    val tombstones = snapshot.deltaLog.loadChangesDf(
+        startVersion,
+        endVersion,
+        snapshot,
+        failOnDataLoss = false,
+        skipNoDataChangeFileActions = false,
+        manifestCommitVersionsHintOpt = manifestCommitVersionsHintOpt)
+      .where("remove IS NOT NULL")
+      .select(col("remove").as[RemoveFile])
       .filter(_.delTimestamp >= deleteBeforeTimestamp)
 
     tombstones.mapPartitions { removes =>

@@ -2096,9 +2096,10 @@ trait OptimisticTransactionImpl extends TransactionHelper
         userMetadata = getUserMetadata(op),
         tags = if (allTags.nonEmpty) Some(allTags) else None,
         txnId = Some(txnId),
-        // We initialize lastManifestCommit by carrying forward the previous one. If this commit
-        // writes a new AMT checkpoint, the commitInfo will be updated afterwards.
-        lastManifestCommit = snapshot.lastManifestCommitOpt)
+        // We initialize lastManifestCommit by carrying forward the previous one, until the drop
+        // commit removes AMT. If this commit writes a new AMT checkpoint, the commitInfo will be
+        // updated afterwards.
+        lastManifestCommit = AMTUtils.carriedLastManifestCommit(snapshot, protocol))
 
       val firstAttemptVersion = getFirstAttemptVersion
       val metadataUpdatedWithCoordinatedCommitsInfo = updateMetadataWithCoordinatedCommitsConfs()
@@ -2319,8 +2320,8 @@ trait OptimisticTransactionImpl extends TransactionHelper
         tags = if (tags.nonEmpty) Some(tags) else None,
         txnId = Some(txnId),
         // `commitLarge` never emits an inline AMT checkpoint, so it only carries the read
-        // snapshot's lastManifestCommitOpt forward.
-        lastManifestCommit = snapshot.lastManifestCommitOpt)
+        // snapshot's lastManifestCommitOpt forward, until the drop commit removes AMT.
+        lastManifestCommit = AMTUtils.carriedLastManifestCommit(snapshot, protocol))
 
       val assertDeletionVectorWellFormed = getAssertDeletionVectorWellFormedFunc(spark, op)
       updateMetadataWithCoordinatedCommitsConfs()
@@ -3514,7 +3515,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
       // (issued by the post-commit checkpoint hook)
       // if needed.
       AMTWriterManager.planMaintenance(
-        spark, snapshot, committedTransactionInfo.op, attemptVersion, postCommitSnapshot)
+        spark,
+        snapshot,
+        committedTransactionInfo.actions.collectFirst { case p: Protocol => p },
+        committedTransactionInfo.op,
+        attemptVersion,
+        postCommitSnapshot)
     } else {
       // The _last_checkpoint file must be updated here rather than the checkpoint hook, because the
       // hook does not know about the new AMT checkpoint emitted in this commit.

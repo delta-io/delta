@@ -783,8 +783,8 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValues(AMTBinaryJsonCompressionPolicy.VALUES)
       .createWithDefault(AMTBinaryJsonCompressionPolicy.IF_BENEFICIAL)
 
-  val AMT_BINARY_JSON_FORMAT_VERSION =
-    buildConf("amt.binaryJson.formatVersion")
+  val AMT_BINARY_JSON_Z85_FORMAT_VERSION =
+    buildConf("amt.binaryJson.z85.formatVersion")
       .internal()
       .doc("Envelope format version used to write AMT binary payloads as Z85 JSON strings. " +
         "Readers use the stored version byte, independently of this writer setting.")
@@ -830,6 +830,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .intConf
       .checkValue(_ > 0, "maxEntriesPerSidecar must be positive.")
       .createWithDefault(50000)
+
+  val AMT_NON_CONTENT_SIDECAR_PARALLEL_WRITE_ENABLED =
+    buildConf("amt.nonContentSidecar.parallelWrite.enabled")
+      .internal()
+      .doc("When enabled, an AMT manifest commit writes its non-content sidecars on a " +
+        "background thread while it writes the content manifest tree, and waits for both " +
+        "before it builds the checkpoint. When disabled, the sidecars are written after the " +
+        "content manifest tree. The checkpoint is the same either way.")
+      .booleanConf
+      .createWithDefault(true)
 
   val UNSUPPORTED_TESTING_FEATURES_ENABLED =
     buildConf("tableFeatures.dev.unsupportedTableFeatures.enabled")

@@ -180,14 +180,19 @@ trait AMTManifestReaderImpl {
    * Adds the entry context of root entry rows, which the AddFile columns read instead of the
    * manifest a row was read from: root entries have no parent, so they keep their own tracking and
    * carry no back reference.
+   *
+   * @param manifestColumns Manifest path and position columns for prefetched rows, which have no
+   *                        file scan metadata.
    */
-  private[amt] def withRootEntryContext(entries: DataFrame): DataFrame =
-    entries.select(col("*") +: Seq(
+  private[amt] def withRootEntryContext(
+      entries: DataFrame,
+      manifestColumns: Seq[Column] = Seq.empty): DataFrame =
+    entries.select((Seq(col("*")) ++ manifestColumns ++ Seq(
       lit(true).as(IS_ROOT_ENTRY_COLUMN),
       lit(null).cast(StringType).as(MANIFEST_LOCATION_COLUMN),
       lit(null).cast(LongType).as(PARENT_SNAPSHOT_ID_COLUMN),
       lit(null).cast(LongType).as(PARENT_FILE_SEQUENCE_NUMBER_COLUMN),
-      lit(null).cast(LongType).as(PARENT_FIRST_ROW_ID_COLUMN)): _*)
+      lit(null).cast(LongType).as(PARENT_FIRST_ROW_ID_COLUMN))): _*)
 
   /**
    * Adds the entry context of entry rows read from `leaves`: the location of the leaf a row was

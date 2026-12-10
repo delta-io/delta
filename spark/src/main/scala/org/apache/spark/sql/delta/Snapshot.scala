@@ -827,7 +827,7 @@ class Snapshot(
    * and dropped from the snapshot.
    */
   private[delta] def minSetTransactionRetentionTimestamp: Option[Long] = {
-    DeltaLog.minSetTransactionRetentionInterval(metadata).map(deltaLog.clock.getTimeMillis() - _)
+    DeltaLog.minSetTransactionRetentionTimestamp(metadata, deltaLog.clock)
   }
 
   private[delta] def getNumPartitions: Int = {
