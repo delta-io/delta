@@ -77,6 +77,7 @@ class DeltaV2CDCStreamSuite extends DeltaCDCStreamSuite with V2ForceTest {
     "maxFilesPerTrigger with Trigger.AvailableNow respects read limits",
 
     // ========== Misc tests ==========
+    "starting[Version/Timestamp] > latest version",
     "check starting[Version/Timestamp] > latest version without error",
     "excludeRegex works with cdc",
     "excludeRegex on cdcPath should not return Add/RemoveFiles",
@@ -96,8 +97,6 @@ class DeltaV2CDCStreamSuite extends DeltaCDCStreamSuite with V2ForceTest {
   )
 
   override protected def shouldFailTests: Set[String] = Set(
-    // === Error message format differs in V2 (missing [DELTA_VERSION_NOT_FOUND] prefix) ===
-    "starting[Version/Timestamp] > latest version",
     // === V2 wraps DeltaAnalysisException in RuntimeException, so the test's
     // === ExpectFailure[DeltaAnalysisException] cause-class check fails.
     "startingVersion before CDF was enabled rejects with change-data-not-recorded"
