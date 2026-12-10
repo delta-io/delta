@@ -29,7 +29,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mockConstruction;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -75,6 +74,7 @@ import org.apache.spark.sql.delta.v2.snapshot.PathBasedSnapshotManager;
 import org.apache.spark.sql.delta.v2.tablemanager.CachedSnapshotManager;
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManagerCache$;
+import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManagerImpl;
 import org.apache.spark.sql.execution.datasources.FileFormat$;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
@@ -685,13 +685,13 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
           DeltaV2TableManagerCache$.MODULE$.forTable(
               sessionB, path, tableOptions, catalogTableOptB);
 
-      assertTrue(tableA.getSnapshotManager() instanceof CachedSnapshotManager);
-      assertTrue(tableB.getSnapshotManager() instanceof CachedSnapshotManager);
+      assertTrue(tableA.getTableManager() instanceof DeltaV2TableManagerImpl);
+      assertTrue(tableB.getTableManager() instanceof DeltaV2TableManagerImpl);
       assertSame(managerA, tableA.getTableManager());
       assertSame(managerB, tableB.getTableManager());
       assertSame(managerA, managerB);
       assertSame(managerA.kernelContext(), managerB.kernelContext());
-      assertSame(tableA.getSnapshotManager(), tableB.getSnapshotManager());
+      assertSame(tableA.getTableManager(), tableB.getTableManager());
       assertEquals("0", tableA.version());
       assertEquals("0", tableB.version());
 
@@ -728,8 +728,6 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
 
     Snapshot realSnapshot =
         new PathBasedSnapshotManager(path, createKernelContext()).loadLatestSnapshot();
-    AssertionError legacyApiError =
-        new AssertionError("DeltaV2Table query used the legacy snapshot API");
     DeltaV2TableManagerCache$.MODULE$.clearCache();
     try (MockedConstruction<CachedSnapshotManager> mockedManagers =
         mockConstruction(
@@ -737,7 +735,6 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
             (mock, context) -> {
               when(mock.loadLatestSnapshot(any(DeltaV2QueryContext.class)))
                   .thenReturn(realSnapshot);
-              when(mock.loadLatestSnapshot()).thenThrow(legacyApiError);
             })) {
       ThrowingRunnable checkQuery =
           () ->
@@ -758,7 +755,6 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
       ArgumentCaptor<DeltaV2QueryContext> queryContextCaptor =
           ArgumentCaptor.forClass(DeltaV2QueryContext.class);
       verify(manager, atLeastOnce()).loadLatestSnapshot(queryContextCaptor.capture());
-      verify(manager, never()).loadLatestSnapshot();
       DeltaV2QueryContext queryContext = queryContextCaptor.getValue();
       assertTrue(queryContext.catalogTableOpt().isDefined());
       TableIdentifier capturedIdentifier = queryContext.catalogTableOpt().get().identifier();
@@ -1070,8 +1066,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
     // Capture v0 metadata BEFORE evolving the table.
     PathBasedSnapshotManager snapshotManager =
         new PathBasedSnapshotManager(tablePath, createKernelContext());
-    Snapshot snapshotV0 =
-        snapshotManager.loadSnapshotAt(0L, DeltaV2QueryContext$.MODULE$.apply(Optional.empty()));
+    Snapshot snapshotV0 = snapshotManager.loadSnapshotAt(0L);
     String tableId = snapshotV0.metadata().id();
 
     // Seed the schema log with v0's metadata (id INT data, name STRING partition).

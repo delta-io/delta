@@ -24,7 +24,7 @@ import scala.util.matching.Regex
 import org.apache.spark.sql.delta.{DeltaSingleCommit, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.{ClosableIterator, LogStore}
-import org.apache.spark.sql.delta.v2.interop.{DeltaV2QueryContext, DeltaV2SnapshotManager}
+import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext
 import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager.GetTableChangesParam
 import org.apache.spark.sql.delta.v2.kernel.KernelContext
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManagerCache.CacheKey
@@ -566,9 +566,6 @@ private[tablemanager] class StubTableManager(val id: String) extends DeltaV2Tabl
   override private[v2] def kernelContext: KernelContext =
     throw new UnsupportedOperationException("stub")
   override private[v2] def logStore: LogStore =
-    throw new UnsupportedOperationException("stub")
-  override private[v2] def snapshotManager(
-      catalogTableOpt: Option[CatalogTable]): DeltaV2SnapshotManager =
     throw new UnsupportedOperationException("stub")
   override private[v2] def getSingleCommitIterator(
       startVersion: Long,
