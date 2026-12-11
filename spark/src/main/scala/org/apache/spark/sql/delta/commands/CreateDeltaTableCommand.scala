@@ -359,25 +359,34 @@ case class CreateDeltaTableCommand(
       )
       (taggedCommitData, op)
     }
-    // A V1 saveAsTable overwrite only overwrites data: it skips replaceMetadataIfNecessary, so
-    // table properties are left untouched, the committed config stays the snapshot's, and
-    // deltaWriter.configuration (writer/catalog options only) never persists. We pass
-    // snapshot ++ writer to the enforcement check below only so it sees that committed (snapshot)
-    // config -- which includes properties kept solely in the Delta log (e.g.
-    // delta.enableIcebergCompatV3 set via ALTER TABLE). Without it the check reads
-    // deltaWriter.configuration alone, misses the snapshot's flag, and wrongly fails the write with
-    // "IcebergCompat cannot be disabled". (V2 createOrReplace / SQL REPLACE do redefine properties,
-    // via replaceMetadataIfNecessary.)
-    val writerConfiguration = if (isV1WriterSaveAsTableOverwrite) {
-      txn.snapshot.metadata.configuration ++ deltaWriter.configuration
-    } else deltaWriter.configuration
-    val updatedConfiguration = UniversalFormat.enforceDependenciesInConfiguration(
-      sparkSession,
-      tableWithLocation,
-      writerConfiguration,
-      txn.snapshot
-    )
-    val updatedWriter = deltaWriter.withNewWriterConfiguration(updatedConfiguration)
+    val skipWriterConfigCheck = isV1WriterSaveAsTableOverwrite && txn.readVersion > -1L &&
+      sparkSession.sessionState.conf.getConf(
+        DeltaSQLConf.DELTA_UNIFORM_V1_SAVE_AS_TABLE_OVERWRITE_SKIP_WRITER_CONFIG_CHECK_ENABLED)
+    val writerConfiguration =
+      if (skipWriterConfigCheck) {
+        // A V1 saveAsTable overwrite of an existing table skips replaceMetadataIfNecessary and
+        // never commits the writer's properties, so validating them here only rejects writes
+        // over properties that are not written, e.g. a writer option enabling deletion vectors.
+        // The transaction validates the metadata it commits in prepareInitialActions.
+        txn.snapshot.metadata.configuration ++ deltaWriter.configuration
+      } else {
+        // A V1 saveAsTable overwrite checks the snapshot's properties with the writer's. For a
+        // new table, the snapshot holds the session's default table properties, which the
+        // commit also applies, so the check can set what they need before the write, e.g. the
+        // column mapping mode that a default IcebergCompat requires.
+        val configuration = if (isV1WriterSaveAsTableOverwrite) {
+          txn.snapshot.metadata.configuration ++ deltaWriter.configuration
+        } else {
+          deltaWriter.configuration
+        }
+        UniversalFormat.enforceDependenciesInConfiguration(
+          sparkSession,
+          tableWithLocation,
+          configuration,
+          txn.snapshot
+        )
+      }
+    val updatedWriter = deltaWriter.withNewWriterConfiguration(writerConfiguration)
     var txnToReturn = txn
     // We are either appending/overwriting with saveAsTable or creating a new table with CTAS
     if (!hasBeenExecuted(txn, sparkSession, Some(options))) {

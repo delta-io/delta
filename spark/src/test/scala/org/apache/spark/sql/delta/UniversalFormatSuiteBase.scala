@@ -16,10 +16,13 @@
 
 package org.apache.spark.sql.delta
 
+import org.apache.spark.sql.delta.skipping.clustering.ClusteringColumnInfo
 import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.util.Utils.try_element_at
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.hadoop.ParquetFileReader
 
 import org.apache.spark.sql.{DataFrameWriter, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -530,6 +533,8 @@ trait UniversalFormatMiscSuiteBase extends IcebergCompatUtilsBase with Universal
           'delta.columnMapping.mode' = 'name')""")
         executeSql(s"INSERT INTO $id VALUES (1, 'a')")
         executeSql(s"ALTER TABLE $id SET TBLPROPERTIES ('delta.enableIcebergCompatV3' = 'true')")
+        val deltaLog = DeltaLog.forTable(spark, TableIdentifier(id))
+        val before = deltaLog.update()
 
         // The overwrite does not re-pass enableIcebergCompatV3, so it lives only in the Delta log.
         // The write should still succeed and preserve it.
@@ -537,6 +542,196 @@ trait UniversalFormatMiscSuiteBase extends IcebergCompatUtilsBase with Universal
           .format("delta").mode("overwrite").saveAsTable(id)
 
         assert(getProperties(id).get("delta.enableIcebergCompatV3") === Some("true"))
+        assert(deltaLog.update().protocol === before.protocol)
+        checkAnswer(spark.table(id), Seq(Row(2, "b")))
+      }
+    }
+  }
+
+  /**
+   * Creates a clustered UniForm table with rows (1, a) and (2, old) whose protocol supports
+   * deletion vectors while their writes are disabled, and returns its snapshot.
+   */
+  private def createUniFormTableWithDeletionVectorsDisabled(id: String): Snapshot = {
+    executeSql(s"""CREATE TABLE $id (id INT, name STRING) USING DELTA CLUSTER BY (id)
+      TBLPROPERTIES (
+        'delta.columnMapping.mode' = 'name', 'delta.enableDeletionVectors' = 'true')""")
+    executeSql(s"INSERT INTO $id VALUES (1, 'a'), (2, 'old')")
+    executeSql(s"ALTER TABLE $id SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'false')")
+    // Initialize the atomic conversion guard before comparing properties across overwrite.
+    executeSql(s"""ALTER TABLE $id SET TBLPROPERTIES (
+      'delta.enableIcebergCompatV2' = 'true',
+      'delta.universalFormat.enabledFormats' = 'iceberg',
+      'delta.universalFormat.iceberg.atomicConversion.supported' = 'true')""")
+    DeltaLog.forTable(spark, TableIdentifier(id)).update()
+  }
+
+  /** Asserts that an overwrite kept the table definition of `before` and left `expected`. */
+  private def assertOverwriteKeptTable(id: String, before: Snapshot, expected: Seq[Row]): Unit = {
+    val after = DeltaLog.forTable(spark, TableIdentifier(id)).update()
+    assert(after.metadata.configuration === before.metadata.configuration)
+    assert(after.protocol === before.protocol)
+    checkAnswer(spark.table(id), expected)
+  }
+
+  Seq(false, true).foreach { replaceWhere =>
+    test("V1 saveAsTable overwrite keeps deletion vectors disabled on a UniForm table: " +
+        s"replaceWhere=$replaceWhere") {
+      withTempTableAndDir { case (id, _) =>
+        val before = createUniFormTableWithDeletionVectorsDisabled(id)
+
+        // This writer property is not persisted by an overwrite of an existing table.
+        val writer = spark.sql("SELECT 2 AS id, 'b' AS name").write
+          .format("delta").mode("overwrite")
+          .option("delta.enableDeletionVectors", "true")
+        if (replaceWhere) {
+          writer.option("replaceWhere", "id = 2")
+        }
+        writer.saveAsTable(id)
+
+        val expected = if (replaceWhere) Seq(Row(1, "a"), Row(2, "b")) else Seq(Row(2, "b"))
+        assertOverwriteKeptTable(id, before, expected)
+      }
+    }
+  }
+
+  Seq(true, false).foreach { skipCheck =>
+    test("V1 saveAsTable overwrite of an existing table checks the writer's properties before " +
+        s"the write only with the skip conf off: skipWriterConfigCheck=$skipCheck") {
+      withTempTableAndDir { case (id, _) =>
+        val before = createUniFormTableWithDeletionVectorsDisabled(id)
+        val skipConf =
+          DeltaSQLConf.DELTA_UNIFORM_V1_SAVE_AS_TABLE_OVERWRITE_SKIP_WRITER_CONFIG_CHECK_ENABLED
+        withSQLConf(skipConf.key -> skipCheck.toString) {
+          def overwrite(): Unit = spark.sql("SELECT 2 AS id, 'b' AS name").write
+            .format("delta").mode("overwrite")
+            .option("delta.enableDeletionVectors", "true")
+            .saveAsTable(id)
+          if (skipCheck) {
+            overwrite()
+            assertOverwriteKeptTable(id, before, Seq(Row(2, "b")))
+          } else {
+            // The check runs on the snapshot's properties merged with the writer's, and rejects
+            // the writer option before any file is written.
+            val error = intercept[DeltaUnsupportedOperationException] { overwrite() }
+            checkError(
+              exception = error,
+              condition = "DELTA_ICEBERG_COMPAT_VIOLATION.DELETION_VECTORS_SHOULD_BE_DISABLED",
+              parameters = Map("version" -> "2"))
+            val after = DeltaLog.forTable(spark, TableIdentifier(id)).update()
+            assert(after.version === before.version)
+            assert(ClusteringColumnInfo.extractLogicalNames(after) === Seq("id"))
+            assertOverwriteKeptTable(id, before, Seq(Row(1, "a"), Row(2, "old")))
+          }
+        }
+      }
+    }
+  }
+
+
+  Seq("V1 saveAsTable overwrite", "SQL CTAS").foreach { command =>
+    test(s"$command initializes column mapping before writing a new UniForm table") {
+      withTempTableAndDir { case (id, _) =>
+        // Omit column mapping so that UniForm must initialize it before the data files use
+        // the physical column names.
+        if (command == "SQL CTAS") {
+          executeSql(s"""CREATE TABLE $id USING DELTA CLUSTER BY (id) TBLPROPERTIES (
+            'delta.enableIcebergCompatV2' = 'true',
+            'delta.universalFormat.enabledFormats' = 'iceberg',
+            'delta.enableDeletionVectors' = 'false')
+            AS SELECT 1 AS id, 'a' AS name""")
+        } else {
+          spark.sql("SELECT 1 AS id, 'a' AS name").write
+            .format("delta").mode("overwrite")
+            .option("delta.enableIcebergCompatV2", "true")
+            .option("delta.universalFormat.enabledFormats", "iceberg")
+            .option("delta.enableDeletionVectors", "false")
+            .saveAsTable(id)
+        }
+
+        val snapshot = DeltaLog.forTable(spark, TableIdentifier(id)).update()
+        assertIcebergCompatProtocolAndProperties(id, IcebergCompatV2)
+        assert(UniversalFormat.icebergEnabled(snapshot.metadata))
+        assert(snapshot.metadata.configuration.get("delta.enableDeletionVectors") === Some("false"))
+        if (command == "SQL CTAS") {
+          assert(ClusteringColumnInfo.extractLogicalNames(snapshot) === Seq("id"))
+        }
+        checkAnswer(spark.table(id), Seq(Row(1, "a")))
+      }
+    }
+  }
+
+  Seq(false, true).foreach { writerEnablesUniForm =>
+    test("V1 saveAsTable overwrite of a new table applies a default IcebergCompatV2 before the " +
+        s"write: writerEnablesUniForm=$writerEnablesUniForm") {
+      withTempTableAndDir { case (id, _) =>
+        // IcebergCompatV2 comes only from the session default, so the pre-write check must see
+        // it to set column mapping before the data files are written.
+        withSQLConf(
+            DeltaConfigs.ICEBERG_COMPAT_V2_ENABLED.defaultTablePropertyKey -> "true",
+            DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.defaultTablePropertyKey -> "false") {
+          val writer = spark.sql("SELECT 1 AS id, 'a' AS name").write
+            .format("delta").mode("overwrite")
+          if (writerEnablesUniForm) {
+            writer.option("delta.universalFormat.enabledFormats", "iceberg")
+          }
+          writer.saveAsTable(id)
+        }
+
+        checkAnswer(spark.table(id), Seq(Row(1, "a")))
+        val deltaLog = DeltaLog.forTable(spark, TableIdentifier(id))
+        val snapshot = deltaLog.update()
+        assert(snapshot.metadata.columnMappingMode === NameMapping)
+        // The commit sets column mapping either way. The data files use the physical names
+        // only if column mapping was set before the write.
+        val physicalNames = snapshot.metadata.schema.fields.map(DeltaColumnMapping.getPhysicalName)
+        spark.table(id).inputFiles.foreach { file =>
+          val fileSchema = ParquetFileReader.readFooter(
+            deltaLog.newDeltaHadoopConf(), new Path(file)).getFileMetaData.getSchema
+          val fileColumns = (0 until fileSchema.getFieldCount).map(fileSchema.getFieldName)
+          assert(physicalNames.toSet.subsetOf(fileColumns.toSet), s"$file has $fileColumns")
+        }
+        assertIcebergCompatProtocolAndProperties(id, IcebergCompatV2)
+        assert(UniversalFormat.icebergEnabled(snapshot.metadata) === writerEnablesUniForm)
+      }
+    }
+  }
+
+  Seq("V2 replace", "V2 createOrReplace", "SQL REPLACE").foreach { command =>
+    test(s"$command validates the replacement UniForm properties") {
+      withTempTableAndDir { case (id, _) =>
+        executeSql(s"""CREATE TABLE $id (id INT, name STRING) USING DELTA TBLPROPERTIES (
+          'delta.enableIcebergCompatV2' = 'true',
+          'delta.universalFormat.enabledFormats' = 'iceberg',
+          'delta.feature.deletionVectors' = 'supported',
+          'delta.enableDeletionVectors' = 'false')""")
+        executeSql(s"INSERT INTO $id VALUES (1, 'a')")
+        val deltaLog = DeltaLog.forTable(spark, TableIdentifier(id))
+        val before = deltaLog.update()
+
+        val error = intercept[DeltaUnsupportedOperationException] {
+          if (command == "SQL REPLACE") {
+            executeSql(s"""REPLACE TABLE $id USING DELTA TBLPROPERTIES (
+              'delta.enableIcebergCompatV2' = 'true',
+              'delta.universalFormat.enabledFormats' = 'iceberg',
+              'delta.enableDeletionVectors' = 'true')
+              AS SELECT 2 AS id, 'b' AS name""")
+          } else {
+            val writer = spark.sql("SELECT 2 AS id, 'b' AS name").writeTo(id).using("delta")
+              .tableProperty("delta.enableIcebergCompatV2", "true")
+              .tableProperty("delta.universalFormat.enabledFormats", "iceberg")
+              .tableProperty("delta.enableDeletionVectors", "true")
+            if (command == "V2 replace") writer.replace() else writer.createOrReplace()
+          }
+        }
+        checkError(
+          exception = error,
+          condition = "DELTA_ICEBERG_COMPAT_VIOLATION.DELETION_VECTORS_SHOULD_BE_DISABLED",
+          parameters = Map("version" -> "2"))
+        val after = deltaLog.update()
+        assert(after.version === before.version)
+        assert(after.metadata.configuration === before.metadata.configuration)
+        checkAnswer(spark.table(id), Seq(Row(1, "a")))
       }
     }
   }

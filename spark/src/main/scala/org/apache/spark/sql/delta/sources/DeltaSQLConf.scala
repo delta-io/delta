@@ -2751,6 +2751,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
     .intConf
     .createWithDefault(1000000)
 
+  val DELTA_UNIFORM_V1_SAVE_AS_TABLE_OVERWRITE_SKIP_WRITER_CONFIG_CHECK_ENABLED =
+    buildConf("uniform.v1SaveAsTableOverwrite.skipWriterConfigCheck.enabled")
+      .internal()
+      .doc("When true, a DataFrameWriter V1 saveAsTable overwrite of an existing table does " +
+        "not check the writer's table properties for UniForm and IcebergCompat before the " +
+        "write, because the overwrite does not commit them. The commit still checks the " +
+        "metadata it writes. When false, the check runs before the write on the snapshot's " +
+        "properties merged with the writer's.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_OPTIMIZE_MIN_FILE_SIZE =
     buildConf("optimize.minFileSize")
         .internal()
