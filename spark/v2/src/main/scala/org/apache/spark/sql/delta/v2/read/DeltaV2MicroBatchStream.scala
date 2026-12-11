@@ -60,6 +60,7 @@ import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorCloseOps
 import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorFlatMapCloseOp
 import org.apache.spark.sql.delta.v2.CDCDeletionVectorHelper
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext
+import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot
 import org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamInterruptUtils._
 import org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamUtils._
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
@@ -220,6 +221,8 @@ private[read] class DeltaV2MicroBatchStream(
 
   private val shouldValidateOffsets: Boolean =
       spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
+  private val initialSnapshotMaxFiles: Int =
+      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_STREAMING_INITIAL_SNAPSHOT_MAX_FILES)
   private val excludeRegex: Option[Regex] = options.excludeRegex
 
   /**
@@ -949,9 +952,6 @@ private[read] class DeltaV2MicroBatchStream(
       cleanUpSnapshotResources()
       val snapshot: Snapshot = streamingBackend.getSnapshotAt(version)
 
-      initialSnapshot = new DeltaSourceSnapshot(spark, snapshot, Seq.empty)
-      initialSnapshotVersion = version
-
       // This handles a special case for schema tracking log when it's initialized but the initial
       // snapshot's schema has changed, suppose:
       // 1. The stream starts and looks at the initial snapshot to compute the starting offset, say
@@ -967,14 +967,26 @@ private[read] class DeltaV2MicroBatchStream(
       // The below logic allows us to detect any discrepancies when reading initial snapshot using
       // a tracked schema, and reinitialize the log if needed.
       if (trackingMetadataChange
-          && initialSnapshot.snapshot.version >= readSnapshotDescriptor.version) {
+          && snapshot.version >= readSnapshotDescriptor.version) {
         metadataEvolutionHandler.updateMetadataTrackingLogAndFailTheStreamIfNeeded(
             snapshot.metadata,
             snapshot.protocol,
-            initialSnapshot.snapshot.version,
+            snapshot.version,
             // The new schema should replace the previous initialized schema for initial snapshot
             /* replace= */ true)
       }
+
+      // The V2 snapshot collects its files on the driver, so the stream bounds their number. The
+      // check runs before initialSnapshot is set, so a failed check is run again on the next call.
+      // The V2 snapshot managers always return a DeltaV2Snapshot, so any other type is a bug.
+      snapshot match {
+        case v2Snapshot: DeltaV2Snapshot => v2Snapshot.failIfMoreFilesThan(initialSnapshotMaxFiles)
+        case other =>
+          throw new IllegalStateException(
+            s"Expected a DeltaV2Snapshot for the initial snapshot, got ${other.getClass.getName}")
+      }
+      initialSnapshot = new DeltaSourceSnapshot(spark, snapshot, Seq.empty)
+      initialSnapshotVersion = version
     }
 
     // TODO: Add range-aware iteration to DeltaSourceSnapshot so V1 and V2 can filter the
