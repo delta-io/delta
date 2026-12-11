@@ -2207,7 +2207,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
   protected def updateMetadataWithCoordinatedCommitsConfs(): Boolean = {
     validateCoordinatedCommitsConfInMetadata(newMetadata)
     val newCoordinatedCommitsTableConfOpt =
-      registerTableForCoordinatedCommitsIfNeeded(metadata, protocol)
+      registerTableForCoordinatedCommitsIfNeeded(metadata)
     val newCoordinatedCommitsTableConf = newCoordinatedCommitsTableConfOpt.getOrElse {
       return false
     }
@@ -2572,22 +2572,19 @@ trait OptimisticTransactionImpl extends TransactionHelper
    * if the table is transitioning from file-system based table to coordinated-commits table.
    * @param finalMetadata the effective [[Metadata]] of the table. Note that this refers to the
    *                      new metadata if this commit is updating the table Metadata.
-   * @param finalProtocol the effective [[Protocol]] of the table. Note that this refers to the
-   *                      new protocol if this commit is updating the table Protocol.
    * @return The new coordinated-commits table metadata if the table is transitioning from
    *         file-system based table to coordinated-commits table. Otherwise, None.
    *         This metadata should be added to the [[Metadata.configuration]] before doing the
    *         commit.
    */
   protected def registerTableForCoordinatedCommitsIfNeeded(
-      finalMetadata: Metadata,
-      finalProtocol: Protocol): Option[Map[String, String]] = {
+      finalMetadata: Metadata): Option[Map[String, String]] = {
     val (oldOwnerName, oldOwnerConf) =
       CoordinatedCommitsUtils.getCoordinatedCommitsConfs(snapshot.metadata)
     var newCoordinatedCommitsTableConf: Option[Map[String, String]] = None
     if (finalMetadata.configuration != snapshot.metadata.configuration || snapshot.version == -1L) {
       val newCommitCoordinatorClientOpt = CoordinatedCommitsUtils.getCommitCoordinatorClient(
-        spark, deltaLog, finalMetadata, finalProtocol, failIfImplUnavailable = true)
+        spark, deltaLog, finalMetadata, failIfImplUnavailable = true)
       (newCommitCoordinatorClientOpt, readSnapshotTableCommitCoordinatorClientOpt) match {
         case (Some(newCommitCoordinatorClient), None) =>
           // FS -> CC conversion
