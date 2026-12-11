@@ -1,14 +1,19 @@
 package org.apache.spark.sql.delta.v2.read.changelog;
 
+import org.apache.spark.sql.delta.DeltaErrors;
+import org.apache.spark.sql.delta.RowTracking$;
 import org.apache.spark.sql.delta.Snapshot;
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table;
 import org.apache.spark.sql.delta.v2.read.cdc.CDCSchemaContext;
 import org.apache.spark.sql.delta.v2.shims.CatalogV2UtilShims;
 import org.apache.spark.sql.delta.v2.utils.SchemaUtils;
+import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.catalog.Changelog;
 import org.apache.spark.sql.connector.catalog.Column;
 import org.apache.spark.sql.connector.expressions.FieldReference;
 import org.apache.spark.sql.connector.expressions.NamedReference;
+import org.apache.spark.sql.connector.read.LocalScan;
+import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.connector.read.ScanBuilder;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
@@ -97,8 +102,32 @@ public class DeltaV2Changelog implements Changelog {
     return true;
   }
 
+  /** Empty timestamp windows keep the end snapshot's schema and metadata columns. */
+  private Scan emptyScan() {
+    Snapshot snapshot = deltaV2Table.getSnapshotManager().loadSnapshotAt(endVersion);
+    if (!RowTracking$.MODULE$.isEnabled(snapshot.protocol(), snapshot.metadata())) {
+      DeltaErrors.throwChangelogRequiresRowTracking(deltaV2Table.name());
+    }
+    StructType schema = changelogSchema(snapshot.schema());
+    final StructType readSchema = schema;
+    return new LocalScan() {
+      @Override
+      public StructType readSchema() {
+        return readSchema;
+      }
+
+      @Override
+      public InternalRow[] rows() {
+        return new InternalRow[0];
+      }
+    };
+  }
+
   @Override
   public ScanBuilder newScanBuilder(CaseInsensitiveStringMap options) {
+    if (startVersion > endVersion) {
+      return this::emptyScan;
+    }
     return new DeltaV2ChangelogScanBuilder(deltaV2Table, startVersion, endVersion, options);
   }
 

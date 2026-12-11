@@ -20,13 +20,18 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.spark.sql.delta.DeltaLog;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager;
 import org.apache.spark.sql.delta.v2.snapshot.SnapshotManagerFactory;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import org.apache.hadoop.fs.Path;
 import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.types.StructType;
+import org.apache.spark.util.ManualClock;
 import org.junit.jupiter.api.Test;
 import scala.Option;
 
@@ -44,7 +49,8 @@ class DeltaV2ChangelogCatalogIntegrationTest extends DeltaV2ChangelogTestBase {
 
   /**
    * Creates a row-tracking-enabled Delta table with 5 INSERT commits on top of CREATE, runs the
-   * given body with the table name, and drops the table + path on completion.
+   * given body with the table name, and drops the table + path on completion. INSERT commits
+   * have timestamps one second apart.
    *
    * <p>Resulting commit history (used by all timestamp-range tests below):
    *
@@ -65,13 +71,9 @@ class DeltaV2ChangelogCatalogIntegrationTest extends DeltaV2ChangelogTestBase {
           spark.sql(
               String.format(
                   "CREATE TABLE %s (id BIGINT, name STRING) USING delta TBLPROPERTIES "
-                      + "('delta.enableDeletionVectors'='false', 'delta.enableRowTracking'='true')",
+                      + "('delta.enableDeletionVectors'='false', 'delta.enableRowTracking'='true', "
+                      + "'delta.enableInCommitTimestamps'='true')",
                   tableName));
-          spark.sql(String.format("INSERT INTO %s VALUES (1, 'Alice')", tableName));
-          spark.sql(String.format("INSERT INTO %s VALUES (2, 'Bob')", tableName));
-          spark.sql(String.format("INSERT INTO %s VALUES (3, 'Charlie')", tableName));
-          spark.sql(String.format("INSERT INTO %s VALUES (4, 'Dave')", tableName));
-          spark.sql(String.format("INSERT INTO %s VALUES (5, 'Eve')", tableName));
           // Resolve the managed table's location now, while the session is still in the default
           // mode. DESCRIBE DETAIL would fail under the STRICT mode set below (the table resolves to
           // a V2 DeltaV2Table that the v1 command can't address). The location lets commitTimestamp
@@ -83,13 +85,27 @@ class DeltaV2ChangelogCatalogIntegrationTest extends DeltaV2ChangelogTestBase {
                   .head()
                   .getString(0)
                   .replaceFirst("^file:/+", "/");
-          // Read-time CDF requires the V2 connector at read time. Writes above run in the
-          // session-default mode (AUTO -> V1 connector for INSERT). The CHANGES read in
-          // the test body needs STRICT to ensure loadTable returns a V2 DeltaV2Table.
-          withSQLConf(
-              "spark.databricks.delta.v2.enableMode",
-              "STRICT",
-              () -> body.accept(tableName, location));
+          ManualClock clock = new ManualClock(System.currentTimeMillis());
+          DeltaLog.clearCache();
+          DeltaLog.forTable(spark, new Path(location), clock);
+          try {
+            String[] names = {"Alice", "Bob", "Charlie", "Dave", "Eve"};
+            for (int index = 0; index < names.length; index++) {
+              clock.advance(1000L);
+              spark.sql(
+                  String.format(
+                      "INSERT INTO %s VALUES (%d, '%s')", tableName, index + 1, names[index]));
+            }
+            // Read-time CDF requires the V2 connector at read time. Writes above run in the
+            // session-default mode (AUTO -> V1 connector for INSERT). The CHANGES read in
+            // the test body needs STRICT to ensure loadTable returns a V2 DeltaV2Table.
+            withSQLConf(
+                "spark.databricks.delta.v2.enableMode",
+                "STRICT",
+                () -> body.accept(tableName, location));
+          } finally {
+            DeltaLog.clearCache();
+          }
         });
   }
 
@@ -121,6 +137,41 @@ class DeltaV2ChangelogCatalogIntegrationTest extends DeltaV2ChangelogTestBase {
     long earlierMs = commitTimestamp(tableLocation, earlier).getTime();
     long laterMs = commitTimestamp(tableLocation, later).getTime();
     return new java.sql.Timestamp(earlierMs + (laterMs - earlierMs) / 2).toString();
+  }
+
+  private void assertEmptyTimestampRange(
+      String tableName,
+      String startTs,
+      String endTs,
+      boolean startInclusive,
+      boolean endInclusive) {
+    Dataset<Row> sqlChanges =
+        spark.sql(
+            String.format(
+                "SELECT * FROM %s CHANGES FROM TIMESTAMP '%s'%s TO TIMESTAMP '%s'%s",
+                tableName, startTs, startInclusive ? "" : " EXCLUSIVE",
+                endTs, endInclusive ? "" : " EXCLUSIVE"));
+    Dataset<Row> dataframeChanges =
+        spark.read()
+            .option("startingTimestamp", startTs)
+            .option("endingTimestamp", endTs)
+            .option("startingBoundInclusive", startInclusive)
+            .option("endingBoundInclusive", endInclusive)
+            .changes(tableName);
+    assertEquals(
+        spark.read().option("startingVersion", 1).changes(tableName).schema(), sqlChanges.schema());
+    assertEquals(sqlChanges.schema(), dataframeChanges.schema());
+    String context = String.format(
+        "start=%s inclusive=%s, end=%s inclusive=%s",
+        startTs, startInclusive, endTs, endInclusive);
+    assertEquals(Collections.emptyList(), sqlChanges.collectAsList(), context);
+    assertEquals(Collections.emptyList(), dataframeChanges.collectAsList(), context);
+  }
+
+  private void assertInvalidCDCRange(Exception error, String start, String end) {
+    assertTrue(
+        error.getMessage().contains("DELTA_INVALID_CDC_RANGE"),
+        "Expected invalid CDC range from " + start + " to " + end + ", got: " + error);
   }
 
   // ===========================================================================================
@@ -663,26 +714,100 @@ class DeltaV2ChangelogCatalogIntegrationTest extends DeltaV2ChangelogTestBase {
     withHistoryTable(
         "between",
         (tableName, location) -> {
-          // Start strictly between v1 and v2: getActiveCommitAtTime returns the latest commit
-          // with ts <= start, so start resolves to v1.
-          // End strictly between v2 and v3: same rule, end resolves to v2.
-          // Range = [v1, v2] = Alice + Bob.
           String startTs = betweenCommits(location, 1, 2);
           String endTs = betweenCommits(location, 2, 3);
+          for (boolean startInclusive : new boolean[] {true, false}) {
+            for (boolean endInclusive : new boolean[] {true, false}) {
+              List<Row> rows =
+                  spark.sql(
+                          String.format(
+                              "SELECT id, _change_type, _commit_version FROM %s "
+                                  + "CHANGES FROM TIMESTAMP '%s'%s TO TIMESTAMP '%s'%s",
+                              tableName,
+                              startTs,
+                              startInclusive ? "" : " EXCLUSIVE",
+                              endTs,
+                              endInclusive ? "" : " EXCLUSIVE"))
+                      .collectAsList();
+              assertEquals(1, rows.size(), "Only v2 falls within the timestamp interval");
+              assertEquals(2L, ((Number) rows.get(0).getAs("id")).longValue());
+              assertEquals("insert", rows.get(0).getAs("_change_type"));
+              assertEquals(2L, ((Number) rows.get(0).getAs("_commit_version")).longValue());
+              assertEquals(
+                  rows,
+                  spark.read()
+                      .option("startingTimestamp", startTs)
+                      .option("endingTimestamp", endTs)
+                      .option("startingBoundInclusive", startInclusive)
+                      .option("endingBoundInclusive", endInclusive)
+                      .changes(tableName)
+                      .select("id", "_change_type", "_commit_version")
+                      .collectAsList());
+            }
+          }
+        });
+  }
 
-          Dataset<Row> changes =
-              spark
-                  .sql(
+  @Test
+  public void testTimestampRangeBetweenCommitsReadsToLatest() throws Exception {
+    withHistoryTable(
+        "between_open",
+        (tableName, location) -> {
+          String startTs = betweenCommits(location, 1, 2);
+          List<Row> rows =
+              spark.sql(
                       String.format(
-                          "SELECT id, _change_type FROM %s "
-                              + "CHANGES FROM TIMESTAMP '%s' TO TIMESTAMP '%s'",
-                          tableName, startTs, endTs))
-                  .orderBy("_commit_version", "id");
+                          "SELECT id, _commit_version FROM %s CHANGES FROM TIMESTAMP '%s'",
+                          tableName, startTs))
+                  .orderBy("_commit_version")
+                  .collectAsList();
+          assertEquals(4, rows.size());
+          for (int index = 0; index < rows.size(); index++) {
+            assertEquals(index + 2L, rows.get(index).getLong(0));
+            assertEquals(index + 2L, rows.get(index).getLong(1));
+          }
+          assertEquals(
+              rows,
+              spark.read()
+                  .option("startingTimestamp", startTs)
+                  .changes(tableName)
+                  .select("id", "_commit_version")
+                  .orderBy("_commit_version")
+                  .collectAsList());
+        });
+  }
 
-          List<Row> rows = changes.collectAsList();
-          assertEquals(2, rows.size(), "Expected v1 and v2 inserts in between-commit range");
-          assertEquals(1L, ((Number) rows.get(0).getAs("id")).longValue());
-          assertEquals(2L, ((Number) rows.get(1).getAs("id")).longValue());
+  @Test
+  public void testTimestampRangeExclusiveEndAfterLatestReadsToLatest() throws Exception {
+    withHistoryTable(
+        "exclusive_future_end",
+        (tableName, location) -> {
+          String startTs = commitTimestamp(location, 3).toString();
+          String endTs =
+              new java.sql.Timestamp(commitTimestamp(location, 5).getTime() + 1000).toString();
+          List<Row> rows =
+              spark.sql(
+                      String.format(
+                          "SELECT id, _commit_version FROM %s "
+                              + "CHANGES FROM TIMESTAMP '%s' TO TIMESTAMP '%s' EXCLUSIVE",
+                          tableName, startTs, endTs))
+                  .orderBy("_commit_version")
+                  .collectAsList();
+          assertEquals(3, rows.size());
+          for (int index = 0; index < rows.size(); index++) {
+            assertEquals(index + 3L, rows.get(index).getLong(0));
+            assertEquals(index + 3L, rows.get(index).getLong(1));
+          }
+          assertEquals(
+              rows,
+              spark.read()
+                  .option("startingTimestamp", startTs)
+                  .option("endingTimestamp", endTs)
+                  .option("endingBoundInclusive", false)
+                  .changes(tableName)
+                  .select("id", "_commit_version")
+                  .orderBy("_commit_version")
+                  .collectAsList());
         });
   }
 
@@ -816,33 +941,133 @@ class DeltaV2ChangelogCatalogIntegrationTest extends DeltaV2ChangelogTestBase {
         });
   }
 
-  // -------------------- error paths --------------------
+  // -------------------- empty ranges and error paths --------------------
 
   @Test
-  public void testTimestampRangeRejectsEmptyExclusiveRange() throws Exception {
+  public void testTimestampRangeWithinOneCommitGapIsEmpty() throws Exception {
+    withHistoryTable(
+        "empty_gap",
+        (tableName, location) -> {
+          long commitMillis = commitTimestamp(location, 2).getTime();
+          String startTs = new java.sql.Timestamp(commitMillis + 250).toString();
+          String endTs = new java.sql.Timestamp(commitMillis + 750).toString();
+          for (boolean startInclusive : new boolean[] {true, false}) {
+            for (boolean endInclusive : new boolean[] {true, false}) {
+              assertEmptyTimestampRange(tableName, startTs, endTs, startInclusive, endInclusive);
+            }
+          }
+        });
+  }
+
+  @Test
+  public void testEmptyTimestampRangeUsesHistoricalSchema() throws Exception {
+    withHistoryTable(
+        "empty_schema",
+        (tableName, location) -> {
+          StructType historicalSchema =
+              spark.read().option("startingVersion", 2).option("endingVersion", 2)
+                  .changes(tableName).schema();
+          withSQLConf(
+              "spark.databricks.delta.v2.enableMode",
+              "NONE",
+              () -> spark.sql("ALTER TABLE " + tableName + " ADD COLUMNS (later STRING)"));
+          long commitMillis = commitTimestamp(location, 2).getTime();
+          String startTs = new java.sql.Timestamp(commitMillis + 250).toString();
+          String endTs = new java.sql.Timestamp(commitMillis + 750).toString();
+          Dataset<Row> sqlChanges =
+              spark.sql(
+                  String.format(
+                      "SELECT * FROM %s CHANGES FROM TIMESTAMP '%s' TO TIMESTAMP '%s'",
+                      tableName, startTs, endTs));
+          Dataset<Row> dataframeChanges =
+              spark.read().option("startingTimestamp", startTs).option("endingTimestamp", endTs)
+                  .changes(tableName);
+          assertEquals(historicalSchema, sqlChanges.schema());
+          assertEquals(historicalSchema, dataframeChanges.schema());
+          assertEquals(Collections.emptyList(), sqlChanges.collectAsList());
+          assertEquals(Collections.emptyList(), dataframeChanges.collectAsList());
+        });
+  }
+
+  @Test
+  public void testTimestampRangeExclusiveBoundsCanBeEmpty() throws Exception {
     withHistoryTable(
         "empty_excl",
         (tableName, location) -> {
-          // Both bounds at tsV3 with EXCL on both sides:
-          //   start adjusts to v4, end adjusts to v2 -> start > end -> DELTA_INVALID_CDC_RANGE.
-          String tsV3 = commitTimestamp(location, 3).toString();
+          for (long version : new long[] {0, 3, 5}) {
+            String timestamp = commitTimestamp(location, version).toString();
+            assertEmptyTimestampRange(tableName, timestamp, timestamp, true, false);
+            assertEmptyTimestampRange(tableName, timestamp, timestamp, false, true);
+            assertEmptyTimestampRange(tableName, timestamp, timestamp, false, false);
+          }
+        });
+  }
 
-          Exception ex =
-              assertThrows(
-                  Exception.class,
-                  () ->
-                      spark
-                          .sql(
-                              String.format(
-                                  "SELECT * FROM %s "
-                                      + "CHANGES FROM TIMESTAMP '%s' EXCLUSIVE "
-                                      + "TO TIMESTAMP '%s' EXCLUSIVE",
-                                  tableName, tsV3, tsV3))
-                          .collectAsList());
-          assertTrue(
-              ex.getMessage().contains("DELTA_INVALID_CDC_RANGE")
-                  || ex.getMessage().contains("end before start"),
-              "Expected empty-range CDC error, got: " + ex.getMessage());
+  @Test
+  public void testTimestampRangeExclusiveLatestStartIsEmpty() throws Exception {
+    withHistoryTable(
+        "empty_latest",
+        (tableName, location) -> {
+          String timestamp = commitTimestamp(location, 5).toString();
+          assertEquals(
+              Collections.emptyList(),
+              spark.sql(
+                      String.format(
+                          "SELECT * FROM %s CHANGES FROM TIMESTAMP '%s' EXCLUSIVE",
+                          tableName, timestamp))
+                  .collectAsList());
+          assertEquals(
+              Collections.emptyList(),
+              spark.read()
+                  .option("startingTimestamp", timestamp)
+                  .option("startingBoundInclusive", false)
+                  .changes(tableName)
+                  .collectAsList());
+        });
+  }
+
+  @Test
+  public void testTimestampRangeRejectsReversedBounds() throws Exception {
+    withHistoryTable(
+        "reversed_ts",
+        (tableName, location) -> {
+          long commitMillis = commitTimestamp(location, 2).getTime();
+          // Each case includes the raw start versions for inclusive/exclusive starts and the end.
+          String[][] ranges = {
+            {new java.sql.Timestamp(commitMillis + 750).toString(),
+                new java.sql.Timestamp(commitMillis + 250).toString(), "3", "2", "2"},
+            {commitTimestamp(location, 3).toString(), commitTimestamp(location, 1).toString(),
+                "3", "3", "1"}
+          };
+          for (String[] range : ranges) {
+            for (boolean startInclusive : new boolean[] {true, false}) {
+              for (boolean endInclusive : new boolean[] {true, false}) {
+                Exception sqlError =
+                    assertThrows(
+                        Exception.class,
+                        () -> spark.sql(
+                                String.format(
+                                    "SELECT * FROM %s CHANGES FROM TIMESTAMP '%s'%s "
+                                        + "TO TIMESTAMP '%s'%s",
+                                    tableName, range[0], startInclusive ? "" : " EXCLUSIVE",
+                                    range[1], endInclusive ? "" : " EXCLUSIVE"))
+                            .collectAsList());
+                assertInvalidCDCRange(sqlError, startInclusive ? range[2] : range[3], range[4]);
+                Exception dataframeError =
+                    assertThrows(
+                        Exception.class,
+                        () -> spark.read()
+                            .option("startingTimestamp", range[0])
+                            .option("endingTimestamp", range[1])
+                            .option("startingBoundInclusive", startInclusive)
+                            .option("endingBoundInclusive", endInclusive)
+                            .changes(tableName)
+                            .collectAsList());
+                assertInvalidCDCRange(
+                    dataframeError, startInclusive ? range[2] : range[3], range[4]);
+              }
+            }
+          }
         });
   }
 
@@ -941,11 +1166,7 @@ class DeltaV2ChangelogCatalogIntegrationTest extends DeltaV2ChangelogTestBase {
   // Mid-range validation: schema drift and row-tracking toggle
   // ===========================================================================================
 
-  /**
-   * A CHANGES read on a table that does not have row tracking enabled at the end version must be
-   * rejected with the {@code DELTA_CHANGELOG_REQUIRES_ROW_TRACKING} error class. The check happens
-   * eagerly in {@code DeltaV2ChangelogScanBuilder.build} against the end-version snapshot.
-   */
+  /** CHANGES requires row tracking even when the timestamp window contains no commits. */
   @Test
   public void testChangelogRejectsTableWithoutRowTracking() throws Exception {
     String tableName = "dsv2_cdc_catalog_no_rt_" + System.nanoTime();
@@ -953,31 +1174,35 @@ class DeltaV2ChangelogCatalogIntegrationTest extends DeltaV2ChangelogTestBase {
     withTable(
         new String[] {tableName},
         () -> {
-          // Table created without delta.enableRowTracking.
           spark.sql(
               String.format(
                   "CREATE TABLE %s (id BIGINT, name STRING) USING delta "
-                      + "TBLPROPERTIES ('delta.enableDeletionVectors'='false')",
+                      + "TBLPROPERTIES ('delta.enableDeletionVectors'='false', "
+                      + "'delta.enableRowTracking'='false')",
                   tableName));
           spark.sql(String.format("INSERT INTO %s VALUES (1, 'Alice')", tableName));
+          String location = spark.sql("DESCRIBE DETAIL " + tableName).select("location")
+              .head().getString(0);
+          String timestamp = commitTimestamp(location, 1).toString();
 
           withSQLConf(
               "spark.databricks.delta.v2.enableMode",
               "STRICT",
               () -> {
-                Exception ex =
-                    assertThrows(
-                        Exception.class,
-                        () ->
-                            spark
-                                .sql(
-                                    String.format(
-                                        "SELECT * FROM %s CHANGES FROM VERSION 0 TO " + "VERSION 1",
-                                        tableName))
-                                .collectAsList());
-                assertTrue(
-                    ex.getMessage().contains("DELTA_CHANGELOG_REQUIRES_ROW_TRACKING"),
-                    "Expected row-tracking required error, got: " + ex.getMessage());
+                String[] queries = {
+                  "SELECT * FROM %s CHANGES FROM VERSION 0 TO VERSION 1",
+                  "SELECT * FROM %s CHANGES FROM TIMESTAMP '%s' EXCLUSIVE TO TIMESTAMP '%s'"
+                };
+                for (String query : queries) {
+                  Exception ex =
+                      assertThrows(
+                          Exception.class,
+                          () -> spark.sql(String.format(query, tableName, timestamp, timestamp))
+                              .collectAsList());
+                  assertTrue(
+                      ex.getMessage().contains("DELTA_CHANGELOG_REQUIRES_ROW_TRACKING"),
+                      "Expected row-tracking required error, got: " + ex.getMessage());
+                }
               });
         });
   }

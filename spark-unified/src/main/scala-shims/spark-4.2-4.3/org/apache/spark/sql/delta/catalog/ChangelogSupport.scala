@@ -92,8 +92,9 @@ trait ChangelogSupport extends TableCatalog {
   /**
    * Resolves a [[ChangelogRange]] against the snapshot manager owned by the resolved table.
    *
-   * <p>Returned bounds have inclusivity already applied (exclusive start adds 1, exclusive end
-   * subtracts 1) and are validated. `UnboundedRange` is rejected on batch reads.
+   * <p>Returned bounds are inclusive commit versions after resolving timestamps and applying the
+   * requested inclusivity. Empty timestamp windows use `start = end + 1`, with an existing
+   * end version supplying the schema. `UnboundedRange` is rejected on batch reads.
    */
   private def resolveRange(
       deltaV2Table: DeltaV2Table,
@@ -109,44 +110,62 @@ trait ChangelogSupport extends TableCatalog {
           rawStart, rawEnd, vr.startingBoundInclusive(), vr.endingBoundInclusive(), latestVersion)
       case tr: TimestampRange =>
         // TimestampRange carries Catalyst micros. The kernel API takes millis.
-        val rawStart = snapshotManager
+        val startCommit = snapshotManager
           .getActiveCommitAtTime(
             tr.startingTimestamp / 1000,
             /* canReturnLastCommit */ false,
             /* mustBeRecreatable */ true,
             /* canReturnEarliestCommit */ false)
-          .getVersion
-        val rawEnd: Long = if (tr.endingTimestamp.isPresent) {
-          snapshotManager
-            .getActiveCommitAtTime(
-              tr.endingTimestamp.get / 1000,
-              /* canReturnLastCommit */ true,
-              /* mustBeRecreatable */ true,
-              /* canReturnEarliestCommit */ false)
-            .getVersion
+        val rawStart = if (tr.startingBoundInclusive() &&
+            startCommit.getTimestamp < tr.startingTimestamp / 1000) {
+          startCommit.getVersion + 1
         } else {
-          latestVersion
+          startCommit.getVersion
         }
+        val (rawEnd, includeEndVersion) = if (tr.endingTimestamp.isPresent) {
+          val endTimestamp = tr.endingTimestamp.get / 1000
+          val endCommit = snapshotManager.getActiveCommitAtTime(
+            endTimestamp,
+            /* canReturnLastCommit */ true,
+            /* mustBeRecreatable */ true,
+            /* canReturnEarliestCommit */ false)
+          (endCommit.getVersion,
+            tr.endingBoundInclusive() || endCommit.getTimestamp < endTimestamp)
+        } else {
+          (latestVersion, tr.endingBoundInclusive())
+        }
+        if (tr.endingTimestamp.isPresent && tr.startingTimestamp > tr.endingTimestamp.get) {
+          throw DeltaErrors.endBeforeStartVersionInCDC(rawStart, rawEnd)
+        }
+        // An open-ended read ends at the captured snapshot. A fresher history lookup must
+        // preserve the range error when the requested start is after that snapshot.
+        val allowEmpty = tr.endingTimestamp.isPresent ||
+          startCommit.getVersion < latestVersion ||
+          (startCommit.getVersion == latestVersion &&
+            tr.startingTimestamp / 1000 <= startCommit.getTimestamp)
         adjustBounds(
-          rawStart, rawEnd, tr.startingBoundInclusive(), tr.endingBoundInclusive(), latestVersion)
+          rawStart, rawEnd, tr.startingBoundInclusive(), includeEndVersion, latestVersion,
+          allowEmpty = allowEmpty)
       case _: UnboundedRange =>
         DeltaErrors.throwChangelogUnboundedRange()
     }
   }
 
   /**
-   * Apply per-bound inclusivity (`+1` / `-1`) and verify the resulting range is non-empty and
-   * within the table's commit history.
+   * Apply per-bound inclusivity (`+1` / `-1`) and validate the resulting commit range.
+   * Empty timestamp windows retain the unadjusted end version for schema resolution.
    */
   private def adjustBounds(
       start: Long,
       end: Long,
       startInclusive: Boolean,
       endInclusive: Boolean,
-      latest: Long): (Long, Long) = {
+      latest: Long,
+      allowEmpty: Boolean = false): (Long, Long) = {
     val adjustedStart = if (startInclusive) start else start + 1
     val adjustedEnd = if (endInclusive) end else end - 1
     if (adjustedStart > adjustedEnd) {
+      if (allowEmpty) return (end + 1, end)
       throw DeltaErrors.endBeforeStartVersionInCDC(adjustedStart, adjustedEnd)
     }
     if (adjustedStart > latest) {
