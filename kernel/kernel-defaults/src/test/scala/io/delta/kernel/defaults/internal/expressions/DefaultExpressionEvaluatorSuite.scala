@@ -2408,6 +2408,20 @@ class DefaultExpressionEvaluatorSuite extends AnyFunSuite with ExpressionSuiteBa
     }
   }
 
+  test("evaluate expression: partition_value - timestamp in a DST gap of the JVM time zone") {
+    // 2024-03-10 02:30:00 doesn't exist in America/Los_Angeles: clocks went from 02:00 to 03:00.
+    val dstGapMicros = 1710037800000000L // 2024-03-10T02:30:00Z
+    val inputBatch = zeroColumnBatch(rowCount = 1)
+    Seq(TimestampType.TIMESTAMP, TimestampNTZType.TIMESTAMP_NTZ).foreach { partType =>
+      withTimeZone("America/Los_Angeles") {
+        val expr =
+          new PartitionValueExpression(Literal.ofString("2024-03-10 02:30:00"), partType)
+        val outputVector = evaluator(inputBatch.getSchema, expr, partType).eval(inputBatch)
+        assert(outputVector.getLong(0) === dstGapMicros)
+      }
+    }
+  }
+
   test("evaluate expression: partition_value - invalid serialize value") {
     val inputBatch = zeroColumnBatch(rowCount = 1)
     val (serializedPartVal, partType) = ("23423sdfsdf", IntegerType.INTEGER)

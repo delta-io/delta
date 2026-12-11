@@ -16,6 +16,7 @@
 package io.delta.kernel.internal.util
 
 import java.util
+import java.util.TimeZone
 
 import scala.collection.JavaConverters._
 
@@ -420,6 +421,64 @@ class PartitionUtilsSuite extends AnyFunSuite {
       val serialized = serializePartitionValue(ofTimestampNtz(micros))
       val parsed = literalForPartitionValue(TimestampNTZType.TIMESTAMP_NTZ, serialized)
       assert(parsed.getValue === micros)
+    }
+  }
+
+  // 2024-03-10 02:30:00 doesn't exist in America/Los_Angeles: clocks went from 02:00 to 03:00.
+  private val dstGapTimestamp = "2024-03-10 02:30:00"
+  private val dstGapMicros = 1710037800000000L // 2024-03-10T02:30:00Z
+
+  private def withDefaultTimeZone(zoneId: String)(f: => Unit): Unit = {
+    val currentDefault = TimeZone.getDefault
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone(zoneId))
+      f
+    } finally {
+      TimeZone.setDefault(currentDefault)
+    }
+  }
+
+  test("parse a standard timestamp that falls in a DST gap of the JVM time zone") {
+    withDefaultTimeZone("America/Los_Angeles") {
+      assert(PartitionUtils.tryParseTimestamp(dstGapTimestamp) === dstGapMicros)
+      assert(literalForPartitionValue(TimestampType.TIMESTAMP, dstGapTimestamp).getValue ===
+        dstGapMicros)
+      assert(literalForPartitionValue(TimestampNTZType.TIMESTAMP_NTZ, dstGapTimestamp).getValue ===
+        dstGapMicros)
+    }
+  }
+
+  Seq("UTC", "America/Los_Angeles", "Asia/Kolkata", "Australia/Lord_Howe").foreach { zoneId =>
+    test(s"round-trip TIMESTAMP_NTZ $dstGapTimestamp with JVM time zone $zoneId") {
+      withDefaultTimeZone(zoneId) {
+        val serialized = serializePartitionValue(ofTimestampNtz(dstGapMicros))
+        assert(literalForPartitionValue(TimestampNTZType.TIMESTAMP_NTZ, serialized).getValue ===
+          dstGapMicros)
+      }
+    }
+  }
+
+  Seq(
+    ("2024-3-1 2:30:0", 1709260200000000L),
+    ("2024-03-10 02:30:00.1", 1710037800100000L),
+    ("2024-03-10 02:30:00.123456789", 1710037800123456L),
+    (" 2024-03-10 02:30:00 ", 1710037800000000L)).foreach { case (value, micros) =>
+    test(s"parseTimestampWithoutTimeZone accepts the java.sql.Timestamp format: '$value'") {
+      assert(PartitionUtils.parseTimestampWithoutTimeZone(value) === micros)
+    }
+  }
+
+  Seq(
+    "2024-03-10",
+    "2024-03-10 02:30",
+    "2024-13-01 00:00:00",
+    "2024-03-10 02:30:00.",
+    "2024-03-10 02:30:00.1234567891",
+    "2024-03-10T02:30:00").foreach { badValue =>
+    test(s"parseTimestampWithoutTimeZone rejects '$badValue'") {
+      intercept[IllegalArgumentException] {
+        PartitionUtils.parseTimestampWithoutTimeZone(badValue)
+      }
     }
   }
 
