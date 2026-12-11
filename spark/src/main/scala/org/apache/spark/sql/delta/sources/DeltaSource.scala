@@ -541,9 +541,7 @@ case class DeltaSource(
     }
   }
 
-  override def getDefaultReadLimit: ReadLimit = {
-    DeltaSource.AdmissionLimits.toReadLimit(options)
-  }
+  override def getDefaultReadLimit: ReadLimit = defaultReadLimit
 
   def toDeltaSourceOffset(offset: streaming.Offset): DeltaSourceOffset = {
     DeltaSourceOffset(tableId, offset)
