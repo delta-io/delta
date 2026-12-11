@@ -146,6 +146,9 @@ private[tablemanager] class DeltaV2TableManagerImpl(
   override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =
     cachedSnapshotManager.loadLatestSnapshot(queryContext)
 
+  override def loadFreshLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =
+    cachedSnapshotManager.loadFreshLatestSnapshot(queryContext)
+
   override def loadSnapshotAt(version: Long, queryContext: DeltaV2QueryContext): Snapshot =
     cachedSnapshotManager.loadSnapshotAt(version, queryContext)
 
