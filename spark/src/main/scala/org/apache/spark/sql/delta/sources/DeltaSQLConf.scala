@@ -2284,6 +2284,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val DELTA_STREAMING_INITIAL_SNAPSHOT_MAX_FILES =
+    buildConf("streaming.initialSnapshotMaxFiles")
+      .internal()
+      .doc("Maximum number of files in the initial snapshot of a V2 streaming source. The V2 " +
+        "source collects these files on the driver, so above this limit the stream fails with " +
+        "DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE.")
+      .intConf
+      .checkValue(_ > 0, "The value of initialSnapshotMaxFiles should be positive.")
+      .createWithDefault(100000)
+
   val STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY =
     buildConf("streaming.cdf.admitMixedCommitsAtomically.enabled")
       .internal()
