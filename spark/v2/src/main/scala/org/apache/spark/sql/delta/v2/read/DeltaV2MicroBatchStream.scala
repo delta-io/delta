@@ -362,9 +362,7 @@ private[read] class DeltaV2MicroBatchStream(
     DeltaSourceOffset.apply(tableId, json)
   }
 
-  override def getDefaultReadLimit(): ReadLimit = {
-    DeltaSource.AdmissionLimits.toReadLimit(options)
-  }
+  override def getDefaultReadLimit(): ReadLimit = defaultReadLimit
 
   /**
    * Initializes the metadata tracking log and checks the read schema from `previousOffset`, for a
