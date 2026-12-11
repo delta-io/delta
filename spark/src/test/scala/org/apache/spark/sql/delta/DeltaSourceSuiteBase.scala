@@ -31,6 +31,12 @@ trait DeltaSourceSuiteBase extends StreamTest
   with DeltaSQLTestUtils
   with CoordinatedCommitsBaseSuite {
 
+  protected def loadStreamWithOptions(path: String, options: Map[String, String]): DataFrame = {
+    val reader = spark.readStream
+    options.foreach { case (k, v) => reader.option(k, v) }
+    reader.format("delta").load(path)
+  }
+
   /**
    * Creates 3 temporary directories for use within a function.
    * @param f function to be run with created temp directories
