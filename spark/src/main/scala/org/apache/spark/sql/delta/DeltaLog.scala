@@ -1371,23 +1371,26 @@ object DeltaLog extends DeltaLogging {
   }
 
   /**
-   * Asserts that the protocol lists every table feature that the metadata makes active. This is
-   * the body of the instance method [[DeltaLog.assertTableFeaturesMatchMetadata]], so that a
-   * caller without a [[DeltaLog]], such as a reader of a V2 snapshot, can run the same check.
+   * Asserts that the protocol lists every table feature that the metadata makes active. It takes
+   * the session instead of a [[DeltaLog]], so that a caller without one, such as a reader of a
+   * V2 snapshot, can run the same check.
+   *
+   * A mismatch shouldn't happen when the table has gone through a proper write process because we
+   * require all active features during writes. However, other clients may void this guarantee.
    */
   private[delta] def assertTableFeaturesMatchMetadata(
       spark: SparkSession,
       targetProtocol: Protocol,
       targetMetadata: Metadata): Unit = {
-    if (!targetProtocol.supportsReaderFeatures && !targetProtocol.supportsWriterFeatures) return
-
-    val protocolEnabledFeatures = targetProtocol.writerFeatureNames
-      .flatMap(TableFeature.featureNameToFeature)
-    val activeFeatures =
-      Protocol.extractAutomaticallyEnabledFeatures(spark, targetMetadata, targetProtocol)
-    val activeButNotEnabled = activeFeatures.diff(protocolEnabledFeatures)
-    if (activeButNotEnabled.nonEmpty) {
-      throw DeltaErrors.tableFeatureMismatchException(activeButNotEnabled.map(_.name))
+    if (targetProtocol.supportsReaderFeatures || targetProtocol.supportsWriterFeatures) {
+      val protocolEnabledFeatures = targetProtocol.writerFeatureNames
+        .flatMap(TableFeature.featureNameToFeature)
+      val activeFeatures =
+        Protocol.extractAutomaticallyEnabledFeatures(spark, targetMetadata, targetProtocol)
+      val activeButNotEnabled = activeFeatures.diff(protocolEnabledFeatures)
+      if (activeButNotEnabled.nonEmpty) {
+        throw DeltaErrors.tableFeatureMismatchException(activeButNotEnabled.map(_.name))
+      }
     }
   }
 
