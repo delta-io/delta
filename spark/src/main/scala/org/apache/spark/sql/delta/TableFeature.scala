@@ -394,6 +394,7 @@ object TableFeature {
       VacuumProtocolCheckTableFeature,
       V2CheckpointTableFeature,
       RowTrackingFeature,
+      RowCommitTimestampsTableFeature,
       InCommitTimestampTableFeature,
       VariantTypePreviewTableFeature,
       VariantTypeTableFeature,
@@ -1041,6 +1042,21 @@ object AdaptiveMetadataTableFeatureBase {
 
   /** Whether `protocol` supports either AMT table feature. */
   def isSupportedBy(protocol: Protocol): Boolean = supportedBy(protocol).isDefined
+}
+
+object RowCommitTimestampsTableFeature
+  extends WriterFeature(name = "rowCommitTimestamp")
+  with FeatureAutomaticallyEnabledByMetadata {
+  override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
+
+  override def metadataRequiresFeatureToBeEnabled(
+      protocol: Protocol,
+      metadata: Metadata,
+      spark: SparkSession): Boolean =
+    DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(metadata)
+
+  override def requiredFeatures: Set[TableFeature] =
+    Set(RowTrackingFeature, InCommitTimestampTableFeature)
 }
 
 object RowTrackingFeature extends WriterFeature(name = "rowTracking")

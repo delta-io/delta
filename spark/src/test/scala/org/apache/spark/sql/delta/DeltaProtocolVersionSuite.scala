@@ -157,10 +157,12 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
       assert(log.snapshot.protocol === Protocol(1, 1))
       log.upgradeProtocol(Action.supportedProtocolVersion(
         featuresToExclude =
-          Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features))
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features))
       assert(log.snapshot.protocol === Action.supportedProtocolVersion(
         featuresToExclude =
-          Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features))
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features))
     }
   }
 
@@ -1305,6 +1307,51 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
           TestLegacyReaderWriterFeature,
           TestReaderWriterFeature).map(_.name))
       assertPropertiesAndShowTblProperties(deltaLog, tableHasFeatures = true)
+    }
+  }
+
+  for {
+    create <- Seq(true, false)
+    (property, value) <- Seq(
+      DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "true",
+      TableFeatureProtocolUtils.propertyKey(RowCommitTimestampsTableFeature) -> "supported")
+  } {
+    test(s"row commit timestamp enablement requires the flag: create=$create, property=$property") {
+      withTempDir { dir =>
+        val table = s"delta.`${dir.getCanonicalPath}`"
+        def enableFeature(): Unit = {
+          val properties = s"TBLPROPERTIES ('$property' = '$value')"
+          if (create) {
+            sql(s"CREATE TABLE $table (id BIGINT) USING delta $properties")
+          } else {
+            sql(s"ALTER TABLE $table SET $properties")
+          }
+        }
+
+        val deltaLog = DeltaLog.forTable(spark, dir)
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "false") {
+          if (!create) {
+            sql(s"CREATE TABLE $table (id BIGINT) USING delta")
+          }
+          val error = intercept[DeltaUnsupportedTableFeatureException] {
+            enableFeature()
+          }
+          validateUnsupportedTableWriteFeatureException(
+            error, deltaLog.dataPath.toString, Seq(RowCommitTimestampsTableFeature.name))
+          assert(!deltaLog.update().protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
+        }
+
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "true") {
+          enableFeature()
+          assert(deltaLog.update().protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
+        }
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "false") {
+          sql(s"INSERT INTO $table VALUES (1)")
+          checkAnswer(sql(s"SELECT id FROM $table"), spark.range(1, 2).toDF("id"))
+          sql(s"CREATE OR REPLACE TABLE $table (id BIGINT) USING delta")
+          assert(deltaLog.update().protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
+        }
+      }
     }
   }
 

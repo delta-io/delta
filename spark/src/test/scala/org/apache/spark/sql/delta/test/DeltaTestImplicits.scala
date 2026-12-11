@@ -21,7 +21,7 @@ import java.sql.Timestamp
 
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeatureBase, CatalogManagedTableFeature, DeltaHistoryManager, DeltaLog, OptimisticTransaction, Snapshot, TableFeature}
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeatureBase, CatalogManagedTableFeature, DeltaHistoryManager, DeltaLog, OptimisticTransaction, RowCommitTimestampsTableFeature, Snapshot, TableFeature}
 import org.apache.spark.sql.delta.DeltaOperations.{ManualUpdate, Operation, Write}
 import org.apache.spark.sql.delta.SnapshotDescriptor
 import org.apache.spark.sql.delta.actions.{Action, AddFile, Metadata, Protocol, TableFeatureProtocolUtils}
@@ -75,6 +75,8 @@ object DeltaTestImplicits {
             // The AMT features are WIP. Don't enable them by default in test tables.
             val featuresToExclude =
               ArrayBuffer[TableFeature](AdaptiveMetadataTableFeatureBase.features: _*)
+            // Keep the experimental feature opt-in in generic test protocols.
+            featuresToExclude += RowCommitTimestampsTableFeature
             val enableCatalogManagedByDefault = SparkSession.active.conf.getOption(
               TableFeatureProtocolUtils.defaultPropertyKey(CatalogManagedTableFeature))
                 .contains("supported")

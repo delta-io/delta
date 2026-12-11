@@ -848,6 +848,14 @@ trait DeltaConfigsBase extends DeltaLogging {
     validationFunction = _ => true,
     helpMessage = "needs to be a boolean.")
 
+  /** Enables the experimental row commit timestamp table feature. */
+  val ROW_COMMIT_TIMESTAMPS_ENABLED = buildConfig[Boolean](
+    key = "enableRowCommitTimestamps",
+    defaultValue = false.toString,
+    fromString = _.toBoolean,
+    validationFunction = _ => true,
+    helpMessage = "needs to be a boolean.")
+
   /**
    * Controls whether row tracking operations should be suspended. It blocks the assignment of new
    * baseRowIds as well as copying existing baseRowIds. It is intended to be used when dropping
