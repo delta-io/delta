@@ -529,13 +529,14 @@ class DeltaV2Table private (
         DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION)) {
       return
     }
-    // Like V1's DeltaLog.update in checkVersionExists, load the latest snapshot synchronously. A
-    // stale latest could equal the target and skip the check as "time travel to latest", or carry
-    // an outdated retention duration. The stalenessLimit conf does not apply here.
-    val latestSnapshot = manager.loadLatestSnapshotSynchronously(queryContext)
+    // Like V1's DeltaLog.update in checkVersionExists, load a fresh latest snapshot. A stale
+    // latest could equal the target and skip the check as "time travel to latest", or carry an
+    // outdated retention duration. The stalenessLimit conf does not apply here.
+    val latestSnapshot = manager.loadFreshLatestSnapshot(queryContext)
     SnapshotManagement.enforceTimeTravelWithinDeletedFileRetentionDuration(
       spark,
       targetSnapshot.logPath,
+      // V2 has no DeltaLog clock to inject. Tests set commit timestamps instead of the clock.
       new SystemClock,
       loggingProvider = latestSnapshot,
       targetSnapshot = targetSnapshot,

@@ -66,14 +66,14 @@ private[tablemanager] class CachedSnapshotManager(
 
   override def loadLatestSnapshot(): Snapshot = {
     recordFrameProfile("cachedSnapshotManager.loadLatestSnapshot") {
-      loadLatestSnapshotInternal(Option(latestCatalogTable.get()))
+      loadLatestSnapshotInternal(Option(latestCatalogTable.get()), stalenessAcceptable = true)
     }
   }
 
   override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot = {
     Objects.requireNonNull(queryContext, "queryContext is null")
     recordFrameProfile("cachedSnapshotManager.loadLatestSnapshot") {
-      loadLatestSnapshotInternal(queryContext.catalogTableOpt)
+      loadLatestSnapshotInternal(queryContext.catalogTableOpt, stalenessAcceptable = true)
     }
   }
 
@@ -82,9 +82,9 @@ private[tablemanager] class CachedSnapshotManager(
    * staleness limit allows a stale latest. Like V1 `DeltaLog.update()` without
    * `stalenessAcceptable`, so callers that compare against the latest version see it.
    */
-  def loadLatestSnapshotSynchronously(queryContext: DeltaV2QueryContext): Snapshot = {
+  def loadFreshLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot = {
     Objects.requireNonNull(queryContext, "queryContext is null")
-    recordFrameProfile("cachedSnapshotManager.loadLatestSnapshotSynchronously") {
+    recordFrameProfile("cachedSnapshotManager.loadFreshLatestSnapshot") {
       loadLatestSnapshotInternal(queryContext.catalogTableOpt, stalenessAcceptable = false)
     }
   }
@@ -219,7 +219,7 @@ private[tablemanager] class CachedSnapshotManager(
 
   private def loadLatestSnapshotInternal(
       catalogTableOpt: Option[CatalogTable],
-      stalenessAcceptable: Boolean = true): Snapshot = {
+      stalenessAcceptable: Boolean): Snapshot = {
     // Without staleness acceptable, the cached latest must be validated after this call starts.
     val requiredFreshAfter =
       if (stalenessAcceptable) latestSnapshotFreshnessThreshold() else System.currentTimeMillis()
