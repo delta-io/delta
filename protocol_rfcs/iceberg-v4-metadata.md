@@ -194,11 +194,27 @@ The existing text reads:
 
 | Name | Description |
 | - | - |
-| <ins>tightStats</ins> | <ins>Whether per-column statistics (`minValues`, `maxValues`, `nullCount`) are currently **tight** or **wide**. `nullCount` is covered for every column on which statistics are collected. `minValues` and `maxValues` are covered for every such column *other than* `string` columns.</ins> |
+| <ins>tightStats</ins> | <ins>Whether per-column statistics (`minValues`, `maxValues`, `nullCount`, `nanCount`, `valueCount`) are currently **tight** or **wide**. `nullCount`, `nanCount`, and `valueCount` are covered for every column on which they are collected. `minValues` and `maxValues` are covered for every such column *other than* `string` and `binary` columns and the `string` and `binary` paths of `variant` columns.</ins> |
 
 <ins>Unlike `tightBounds`, which excludes both `string` and timestamp columns (because timestamp bounds are truncated down to milliseconds), `tightStats` includes `timestamp` and `timestamp without time zone` columns. When the `adaptiveMetadata` table feature is enabled, writers must write `tightStats` on newly added or updated files. When `tightStats` is explicitly present in `stats` (whether `true` or `false`), `minValues` and `maxValues` of `timestamp` and `timestamp without time zone` columns must not be truncated down to milliseconds and must represent valid lower and upper bounds on the values in the file. Under `tightStats`, `minValues`, `maxValues`, and `nullCount` follow the same tight (`tightStats=true`) and wide (`tightStats=false`) semantics defined for `tightBounds`, except that `timestamp` and `timestamp without time zone` columns are included in the tightness evaluation.</ins>
 
 <ins>When the `adaptiveMetadata` table feature is enabled, if `tightBounds` is absent from `stats`, readers must default it to `false`. Similarly, if `tightStats` is absent, readers must default it to `false`.</ins>
+
+<ins>When the `adaptiveMetadata` table feature is enabled, the following additional per-column statistics are supported in `add.stats` and `remove.stats`. They are keyed by physical column name, like `nullCount`. When `tightStats` is `true`, they have the same meaning as the Iceberg [content stats](#content-stats) they map to (see [Stats Reconciliation](#stats-reconciliation)):</ins>
+
+| Name | Applies to | Description (`stats.tightStats=true`) | Description (`stats.tightStats=false`) |
+| - | - | - | - |
+| <ins>valueCount</ins> | <ins>all columns</ins> | <ins>The number of values in the column across the valid rows of the file, including `null` and NaN values.</ins> | <ins>Carries no information, and readers must treat it as absent.</ins> |
+| <ins>nanCount</ins> | <ins>`float`, `double`</ins> | <ins>The number of NaN values in the column across the valid rows of the file.</ins> | <ins>If it equals 0, no valid row is NaN in this column. Any other value may count rows that are no longer valid, so valid rows may or may not be NaN, the same as when `nanCount` is absent.</ins> |
+| <ins>totalBytes</ins> | <ins>`string`, `binary`, `variant`</ins> | <ins>An estimate of the uncompressed in-memory size, in bytes, of the non-null values in the column. The estimate depends on the in-memory representation.</ins> | <ins>`totalBytes` is not covered by tightness.</ins> |
+
+<ins>Writers are not required to write `valueCount`, `nanCount`, or `totalBytes`. A writer that sets `tightStats` to `true` must ensure that every `nullCount`, `nanCount`, and `valueCount` in `stats` is exact for the valid rows of the file. If it cannot, it must omit that count or set `tightStats` to `false`. A writer that copies the stats of an existing file or changes only their tightness, for example to widen them or to write `remove.stats`, should keep any `valueCount`, `nanCount`, and `totalBytes` already present instead of dropping them, so that counts written by other writers are not lost. A count that is dropped is treated as unknown. A writer that recomputes the stats from the data file replaces them.</ins>
+
+<ins>When `tightStats` is present in `stats`, the `minValues` and `maxValues` of `float` and `double` columns follow the Iceberg [bounds rules](https://iceberg.apache.org/spec/#bounds-for-float-and-double): they are bounds on the non-null, non-NaN values of the column, and writers must not write NaN as `minValues` or `maxValues`. Bounds of `float` and `double` columns are ordered so that `-0.0` precedes `+0.0`, as in the IEEE 754 `totalOrder` predicate. When `tightStats` is `true`, they are equal to the smallest and largest non-NaN valid values. If every non-null valid value of a column is NaN, writers must omit its `minValues` and `maxValues`.</ins>
+
+<ins>Because these bounds exclude NaN, they say nothing about whether the file has NaN values, and a NaN value can satisfy a predicate that no value within the bounds satisfies: for example `x > 5` when `maxValues` is 3 and NaN sorts above every other value in the reader's comparison semantics. For such a predicate, readers may skip the file based on the bounds only if `nanCount` is present and equal to 0. This rule does not apply to files without `tightStats`, whose `minValues` and `maxValues` may be NaN.</ins>
+
+<ins>Writers should write `nanCount` for every `float` and `double` column on which they collect statistics, whether or not the column has `minValues` or `maxValues`: without it, readers cannot skip the file for any predicate that a NaN value can satisfy.</ins>
 
 --------
 
@@ -528,21 +544,30 @@ A `DATA_MANIFEST` entry's `tight_stats` may be `true` only if every constituent 
 
 ### Stats Reconciliation
 
-Delta `add` actions carry statistics as a JSON `stats` string (`numRecords`, `nullCount`, `minValues`, `maxValues`, `tightStats`, `tightBounds`), keyed by physical column name. Manifest entries carry the same information as `content_stats`, keyed by column-mapping field ID and stored in each field's type. A live file's stats exist as `add.stats` while it is only in the Delta log, and as `content_stats` once it is folded into the tree — never both. Readers must treat the two representations as equivalent for data skipping. `remove` actions carry a copy of the removed file's stats so that log replay can prune them (see [Remove File](#remove-file)).
+Delta `add` actions carry statistics as a JSON `stats` string (`numRecords`, `nullCount`, `nanCount`, `valueCount`, `totalBytes`, `minValues`, `maxValues`, `tightStats`, `tightBounds`), keyed by physical column name. Manifest entries carry the same information as `content_stats`, keyed by column-mapping field ID and stored in each field's type. A live file's stats exist as `add.stats` while it is only in the Delta log, and as `content_stats` once it is written into the tree. Readers must treat the two representations as equivalent for data skipping. `remove` actions carry a copy of the removed file's stats so that log replay can prune them (see [Remove File](#remove-file)).
 
-When folding a log `add` into a manifest, writers convert `add.stats` to `content_stats` as follows. Field IDs are the schema's column mapping IDs (`delta.columnMapping.id`), which are assigned in both `name` and `id` mode: the stats key (a physical column name) is matched to the schema field with that `delta.columnMapping.physicalName`, and that field's ID keys the stats struct. `minValues`/`maxValues` are converted from their JSON representation to the field's typed value.
+When writing a log `add` into an AMT manifest, writers convert `add.stats` to `content_stats` as follows. Field IDs are the schema's column mapping IDs (`delta.columnMapping.id`), which are assigned in both `name` and `id` mode: the stats key (a physical column name) is matched to the schema field with that `delta.columnMapping.physicalName`, and that field's ID keys the stats struct. `minValues`/`maxValues` are converted from their JSON representation to the field's typed value.
 
 | Delta `add.stats` | V4 `content_stats` |
 |-------------------|--------------------|
 | `numRecords` | entry `record_count` (field 103) |
 | `nullCount[col]` | `null_value_count` |
+| `nanCount[col]` | `nan_value_count` |
+| `valueCount[col]` | `value_count` |
+| `totalBytes[col]` | `total_bytes` |
 | `minValues[col]` | `lower_bound` |
 | `maxValues[col]` | `upper_bound` |
 | `tightStats` | `tight_stats` |
 
-`value_count` and `nan_value_count` have no Delta source and are left unpopulated (readers treat them as unknown). `tightStats` carries Delta's wide-stats-under-deletion-vectors semantics to `tight_stats`, consistent with `DATA_MANIFEST` entries having `tight_stats = false` when an MDV is present. Both flags cover the bounds and null counts of every column, and neither covers `string` bounds.
+The mapping applies in both directions. When converting a manifest entry back to an `add` or `remove` action, writers must carry `value_count`, `nan_value_count`, and `total_bytes` into `valueCount`, `nanCount`, and `totalBytes` (they can't be dropped). A count that is absent on one side is absent on the other, and readers treat it as unknown. `tightStats` carries Delta's wide-stats-under-deletion-vectors semantics to `tight_stats`, consistent with `DATA_MANIFEST` entries having `tight_stats = false` when an MDV is present. Both flags cover the bounds and the null, NaN, and value counts of every column, and neither covers `string` or `binary` bounds (including those of `variant` paths) or `total_bytes`.
 
-For a `DATA` entry whose `tight_stats` is `false` or absent, `null_value_count` has the same meaning as a wide `nullCount` (see [Per-file Statistics](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#per-file-statistics)). A value of 0 means that no live row is null in that column, and a value equal to `record_count` means that every live row is null. Any other value carries no information, and readers must treat it as absent.
+For a `DATA` entry whose `tight_stats` is `false` or absent, `null_value_count` has the same meaning as a wide `nullCount` (see [Per-file Statistics](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#per-file-statistics)): a value of 0 means that no live row is null in that column, a value equal to `record_count` means that every live row is null, and any other value carries no information. `nan_value_count` has the same meaning as a wide `nanCount` (see [Per-file Statistics](#per-file-statistics)): a value of 0 means that no live row is NaN in that column, and any other value means that live rows may be NaN. `value_count` carries no information.
+
+For a `DATA_MANIFEST` entry whose `tight_stats` is `false` or absent, a `null_value_count` or `nan_value_count` of 0 means that no live row in the manifest is null (or NaN) in that column. Any other `null_value_count` carries no information, and any other `nan_value_count` means that live rows may be NaN. `value_count` carries no information.
+
+When writing an `add` without `tightStats` into an AMT manifest, writers must omit a `minValues` or `maxValues` of a `float` or `double` column that is NaN, and must not write `nan_value_count` for that column, since the file's NaN count is unknown.
+
+The stats of such an `add` may also not distinguish `-0.0` from `+0.0` in a `float` or `double` column. If `minValues` is `+0.0` or `-0.0`, writers must write `lower_bound` as `-0.0`. If `maxValues` is `+0.0` or `-0.0`, writers must write `upper_bound` as `+0.0`.
 
 ### File Metadata Fields
 
@@ -746,7 +771,7 @@ When `adaptiveMetadata` is supported and active, readers must:
 - Take the latest checkpoint to be the `checkpoint` action with the greatest `checkpointMetadata.version` (across manifest commits, standalone checkpoints, and `_last_checkpoint`), and use its `contentRoot` as the metadata tree. A later manifest commit that builds a newer tree supersedes an earlier standalone checkpoint that references an older tree.
 - Read the root manifest at `contentRoot.path` and skip leaf-manifest entries marked in `manifest_info.dv` (see [Manifest Deletion Vectors](#manifest-deletion-vectors-mdvs)).
 - Reconstruct the current table state by applying the commits after `checkpointMetadata.version` on top of the tree, following [Action Reconciliation](#action-reconciliation).
-- Interpret `tightBounds`, `tightStats`, and timestamp bounds in file statistics according to [Per-file Statistics](#per-file-statistics) and [Stats Reconciliation](#stats-reconciliation).
+- Interpret `tightBounds`, `tightStats`, timestamp bounds, and NaN in `float` and `double` bounds in file statistics according to [Per-file Statistics](#per-file-statistics) and [Stats Reconciliation](#stats-reconciliation).
 - Read any `sidecar` entries referenced by the checkpoint to obtain the complete set of transaction identifiers and domain metadata (see [Checkpoint Action](#checkpoint-action)).
 - Restore file metadata fields on `add` actions reconstructed from `DATA` entries (see [File Metadata Fields](#file-metadata-fields)).
 
@@ -764,6 +789,7 @@ When `adaptiveMetadata` is supported and active, writers must:
 - Write timestamp columns in data files as `int64` `TIMESTAMP(MICROS)`, not `int96`, with `isAdjustedToUTC = true` for `timestamp` and `false` for `timestampNtz`.
 - Write timestamp values in manifests as `int64` `TIMESTAMP(MICROS)`, not `int96`, with `isAdjustedToUTC = true` for `timestamp` and `false` for `timestampNtz`. This covers the `partition` tuple (field 102) and the `lower_bound` / `upper_bound` of [Content Stats](#content-stats) (field 146).
 - Set `tightStats` on newly written or updated file actions, and write `minValues` and `maxValues` of `timestamp` and `timestamp without time zone` columns in `add.stats` and `remove.stats` as valid lower and upper bounds without truncating down to milliseconds (see [Per-file Statistics](#per-file-statistics) and [Stats Reconciliation](#stats-reconciliation)).
+- Carry `valueCount`, `nanCount`, and `totalBytes` between `add.stats` and `content_stats` in both directions (see [Stats Reconciliation](#stats-reconciliation)).
 - Resolve conflicts with commits that land concurrently, per [Conflict Resolution](#conflict-resolution).
 - Include the `dataChange` field in the `commitInfo` action of every commit (see [Commit Provenance Information](#commit-provenance-information)).
 
@@ -902,6 +928,8 @@ When `adaptiveMetadata` is added to `readerFeatures` and `writerFeatures`, the r
 ## Feature Removal
 
 When `adaptiveMetadata` is removed from the protocol, a traditional checkpoint must be produced from the current metadata tree state so that the table can be read without adaptiveMetadata support. The `add` actions in that checkpoint must carry the values restored from [file metadata fields](#file-metadata-fields). Manifest files that are no longer referenced may be cleaned up.
+
+Readers that do not support `adaptiveMetadata` do not know that the `minValues` and `maxValues` of `float` and `double` columns in stats with `tightStats` exclude NaN. Before the feature is removed, writers must remove the `minValues` and `maxValues` of every `float` and `double` column from the stats of every live file that has `tightStats`, unless the column's `nanCount` is present and equal to 0. This includes the file actions of the traditional checkpoint.
 
 ## Compatibility Notes
 
