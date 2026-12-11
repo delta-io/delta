@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, DateTimeUtils}
-import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaTable, Snapshot}
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils.isTableDVFree
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
@@ -262,10 +262,7 @@ trait OptimizeMetadataOnlyDeltaQuery extends Logging {
       val partitionedColumnsValues = partitionedColumns.map { partitionedColumn =>
         val physicalName = partitionedColumn._2
         val value = col(s"partitionValues.`$physicalName`").expr
-        // Match the parsing of partition values when reading the table.
-        val parsedValue = Cast(
-          value, partitionedColumn._1.dataType, timeZoneId = None, ansiEnabled = false)
-        Column(parsedValue).as(physicalName)
+        Column(DeltaLog.castPartitionValue(value, partitionedColumn._1.dataType)).as(physicalName)
       }
 
       val partitionedColumnsAgg = partitionedColumns.flatMap { partitionedColumn =>
