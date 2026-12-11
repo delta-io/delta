@@ -55,8 +55,20 @@ public class InExpressionEvaluator {
     map.put(LongType.class, v -> ((Number) v).longValue());
     map.put(TimestampType.class, v -> ((Number) v).longValue());
     map.put(TimestampNTZType.class, v -> ((Number) v).longValue());
-    map.put(FloatType.class, v -> ((Number) v).floatValue());
-    map.put(DoubleType.class, v -> ((Number) v).doubleValue());
+    // Key equality must match compareFloats/compareDoubles: SQL treats both zeros as equal.
+    // Boxed equality already treats all NaNs as equal, as do the comparators.
+    map.put(
+        FloatType.class,
+        v -> {
+          float f = ((Number) v).floatValue();
+          return f == 0.0f ? 0.0f : f;
+        });
+    map.put(
+        DoubleType.class,
+        v -> {
+          double d = ((Number) v).doubleValue();
+          return d == 0.0 ? 0.0 : d;
+        });
     // BigDecimal.equals is scale-sensitive, unlike compareTo.
     map.put(DecimalType.class, v -> ((BigDecimal) v).stripTrailingZeros());
     // Keyed like DefaultExpressionUtils.STRING_COMPARATOR, which also compares UTF-8 bytes:

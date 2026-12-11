@@ -26,6 +26,8 @@ import scala.jdk.CollectionConverters._
 import io.delta.kernel.data.{ColumnarBatch, ColumnVector}
 import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch
 import io.delta.kernel.defaults.internal.data.vector.{DefaultConstantVector, DefaultIntVector, DefaultStructVector}
+import io.delta.kernel.defaults.internal.expressions.DefaultExpressionUtils.compareDoubles
+import io.delta.kernel.defaults.internal.expressions.DefaultExpressionUtils.compareFloats
 import io.delta.kernel.defaults.utils.DefaultKernelTestUtils.getValueAsObject
 import io.delta.kernel.expressions._
 import io.delta.kernel.expressions.AlwaysFalse.ALWAYS_FALSE
@@ -1354,9 +1356,9 @@ class DefaultExpressionEvaluatorSuite extends AnyFunSuite with ExpressionSuiteBa
   private def referenceIn(dataType: DataType, value: AnyRef, inList: Seq[AnyRef]): BooleanJ = {
     def equal(v1: AnyRef, v2: AnyRef): Boolean = dataType match {
       case FloatType.FLOAT =>
-        FloatJ.compare(v1.asInstanceOf[FloatJ], v2.asInstanceOf[FloatJ]) == 0
+        compareFloats(v1.asInstanceOf[FloatJ], v2.asInstanceOf[FloatJ]) == 0
       case DoubleType.DOUBLE =>
-        DoubleJ.compare(v1.asInstanceOf[DoubleJ], v2.asInstanceOf[DoubleJ]) == 0
+        compareDoubles(v1.asInstanceOf[DoubleJ], v2.asInstanceOf[DoubleJ]) == 0
       case _: DecimalType =>
         v1.asInstanceOf[BigDecimalJ].compareTo(v2.asInstanceOf[BigDecimalJ]) == 0
       case StringType.STRING =>
@@ -1474,9 +1476,9 @@ class DefaultExpressionEvaluatorSuite extends AnyFunSuite with ExpressionSuiteBa
       LongType.LONG -> Seq(true, false, true, null),
       DateType.DATE -> Seq(true, null, true, null),
       TimestampType.TIMESTAMP -> Seq(false, true, true, null),
-      // All NaNs are equal to each other, and -0.0 is not equal to 0.0.
-      FloatType.FLOAT -> Seq(true, true, false, true, false, true, null),
-      DoubleType.DOUBLE -> Seq(true, true, true, false, false, true, null),
+      // All NaNs are equal to each other, and -0.0 equals 0.0.
+      FloatType.FLOAT -> Seq(true, true, true, true, false, true, null),
+      DoubleType.DOUBLE -> Seq(true, true, true, true, false, true, null),
       DECIMAL_10_2 -> Seq(true, true, true, true, true, false, null),
       StringType.STRING -> Seq(true, true, false, true, false, true, true, true, null),
       BinaryType.BINARY -> Seq(true, false, true, false, true, null))
@@ -1758,6 +1760,75 @@ class DefaultExpressionEvaluatorSuite extends AnyFunSuite with ExpressionSuiteBa
               }
             }
         }
+    }
+  }
+
+  test("evaluate expression: comparators on float/double follow SQL ordering") {
+    // SQL ordering: -0.0 = 0.0, NaN = NaN, and NaN is greater than every other value.
+    // Each case is (left, right, sign of the expected comparison of left to right).
+    val cases = Seq(
+      (ofFloat(-0.0f), ofFloat(0.0f), 0),
+      (ofFloat(0.0f), ofFloat(-0.0f), 0),
+      (ofFloat(-0.0f), ofFloat(-0.0f), 0),
+      (ofFloat(-0.0f), ofFloat(1.0f), -1),
+      (ofFloat(-1.0f), ofFloat(-0.0f), -1),
+      (ofFloat(Float.NaN), ofFloat(Float.NaN), 0),
+      (ofFloat(Float.NaN), ofFloat(Float.PositiveInfinity), 1),
+      (ofFloat(Float.NegativeInfinity), ofFloat(Float.NaN), -1),
+      (ofFloat(Float.NaN), ofFloat(-0.0f), 1),
+      (ofFloat(0.0f), ofFloat(Float.NaN), -1),
+      (ofDouble(-0.0), ofDouble(0.0), 0),
+      (ofDouble(0.0), ofDouble(-0.0), 0),
+      (ofDouble(-0.0), ofDouble(-0.0), 0),
+      (ofDouble(-0.0), ofDouble(1.0), -1),
+      (ofDouble(-1.0), ofDouble(-0.0), -1),
+      (ofDouble(Double.NaN), ofDouble(Double.NaN), 0),
+      (ofDouble(Double.NaN), ofDouble(Double.PositiveInfinity), 1),
+      (ofDouble(Double.NegativeInfinity), ofDouble(Double.NaN), -1),
+      (ofDouble(Double.NaN), ofDouble(-0.0), 1),
+      (ofDouble(0.0), ofDouble(Double.NaN), -1),
+      // float is implicitly cast to double
+      (ofFloat(-0.0f), ofDouble(0.0), 0),
+      (ofDouble(0.0), ofFloat(-0.0f), 0),
+      (ofFloat(Float.NaN), ofDouble(Double.NaN), 0))
+
+    val comparatorToExpResult = Map[String, Int => Boolean](
+      "<" -> (_ < 0),
+      "<=" -> (_ <= 0),
+      ">" -> (_ > 0),
+      ">=" -> (_ >= 0),
+      "=" -> (_ == 0),
+      "IS NOT DISTINCT FROM" -> (_ == 0))
+
+    cases.foreach { case (left, right, sign) =>
+      comparatorToExpResult.foreach { case (comparator, expResult) =>
+        testComparator(comparator, left, right, expResult(sign))
+      }
+    }
+  }
+
+  test("evaluate expression: in expression on float/double follows SQL ordering") {
+    val floatCol = floatVector(Seq[FloatJ](-0.0f, 0.0f, Float.NaN, 1.0f, null))
+    val floatSchema = new StructType().add("floatCol", FloatType.FLOAT)
+    val floatInput = new DefaultColumnarBatch(floatCol.getSize, floatSchema, Array(floatCol))
+
+    val doubleCol = doubleVector(Seq[DoubleJ](-0.0, 0.0, Double.NaN, 1.0, null))
+    val doubleSchema = new StructType().add("doubleCol", DoubleType.DOUBLE)
+    val doubleInput = new DefaultColumnarBatch(doubleCol.getSize, doubleSchema, Array(doubleCol))
+
+    val zeroMatches = Seq[BooleanJ](true, true, false, false, null)
+    val nanMatches = Seq[BooleanJ](false, false, true, false, null)
+    Seq(
+      (floatInput, in(new Column("floatCol"), ofFloat(0.0f)), zeroMatches),
+      (floatInput, in(new Column("floatCol"), ofFloat(-0.0f)), zeroMatches),
+      (floatInput, in(new Column("floatCol"), ofFloat(Float.NaN)), nanMatches),
+      (doubleInput, in(new Column("doubleCol"), ofDouble(0.0)), zeroMatches),
+      (doubleInput, in(new Column("doubleCol"), ofDouble(-0.0)), zeroMatches),
+      (doubleInput, in(new Column("doubleCol"), ofDouble(Double.NaN)), nanMatches)).foreach {
+      case (input, inExpr, expected) =>
+        checkBooleanVectors(
+          new DefaultExpressionEvaluator(input.getSchema, inExpr, BooleanType.BOOLEAN).eval(input),
+          booleanVector(expected))
     }
   }
 
