@@ -3756,4 +3756,384 @@ class DeltaFormatSharingSourceSuite
     }
     assert(e.getMessage.contains("DELTA_TIMESTAMP_GREATER_THAN_COMMIT"))
   }
+
+  test("DeltaFormatSharingSource startingVersion=latest on a fresh checkpoint waits for new data") {
+    withTempDir { tempDir =>
+      val deltaTableName = "delta_table_starting_latest"
+      withTable(deltaTableName) {
+        sql(s"CREATE TABLE $deltaTableName (value STRING) USING DELTA")
+        sql(s"""INSERT INTO $deltaTableName VALUES ("old1"), ("old2")""")
+
+        val sharedTableName = "shared_streaming_table_starting_latest"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+        val profileFile = prepareProfileFile(tempDir)
+        // Pin the server version refresh interval to its 10s minimum so the wait below is
+        // long enough for the source to observe the new version.
+        val versionIntervalConf =
+          "spark.delta.sharing.streaming.queryTableVersionIntervalSeconds" -> "10s"
+        withSQLConf((getDeltaSharingClassesSQLConf.toSeq :+ versionIntervalConf): _*) {
+          val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+          val df = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .option("startingVersion", "latest")
+            .load(tablePath)
+
+          // The table is at version 1, so "latest" resolves to version 2. The source must wait
+          // for version 2 instead of requesting files for the empty range [2, 1], which the
+          // sharing server rejects with INVALID_PARAMETER_VALUE.
+          testStream(df)(
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer(),
+            // Commit version 2 and expose it through the mocked server. The same running query
+            // must then read exactly the new rows, starting at the pinned starting version.
+            Execute { _ =>
+              sql(s"""INSERT INTO $deltaTableName VALUES ("new1")""")
+              prepareMockedClientAndFileSystemResultForStreaming(
+                deltaTableName, sharedTableName, startingVersion = 2, endingVersion = 2)
+              prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+              Thread.sleep(11000)
+            },
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer("new1"),
+            StopStream
+          )
+        }
+      }
+    }
+  }
+
+  test("DeltaFormatSharingSource startingVersion=latest with readChangeFeed waits for new data") {
+    withTempDir { tempDir =>
+      val deltaTableName = "delta_table_starting_latest_cdf"
+      withTable(deltaTableName) {
+        sql(s"""CREATE TABLE $deltaTableName (value STRING) USING DELTA
+               |TBLPROPERTIES (delta.enableChangeDataFeed = true)""".stripMargin)
+        sql(s"""INSERT INTO $deltaTableName VALUES ("old1"), ("old2")""")
+
+        val sharedTableName = "shared_streaming_table_starting_latest_cdf"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+        val profileFile = prepareProfileFile(tempDir)
+        val versionIntervalConf =
+          "spark.delta.sharing.streaming.queryTableVersionIntervalSeconds" -> "10s"
+        withSQLConf((getDeltaSharingClassesSQLConf.toSeq :+ versionIntervalConf): _*) {
+          val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+          val df = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .option("readChangeFeed", "true")
+            .option("startingVersion", "latest")
+            .load(tablePath)
+            .select("value", "_change_type", "_commit_version")
+
+          testStream(df)(
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer(),
+            Execute { _ =>
+              sql(s"""INSERT INTO $deltaTableName VALUES ("new1")""")
+              prepareMockedClientAndFileSystemResultForCdf(
+                deltaTableName, sharedTableName, startingVersion = 2, endingVersion = Some(2))
+              prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+              Thread.sleep(11000)
+            },
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer(("new1", "insert", 2L)),
+            StopStream
+          )
+        }
+      }
+    }
+  }
+
+  test("DeltaFormatSharingSource startingVersion=latest with Trigger.AvailableNow terminates") {
+    withTempDirs { (inputDir, outputDir, checkpointDir) =>
+      val deltaTableName = "delta_table_starting_latest_available_now"
+      withTable(deltaTableName) {
+        sql(s"CREATE TABLE $deltaTableName (value STRING) USING DELTA")
+        sql(s"""INSERT INTO $deltaTableName VALUES ("old1"), ("old2")""")
+
+        val sharedTableName = "shared_streaming_table_starting_latest_available_now"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+        val profileFile = prepareProfileFile(inputDir)
+        withSQLConf(getDeltaSharingClassesSQLConf.toSeq: _*) {
+          val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+          val q = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .option("startingVersion", "latest")
+            .load(tablePath)
+            .writeStream
+            .format("delta")
+            .option("checkpointLocation", checkpointDir.toString)
+            .trigger(Trigger.AvailableNow())
+            .start(outputDir.toString)
+          try {
+            // There is nothing after the latest version, so the query must finish on its own
+            // without requesting the empty range [2, 1] from the server.
+            assert(q.awaitTermination(60000), "AvailableNow query did not terminate")
+            assert(q.exception.isEmpty, s"query failed: ${q.exception}")
+          } finally {
+            q.stop()
+          }
+        }
+      }
+    }
+  }
+
+  test("DeltaFormatSharingSource startingVersion=latest restart resumes from the checkpoint") {
+    withTempDir { tempDir =>
+      val deltaTableName = "delta_table_starting_latest_restart"
+      withTable(deltaTableName) {
+        sql(s"CREATE TABLE $deltaTableName (value STRING) USING DELTA")
+        sql(s"""INSERT INTO $deltaTableName VALUES ("old1"), ("old2")""")
+
+        val sharedTableName = "shared_streaming_table_starting_latest_restart"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+        val profileFile = prepareProfileFile(tempDir)
+        val versionIntervalConf =
+          "spark.delta.sharing.streaming.queryTableVersionIntervalSeconds" -> "10s"
+        withSQLConf((getDeltaSharingClassesSQLConf.toSeq :+ versionIntervalConf): _*) {
+          val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+          val df = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .option("startingVersion", "latest")
+            .load(tablePath)
+
+          testStream(df)(
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer(),
+            Execute { _ =>
+              sql(s"""INSERT INTO $deltaTableName VALUES ("new1")""")
+              prepareMockedClientAndFileSystemResultForStreaming(
+                deltaTableName, sharedTableName, startingVersion = 2, endingVersion = 2)
+              prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+              Thread.sleep(11000)
+            },
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer("new1"),
+            StopStream,
+            // After a batch has committed, the restart must continue from the checkpoint
+            // rather than resolve startingVersion=latest again: "new2" is read, "new1" is not
+            // read twice.
+            Execute { _ =>
+              sql(s"""INSERT INTO $deltaTableName VALUES ("new2")""")
+              prepareMockedClientAndFileSystemResultForStreaming(
+                deltaTableName, sharedTableName, startingVersion = 2, endingVersion = 3)
+              prepareMockedClientAndFileSystemResultForStreaming(
+                deltaTableName, sharedTableName, startingVersion = 3, endingVersion = 3)
+              prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+            },
+            StartStream(),
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer("new1", "new2"),
+            StopStream
+          )
+        }
+      }
+    }
+  }
+
+  test("DeltaFormatSharingSource startingVersion=latest restart with no new data keeps waiting") {
+    withTempDir { tempDir =>
+      val deltaTableName = "delta_table_starting_latest_restart_no_data"
+      withTable(deltaTableName) {
+        sql(s"CREATE TABLE $deltaTableName (value STRING) USING DELTA")
+        sql(s"""INSERT INTO $deltaTableName VALUES ("old1"), ("old2")""")
+
+        val sharedTableName = "shared_streaming_table_starting_latest_restart_no_data"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+        val profileFile = prepareProfileFile(tempDir)
+        val versionIntervalConf =
+          "spark.delta.sharing.streaming.queryTableVersionIntervalSeconds" -> "10s"
+        withSQLConf((getDeltaSharingClassesSQLConf.toSeq :+ versionIntervalConf): _*) {
+          val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+          val df = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .option("startingVersion", "latest")
+            .load(tablePath)
+
+          testStream(df)(
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer(),
+            Execute { _ =>
+              sql(s"""INSERT INTO $deltaTableName VALUES ("new1")""")
+              prepareMockedClientAndFileSystemResultForStreaming(
+                deltaTableName, sharedTableName, startingVersion = 2, endingVersion = 2)
+              prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+              Thread.sleep(11000)
+            },
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer("new1"),
+            StopStream,
+            // Restart with the server still at version 2: startingVersion=latest now resolves to
+            // version 3, the end of the first batch. The restart must not request [3, 2].
+            StartStream(),
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer("new1"),
+            Execute { _ =>
+              sql(s"""INSERT INTO $deltaTableName VALUES ("new2")""")
+              prepareMockedClientAndFileSystemResultForStreaming(
+                deltaTableName, sharedTableName, startingVersion = 3, endingVersion = 3)
+              prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+              Thread.sleep(11000)
+            },
+            AssertOnQuery { q =>
+              q.processAllAvailable(); true
+            },
+            CheckAnswer("new1", "new2"),
+            StopStream
+          )
+        }
+      }
+    }
+  }
+
+  test("DeltaFormatSharingSource numeric startingVersion past the latest version still fails") {
+    withTempDir { tempDir =>
+      val deltaTableName = "delta_table_starting_version_past_latest"
+      withTable(deltaTableName) {
+        sql(s"CREATE TABLE $deltaTableName (value STRING) USING DELTA")
+        sql(s"""INSERT INTO $deltaTableName VALUES ("old1")""")
+
+        val sharedTableName = "shared_streaming_table_starting_version_past_latest"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+        val profileFile = prepareProfileFile(tempDir)
+        withSQLConf(getDeltaSharingClassesSQLConf.toSeq: _*) {
+          val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+          val q = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .option("startingVersion", "5")
+            .load(tablePath)
+            .writeStream
+            .format("memory")
+            .queryName("starting_version_past_latest")
+            .start()
+          try {
+            // Only startingVersion=latest waits for the server to reach the starting version.
+            val e = intercept[StreamingQueryException] {
+              q.processAllAvailable()
+            }
+            assert(e.getMessage.contains("startingVersion(5) is greater than endingVersion(1)"))
+          } finally {
+            q.stop()
+          }
+        }
+      }
+    }
+  }
+
+  Seq(true, false).foreach { newDataWhileStopped =>
+    test("DeltaFormatSharingSource startingVersion=latest with readChangeFeed restarts, " +
+        s"newDataWhileStopped=$newDataWhileStopped") {
+      withTempDir { tempDir =>
+        val deltaTableName = s"delta_table_starting_latest_cdf_restart_$newDataWhileStopped"
+        withTable(deltaTableName) {
+          sql(s"""CREATE TABLE $deltaTableName (value STRING) USING DELTA
+                 |TBLPROPERTIES (delta.enableChangeDataFeed = true)""".stripMargin)
+          sql(s"""INSERT INTO $deltaTableName VALUES ("old1"), ("old2")""")
+
+          val sharedTableName = s"shared_table_starting_latest_cdf_restart_$newDataWhileStopped"
+          prepareMockedClientMetadata(deltaTableName, sharedTableName)
+          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+          val profileFile = prepareProfileFile(tempDir)
+          val versionIntervalConf =
+            "spark.delta.sharing.streaming.queryTableVersionIntervalSeconds" -> "10s"
+          withSQLConf((getDeltaSharingClassesSQLConf.toSeq :+ versionIntervalConf): _*) {
+            val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+            val df = spark.readStream
+              .format("deltaSharing")
+              .option("responseFormat", "delta")
+              .option("readChangeFeed", "true")
+              .option("startingVersion", "latest")
+              .load(tablePath)
+              .select("value", "_change_type", "_commit_version")
+
+            def commitAndExpose(value: String, version: Long): Unit = {
+              sql(s"""INSERT INTO $deltaTableName VALUES ("$value")""")
+              prepareMockedClientAndFileSystemResultForCdf(
+                deltaTableName, sharedTableName, startingVersion = version,
+                endingVersion = Some(version))
+              prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+            }
+
+            val restartActions = if (newDataWhileStopped) {
+              Seq(
+                Execute { _ => commitAndExpose("new2", 3) },
+                StartStream(),
+                AssertOnQuery { q =>
+                  q.processAllAvailable(); true
+                },
+                CheckAnswer(("new1", "insert", 2L), ("new2", "insert", 3L)))
+            } else {
+              Seq(
+                StartStream(),
+                AssertOnQuery { q =>
+                  q.processAllAvailable(); true
+                },
+                CheckAnswer(("new1", "insert", 2L)),
+                Execute { _ =>
+                  commitAndExpose("new2", 3)
+                  Thread.sleep(11000)
+                },
+                AssertOnQuery { q =>
+                  q.processAllAvailable(); true
+                },
+                CheckAnswer(("new1", "insert", 2L), ("new2", "insert", 3L)))
+            }
+
+            testStream(df)((Seq(
+              AssertOnQuery { q =>
+                q.processAllAvailable(); true
+              },
+              CheckAnswer(),
+              Execute { _ =>
+                commitAndExpose("new1", 2)
+                Thread.sleep(11000)
+              },
+              AssertOnQuery { q =>
+                q.processAllAvailable(); true
+              },
+              CheckAnswer(("new1", "insert", 2L)),
+              StopStream) ++ restartActions :+ StopStream): _*)
+          }
+        }
+      }
+    }
+  }
 }

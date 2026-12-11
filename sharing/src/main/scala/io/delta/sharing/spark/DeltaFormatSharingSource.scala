@@ -575,7 +575,15 @@ case class DeltaFormatSharingSource(
     // because the batch 0 is still in the initial snapshot, latestProcessedEndOffsetOption
     // is empty, and latestOffset here advances to v2 with index=-1. The server has no v2, so
     // latestOffset must return null instead of fetching files for v2 from the server.
-    if (wasConvertedFromLegacy && deltaSourceOffset.reservoirVersion > latestTableVersion) {
+    // The same applies to startingVersion=latest before anything has been fetched: it resolves to
+    // latestTableVersion + 1, so wait for the server to reach the starting version rather than
+    // requesting the empty range [latestTableVersion + 1, latestTableVersion]. A numeric
+    // startingVersion past the latest version is still rejected, as it is for a Delta table.
+    val waitingForStartingVersionLatest =
+      options.startingVersion.contains(StartingVersionLatest) &&
+        latestTableVersionInLocalDeltaLogOpt.isEmpty
+    if (deltaSourceOffset.reservoirVersion > latestTableVersion &&
+        (wasConvertedFromLegacy || waitingForStartingVersionLatest)) {
       return null
     }
     val (endingVersion, fileIdHash) = determineVersionAndHashFromLatestOffset(
@@ -1036,12 +1044,27 @@ case class DeltaFormatSharingSource(
 
     val startingOffset = getStartingOffset(startDeltaOffsetOption, Some(endOffset))
 
-    val latestTableVersion = getOrUpdateLatestTableVersion
-    val (endingVersion, fileIdHash) = determineVersionAndHashFromGetBatch(
-      startingOffset, startConvertedFromLegacy,
-      endOffset, endConvertedFromLegacy, latestTableVersion)
-    maybeGetLatestFileChangesFromServer(
-      startingOffset, latestTableVersion, endingVersion, fileIdHash)
+    // On restart, Spark primes the source with getBatch(None, end) for the first batch, and a new
+    // source instance resolves startingVersion=latest again against the server's current version.
+    // That can be at or past `end`, so the range is empty: skip the server, which rejects a
+    // starting version past the ending version, and return the empty batch that DeltaSource
+    // reads for the same range.
+    val firstBatchRangeIsEmpty = startDeltaOffsetOption.isEmpty &&
+      options.startingVersion.contains(StartingVersionLatest) &&
+      (startingOffset.reservoirVersion > endOffset.reservoirVersion ||
+        (startingOffset.reservoirVersion == endOffset.reservoirVersion &&
+          endOffset.index == DeltaSourceOffset.BASE_INDEX))
+    if (firstBatchRangeIsEmpty) {
+      logInfo(s"Skipping the server for the empty first-batch range from startingVersion=latest " +
+        s"(${startingOffset.reservoirVersion}) to end($endOffset)," + getTableInfoForLogging)
+    } else {
+      val latestTableVersion = getOrUpdateLatestTableVersion
+      val (endingVersion, fileIdHash) = determineVersionAndHashFromGetBatch(
+        startingOffset, startConvertedFromLegacy,
+        endOffset, endConvertedFromLegacy, latestTableVersion)
+      maybeGetLatestFileChangesFromServer(
+        startingOffset, latestTableVersion, endingVersion, fileIdHash)
+    }
 
     // Reset latestProcessedEndOffsetOption only when endOffset is larger.
     // Because with microbatch pipelining, we may get getBatch requests out of order.
@@ -1053,7 +1076,12 @@ case class DeltaFormatSharingSource(
       logInfo(s"Setting latestProcessedEndOffsetOption to $endOffset," + getTableInfoForLogging)
     }
 
-    deltaSource.getBatch(startDeltaOffsetOption, endOffset)
+    if (firstBatchRangeIsEmpty) {
+      // DeltaSource returns an empty DataFrame when the start offset equals the end offset.
+      deltaSource.getBatch(Some(endOffset), endOffset)
+    } else {
+      deltaSource.getBatch(startDeltaOffsetOption, endOffset)
+    }
   }
 
   override def getOffset: Option[Offset] = {
@@ -1090,8 +1118,22 @@ case class DeltaFormatSharingSource(
    * the local delta log, where commits with no file actions have a modificationTime of 0 and an
    * empty version range fails with DELTA_TIMESTAMP_GREATER_THAN_COMMIT. Replaced rather than
    * dropped, since without a starting option it would read a snapshot of the latest version.
+   *
+   * startingVersion=latest is replaced the same way. The wrapped DeltaSource would otherwise
+   * resolve it to the local delta log's version + 1, which is past the versions fetched from the
+   * server, so it would find no data and return a null offset.
    */
   private def parametersForDeltaSource: Map[String, String] = {
+    if (options.startingVersion.contains(StartingVersionLatest)) {
+      val version = getStartingVersion.get
+      logInfo(s"Replacing startingVersion=latest with the resolved startingVersion($version) " +
+        "for the wrapped DeltaSource," + getTableInfoForLogging)
+      // `parameters` keeps the user's casing, so replace the key case-insensitively.
+      val startingVersionKey = DeltaOptions.STARTING_VERSION_OPTION.toLowerCase(Locale.ROOT)
+      return parameters.filterNot {
+        case (key, _) => key.toLowerCase(Locale.ROOT) == startingVersionKey
+      } + (DeltaOptions.STARTING_VERSION_OPTION -> version.toString)
+    }
     val convertStartingTimestamp = sqlConf.getConf(
       DeltaSQLConf.DELTA_SHARING_STREAMING_CONVERT_STARTING_TIMESTAMP_TO_VERSION)
     if (!convertStartingTimestamp || options.startingTimestamp.isEmpty) {
