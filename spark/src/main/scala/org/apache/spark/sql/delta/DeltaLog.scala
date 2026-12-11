@@ -58,7 +58,7 @@ import org.apache.spark.sql.expressions.UserDefinedFunction
 import org.apache.spark.sql.functions.{coalesce, col}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
-import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util._
 
@@ -1349,6 +1349,10 @@ object DeltaLog extends DeltaLogging {
       shouldRewritePartitionFilters)
   }
 
+  /** Parse a stored partition value with the non-ANSI rules used by reads. */
+  private[delta] def castPartitionValue(value: Expression, dataType: DataType): Cast =
+    Cast(value, dataType, timeZoneId = None, ansiEnabled = false)
+
   /**
    * Rewrite the given `partitionFilters` to be used for filtering partition values.
    * We need to explicitly resolve the partitioning columns here because the partition columns
@@ -1480,12 +1484,9 @@ object DeltaLogUtils extends DeltaLogging {
         partitionCol match {
           case Some(f: StructField) =>
             val name = DeltaColumnMapping.getPhysicalName(f)
-            // Parse partition metadata with the same non-ANSI cast as the scan.
-            Cast(
+            DeltaLog.castPartitionValue(
               UnresolvedAttribute(partitionColumnPrefixes ++ Seq("partitionValues", name)),
-              f.dataType,
-              timeZoneId = None,
-              ansiEnabled = false)
+              f.dataType)
           case None =>
             // This should not be able to happen, but the case was present in the original code so
             // we kept it to be safe.
