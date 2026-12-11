@@ -105,6 +105,34 @@ class AMTSingleCommitSuite extends AMTIncrementalWriteTestBase with GridTestShim
     }
   }
 
+  gridTest("parallel action sequences remain readable after their iterators close")(
+    Seq(false, true)) { logCommitsOnly =>
+    withTempDir { dir =>
+      val deltaLog = DeltaLog.forTable(spark, new Path(dir.getCanonicalPath))
+      val hadoopConf = deltaLog.newDeltaHadoopConf()
+      val fs = deltaLog.logPath.getFileSystem(hadoopConf)
+      fs.mkdirs(deltaLog.logPath)
+      val expected = Seq(2L, 0L, 1L).map { version =>
+        (0 until 3).map { index =>
+          createTestAddFile(encodedPath = s"file-$version-$index"): Action
+        }.toList
+      }
+      val commits = Seq(2L, 0L, 1L).zip(expected).map { case (version, actions) =>
+        val path = FileNames.unsafeDeltaFile(deltaLog.logPath, version)
+        deltaLog.store.write(path, actions.iterator.map(_.json), overwrite = false, hadoopConf)
+        SingleCommit(deltaLog, version, fs.getFileStatus(path))
+      }
+
+      val actual = if (logCommitsOnly) {
+        DeltaFileProviderUtils.parallelReadAndParseLogCommitsAsSeqUnsafe(spark, commits)
+      } else {
+        DeltaFileProviderUtils.parallelReadAndParseDeltaFilesAsSeq(spark, commits)
+      }
+
+      assert(actual.map(_.toList) === expected)
+    }
+  }
+
   test("getActionsIterator is rewindable and replays the same actions") {
     withTable("amt_rewind") {
       val deltaLog = createLogCommitTable("amt_rewind", numVersions = 1)

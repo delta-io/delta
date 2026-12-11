@@ -113,7 +113,7 @@ object DeltaFileProviderUtils extends DeltaLogging {
       spark: SparkSession,
       commits: Seq[DeltaSingleCommit]): Seq[Seq[Action]] =
     parallelReadDeltaFiles(spark, commits) { commit =>
-      commit.getActionsIterator().processAndClose(_.toSeq)
+      commit.getActionsIterator().processAndClose(_.toList)
     }
 
   /**
@@ -123,7 +123,8 @@ object DeltaFileProviderUtils extends DeltaLogging {
       spark: SparkSession,
       commits: Seq[DeltaSingleCommit]): Seq[Seq[Action]] =
     parallelReadDeltaFiles(spark, commits) { commit =>
-      commit.asInstanceOf[SingleCommit].getLogCommitActionsIteratorUnsafe().processAndClose(_.toSeq)
+      commit.asInstanceOf[SingleCommit].getLogCommitActionsIteratorUnsafe()
+        .processAndClose(_.toList)
     }
 
   /**
