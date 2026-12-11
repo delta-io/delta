@@ -458,11 +458,9 @@ trait CDCReaderBase extends DeltaLogging {
           //    is nullable=false.
           // d) read schema should not contain a field that is nullable=false and that the
           //    metadata schema lacks: data written with the metadata schema has no value for it.
-          SchemaUtils.isReadCompatible(
-            existingSchema = metadata.schema,
-            readSchema = readSchemaSnapshot.schema,
-            forbidTightenNullability = true,
-            forbidAddedNotNullFields = true)
+          isEarlierVersionSchemaReadCompatible(
+            versionSchema = metadata.schema,
+            readSchema = readSchemaSnapshot.schema)
         } else {
           // If the metadata is POST the read schema version, which can happen due to time-travel
           // or simply a divergence between analyzed version and the actual latest
@@ -519,6 +517,22 @@ trait CDCReaderBase extends DeltaLogging {
     }
   }
 
+  /**
+   * Whether data of an earlier version, written with `versionSchema`, can be read with
+   * `readSchema`. A NOT NULL field that only the read schema has is rejected because that data
+   * has no value for it. A version without columns is exempt because it has no data: a table that
+   * is created without columns and gets its schema in a later commit is such a case.
+   */
+  private def isEarlierVersionSchemaReadCompatible(
+      versionSchema: StructType,
+      readSchema: StructType): Boolean = {
+    SchemaUtils.isReadCompatible(
+      existingSchema = versionSchema,
+      readSchema = readSchema,
+      forbidTightenNullability = true,
+      forbidAddedNotNullFields = versionSchema.nonEmpty)
+  }
+
   /** Tracks whether a partition schema change happens on a non-empty table. */
   protected class CdfPartitionSchemaTracker(
       startPartitionColumns: Seq[String],
@@ -571,11 +585,9 @@ trait CDCReaderBase extends DeltaLogging {
     }
     compatibleColumnMapping && {
       if (metadataAtOrBeforeReadVersion) {
-        SchemaUtils.isReadCompatible(
-          existingSchema = metadata.schema,
-          readSchema = readSchemaSnapshot.schema,
-          forbidTightenNullability = true,
-          forbidAddedNotNullFields = true)
+        isEarlierVersionSchemaReadCompatible(
+          versionSchema = metadata.schema,
+          readSchema = readSchemaSnapshot.schema)
       } else {
         SchemaUtils.isReadCompatible(
           existingSchema = readSchemaSnapshot.schema,
