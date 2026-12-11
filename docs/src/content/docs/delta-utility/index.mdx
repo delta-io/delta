@@ -46,8 +46,6 @@ You can remove files no longer referenced by a Delta table and are older than th
 
     VACUUM delta.`/data/events/`
 
-    VACUUM delta.`/data/events/` RETAIN 100 HOURS  -- vacuum files not required by versions more than 100 hours old
-
     VACUUM eventsTable DRY RUN    -- do dry run to get the list of files to be deleted
 
     VACUUM eventsTable USING INVENTORY inventoryTable  —- vacuum files based on a provided reservoir of files as a delta table
@@ -64,9 +62,7 @@ You can remove files no longer referenced by a Delta table and are older than th
     deltaTable = DeltaTable.forPath(spark, pathToTable)  # path-based tables, or
     deltaTable = DeltaTable.forName(spark, tableName)    # Hive metastore-based tables
 
-    deltaTable.vacuum()        # vacuum files not required by versions older than the default retention period
-
-    deltaTable.vacuum(100)     # vacuum files not required by versions more than 100 hours old
+    deltaTable.vacuum()        # vacuum files not required by versions older than the table's retention threshold
     ```
   
   </TabItem>
@@ -77,9 +73,7 @@ You can remove files no longer referenced by a Delta table and are older than th
 
     val deltaTable = DeltaTable.forPath(spark, pathToTable)
 
-    deltaTable.vacuum()        // vacuum files not required by versions older than the default retention period
-
-    deltaTable.vacuum(100)     // vacuum files not required by versions more than 100 hours old
+    deltaTable.vacuum()        // vacuum files not required by versions older than the table's retention threshold
     ```
   
   </TabItem>
@@ -91,13 +85,20 @@ You can remove files no longer referenced by a Delta table and are older than th
 
     DeltaTable deltaTable = DeltaTable.forPath(spark, pathToTable);
 
-    deltaTable.vacuum();        // vacuum files not required by versions older than the default retention period
-
-    deltaTable.vacuum(100);     // vacuum files not required by versions more than 100 hours old
+    deltaTable.vacuum();        // vacuum files not required by versions older than the table's retention threshold
     ```
   
   </TabItem>
 </Tabs>
+
+<Aside type="note">
+  The retention threshold is the table property `delta.deletedFileRetentionDuration`
+  (7 days by default). In Delta Lake 4.1.0 and above, by default a retention value
+  passed to `VACUUM ... RETAIN n HOURS` or `DeltaTable.vacuum(retentionHours)` is
+  ignored unless it rounds to 0 hours. A warning is logged and the table property
+  is used instead. To change the retention period, set the table property with
+  `ALTER TABLE ... SET TBLPROPERTIES`. See [Data retention](/delta-batch/#data-retention).
+</Aside>
 
 <Aside type="note">
   When using `VACUUM`, to configure Spark to delete files in parallel (based on
