@@ -395,7 +395,7 @@ The root manifest contains entries of the following types:
 | 3 | `sequence_number` | Long | Optional | Data sequence number. Inherited when null and status=ADDED. |
 | 4 | `file_sequence_number` | Long | Optional | File sequence number (when file was physically added). Inherited when null and status=ADDED. |
 | 5 | `dv_snapshot_id` | Long | Optional | Snapshot ID where DV was added or updated. Null when no DV. |
-| 142 | `first_row_id` | Long | Optional | Starting row ID for this file (DATA) or manifest (DATA_MANIFEST) |
+| 142 | `first_row_id` | Long | Optional | Starting row ID for this file (DATA) or manifest (DATA_MANIFEST). Inherited when null and the entry is live (see [Inheritance](#inheritance)). |
 | 6 | `deleted_positions` | Binary | Optional | Bitmap of positions deleted in this commit (DATA_MANIFEST only, for CDF) |
 | 7 | `replaced_positions` | Binary | Optional | Bitmap of positions replaced in this commit (DATA_MANIFEST only, for CDF) |
 
@@ -424,10 +424,12 @@ Non-live entries are transient: they are dropped in the next manifest commit tha
 The fields that support inheritance:
 
 - **`snapshot_id`**: Inherited when null.
-- **`sequence_number`**: Inherited when null and status is `ADDED`.
-- **`file_sequence_number`**: Inherited when null and status is `ADDED`.
-- **`first_row_id`**: Inherited when null.
+- **`sequence_number`**: Inherited when null and status is `ADDED`. Writers must write a non-null `sequence_number` for every entry whose status is not `ADDED`. In this RFC `MODIFIED` only records a deletion vector update, which does not change the data sequence number. Iceberg also inherits it for entries `MODIFIED` by adding a column file, which this RFC does not support.
+- **`file_sequence_number`**: Inherited when null and status is `ADDED`. Writers must write a non-null `file_sequence_number` for every entry whose status is not `ADDED`.
+- **`first_row_id`**: Inherited when null and the entry is live (`ADDED`, `EXISTING`, or `MODIFIED`). Following [First Row ID Inheritance](https://iceberg.apache.org/spec/#first-row-id-inheritance), a null `first_row_id` on a live `DATA` entry resolves to the `DATA_MANIFEST` entry's `first_row_id` plus the sum of `record_count` of every earlier live `DATA` entry in the leaf manifest that also has a null `first_row_id`. `DELETED` and `REPLACED` entries are not assigned a row ID and do not count toward the sum. Liveness is the entry's own status, so entries marked in `manifest_info.dv` still count and marking an entry does not change the row IDs of later entries. Writers must write the resolved `first_row_id` on every `EXISTING` and `MODIFIED` entry.
 - **`dv_snapshot_id`**: Not inherited. Null means no DV is present.
+
+When a writer assigns `first_row_id` to a new `DATA_MANIFEST` entry, it must reserve at least the sum of `record_count` of the live `DATA` entries with a null `first_row_id` in that leaf manifest, and `rowIdHighWaterMark` moves past the reserved range. Otherwise the next leaf's range can overlap this one. `added_rows_count + existing_rows_count + modified_rows_count` from `manifest_info` is a valid reservation when those counts are computed by entry status, including entries marked in the MDV.
 
 Root manifest entries must always have explicit (non-null) tracking values since there is nothing above them to inherit from.
 
