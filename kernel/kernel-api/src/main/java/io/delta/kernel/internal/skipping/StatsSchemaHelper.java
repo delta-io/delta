@@ -397,7 +397,7 @@ public class StatsSchemaHelper {
     Column physicalColumn = logicalToPhysicalColumn.get(column);
     // Use binary stats if collation is not specified or if it is the default Spark collation.
     if (collationIdentifier.isPresent()
-        && collationIdentifier.get() != CollationIdentifier.SPARK_UTF8_BINARY) {
+        && !collationIdentifier.get().isSparkUTF8BinaryCollation()) {
       // Collation-aware stats are stored under `statsWithCollation.collationName.statType`.
       return getChildColumn(
           physicalColumn,

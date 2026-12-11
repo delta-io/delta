@@ -1654,6 +1654,52 @@ class ScanSuite extends AnyFunSuite with TestUtils
   val unicode = CollationIdentifier.fromString("ICU.UNICODE.75.1")
   val unicodeString = new StringType(unicode)
 
+  testSkipping(
+    "data skipping - SPARK.UTF8_BINARY collation created from its name",
+    """{"a": "m"}""",
+    hits = Seq(
+      new Predicate(
+        "=",
+        col("a"),
+        ofString("m"),
+        CollationIdentifier.fromString("SPARK.UTF8_BINARY")),
+      new Predicate(
+        "NOT",
+        new Predicate(
+          "=",
+          col("a"),
+          ofString("a"),
+          CollationIdentifier.fromString("SPARK.UTF8_BINARY")))),
+    misses = Seq(
+      new Predicate(
+        "<",
+        col("a"),
+        ofString("m"),
+        CollationIdentifier.fromString("SPARK.UTF8_BINARY")),
+      new Predicate(
+        "NOT",
+        new Predicate(
+          "=",
+          col("a"),
+          ofString("m"),
+          CollationIdentifier.fromString("SPARK.UTF8_BINARY")))))
+
+  testSkipping(
+    "data skipping - NOT over a comparison with a collation that has no version",
+    """{"a": "m"}""",
+    hits = Seq(
+      new Predicate(
+        "NOT",
+        new Predicate("=", col("a"), ofString("m"), CollationIdentifier.fromString("ICU.UNICODE"))),
+      new Predicate(
+        "NOT",
+        new Predicate(
+          "IS NOT DISTINCT FROM",
+          col("a"),
+          ofString("m"),
+          CollationIdentifier.fromString("ICU.UNICODE")))),
+    misses = Seq())
+
   test("partition pruning - predicates with SPARK.UTF8_BINARY on partition column") {
     Seq(true, false).foreach { createCheckpoint =>
       Seq(
