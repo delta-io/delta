@@ -132,7 +132,7 @@ FLINK_VERSIONS: Dict[str, FlinkVersionSpec] = {
 
 # The default Spark version
 # This is intentionally hardcoded here to explicitly test the default version.
-DEFAULT_SPARK = "4.2.0"
+DEFAULT_SPARK = "4.3.0"
 
 # The default Flink version. This is intentionally hardcoded to test the default version.
 DEFAULT_FLINK = "2.3.0"
