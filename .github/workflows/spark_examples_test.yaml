@@ -1,21 +1,41 @@
+# Path filtering lives in the `changes` job, not in `on:`. A workflow skipped by a trigger path
+# filter never reports its checks, so a required check would block the PR forever, while a job
+# skipped via `if:` counts as passing. This workflow always starts, skips its jobs when no
+# relevant file changed, and "Spark Examples Test Gate" is the only check to mark as required.
 name: "Delta Spark Publishing and Examples"
 on:
   push:
     branches: [master, branch-*]
-    paths-ignore:
-      - '**.md'
-      - '**.txt'
   pull_request:
     branches: [master, branch-*]
-    paths-ignore:
-      - '**.md'
-      - '**.txt'
 jobs:
+  # Reproduces the former trigger-level `paths-ignore` filter (see top of file).
+  changes:
+    name: "Detect changes"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
+        with:
+          fetch-depth: 0
+      - name: Detect changes
+        id: detect
+        uses: ./.github/actions/detect-changes
+        with:
+          paths-ignore: |
+            **.md
+            **.txt
+
   # Generate Spark versions matrix from CrossSparkVersions.scala
   # This workflow tests against released versions only (no snapshots)
   generate-matrix:
     name: "Generate Released Spark Versions Matrix"
     runs-on: ubuntu-24.04
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     outputs:
       spark_versions: ${{ steps.generate.outputs.spark_versions }}
     steps:
@@ -122,3 +142,23 @@ jobs:
             ~/.ivy2
             ~/.cache/coursier
           key: ${{ steps.sbt-cache.outputs.cache-primary-key }}
+
+  # The single stable check for branch protection: fails if any job failed or was cancelled;
+  # skipped jobs (no relevant changes) pass.
+  gate:
+    name: "Spark Examples Test Gate"
+    runs-on: ubuntu-24.04
+    needs: [changes, generate-matrix, test]
+    if: always()
+    permissions: {}
+    steps:
+      - name: Check job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS"
+          failed="$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key' <<< "$NEEDS")"
+          if [[ -n "$failed" ]]; then
+            echo "::error::Failed or cancelled jobs: ${failed//$'\n'/, }"
+            exit 1
+          fi

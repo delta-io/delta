@@ -1,0 +1,54 @@
+name: "Detect relevant changes"
+description: >-
+  Decides whether a workflow's test jobs should run, using the same globs that used to be a
+  trigger-level `paths` / `paths-ignore` filter. Workflows always start and skip their jobs
+  instead, so the per-workflow gate check is always reported. Set exactly one of `paths` or
+  `paths-ignore` (one glob per line). Requires a checkout with full history (fetch-depth: 0).
+  Fails safe: run=true whenever the changed files can't be determined.
+
+inputs:
+  paths:
+    description: Globs as in `on.<event>.paths` (later `!` globs exclude). One per line.
+    required: false
+    default: ''
+  paths-ignore:
+    description: Globs as in `on.<event>.paths-ignore`. One per line.
+    required: false
+    default: ''
+
+outputs:
+  run:
+    description: "'true' if the test jobs should run, else 'false'."
+    value: ${{ steps.detect.outputs.run }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Detect changes
+      id: detect
+      shell: bash
+      env:
+        PATHS: ${{ inputs.paths }}
+        PATHS_IGNORE: ${{ inputs.paths-ignore }}
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PUSH_BEFORE: ${{ github.event.before }}
+        PUSH_AFTER: ${{ github.sha }}
+      run: |
+        if [[ -n "$PATHS" && -z "$PATHS_IGNORE" ]]; then
+          mode=paths; globs="$PATHS"
+        elif [[ -z "$PATHS" && -n "$PATHS_IGNORE" ]]; then
+          mode=paths-ignore; globs="$PATHS_IGNORE"
+        else
+          echo "::error::Set exactly one of 'paths' or 'paths-ignore'"
+          exit 1
+        fi
+        args=()
+        while IFS= read -r g; do
+          g="${g#"${g%%[![:space:]]*}"}"  # trim leading whitespace
+          g="${g%"${g##*[![:space:]]}"}"  # trim trailing whitespace
+          if [[ -n "$g" ]]; then args+=("$g"); fi
+        done <<< "$globs"
+        echo "Mode: $mode; globs: ${args[*]}"
+        bash "$GITHUB_ACTION_PATH/detect-changes.sh" "$mode" "${args[@]}"
