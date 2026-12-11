@@ -639,9 +639,7 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     // Substitute only the I/O boundary; use the real table manager and CDC stream.
     DeltaV2TableManager tableManager =
         new DeltaV2TableManagerImpl(
-            new Path(tablePath),
-            ScalaUtils.toScalaMap(Collections.<String, String>emptyMap()),
-            Option.empty()) {
+            new Path(tablePath), ScalaUtils.toScalaMap(Collections.<String, String>emptyMap())) {
           @Override
           public LogStore createLogStore(SparkSession session) {
             return store;
