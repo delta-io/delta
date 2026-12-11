@@ -692,16 +692,7 @@ class DeltaLog private(
   def assertTableFeaturesMatchMetadata(
       targetProtocol: Protocol,
       targetMetadata: Metadata): Unit = {
-    if (!targetProtocol.supportsReaderFeatures && !targetProtocol.supportsWriterFeatures) return
-
-    val protocolEnabledFeatures = targetProtocol.writerFeatureNames
-      .flatMap(TableFeature.featureNameToFeature)
-    val activeFeatures =
-      Protocol.extractAutomaticallyEnabledFeatures(spark, targetMetadata, targetProtocol)
-    val activeButNotEnabled = activeFeatures.diff(protocolEnabledFeatures)
-    if (activeButNotEnabled.nonEmpty) {
-      throw DeltaErrors.tableFeatureMismatchException(activeButNotEnabled.map(_.name))
-    }
+    DeltaLog.assertTableFeaturesMatchMetadata(spark, targetProtocol, targetMetadata)
   }
 
   def protocolRead(protocol: Protocol): Unit = {
@@ -1376,6 +1367,30 @@ object DeltaLog extends DeltaLogging {
     val metadata = snapshot.metadata
     if (DeltaConfigs.IS_APPEND_ONLY.fromMetaData(metadata)) {
       throw DeltaErrors.modifyAppendOnlyTableException(metadata.name)
+    }
+  }
+
+  /**
+   * Asserts that the protocol lists every table feature that the metadata makes active. It takes
+   * the session instead of a [[DeltaLog]], so that a caller without one, such as a reader of a
+   * V2 snapshot, can run the same check.
+   *
+   * A mismatch shouldn't happen when the table has gone through a proper write process because we
+   * require all active features during writes. However, other clients may void this guarantee.
+   */
+  private[delta] def assertTableFeaturesMatchMetadata(
+      spark: SparkSession,
+      targetProtocol: Protocol,
+      targetMetadata: Metadata): Unit = {
+    if (targetProtocol.supportsReaderFeatures || targetProtocol.supportsWriterFeatures) {
+      val protocolEnabledFeatures = targetProtocol.writerFeatureNames
+        .flatMap(TableFeature.featureNameToFeature)
+      val activeFeatures =
+        Protocol.extractAutomaticallyEnabledFeatures(spark, targetMetadata, targetProtocol)
+      val activeButNotEnabled = activeFeatures.diff(protocolEnabledFeatures)
+      if (activeButNotEnabled.nonEmpty) {
+        throw DeltaErrors.tableFeatureMismatchException(activeButNotEnabled.map(_.name))
+      }
     }
   }
 
