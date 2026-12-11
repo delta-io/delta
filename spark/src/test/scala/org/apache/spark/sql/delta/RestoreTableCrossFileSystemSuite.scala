@@ -190,4 +190,65 @@ class RestoreTableCrossFileSystemSuite
       }
     }
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // Regression tests: behaviour that worked before the fix and must not change.
+  // ---------------------------------------------------------------------------------------------
+
+  test("restore a shallow clone on the same file system as its source") {
+    withTempDir { sourceDir =>
+      withTempDir { cloneDir =>
+        val source = sourceDir.getCanonicalPath
+        val clone = cloneDir.getCanonicalPath
+        createSourceTable(source)
+        shallowClone(source, clone)
+        assert(dataFileSchemes(clone) === Set("file"))
+
+        sql(s"DELETE FROM delta.`$clone` WHERE id = 1")
+        restore(clone, 0)
+
+        checkAnswer(readTable(clone), spark.range(10).toDF())
+      }
+    }
+  }
+
+  test("restore to a version with a missing data file fails") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      createSourceTable(path)
+      val files = DeltaLog.forTable(spark, path).update().allFiles.collect()
+      assert(files.length === 2)
+      assert(dataFileSchemes(path) === Set("<relative>"))
+      sql(s"DELETE FROM delta.`$path`")
+      val missingFile = localFile(dir, files.head)
+      assert(missingFile.delete())
+
+      val e = intercept[IllegalArgumentException] {
+        restore(path, 0)
+      }
+      assert(e.getMessage.contains("Not all files from version 0 are available"))
+      assert(e.getMessage.contains(files.head.path))
+      assert(!e.getMessage.contains(files.last.path))
+      assert(DeltaLog.forTable(spark, path).update().version === 1)
+    }
+  }
+
+  test(s"restore to a version with a missing data file with ${SQLConf.IGNORE_MISSING_FILES.key}") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      createSourceTable(path)
+      val files = DeltaLog.forTable(spark, path).update().allFiles.collect()
+      assert(files.length === 2)
+      sql(s"DELETE FROM delta.`$path`")
+      assert(localFile(dir, files.head).delete())
+
+      withSQLConf(SQLConf.IGNORE_MISSING_FILES.key -> "true") {
+        restore(path, 0)
+        // Both files are restored to the log, but scans skip the missing one. `collect()` and not
+        // `count()`, which Delta can answer from the file statistics without reading the files.
+        assert(DeltaLog.forTable(spark, path).update().numOfFiles === 2)
+        assert(readTable(path).collect().length === 5)
+      }
+    }
+  }
 }
