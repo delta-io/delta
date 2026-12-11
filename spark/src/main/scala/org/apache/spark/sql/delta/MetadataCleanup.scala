@@ -96,8 +96,6 @@ trait MetadataCleanup extends DeltaLogging {
 
   /**
    * Whether `snapshot` belongs to a table that supports AMT, whether AMT writes are on or not.
-   * Preview tables are included because the AMT metadata cleanup is compatible with preview
-   * tables as well.
    */
   protected def isAMTSupported(snapshot: Snapshot): Boolean =
     AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)
@@ -108,7 +106,7 @@ trait MetadataCleanup extends DeltaLogging {
       catalogTableOpt: Option[CatalogTable] = None,
       deltaRetentionMillisOpt: Option[Long] = None,
       cutoffTruncationGranularity: TruncationGranularity = DAY): Unit = {
-    // This classic cleanup never handles AMT tables.
+    // This classic cleanup doesn't handle AMT tables yet.
     if (isAMTSupported(snapshotToCleanup)) return
     if (shouldSkipMetadataCleanupForAMT(snapshotToCleanup)) return
     DeltaErrors.checkCatalogManagedTableOperationAllowed(
