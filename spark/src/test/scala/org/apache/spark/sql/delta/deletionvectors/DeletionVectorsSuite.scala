@@ -299,8 +299,10 @@ class DeletionVectorsSuite extends QueryTest
   // still get skipped (DeltaTableV2 declares V1_BATCH_WRITE), while V2 sinks like noop/Iceberg
   // now correctly flow through PrepareDeltaScan.
   //
-  // All tests below exercise this fix from slightly different angles, with statistics skipping
-  // both enabled and disabled (PrepareDeltaScan then pins the TahoeLogFileIndex instead).
+  // All tests below exercise this fix from slightly different angles. They also run with
+  // statistics skipping disabled, where they failed with the same error for another reason
+  // (https://github.com/delta-io/delta/issues/2443): PrepareDeltaScan left the TahoeLogFileIndex
+  // of every scan unpinned. It now pins it to a snapshot instead of preparing the scan.
   // ---------------------------------------------------------------------------------------------
 
   testWithAndWithoutStatsSkipping("read Delta table with DV, write to Data Source V2") {

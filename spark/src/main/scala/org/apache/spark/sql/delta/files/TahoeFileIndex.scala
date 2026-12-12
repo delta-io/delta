@@ -253,7 +253,8 @@ private[delta] trait TimeTravelFileIndexBridge {
  * A [[TahoeFileIndex]] that generates the list of files from DeltaLog with given partition filters.
  *
  * NOTE: This is NOT a [[TahoeFileIndexWithSnapshotDescriptor]] because we only use
- * [[snapshotAtAnalysis]] for actual data skipping if this is a time travel query.
+ * [[snapshotAtAnalysis]] for actual data skipping if this is a time travel query, or if the index
+ * was pinned to a snapshot (see [[pinSnapshot]]).
  */
 case class TahoeLogFileIndex(
     override val spark: SparkSession,
@@ -292,8 +293,9 @@ case class TahoeLogFileIndex(
     if (isTimeTravelQuery) snapshotAtAnalysis.version else deltaLog.unsafeVolatileSnapshot.version
   }
 
-  // WARNING: These methods are intentionally pinned to the analysis-time snapshot, which may differ
-  // from the one returned by [[getSnapshot]] that we will eventually scan.
+  // WARNING: These methods intentionally use [[snapshotAtAnalysis]]: the snapshot at analysis time,
+  // which may differ from the one returned by [[getSnapshot]] that we will eventually scan, or the
+  // snapshot that this index was pinned to (see [[pinSnapshot]]).
   override def metadata: Metadata = snapshotAtAnalysis.metadata
   override def protocol: Protocol = snapshotAtAnalysis.protocol
   override def dataPath: Path = deltaLog.dataPath
@@ -321,20 +323,7 @@ case class TahoeLogFileIndex(
 
   def getSnapshot: Snapshot = {
     val snapshotToScan = getSnapshotToScan
-    // Always check read compatibility with column mapping tables
-    if (checkSchemaOnRead) {
-      // Ensure that the schema hasn't changed in an incompatible manner since analysis time:
-      // 1. Check logical schema incompatibility
-      // 2. Check column mapping read compatibility. The above check is not sufficient
-      //    when the schema's logical names are not changing but the underlying physical name has
-      //    changed. In this case, the data files cannot be read using the old schema any more.
-      val snapshotSchema = snapshotToScan.metadata.schema
-      if (!SchemaUtils.isReadCompatible(snapshotAtAnalysis.schema, snapshotSchema) ||
-          !DeltaColumnMapping.hasNoColumnMappingSchemaChanges(
-            snapshotToScan.metadata, snapshotAtAnalysis.metadata)) {
-        throw DeltaErrors.schemaChangedSinceAnalysis(snapshotAtAnalysis.schema, snapshotSchema)
-      }
-    }
+    checkReadCompatible(snapshotToScan)
 
     // disallow reading table with empty schema, which we support creating now
     if (snapshotToScan.schema.isEmpty) {
@@ -347,10 +336,43 @@ case class TahoeLogFileIndex(
   }
 
   /**
+   * Throws if the given snapshot, which must not be older than [[snapshotAtAnalysis]], can't be
+   * read with the schema and partition columns at analysis.
+   */
+  private def checkReadCompatible(snapshot: Snapshot): Unit = {
+    // Always check read compatibility with column mapping tables
+    if (checkSchemaOnRead) {
+      // Ensure that the schema hasn't changed in an incompatible manner since analysis time:
+      // 1. Check logical schema and partition column incompatibility
+      // 2. Check column mapping read compatibility. The above check is not sufficient
+      //    when the schema's logical names are not changing but the underlying physical name has
+      //    changed. In this case, the data files cannot be read using the old schema any more.
+      val snapshotSchema = snapshot.metadata.schema
+      if (!SchemaUtils.isReadCompatible(
+            snapshotAtAnalysis.schema,
+            snapshotSchema,
+            newPartitionColumns = snapshot.metadata.partitionColumns,
+            oldPartitionColumns = snapshotAtAnalysis.metadata.partitionColumns) ||
+          !DeltaColumnMapping.hasNoColumnMappingSchemaChanges(
+            snapshot.metadata, snapshotAtAnalysis.metadata)) {
+        throw DeltaErrors.schemaChangedSinceAnalysis(snapshotAtAnalysis.schema, snapshotSchema)
+      }
+    }
+  }
+
+  /**
    * Returns a copy of this index pinned to the given snapshot of its table, e.g. one returned by
    * [[getSnapshot]]. Like a time travel index, the copy lists files from that snapshot every time.
+   * Throws if the snapshot can't be read with the schema and partition columns at analysis.
    */
   def pinSnapshot(snapshot: Snapshot): TahoeLogFileIndex = {
+    // Within a transaction, the snapshot can be older than the one at analysis, if the plan was
+    // analyzed after a later commit: the transaction scans its own snapshot of its table, and the
+    // first snapshot it read of other tables. The check assumes a snapshot that isn't older (e.g.
+    // it would reject a column added since), so skip it then, as the transaction does when
+    // statistics skipping is enabled. Besides, the transaction fails to commit if the schema of
+    // its table changed since it started.
+    if (snapshot.version >= snapshotAtAnalysis.version) checkReadCompatible(snapshot)
     copy(snapshotAtAnalysis = snapshot, isTimeTravelQuery = true)
   }
 
