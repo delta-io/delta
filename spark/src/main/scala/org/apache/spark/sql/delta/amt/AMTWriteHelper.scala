@@ -32,7 +32,7 @@ import org.apache.spark.sql.delta.deletionvectors.ManifestBitmap
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.util.FileNames
+import org.apache.spark.sql.delta.util.{DeltaEncoder, FileNames}
 import org.apache.spark.sql.delta.util.threads.DeltaThreadPool
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
@@ -44,17 +44,25 @@ import org.apache.spark.internal.MDC
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.encoders.encoderFor
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
-import org.apache.spark.sql.catalyst.optimizer.ReplaceUpdateFieldsExpression
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.datasources.OutputWriter
 import org.apache.spark.sql.functions.{col, hash, struct}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.SerializableConfiguration
 
+private[amt] case class AMTEntryTrackingInput(
+    location: String,
+    record_count: Long,
+    tracking: Tracking)
+
 /** Helpers for emitting an inline AMT checkpoint during a commit. */
 object AMTWriteHelper extends DeltaLogging {
+
+  private val entryTrackingInputEncoder = new DeltaEncoder[AMTEntryTrackingInput]
 
   private[amt] case class WrittenRoot(
       contentRoot: ContentRoot,
@@ -572,31 +580,31 @@ object AMTWriteHelper extends DeltaLogging {
     Math.addExact(highWaterMark.getOrElse(RowId.MISSING_HIGH_WATER_MARK), 1L)
 
   /**
-   * Tallies a freshly written leaf's entries into per-status file and row counts in a single pass,
-   * then builds its `(Tracking, ManifestInfo)`. Each entry contributes one file and its physical
-   * `record_count` rows to the count group for its tracking status (ADDED, EXISTING, DELETED,
+   * Tallies a new leaf's typed and encoded entries without decoding partition values or content
+   * statistics, then builds its `(Tracking, ManifestInfo)`. Each entry contributes one
+   * file and its physical `record_count` rows to its status group (ADDED, EXISTING, DELETED,
    * REPLACED, or MODIFIED). It also computes the minimum effective data sequence number over live
    * entries (ADDED, EXISTING, and MODIFIED), starting from the content tree version. A missing
    * sequence number or a leaf with no live entries therefore uses the current snapshot sequence.
    */
   private[amt] def addedTrackingForLeaf(
+      newLeafTracking: NewLeafTracking,
       entries: Seq[DataEntry],
-      newLeafTracking: NewLeafTracking): (Tracking, ManifestInfo) = {
-    // Accumulate per-status file and row counts in a single pass. Plain Long accumulators avoid
-    // allocating an intermediate object per entry.
+      encodedEntries: Option[AMTRows] = None): (Tracking, ManifestInfo) = {
     var addedFiles, existingFiles, deletedFiles, replacedFiles, modifiedFiles = 0
     var addedRows, existingRows, deletedRows, replacedRows, modifiedRows = 0L
     var minSequenceNumber = newLeafTracking.contentTreeVersion
-    entries.foreach { entry =>
-      val rows = entry.record_count
-      require(entry.tracking.first_row_id.isDefined,
-        s"Cannot write AMT leaf entry without a materialized first_row_id: ${entry.location}.")
-      if (Tracking.Status.liveEntryStatuses.contains(entry.tracking.status)) {
-        entry.tracking.sequence_number.foreach { currentEntrySequenceNumber =>
+    def accumulateLeafTracking(location: String, rows: Long, tracking: Tracking): Unit = {
+      if (tracking.first_row_id.isEmpty) {
+        throw SparkException.internalError(
+          s"Cannot write AMT leaf entry without a materialized first_row_id: $location.")
+      }
+      if (Tracking.Status.liveEntryStatuses.contains(tracking.status)) {
+        tracking.sequence_number.foreach { currentEntrySequenceNumber =>
           minSequenceNumber = Math.min(minSequenceNumber, currentEntrySequenceNumber)
         }
       }
-      entry.tracking.status match {
+      tracking.status match {
         case Tracking.Status.Added =>
           addedFiles += 1
           addedRows += rows
@@ -619,6 +627,17 @@ object AMTWriteHelper extends DeltaLogging {
             message = s"Unexpected leaf entry tracking status: $other.",
             data = Map("unknownStatus" -> other))
       }
+    }
+    encodedEntries.foreach { encoded =>
+      val deserialize = encoderFor(entryTrackingInputEncoder.get)
+        .resolveAndBind(toAttributes(encoded.schema)).createDeserializer()
+      encoded.rows.foreach { row =>
+        val entry = deserialize(row)
+        accumulateLeafTracking(entry.location, entry.record_count, entry.tracking)
+      }
+    }
+    entries.foreach { entry =>
+      accumulateLeafTracking(entry.location, entry.record_count, entry.tracking)
     }
     addedTrackingForLeaf(
       addedFileAndRowCount = FileRowCount(addedFiles, addedRows),
@@ -761,28 +780,35 @@ object AMTWriteHelper extends DeltaLogging {
       metadataDir: Path,
       metadata: Metadata,
       protocol: Protocol,
+      newLeafTracking: NewLeafTracking,
       entries: Seq[DataEntry],
-      newLeafTracking: NewLeafTracking): DataManifestEntry = {
+      encodedEntries: Option[AMTRows] = None): DataManifestEntry = {
+    // Validate row IDs and summarize statuses before creating the leaf file.
+    val (tracking, manifestInfo) =
+      addedTrackingForLeaf(newLeafTracking, entries, encodedEntries)
     val leafFile = FileNames.newAMTLeafManifestFile(metadataDir)
-    writeAMTParquet(spark, hadoopConf, leafFile, metadata, protocol, entries.map(_.wrap))
+    writeAMTParquet(
+      spark, hadoopConf, leafFile, metadata, protocol, entries.map(_.wrap),
+      encodedRows = encodedEntries.map { encoded =>
+        DataFrameUtils.ofRows(spark, LocalRelation(toAttributes(encoded.schema), encoded.rows))
+      })
     val fileStatus = fs.getFileStatus(leafFile)
     // A freshly written leaf is always ADDED -- even one holding only tombstones, whose
     // manifest_info still counts the DELETED / REPLACED entries and their rows.
-    val (tracking, manifestInfo) = addedTrackingForLeaf(entries, newLeafTracking)
     DataManifestEntry(
       location = AMTUtils.relativizeLocation(tableRoot.toString, leafFile.toString),
       file_format = AMTSingleAction.FileFormatParquet,
       tracking = tracking,
       // Number of content entries the referenced leaf manifest holds.
-      record_count = entries.size.toLong,
+      record_count = manifestInfo.totalFilesCount,
       file_size_in_bytes = fileStatus.getLen,
       manifest_info = manifestInfo)
   }
 
   /**
    * Writes the root parquet file from a pre-built row set. The rows may be `DATA_MANIFEST` leaf
-   * pointers, root-resident `DATA` entries, or both. Retains the persisted rows when the root is
-   * below the cache threshold, so the post-commit provider can reuse them.
+   * pointers, root-resident `DATA` entries, or both. Below the cache threshold, caches all
+   * persisted root rows for the post-commit provider.
    */
   private[amt] def writeRoot(
       spark: SparkSession,
@@ -793,13 +819,13 @@ object AMTWriteHelper extends DeltaLogging {
       protocol: Protocol,
       rows: Seq[AMTSingleAction],
       version: Long,
-      persistedRows: Option[DataFrame] = None,
-      numPersistedRows: Int = 0): WrittenRoot = {
+      encodedRows: Option[DataFrame] = None,
+      numEncodedRows: Int = 0): WrittenRoot = {
     val rootFile = FileNames.newAMTRootManifestFile(FileNames.amtMetadataDirPath(tableRoot))
     val cachedRootRows = writeAMTParquet(
       spark, hadoopConf, rootFile, metadata, protocol, rows,
-      persistedRows = persistedRows,
-      cacheRows = AMTUtils.shouldCacheRootRows(spark, rows.size.toLong + numPersistedRows))
+      encodedRows = encodedRows,
+      cacheRows = AMTUtils.shouldCacheRootRows(spark, rows.size.toLong + numEncodedRows))
     val status = fs.getFileStatus(rootFile)
     WrittenRoot(
       contentRoot = ContentRoot(
@@ -848,13 +874,13 @@ object AMTWriteHelper extends DeltaLogging {
       metadata: Metadata,
       protocol: Protocol,
       rows: Seq[AMTSingleAction],
-      persistedRows: Option[DataFrame] = None,
+      encodedRows: Option[DataFrame] = None,
       cacheRows: Boolean = false): Option[AMTRows] = {
     import org.apache.spark.sql.delta.implicits._
     val withPartition = AMTPartitionValues.forWrite(
       spark.createDataset(rows).toDF(), metadata.partitionSchema)
     val encoded = AMTContentStats.forWrite(withPartition, metadata, protocol)
-    val df = persistedRows.map(encoded.unionByName(_)).getOrElse(encoded)
+    val df = encodedRows.map(encoded.unionByName(_)).getOrElse(encoded)
     val persistedSchema = AMTSingleAction.persistedSchema(metadata, protocol)
     val onDriver = spark.sessionState.conf.getConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER)
     // A driver write and the root cache need the persisted rows on the driver.
@@ -882,11 +908,7 @@ object AMTWriteHelper extends DeltaLogging {
    * `LocalRelation`. With `copyRows`, each row is an `UnsafeRow` copy, which the root cache keeps.
    */
   private def persistedLocalRelation(df: DataFrame, copyRows: Boolean): Option[LocalRelation] = {
-    // `existingRootRowsToDF` resets tracking via `withField`, which creates unevaluable
-    // `UpdateFields` expressions. `ConvertToLocalRelation` skips projects containing them,
-    // so expand these expressions to avoid falling back to regular Spark execution.
-    val evaluable = ReplaceUpdateFieldsExpression(df.queryExecution.analyzed)
-    val converted = AMTUtils.convertToLocalRelationFully(evaluable)
+    val converted = AMTUtils.convertToLocalRelationFully(df.queryExecution.analyzed)
     deltaAssert(
       converted.isInstanceOf[LocalRelation],
       name = "amtManifestRowsMustFoldToLocalRelation",
