@@ -24,7 +24,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.delta.skipping.clustering.{ClusteredTableUtils, ClusteringColumnInfo}
 import org.apache.spark.sql.delta.ClassicColumnConversions._
-import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, DeltaTableUtils}
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, DeltaTableUtils, TypeWideningMetadata}
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata}
 import org.apache.spark.sql.delta.expressions.DecodeNestedZ85EncodedVariant
@@ -49,7 +49,7 @@ import org.apache.spark.sql.execution.datasources.VariantMetadata
 import org.apache.spark.sql.expressions.SparkUserDefinedFunction
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{AtomicType, BooleanType, CalendarIntervalType, DataType, DateType, LongType, NumericType, StringType, StructField, StructType, TimestampNTZType, TimestampType, VariantType}
+import org.apache.spark.sql.types.{AtomicType, BooleanType, CalendarIntervalType, DataType, DateType, DoubleType, FloatType, LongType, NumericType, StringType, StructField, StructType, TimestampNTZType, TimestampType, VariantType}
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
 
 /**
@@ -326,6 +326,16 @@ trait DataSkippingReaderBase
 
 
   /**
+   * Whether `field` was widened from FLOAT to DOUBLE.
+   */
+  private def hasFloatToDoubleTypeChange(field: StructField): Boolean =
+    TypeWideningMetadata.fromField(field).exists { metadata =>
+      metadata.typeChanges.exists { change =>
+        change.fromType == FloatType && change.toType == DoubleType
+      }
+    }
+
+  /**
    * Returns an expression to access the given statistics for a specific column, or None if that
    * stats column does not exist.
    *
@@ -393,8 +403,22 @@ trait DataSkippingReaderBase
             .map(statsSchema(_))
 
           // If all that succeeds, return the new stats column and the corresponding data types.
-          statsFieldOpt.map(statsField =>
-            (statCol.getField(statsField.name), statsField.dataType, tableFieldOpt.get.dataType))
+          statsFieldOpt.flatMap { statsField =>
+            // FLOAT stats written before widening to DOUBLE use shortest-decimal FLOAT formatting
+            // and don't round-trip to the exact DOUBLE values. File stats don't record whether
+            // they were written before or after widening, so no single type parses both exactly.
+            // Conservatively treat min/max stats as unavailable for these columns.
+            val unsafeMinMaxStats =
+              (pathToStatType.head == MIN || pathToStatType.head == MAX) &&
+                !statsField.dataType.isInstanceOf[StructType] &&
+                tableFieldOpt.exists(hasFloatToDoubleTypeChange)
+            if (unsafeMinMaxStats) {
+              None
+            } else {
+              Some((statCol.getField(statsField.name), statsField.dataType,
+                tableFieldOpt.get.dataType))
+            }
+          }
 
         // Propagate failure if the above match failed (or if already None)
         case _ => None
