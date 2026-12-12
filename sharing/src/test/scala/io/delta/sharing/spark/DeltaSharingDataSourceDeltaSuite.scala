@@ -1556,22 +1556,10 @@ trait DeltaSharingDataSourceDeltaSuiteBase
                 .table(deltaTableName)
                 .filter(col("id").mod(10) > 5)
 
-            if (!skippingEnabled) {
-              def assertError(dataFrame: DataFrame): Unit = {
-                val ex = intercept[IllegalArgumentException] {
-                  dataFrame.collect()
-                }
-                assert(ex.getMessage contains
-                  "Cannot work with a non-pinned table snapshot of the TahoeFileIndex")
-              }
-              assertError(sharingDf)
-              assertError(filteredDeltaDf)
-            } else {
             checkAnswer(sharingDf, deltaDf)
             assert(sharingDf.count() > 0)
             checkAnswer(filteredSharingDf, filteredDeltaDf)
             assert(filteredSharingDf.count() > 0)
-            }
           }
 
           val additionalConfigs = Map(

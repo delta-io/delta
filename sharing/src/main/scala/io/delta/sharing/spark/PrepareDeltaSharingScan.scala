@@ -67,9 +67,9 @@ class PrepareDeltaSharingScan(override val spark: SparkSession) extends PrepareD
     }
   }
 
-  // Just return the plan if statistics based skipping is off.
-  // It will fall back to just partition pruning at planning time.
-  // When data skipping is disabled, just convert Delta sharing scans to normal tahoe scans.
+  // When statistics based skipping is disabled, just convert Delta sharing scans to normal tahoe
+  // scans, pinned to their snapshot like the Delta scans in `PrepareDeltaScan`. They fall back to
+  // just partition pruning at planning time.
   // NOTE: File skipping is only disabled on the client, so we still pass filters to the server.
   override protected def prepareDeltaScanWithoutFileSkipping(plan: LogicalPlan): LogicalPlan = {
     plan.transformDown {
@@ -80,7 +80,7 @@ class PrepareDeltaSharingScan(override val spark: SparkSession) extends PrepareD
         }
         logInfo(s"Classified filters: partition: $partitionFilters, data: $dataFilters")
         val fileIndex = sharingIndex.asTahoeFileIndex(partitionFilters, dataFilters)
-        SqlDeltaTableUtils.replaceFileIndex(scan, fileIndex)
+        SqlDeltaTableUtils.replaceFileIndex(scan, fileIndex.pinSnapshot(fileIndex.getSnapshot))
     }
   }
 
