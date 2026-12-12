@@ -314,8 +314,6 @@ abstract class CloneTableBase(
     }
 
     val filteredConfiguration = clonedMetadata.configuration
-      // Coordinated Commit configurations are never copied over to the target table.
-      .filterKeys(!CoordinatedCommitsUtils.TABLE_PROPERTY_KEYS.contains(_))
       // ICT enablement provenance info refers to the source's log. The commit re-derives it for
       // the target (see InCommitTimestampUtils.getUpdatedMetadataWithICTEnablementInfo).
       .filterKeys(!InCommitTimestampUtils.ENABLEMENT_INFO_PROPERTY_KEYS.contains(_))
@@ -353,37 +351,16 @@ abstract class CloneTableBase(
   }
 
   /**
-   * Priority of Coordinated Commits configurations:
-   *   - When CLONE into a new table, explicit command specification takes precedence over default
-   *     SparkSession configurations.
-   *   - When CLONE into an existing table, use the existing table's configurations.
-   */
-  private def determineCoordinatedCommitsConfigurations(
-      spark: SparkSession,
-      targetSnapshot: SnapshotDescriptor,
-      validatedOverrides: Map[String, String]): Map[String, String] = {
-    if (tableExists(targetSnapshot)) {
-      CoordinatedCommitsUtils.getExplicitCCConfigurations(targetSnapshot.metadata.configuration)
-    } else {
-      if (validatedOverrides.nonEmpty) {
-        validatedOverrides
-      } else {
-        CoordinatedCommitsUtils.getDefaultCCConfigurations(spark)
-      }
-    }
-  }
-
-  /**
    * Helper function to determine [[UCCommitCoordinatorClient.UC_TABLE_ID_KEY]]
    * for the target table.
    */
-  private def determineCatalogManagedUCTableId(
+  private def determineCatalogManagedTargetIdentity(
       targetSnapshot: SnapshotDescriptor): Map[String, String] = {
     // For REPLACE TABLE command, extract the UC table ID from the target table
     // if it exists.
     if (tableExists(targetSnapshot)) {
       targetSnapshot.metadata.configuration.filter { case (k, _) =>
-        k == UCCommitCoordinatorClient.UC_TABLE_ID_KEY
+          k == UCCommitCoordinatorClient.UC_TABLE_ID_KEY
       }
     } else {
       Map.empty
@@ -400,22 +377,12 @@ abstract class CloneTableBase(
     var metadata = prepareSourceMetadata(targetSnapshot, opName)
     val validatedConfigurations = DeltaConfigs.validateConfigurations(tablePropertyOverrides)
 
-    // Finalize Coordinated Commits configurations for the target
-    val coordinatedCommitsConfigurationOverrides =
-      CoordinatedCommitsUtils.getExplicitCCConfigurations(validatedConfigurations)
-    val validatedConfigurationsWithoutCoordinatedCommits =
-      validatedConfigurations -- coordinatedCommitsConfigurationOverrides.keys
-    val finalCoordinatedCommitsConfigurations = determineCoordinatedCommitsConfigurations(
-      spark,
-      targetSnapshot,
-      coordinatedCommitsConfigurationOverrides)
-    val finalCatalogManagedMetadata = finalCoordinatedCommitsConfigurations ++
-      determineCatalogManagedUCTableId(targetSnapshot)
+    val finalCatalogManagedMetadata = determineCatalogManagedTargetIdentity(targetSnapshot)
 
-    // Merge source configuration, table property overrides and coordinated-commits configurations.
+    // Merge source configuration, table property overrides, and target catalog-managed identity.
     metadata = metadata.copy(configuration =
       metadata.configuration ++
-        validatedConfigurationsWithoutCoordinatedCommits ++
+        validatedConfigurations ++
         finalCatalogManagedMetadata)
     // An existing target keeps its AMT property, as it keeps the AMT feature in its protocol. Else
     // a RESTORE to a version before the upgrade, or a REPLACE CLONE, turns AMT writes off.

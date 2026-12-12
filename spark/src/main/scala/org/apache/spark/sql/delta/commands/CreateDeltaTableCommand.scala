@@ -594,31 +594,6 @@ case class CreateDeltaTableCommand(
 
 
   /**
-   * When creating an external table in a location where some table already existed, we make sure
-   * that the specified table properties match the existing table properties. Since Coordinated
-   * Commits is not designed to be overridden, we should not error out if the command omits these
-   * properties. If the existing table has Coordinated Commits enabled, we also do not error out if
-   * the command omits the ICT properties, which are the dependencies for Coordinated Commits.
-   */
-  private def filterCoordinatedCommitsProperties(
-      existingProperties: Map[String, String],
-      tableProperties: Map[String, String]): Map[String, String] = {
-    var filteredExistingProperties = existingProperties
-    val overridingCCConfs = CoordinatedCommitsUtils.getExplicitCCConfigurations(tableProperties)
-    val existingCCConfs = CoordinatedCommitsUtils.getExplicitCCConfigurations(existingProperties)
-    if (existingCCConfs.nonEmpty && overridingCCConfs.isEmpty) {
-      filteredExistingProperties --= CoordinatedCommitsUtils.TABLE_PROPERTY_KEYS
-      val overridingICTConfs = CoordinatedCommitsUtils.getExplicitICTConfigurations(tableProperties)
-      val existingICTConfs = CoordinatedCommitsUtils.getExplicitICTConfigurations(
-        existingProperties)
-      if (existingICTConfs.nonEmpty && overridingICTConfs.isEmpty) {
-        filteredExistingProperties --= CoordinatedCommitsUtils.ICT_TABLE_PROPERTY_KEYS
-      }
-    }
-    filteredExistingProperties
-  }
-
-  /**
    * Schema diffs for CREATE TABLE over an existing location. Always compare field order.
    * Fail CREATE on an order mismatch only when the flag is on; otherwise log a usage event.
    * A bug in the check must not fail CREATE. The usage event records the table id,
@@ -730,8 +705,6 @@ case class CreateDeltaTableCommand(
           filteredTableProperties =
             ClusteredTableUtils.removeInternalTableProperties(filteredTableProperties)
         }
-        filteredExistingProperties =
-          filterCoordinatedCommitsProperties(filteredExistingProperties, filteredTableProperties)
         if (filteredTableProperties != filteredExistingProperties) {
           throw DeltaErrors.createTableWithDifferentPropertiesException(
             path, filteredTableProperties, filteredExistingProperties)

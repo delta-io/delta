@@ -173,31 +173,6 @@ class CommitCoordinatorClientSuite extends QueryTest with DeltaSQLTestUtils with
     }
   }
 
-  test("Commit fails if we try to put bad value for COORDINATED_COMMITS_PROVIDER_CONF") {
-    withTempDir { dir =>
-      val path = dir.getCanonicalPath
-      spark.range(10).write.format("delta").mode("append").save(path)
-      val deltaLog = DeltaLog.forTable(spark, path)
-
-      val metadataWithCorrectConf = Metadata(
-        configuration = Map(
-          DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.key ->
-            """{"key1": "string_value", "key2Int": 2, "key3ComplexStr": "\"hello\""}""")
-      )
-      val metadataWithIncorrectConf = Metadata(
-        configuration = Map(
-          DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.key ->
-            """{"key1": "string_value", "key2Int": "2""")
-      )
-
-      intercept[com.fasterxml.jackson.core.JsonParseException] {
-        deltaLog.startTransaction().commit(
-          Seq(metadataWithIncorrectConf), DeltaOperations.ManualUpdate)
-      }
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.fromMetaData(metadataWithCorrectConf)
-    }
-  }
-
   test("Semantic Equality works as expected on CommitCoordinatorClients") {
     class TestCommitCoordinatorClient(val key: String) extends TestCommitCoordinatorClientBase {
       override def semanticEquals(other: CommitCoordinatorClient): Boolean =
