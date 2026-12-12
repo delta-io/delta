@@ -99,51 +99,51 @@ class DeltaTimeTravelV2Suite extends DeltaTimeTravelSuite with V2ForceTest {
       .asInstanceOf[DeltaV2Table]
   }
 
-  test("V2 time travel checks retention against a fresh latest version") {
-    // A nonzero stalenessLimit lets the cached latest trail the table. The retention check loads
-    // the latest version synchronously anyway, as V1's DeltaLog.update does.
+  /**
+   * For stalenessLimit 0 and 1h: sets zero retention, loads the catalog table, time travels to its
+   * latest version, and commits a new version through V1. Then runs `check` with the table name,
+   * the table loaded before that commit, and the version that was the latest before it.
+   */
+  private def withExternalCommitAfterLatest(
+      check: (String, DeltaV2Table, Long) => Unit): Unit = {
+    // A nonzero stalenessLimit lets the cached latest trail the table.
     Seq("0", "1h").foreach { stalenessLimit =>
       withTestTable { (tbl, _, _) =>
         withSQLConf(enforceRetentionKey -> "true", stalenessLimitKey -> stalenessLimit) {
           // With zero retention, every version older than the latest is beyond retention.
           setupSql(s"ALTER TABLE $tbl " +
             s"SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 0 HOURS')")
-          val cachedVersion = latestVersion(tbl)
+          val oldLatestVersion = latestVersion(tbl)
           // SQL time travel loads the latest table, then pins it with withVersion. Do the two
           // steps separately to put a commit between them.
           val latestTable = loadCatalogTable(tbl)
-          // Time travel to the latest version is allowed.
-          latestTable.withVersion(cachedVersion)
+          // Time travel to the latest version is always allowed, even with zero retention.
+          latestTable.withVersion(oldLatestVersion)
           // Another writer commits a new version. A V1 commit does not refresh the V2 cache.
           setupSql(s"INSERT INTO $tbl VALUES (100)")
-          // The cache may still hold cachedVersion. Like V1, V2 must compare with the new latest
-          // version and reject cachedVersion.
-          checkError(
-            intercept[AnalysisException](latestTable.withVersion(cachedVersion)),
-            "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION",
-            sqlState = "0AKDC",
-            parameters = Map("deletedFileRetention" -> "0"))
+          check(tbl, latestTable, oldLatestVersion)
         }
       }
     }
   }
 
+  test("V2 time travel checks retention against a fresh latest version") {
+    withExternalCommitAfterLatest { (_, latestTable, oldLatestVersion) =>
+      // The cache may still hold oldLatestVersion. Like V1's DeltaLog.update, V2 must compare
+      // with the new latest version and reject oldLatestVersion.
+      checkError(
+        intercept[AnalysisException](latestTable.withVersion(oldLatestVersion)),
+        "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION",
+        sqlState = "0AKDC",
+        parameters = Map("deletedFileRetention" -> "0"))
+    }
+  }
+
   test("V2 time travel to a newer latest version succeeds at zero retention") {
-    Seq("0", "1h").foreach { stalenessLimit =>
-      withTestTable { (tbl, _, _) =>
-        withSQLConf(enforceRetentionKey -> "true", stalenessLimitKey -> stalenessLimit) {
-          setupSql(s"ALTER TABLE $tbl " +
-            s"SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 0 HOURS')")
-          val latestTable = loadCatalogTable(tbl)
-          // The latest version is always allowed, even with zero retention.
-          latestTable.withVersion(latestVersion(tbl))
-          // Another writer commits. The cached latest now trails the table.
-          setupSql(s"INSERT INTO $tbl VALUES (100)")
-          // The new latest version is allowed too. A stale latest would compare as older and
-          // reject it, because its commit is older than zero retention.
-          latestTable.withVersion(latestVersion(tbl))
-        }
-      }
+    withExternalCommitAfterLatest { (tbl, latestTable, _) =>
+      // The new latest version is allowed too. A stale latest would compare as older and reject
+      // it, because its commit is older than zero retention.
+      latestTable.withVersion(latestVersion(tbl))
     }
   }
 }
