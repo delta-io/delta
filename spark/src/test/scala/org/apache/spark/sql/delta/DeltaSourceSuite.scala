@@ -3686,7 +3686,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         testStream(readStream())(
           StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
             trigger = ProcessingTimeTrigger(1000), triggerClock = clock),
-          ProcessAllAvailable(),
+          awaitStreamParkedOnManualClock(),
           // Write more data and drop NOT NULL constraint
           Execute { _ =>
             // A batch of Delta actions
