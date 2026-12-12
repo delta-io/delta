@@ -2096,9 +2096,10 @@ trait OptimisticTransactionImpl extends TransactionHelper
         userMetadata = getUserMetadata(op),
         tags = if (allTags.nonEmpty) Some(allTags) else None,
         txnId = Some(txnId),
-        // We initialize lastManifestCommit by carrying forward the previous one. If this commit
-        // writes a new AMT checkpoint, the commitInfo will be updated afterwards.
-        lastManifestCommit = snapshot.lastManifestCommitOpt)
+        // We initialize lastManifestCommit by carrying forward the previous one, until the drop
+        // commit removes AMT. If this commit writes a new AMT checkpoint, the commitInfo will be
+        // updated afterwards.
+        lastManifestCommit = AMTUtils.carriedLastManifestCommit(snapshot, protocol))
 
       val firstAttemptVersion = getFirstAttemptVersion
       val metadataUpdatedWithCoordinatedCommitsInfo = updateMetadataWithCoordinatedCommitsConfs()
@@ -2206,7 +2207,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
   protected def updateMetadataWithCoordinatedCommitsConfs(): Boolean = {
     validateCoordinatedCommitsConfInMetadata(newMetadata)
     val newCoordinatedCommitsTableConfOpt =
-      registerTableForCoordinatedCommitsIfNeeded(metadata, protocol)
+      registerTableForCoordinatedCommitsIfNeeded(metadata)
     val newCoordinatedCommitsTableConf = newCoordinatedCommitsTableConfOpt.getOrElse {
       return false
     }
@@ -2319,8 +2320,8 @@ trait OptimisticTransactionImpl extends TransactionHelper
         tags = if (tags.nonEmpty) Some(tags) else None,
         txnId = Some(txnId),
         // `commitLarge` never emits an inline AMT checkpoint, so it only carries the read
-        // snapshot's lastManifestCommitOpt forward.
-        lastManifestCommit = snapshot.lastManifestCommitOpt)
+        // snapshot's lastManifestCommitOpt forward, until the drop commit removes AMT.
+        lastManifestCommit = AMTUtils.carriedLastManifestCommit(snapshot, protocol))
 
       val assertDeletionVectorWellFormed = getAssertDeletionVectorWellFormedFunc(spark, op)
       updateMetadataWithCoordinatedCommitsConfs()
@@ -2330,12 +2331,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
       val notNullPartitionCols = getNotNullPartitionCols(metadata)
       // While the table is downgrading, every commit writes its file actions in Delta form.
       // RESTORE and CLONE copy files from another snapshot. In a snapshot that Delta built from a
-      // tree, in-table DVs are `r`. See `AMTDowngrade.toDeltaForm`.
+      // tree, in-table DVs are `r`. See `AMTDowngrade.toNonAMTForm`.
       val isDowngrading = AMTUtils.amtState(metadata, protocol) == AMTUtils.Downgrading
       var allActions =
         Iterator(commitInfo, metadata) ++
           nonProtocolMetadataActions.map { action =>
-            if (isDowngrading) AMTDowngrade.toDeltaForm(action, deltaLog.dataPath) else action
+            if (isDowngrading) AMTDowngrade.toNonAMTForm(action, deltaLog.dataPath) else action
           } ++
           newProtocol.toIterator
       allActions = allActions.map { action =>
@@ -2571,22 +2572,19 @@ trait OptimisticTransactionImpl extends TransactionHelper
    * if the table is transitioning from file-system based table to coordinated-commits table.
    * @param finalMetadata the effective [[Metadata]] of the table. Note that this refers to the
    *                      new metadata if this commit is updating the table Metadata.
-   * @param finalProtocol the effective [[Protocol]] of the table. Note that this refers to the
-   *                      new protocol if this commit is updating the table Protocol.
    * @return The new coordinated-commits table metadata if the table is transitioning from
    *         file-system based table to coordinated-commits table. Otherwise, None.
    *         This metadata should be added to the [[Metadata.configuration]] before doing the
    *         commit.
    */
   protected def registerTableForCoordinatedCommitsIfNeeded(
-      finalMetadata: Metadata,
-      finalProtocol: Protocol): Option[Map[String, String]] = {
+      finalMetadata: Metadata): Option[Map[String, String]] = {
     val (oldOwnerName, oldOwnerConf) =
       CoordinatedCommitsUtils.getCoordinatedCommitsConfs(snapshot.metadata)
     var newCoordinatedCommitsTableConf: Option[Map[String, String]] = None
     if (finalMetadata.configuration != snapshot.metadata.configuration || snapshot.version == -1L) {
       val newCommitCoordinatorClientOpt = CoordinatedCommitsUtils.getCommitCoordinatorClient(
-        spark, deltaLog, finalMetadata, finalProtocol, failIfImplUnavailable = true)
+        spark, deltaLog, finalMetadata, failIfImplUnavailable = true)
       (newCommitCoordinatorClientOpt, readSnapshotTableCommitCoordinatorClientOpt) match {
         case (Some(newCommitCoordinatorClient), None) =>
           // FS -> CC conversion
@@ -3118,8 +3116,9 @@ trait OptimisticTransactionImpl extends TransactionHelper
                   prepMetrics = rebaseResult.prepMetrics,
                   newChecksumOpt = None,
                   amtWriteResultOpt = rebaseResult.amtWriteResultForLastCheckpointOpt,
-                  amtCheckpointProviderForPostCommitSnapshot =
-                    rebaseResult.amtCheckpointProviderForPostCommitSnapshot,
+                  // An idempotent retry reconciles the post-commit AMT provider with the last
+                  // manifest commit, so it supplies none.
+                  amtCheckpointProviderForPostCommitSnapshot = None,
                   commitOpt = None,
                   isIdempotentRetry = true
                 )
@@ -3193,6 +3192,10 @@ trait OptimisticTransactionImpl extends TransactionHelper
    * winning commit should match exactly with what we were trying to write. Note that the
    * conflict checking logic injects a `version` in the winning commit's CommitInfo (see
    * [[WinningCommitSummary]]), which we explicitly ignore during the comparison.
+   *
+   * Here if the commit itself is an AMT inline manifest commit, we intentionally do not
+   * validate file actions. The prepared files actions may not be equal to those read from
+   * the tree. The checkpoint itself is still compared.
    */
   private def validateIdempotentCommitInvariants(
       prepared: PrepareCommitResult,
@@ -3208,11 +3211,16 @@ trait OptimisticTransactionImpl extends TransactionHelper
       case ci: CommitInfo => ci.copy(version = None)
       case other => other
     }
+    val shouldOmitFileActions = landedActions.collectFirst { case ci: CommitInfo => ci }
+      .exists(_.isAMTInlineManifestCommit(prepared.commitVersion))
+    def comparedActions(actions: Seq[Action]): Seq[Action] =
+      (if (shouldOmitFileActions) actions.filter(!FileAction.isAddOrRemove(_)) else actions)
+        .map(clearCommitInfoVersion)
+
     val msg = "Prepared commit actions do not match the actions read back from the landed " +
       "idempotent self-commit (ignoring CommitInfo.version)."
     deltaAssertAndThrow(
-      prepared.actionsToWriteInLogFile.map(clearCommitInfoVersion) ==
-        landedActions.map(clearCommitInfoVersion),
+      comparedActions(prepared.actionsToWriteInLogFile) == comparedActions(landedActions),
       name = "idempotentCommitPreparedActionsMismatch",
       msg = msg,
       throwable = new IllegalStateException(msg),
@@ -3259,7 +3267,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       currentTransactionInfo.metadata, currentTransactionInfo.protocol) == AMTUtils.Downgrading
     val transactionInfoToWrite = if (isDowngrading) {
       transactionInfoWithSnapshotIds.copy(actions = transactionInfoWithSnapshotIds.actions
-        .map(AMTDowngrade.toDeltaForm(_, deltaLog.dataPath)))
+        .map(AMTDowngrade.toNonAMTForm(_, deltaLog.dataPath)))
     } else {
       transactionInfoWithSnapshotIds
     }
@@ -3504,7 +3512,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
       // (issued by the post-commit checkpoint hook)
       // if needed.
       AMTWriterManager.planMaintenance(
-        spark, snapshot, committedTransactionInfo.op, attemptVersion, postCommitSnapshot)
+        spark,
+        snapshot,
+        committedTransactionInfo.actions.collectFirst { case p: Protocol => p },
+        committedTransactionInfo.op,
+        attemptVersion,
+        postCommitSnapshot)
     } else {
       // The _last_checkpoint file must be updated here rather than the checkpoint hook, because the
       // hook does not know about the new AMT checkpoint emitted in this commit.
@@ -3848,9 +3861,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
           winningCommitSummary,
           commitIsolationLevel)
 
-        updatedCurrentTransactionInfo = resolveAgainstWinningCommit(
-            winningCommitSummary, firstWinningVersion, updatedCurrentTransactionInfo).getOrElse {
-          conflictChecker.checkConflictsAndValidateActions()
+        // The winners after this transaction's own landed commit committed on top of it.
+        if (updatedCurrentTransactionInfo.idempotentCommitAlreadyLandedAt.isEmpty) {
+          updatedCurrentTransactionInfo = resolveAgainstWinningCommit(
+              winningCommitSummary, firstWinningVersion, updatedCurrentTransactionInfo).getOrElse {
+            conflictChecker.checkConflictsAndValidateActions()
+          }
         }
 
         logInfo(logPrefix +

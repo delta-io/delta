@@ -872,6 +872,8 @@ trait CDFStartingCommitSchemaTests extends QueryTest with DeltaSQLCommandTest {
 trait CDCSchemaChangeTests {
   self: QueryTest with DeltaSQLCommandTest =>
 
+  protected def tableProvider: String = "delta"
+
   protected def columnMappingMode: String
 
   test("CDF fails when a column is dropped after the start version") {
@@ -1265,6 +1267,44 @@ trait CDCSchemaChangeTests {
               "readSchema" -> ".*",
               "readVersion" -> "3",
               "incompatibleVersion" -> "2"))
+        }
+      }
+    }
+
+    test("CDF read across an added NOT NULL column is rejected") {
+      val tableName = "cdf_added_not_null_column"
+      withTable(tableName) {
+        sql(s"CREATE TABLE $tableName (id INT) USING $tableProvider")
+        sql(s"INSERT INTO $tableName VALUES (1)")
+        sql(s"CREATE OR REPLACE TABLE $tableName (id INT, extra INT NOT NULL) USING $tableProvider")
+
+        withConf(
+            DeltaSQLConf.DELTA_CDF_UNSAFE_BATCH_READ_ON_INCOMPATIBLE_SCHEMA_CHANGES.key -> "false",
+            DeltaSQLConf.DELTA_CDF_BLOCK_READS_ACROSS_PARTITION_SCHEMA_CHANGES.key -> "false",
+            DeltaSQLConf.DELTA_CDF_START_VERSION_SCHEMA_CHECK_ENABLED.key -> "true") {
+          // The range starts before the commit that adds the column, or at that commit.
+          for ((start, expectedCondition, expectedParameters) <- Seq(
+              (1, "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_DATA_SCHEMA", Map(
+                "start" -> "1",
+                "end" -> "2",
+                "readSchema" -> ".*",
+                "readVersion" -> "2",
+                "incompatibleVersion" -> "1",
+                "config" -> ".*defaultSchemaModeForColumnMappingTable")),
+              (2, "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_STARTING_COMMIT_SCHEMA.KNOWN_OPERATION", Map(
+                "start" -> "2",
+                "priorVersion" -> "1",
+                "operation" -> "CREATE OR REPLACE TABLE")))) {
+            def readChanges(): Unit =
+              sql(s"SELECT * FROM table_changes('$tableName', $start, 2)").collect()
+
+            checkError(
+              exception = intercept[DeltaUnsupportedOperationException] { readChanges() },
+              condition = expectedCondition,
+              sqlState = Some("0AKDC"),
+              matchPVals = true,
+              parameters = expectedParameters)
+          }
         }
       }
     }

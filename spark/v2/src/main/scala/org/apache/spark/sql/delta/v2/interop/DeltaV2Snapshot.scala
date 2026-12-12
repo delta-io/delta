@@ -23,7 +23,7 @@ import io.delta.kernel.engine.Engine
 import io.delta.kernel.internal.{SnapshotImpl => KernelSnapshot}
 import org.apache.spark.sql.delta.v2.kernel.KernelContext
 
-import org.apache.spark.sql.delta.{CheckpointProvider, DeltaColumnMappingMode, DeltaLogFileIndex, Snapshot, VersionChecksum}
+import org.apache.spark.sql.delta.{CheckpointProvider, DeltaColumnMappingMode, DeltaErrors, DeltaLogFileIndex, Snapshot, VersionChecksum}
 import org.apache.spark.sql.delta.actions.{AddFile, DomainMetadata, Metadata, Protocol, RemoveFile, SingleAction}
 import org.apache.spark.sql.delta.coordinatedcommits.TableCommitCoordinatorClient
 import org.apache.spark.sql.delta.stats.{DeltaStatsColumnSpec, FileSizeHistogram, StatisticsCollection}
@@ -195,6 +195,14 @@ class DeltaV2Snapshot(
   override lazy val allFiles: Dataset[AddFile] =
     KernelSnapshotUtils.buildAllFiles(kernelSnapshot, spark, kernelEngine)
 
+  /**
+   * Fails with DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE when this snapshot has more than
+   * `maxFiles` files. A V2 stream calls it before it reads its initial snapshot, because
+   * [[allFiles]] collects every file on the driver.
+   */
+  private[v2] def failIfMoreFilesThan(maxFiles: Int): Unit =
+    KernelSnapshotUtils.failIfMoreFilesThan(kernelSnapshot, kernelEngine, maxFiles)
+
   // --- StatisticsCollection ------------------------------------------------------------------
 
   override lazy val statsColumnSpec: DeltaStatsColumnSpec =
@@ -264,12 +272,12 @@ object DeltaV2Snapshot {
    */
   def getKernelSnapshot(snapshot: Snapshot): KernelSnapshot = {
     if (snapshot == null) {
-      throw new NullPointerException("snapshot is null")
+      throw DeltaErrors.deltaV2InvalidSnapshot("snapshot is null")
     }
     snapshot match {
       case deltaV2Snapshot: DeltaV2Snapshot => deltaV2Snapshot.kernelSnapshot
       case other =>
-        throw new IllegalStateException(
+        throw DeltaErrors.deltaV2InvalidSnapshot(
           s"Expected a DeltaV2Snapshot, but found ${other.getClass.getName}")
     }
   }

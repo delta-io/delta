@@ -18,8 +18,8 @@ package org.apache.spark.sql.delta.amt
 
 import scala.util.Try
 
-import org.apache.spark.sql.delta.DeltaConfigs
-import org.apache.spark.sql.delta.actions.{Action, AddFile, DeletionVectorDescriptor, RemoveFile}
+import org.apache.spark.sql.delta.{DeltaConfigs, Snapshot}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, DeletionVectorDescriptor, FileAction, HasNumRecords, RemoveFile, SingleAction}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.AlterTableSetPropertiesDeltaCommand
 import org.apache.spark.sql.delta.metering.DeltaLogging
@@ -28,11 +28,30 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 
 /**
- * The downgrade of an AMT table:
+ * The downgrade of an AMT table. Example timeline:
+ *
+ * {{{
+ *                        v111           v112           v113 - v114    v115 - v117    v118 -
+ *                        AMT            pre-downgrade  downgrading    barriers       drop, Delta
+ *                      +--------------+--------------+--------------+--------------+--------------+
+ *   AMT feature        | on           | on           | on           | on           | removed      |
+ *   AMT property       | true         | false        | false        | false        | removed      |
+ *   tightness flag     | tightStats   | tightBounds  | tightBounds  | tightBounds  | tightBounds  |
+ *   snapshot IDs       | new files    | -            | -            | -            | -            |
+ *   back references    | yes          | -            | -            | -            | -            |
+ *   lastManifestCommit | set          | set          | set          | set          | cleared      |
+ *   new checkpoint     | tree         | classic/V2   | classic/V2   | classic/V2   | classic/V2   |
+ *   readers start from | tree         | tree         | tree         | classic/V2   | classic/V2   |
+ *                      +--------------+--------------+--------------+--------------+--------------+
+ * }}}
+ *
+ * DROP FEATURE runs these steps:
  *  1. The pre-downgrade commit sets the AMT property to false. From then on:
  *     - writers write Delta file actions (no back references, no snapshot IDs);
- *     - no commit or checkpoint writes a tree, and checkpoints are classic or V2 again;
+ *     - no commit or checkpoint writes a tree, and checkpoints are classic or V2 again, in Delta
+ *       form;
  *     - each commit still carries `lastManifestCommit` until the drop commit.
+ *  2. The fast drop flow writes the barrier checkpoints, then the drop commit.
  */
 object AMTDowngrade extends DeltaLogging {
 
@@ -57,24 +76,60 @@ object AMTDowngrade extends DeltaLogging {
    * it add no AMT fields to new actions. These commands still copy the fields of the snapshot
    * files, and this function removes them.
    */
-  def toDeltaForm(action: Action, tableRoot: Path): Action = action match {
-    case a: AddFile => toDeltaForm(a, tableRoot)
-    case r: RemoveFile => toDeltaForm(r, tableRoot)
+  // TODO(v4amt): turn `tightStats` into `tightBounds`. Clients without AMT read only
+  // `tightBounds`, so a file whose stats have only `tightStats = false` reads as tight there.
+  def toNonAMTForm(action: Action, tableRoot: Path): Action = action match {
+    case a: AddFile => toNonAMTForm(a, tableRoot)
+    case r: RemoveFile => toNonAMTForm(r, tableRoot)
     case other => other
   }
 
-  def toDeltaForm(add: AddFile, tableRoot: Path): AddFile = add.copy(
+  def toNonAMTForm(add: AddFile, tableRoot: Path): AddFile = add.copy(
     backReference = None,
     snapshotId = None,
     modifiedSnapshotId = None,
     amtPassthrough = None,
     deletionVector = toClassicDV(add.deletionVector, tableRoot))
 
-  def toDeltaForm(remove: RemoveFile, tableRoot: Path): RemoveFile = remove.copy(
+  def toNonAMTForm(remove: RemoveFile, tableRoot: Path): RemoveFile = remove.copy(
     backReference = None,
     snapshotId = None,
     modifiedSnapshotId = None,
     deletionVector = toClassicDV(remove.deletionVector, tableRoot))
+
+  /**
+   * Whether a client without AMT reads `action` wrong. It ignores the AMT fields it does not know,
+   * such as `snapshotId`, but it cannot read an `r` DV, and it reads stats that have `tightStats`
+   * and no `tightBounds` as tight.
+   */
+  def unreadableWithoutAMT(action: FileAction with HasNumRecords): Boolean =
+    Option(action.deletionVector).exists(_.isUnencodedRelative) || action.tightStats.isDefined
+
+  /** `action` in the Delta form that a checkpoint of a downgrade writes. */
+  def toCheckpointForm(action: SingleAction, tableRoot: Path): SingleAction =
+    if (action.add != null) {
+      action.copy(add = toNonAMTForm(action.add, tableRoot))
+    } else if (action.remove != null) {
+      action.copy(remove = toNonAMTForm(action.remove, tableRoot))
+    } else {
+      action
+    }
+
+  /**
+   * The conversion a checkpoint of `snapshot` applies to each action, if any. After the drop
+   * commit, clients without AMT start from one of the last three checkpoints before it. A
+   * scheduled checkpoint can land between the barriers and be one of these three, so every
+   * checkpoint written while the table is downgrading holds Delta form. Until the first checkpoint
+   * after the pre-downgrade commit, Delta builds the snapshot from the tree, so its file actions
+   * hold AMT fields.
+   */
+  def checkpointConversion(snapshot: Snapshot): Option[SingleAction => SingleAction] =
+    if (AMTUtils.amtState(snapshot.metadata, snapshot.protocol) == AMTUtils.Downgrading) {
+      val tableRoot = snapshot.deltaLog.dataPath
+      Some(toCheckpointForm(_, tableRoot))
+    } else {
+      None
+    }
 
   /**
    * `dv` in a form clients without AMT can read. The AMT writer stores every in-table DV in the

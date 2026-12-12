@@ -42,6 +42,7 @@ import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.types.TimestampType;
 import io.delta.kernel.types.VariantType;
+import io.delta.kernel.types.VoidType;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -75,6 +76,7 @@ public class SchemaUtilsTest {
     checkConversion(DataTypes.TimestampType, TimestampType.TIMESTAMP);
     checkConversion(DataTypes.TimestampNTZType, TimestampNTZType.TIMESTAMP_NTZ);
     checkConversion(DataTypes.VariantType, VariantType.VARIANT);
+    checkConversion(DataTypes.NullType, VoidType.VOID);
   }
 
   static Stream<Arguments> collations() {

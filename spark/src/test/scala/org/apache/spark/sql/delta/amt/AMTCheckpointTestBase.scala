@@ -24,6 +24,7 @@ import scala.collection.immutable.ListMap
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions}
 import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CommitStats, DeltaLog, DeltaOperations, Snapshot, TableFeature}
 import org.apache.spark.sql.delta.actions.{Action, AddFile, AMTCheckpointAction, Checkpoint, ContentRoot, Metadata, Protocol, RemoveFile}
+import org.apache.spark.sql.delta.actions.FileAction.UniqueFileActionTuple
 import org.apache.spark.sql.delta.actions.TableFeatureProtocolUtils._
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -32,7 +33,7 @@ import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{DataFrame, QueryTest}
@@ -64,6 +65,9 @@ trait AMTCheckpointTestBase
     // An `adaptiveMetadata` table can be created only when its SQL conf is on.
     .set(DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key,
       (amtTableFeature == AdaptiveMetadataTableFeature).toString)
+    // AMT suites run with non-content sidecar writes on; below the thresholds this writes no
+    // sidecar, so existing checkpoints are unchanged.
+    .set(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key, "true")
 
   /**
    * Runs `body` with the format check that rejects reading AMT manifest parquet files directly
@@ -81,6 +85,17 @@ trait AMTCheckpointTestBase
         Some(lazyAmt.underlyingCheckpointProvider)
       case _ => None
     }
+
+  protected def readLiveRootAddFiles(
+      provider: AMTCheckpointProvider,
+      deltaLog: DeltaLog): Seq[AddFile] = {
+    val checkpoint = provider.checkpointAction
+    AMTCheckpointProvider.decodeRootDataRows(
+      spark,
+      provider.readLiveRootDataRows(spark, deltaLog),
+      checkpoint.metaData,
+      checkpoint.protocol).map(_.toAddFile(deltaLog.dataPath))
+  }
 
   /**
    * A fake AMT checkpoint provider built directly (not via `fromCheckpoint`, which would read the
@@ -767,15 +782,47 @@ trait AMTCheckpointTestBase
    * so a test that needs the DV descriptors a commit actually recorded reads them from the log.
    */
   protected def liveAddFilesFromLog(deltaLog: DeltaLog): Seq[AddFile] = {
-    val live = scala.collection.mutable.LinkedHashMap.empty[String, AddFile]
+    val live = scala.collection.mutable.LinkedHashMap.empty[UniqueFileActionTuple, AddFile]
     getJsonOnlyChanges(deltaLog, 0).foreach { case (_, actions) =>
       actions.foreach {
-        case a: AddFile => live(a.path) = a
-        case r: RemoveFile => live.remove(r.path)
+        case a: AddFile =>
+          live(a.toUniqueFileActionTuple(deltaLog.dataPath, useObjectIdentity = true)) = a
+        case r: RemoveFile =>
+          live.remove(r.toUniqueFileActionTuple(deltaLog.dataPath, useObjectIdentity = true))
         case _ =>
       }
     }
     live.values.toSeq
+  }
+
+  /**
+   * Removes the AddFile and RemoveFile actions from every log file of the commit at `version`, the
+   * backfilled one and the staged one under `_delta_log/_commits/`, and keeps its other actions.
+   * Returns the actions kept.
+   */
+  protected def stripInlineAddAndRemoveActions(
+      deltaLog: DeltaLog,
+      version: Long): Seq[Action] = {
+    val hadoopConf = deltaLog.newDeltaHadoopConf()
+    val fs = deltaLog.logPath.getFileSystem(hadoopConf)
+    val commitDir = FileNames.commitDirPath(deltaLog.logPath)
+    val logFiles = fs.listStatus(deltaLog.logPath) ++
+      (if (fs.exists(commitDir)) fs.listStatus(commitDir) else Array.empty[FileStatus])
+    val commitFiles = logFiles.map(_.getPath).filter { path =>
+      (FileNames.isDeltaFile(path) || FileNames.isUnbackfilledDeltaFile(path)) &&
+        FileNames.deltaVersion(path) == version
+    }
+    assert(commitFiles.nonEmpty, s"no log file for commit $version")
+    commitFiles.map { path =>
+      val retainedJson = deltaLog.store.read(path, hadoopConf).filter { json =>
+        Action.fromJson(json) match {
+          case _: AddFile | _: RemoveFile => false
+          case _ => true
+        }
+      }
+      deltaLog.store.write(path, retainedJson.iterator, overwrite = true, hadoopConf)
+      retainedJson.map(Action.fromJson)
+    }.head
   }
 
   /** The [[Checkpoint]] committed at exactly `version`, if any. */

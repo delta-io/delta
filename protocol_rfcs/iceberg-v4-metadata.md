@@ -48,6 +48,8 @@ This design enables:
 | <ins>backReference</ins> | <ins>Struct</ins> | <ins>Reference to the leaf-manifest entry this add supersedes in place, without a paired `remove` (e.g., a stats backfill). Null otherwise, including a DV update, where the backreference is on the paired `remove`. Contains `manifest` (String) and `pos` (Int). See [Backreferences](#backreferences).</ins> |
 | <ins>amtPassthrough</ins> | <ins>Struct</ins> | <ins>Content entry fields that describe the physical file and have no native `add` field. See [Passthrough Fields](#passthrough-fields).</ins> |
 
+<ins>When a file's `add` is folded into the metadata tree, its `clusteringProvider` and `tags` fields are stored as described in [File Metadata Fields](#file-metadata-fields).</ins>
+
 ### Remove File
 
 > ***Change to [existing section](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#remove-file)***
@@ -80,6 +82,8 @@ This design enables:
 | <ins>checkpoint</ins> | <ins>Struct</ins> | <ins>The `checkpoint` action for the latest manifest commit. Schema defined in [Checkpoint Action](#checkpoint-action).</ins> |
 
 <ins>When the embedded `checkpoint` action is present, readers can use `contentRoot.path` to begin prefetching the root manifest immediately, and the action provides the complete table state at `checkpointMetadata.version`. If the hint is absent, stale, or does not contain a `checkpoint` action, readers fall back to log replay to locate the latest `checkpoint` action.</ins>
+
+<ins>The embedded `checkpoint` action must include all of its inline `domainMetadata` entries, including the `delta.adaptiveMetadata` domain (see [File Metadata Fields](#file-metadata-fields)) when it exists.</ins>
 
 ### Checkpoints
 
@@ -154,9 +158,11 @@ This design enables:
 | Field Name | Data Type | Description |
 | - | - | - |
 | <ins>version</ins> | <ins>Long</ins> | <ins>The version of the manifest commit that emitted the latest [`checkpoint` action](#checkpoint-action).</ins> |
-| <ins>contentRootVersion</ins> | <ins>Long</ins> | <ins>The `contentRoot.version` of that `checkpoint` action. Not newer than `version`.</ins> |
+| <ins>contentRoot</ins> | <ins>Struct</ins> | <ins>A copy of the `contentRoot` entry of that `checkpoint` action. `path`, `sizeInBytes`, `version`, and `commitTimestamp` must be copied unchanged. Writers may omit `tags`. Schema defined in [Checkpoint Action Contents](#checkpoint-action-contents).</ins> |
 
-<ins>When the `adaptiveMetadata` table feature is enabled, each log commit must carry `lastManifestCommit` forward from the prior commit, including its absence before the first manifest commit. A manifest commit must set `version` to its own commit version and `contentRootVersion` to the `contentRoot.version` of its emitted `checkpoint` action.</ins>
+<ins>When the `adaptiveMetadata` table feature is enabled, each log commit must carry `lastManifestCommit` forward from the prior commit, including its absence before the first manifest commit. A manifest commit must set `version` to its own commit version and `contentRoot` to a copy of the `contentRoot` of its emitted `checkpoint` action, as described above.</ins>
+
+<ins>`version` and `contentRoot` are required, and so are the `contentRoot` fields that must be copied. Readers can therefore start reading the root manifest from `contentRoot.path` without first reading the `checkpoint` action from the commit at `version`. Readers that need `tags` must read them from that `checkpoint` action, because `lastManifestCommit` may omit them.</ins>
 
 ### Version Checksum File
 
@@ -169,6 +175,16 @@ This design enables:
 | <ins>lastManifestCommit</ins> | <ins>Struct</ins> | <ins>The latest manifest commit up to this version. Uses the same schema as `commitInfo.lastManifestCommit` and must match its value at the CRC's version.</ins> | <ins>Required from the first manifest commit onward; absent otherwise.</ins> |
 
 <ins>CRC files remain optional. Readers may obtain `lastManifestCommit` from the CRC at the target snapshot version. If that CRC is unavailable, readers must read `commitInfo` from the original JSON commit file at that version. If that CRC is available, its `lastManifestCommit` must be identical to the counterpart from the `commitInfo` of the corresponding version.</ins>
+
+### Writer Requirements for Column Mapping
+
+> ***Change to [existing section](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#writer-requirements-for-column-mapping)***
+
+The existing text reads:
+
+> The maximum id that is assigned to a column is tracked as the table property `delta.columnMapping.maxColumnId`. This is an internal table property that cannot be configured by users. This value must increase monotonically as new columns are introduced and committed to the table alongside the introduction of the new columns to the schema.
+
+<ins>When the `adaptiveMetadata` table feature is enabled, `delta.columnMapping.maxColumnId` also covers the IDs assigned to [file metadata fields](#file-metadata-fields). Writers must not assign an ID that appears in the file metadata field ID mapping to any column or nested field of the schema.</ins>
 
 ### Per-file Statistics
 
@@ -493,6 +509,8 @@ Each per-column stats struct contains:
 
 Implementations are not required to write a stats struct for every table field. If any field is missing from the struct, readers must assume it is unknown.
 
+Stats structs are also written for field IDs that do not belong to any schema column; see [File Metadata Fields](#file-metadata-fields).
+
 **Stats tightness.** Tightness is tracked per entry by `tight_stats`, not per column, following [Stats Tightness](https://iceberg.apache.org/spec/#stats-tightness) in the Iceberg V4 specification. An entry's stats are tight when, over its live rows, `lower_bound` and `upper_bound` of fixed-length types equal the minimum and maximum values, and `value_count`, `null_value_count`, and `nan_value_count` equal the counts. Whatever the value of `tight_stats`, bounds of `string` and `binary` columns are never tight because they may be truncated, and bounds of `geometry` and `geography` columns are never tight because they are bounding boxes. For `variant` columns, a bound present for a normalized JSON path is tight under the same rules as the path's value type. No other stats field is covered by tightness. When `tight_stats` is `false` or absent, `lower_bound` must be less than or equal to every live value and `upper_bound` must be greater than or equal to every live value.
 
 **Aggregation rules** (for manifest-level stats in root manifest `DATA_MANIFEST` entries, computed over constituent leaf entries):
@@ -503,6 +521,8 @@ If any child entry is missing a stats field, the aggregate for that field must b
 - `lower_bound`: min of non-null child values
 - `upper_bound`: max of non-null child values
 - `total_bytes`: must be null at the manifest level
+
+File metadata field IDs are not aggregated; see [File Metadata Fields](#file-metadata-fields).
 
 A `DATA_MANIFEST` entry's `tight_stats` may be `true` only if every constituent entry has `tight_stats = true` and the entry has no MDV.
 
@@ -523,6 +543,83 @@ When folding a log `add` into a manifest, writers convert `add.stats` to `conten
 `value_count` and `nan_value_count` have no Delta source and are left unpopulated (readers treat them as unknown). `tightStats` carries Delta's wide-stats-under-deletion-vectors semantics to `tight_stats`, consistent with `DATA_MANIFEST` entries having `tight_stats = false` when an MDV is present. Both flags cover the bounds and null counts of every column, and neither covers `string` bounds.
 
 For a `DATA` entry whose `tight_stats` is `false` or absent, `null_value_count` has the same meaning as a wide `nullCount` (see [Per-file Statistics](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#per-file-statistics)). A value of 0 means that no live row is null in that column, and a value equal to `record_count` means that every live row is null. Any other value carries no information, and readers must treat it as absent.
+
+### File Metadata Fields
+
+`add` action fields that have no counterpart in the [content entry schema](#content-entry-schema) are stored as *file metadata fields*. Each file metadata field is assigned a field ID, and its value is stored in the `lower_bound` of the [Content Stats](#content-stats) struct for that field ID.
+
+The file metadata fields are:
+
+| Key | `add` field | `lower_bound` type |
+| - | - | - |
+| `clusteringProvider` | `clusteringProvider` | String |
+| `tags` | `tags` | Variant |
+
+The type of each field's `lower_bound` is given in the table. It is not the type of a table column. Only `lower_bound` is used. Readers must ignore the other fields of the stats struct.
+
+For `tags`, `lower_bound` is a variant object with one field per tag key. Each field name is the tag key. A null tag value is stored as a variant null. Writers may store a non-null tag value as a variant integer only if the value is the canonical decimal form of a signed 64-bit integer. They may use any variant integer type that holds the value. Writers must store all other non-null tag values as variant strings.
+
+Canonical decimal form consists of ASCII digits `0` through `9`, with a leading `-` if and only if the integer is negative. It has no leading zeros, and zero is `0`.
+
+| Tag string | Allowed variant types |
+| - | - |
+| `"42"`, `"-42"`, `"0"`, `"-9223372036854775808"` | Integer or string |
+| `"042"`, `"+42"`, `"-0"`, `"4.0"`, `" 42"`, `"9223372036854775808"` | String only |
+
+#### Field ID Mapping
+
+The mapping from file metadata field to field ID is stored in the system domain `delta.adaptiveMetadata`. Its `configuration` is a JSON object with this field:
+
+| Field Name | Data Type | Description | Optional/Required |
+| - | - | - | - |
+| fileMetadataFieldIds | Map[String, Int] | Maps each file metadata field key to its assigned field ID. | required |
+
+To assign field IDs to new keys, a writer must, in a single commit:
+1. Choose a different field ID for each new key. Each ID must be greater than the current value of `delta.columnMapping.maxColumnId`.
+2. Write a `metaData` action that sets `delta.columnMapping.maxColumnId` to a value not less than any field ID assigned in the commit.
+3. Write the `delta.adaptiveMetadata` domain with the new keys and their field IDs.
+
+A field ID must be assigned no later than the commit that first writes a manifest entry carrying a value for that field. Once assigned, a field ID must not change, and neither the entry nor the `delta.adaptiveMetadata` domain may be removed while `adaptiveMetadata` is supported. After `adaptiveMetadata` is removed, the `delta.adaptiveMetadata` domain may be removed. If the feature is added again, writers assign field IDs again, and the new IDs can differ from the earlier IDs.
+
+#### Reader Requirements for File Metadata Fields
+
+- Readers must obtain the field ID mapping from the `delta.adaptiveMetadata` domain at the snapshot version, from the `checkpoint` action, log replay, or the `domainMetadata` field of the [Version Checksum File](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#version-checksum-file-schema).
+- When reconstructing an `add` action from a `DATA` entry, readers must set each file metadata field from `lower_bound` (field ID `10_000 + 200 × id + 1`) of the stats struct for its field ID `id`. A null `lower_bound` or missing stats struct means the field is absent on the `add`.
+- Readers must read variant values in manifests as defined by the [Parquet Variant encoding](https://github.com/apache/parquet-format/blob/master/VariantEncoding.md), even when the table does not support the `variantType` feature.
+- For `tags`, readers must reconstruct a `Map[String, String]` using each variant field name as the tag key. Readers must use a variant string unchanged, convert a variant integer of any width to canonical decimal form, restore a variant null as a null value, and fail on any other variant type.
+- Readers must ignore stats structs for file metadata field IDs in `DATA_MANIFEST` entries.
+- Readers must ignore keys in the mapping that they do not recognize. Such a key maps to an `add` field that the reader does not know, and the reader also ignores that field on an `add` read from the log. A new field that readers must understand is added with its own reader feature.
+
+#### Writer Requirements for File Metadata Fields
+
+- When writing a `DATA` entry for an `add`, writers must store each non-null file metadata field in `lower_bound` of the stats struct for its field ID, except that they must not store an empty `tags` map. Writers must not truncate the stored value, including variant field names and values.
+- Writers must not shred the `tags` value.
+- Writers must not write stats structs for file metadata field IDs in `DATA_MANIFEST` entries.
+- When copying or rewriting a `DATA` entry (for example during [Manifest Compaction](#manifest-compaction)), writers must preserve the stats struct for each field ID in the field ID mapping.
+
+#### Example
+
+A table with `delta.columnMapping.maxColumnId` = `99` assigns field IDs `100` to `clusteringProvider` and `101` to `tags` in one commit, raising `delta.columnMapping.maxColumnId` to `101`. The domain configuration is:
+
+```json
+{"fileMetadataFieldIds": {"clusteringProvider": 100, "tags": 101}}
+```
+
+and the `domainMetadata` action is:
+
+```json
+{
+  "domainMetadata": {
+    "domain": "delta.adaptiveMetadata",
+    "configuration": "{\"fileMetadataFieldIds\":{\"clusteringProvider\":100,\"tags\":101}}",
+    "removed": false
+  }
+}
+```
+
+An `add` with `"clusteringProvider": "liquid"` is stored in its `DATA` entry's `content_stats` as the string `"liquid"` in `lower_bound` (field ID 30001) of stats struct 30000.
+
+An `add` with `"tags": {"label": "042", "n": "42"}` can store the variant object `{"label": "042", "n": 42}` in `lower_bound` (field ID 30201) of stats struct 30200. The value `"042"` must be a variant string. The value `"42"` can be the variant integer `42`, as shown, or the variant string `"42"`.
 
 ## Passthrough Fields
 
@@ -651,6 +748,7 @@ When `adaptiveMetadata` is supported and active, readers must:
 - Reconstruct the current table state by applying the commits after `checkpointMetadata.version` on top of the tree, following [Action Reconciliation](#action-reconciliation).
 - Interpret `tightBounds`, `tightStats`, and timestamp bounds in file statistics according to [Per-file Statistics](#per-file-statistics) and [Stats Reconciliation](#stats-reconciliation).
 - Read any `sidecar` entries referenced by the checkpoint to obtain the complete set of transaction identifiers and domain metadata (see [Checkpoint Action](#checkpoint-action)).
+- Restore file metadata fields on `add` actions reconstructed from `DATA` entries (see [File Metadata Fields](#file-metadata-fields)).
 
 ## Writer Requirements for Adaptive Metadata
 
@@ -659,6 +757,7 @@ When `adaptiveMetadata` is supported and active, writers must:
 - Maintain a two-level tree (root -> leaves) and not create nested manifest references.
 - Record a `backReference` for every file read from the tree, and use the accumulated backreferences to build MDVs and re-add entries when producing a manifest commit (see [Backreferences](#backreferences) and [Manifest Deletion Vectors](#manifest-deletion-vectors-mdvs)).
 - Populate manifest entries with partition values, content stats, deletion vectors, and tracking and sequence numbers (see [Content Entry Schema](#content-entry-schema) and [Row Tracking Compatibility](#row-tracking-compatibility)).
+- Store file metadata fields in content stats, and preserve stats structs for unrecognized field IDs when rewriting `DATA` entries (see [File Metadata Fields](#file-metadata-fields)).
 - Carry `amtPassthrough` on `add` and `remove` actions, preserving its fields as described in [Passthrough Fields](#passthrough-fields).
 - Materialize row-tracking and partition columns in data files, tagged with their Iceberg `field_id`s (see [Materialized Row Tracking Columns](#materialized-row-tracking-columns) and [Partition Values](#partition-values)).
 - Assign field IDs to the nested `element` field of ArrayTypes and the nested `key` and `value` fields of MapTypes; ID allocation is the same as in [IcebergCompatV2](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#writer-requirements-for-icebergcompatv2).
@@ -802,7 +901,7 @@ When `adaptiveMetadata` is added to `readerFeatures` and `writerFeatures`, the r
 
 ## Feature Removal
 
-When `adaptiveMetadata` is removed from the protocol, a traditional checkpoint must be produced from the current metadata tree state so that the table can be read without adaptiveMetadata support. Manifest files that are no longer referenced may be cleaned up.
+When `adaptiveMetadata` is removed from the protocol, a traditional checkpoint must be produced from the current metadata tree state so that the table can be read without adaptiveMetadata support. The `add` actions in that checkpoint must carry the values restored from [file metadata fields](#file-metadata-fields). Manifest files that are no longer referenced may be cleaned up.
 
 ## Compatibility Notes
 

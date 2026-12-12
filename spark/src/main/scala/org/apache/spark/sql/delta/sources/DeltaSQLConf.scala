@@ -705,6 +705,13 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValue(_ >= 0, "amt.rootCache.maxNumEntries must be non-negative.")
       .createWithDefault(50000)
 
+  val AMT_WRITE_MANIFESTS_ON_DRIVER =
+    buildConf("amt.writeManifestsOnDriver.enabled")
+      .internal()
+      .doc("Write an AMT root or spilled leaf manifest on the driver instead of in a Spark job.")
+      .booleanConf
+      .createWithDefault(true)
+
   val AMT_LARGE_COMMIT_ACTIONS_COUNT_THRESHOLD_FOR_INLINE_MANIFEST_COMMIT =
     buildConf("amt.largeCommitActionsCountThresholdForInlineManifestCommit")
       .internal()
@@ -776,14 +783,63 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValues(AMTBinaryJsonCompressionPolicy.VALUES)
       .createWithDefault(AMTBinaryJsonCompressionPolicy.IF_BENEFICIAL)
 
-  val AMT_BINARY_JSON_FORMAT_VERSION =
-    buildConf("amt.binaryJson.formatVersion")
+  val AMT_BINARY_JSON_Z85_FORMAT_VERSION =
+    buildConf("amt.binaryJson.z85.formatVersion")
       .internal()
       .doc("Envelope format version used to write AMT binary payloads as Z85 JSON strings. " +
         "Readers use the stored version byte, independently of this writer setting.")
       .intConf
       .checkValues(Set(1))
       .createWithDefault(1)
+
+  val AMT_NON_CONTENT_SIDECAR_ENABLED =
+    buildConf("amt.nonContentSidecar.enableWrites")
+      .internal()
+      .doc("When enabled, an AMT manifest commit writes the set transactions and the user " +
+        "domain metadata of the checkpoint into typed parquet sidecars under " +
+        "_delta_log/_sidecars/ once a kind exceeds its inline threshold. Readers always read " +
+        "such sidecars, whatever the value of this flag.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD =
+    buildConf("amt.nonContentSidecar.txnThreshold")
+      .internal()
+      .doc("An AMT checkpoint keeps its set transactions inline while their number is at most " +
+        "this value; above it, every set transaction moves into sidecars.")
+      .intConf
+      .checkValue(_ >= 0, "txnThreshold must be non-negative.")
+      .createWithDefault(100)
+
+  val AMT_NON_CONTENT_SIDECAR_DOMAIN_METADATA_THRESHOLD =
+    buildConf("amt.nonContentSidecar.domainMetadataThreshold")
+      .internal()
+      .doc("An AMT checkpoint keeps its spillable (user) domain metadata inline while the " +
+        "number of all its domains, always-inline plus spillable, is at most this value; above " +
+        "it, every spillable domain moves into sidecars. System domains and the other " +
+        "always-inline domains always stay inline but count towards this value.")
+      .intConf
+      .checkValue(_ >= 0, "domainMetadataThreshold must be non-negative.")
+      .createWithDefault(100)
+
+  val AMT_NON_CONTENT_SIDECAR_MAX_ENTRIES_PER_SIDECAR =
+    buildConf("amt.nonContentSidecar.maxEntriesPerSidecar")
+      .internal()
+      .doc("Maximum number of set transactions or domain metadata entries written into a " +
+        "single AMT non-content sidecar file.")
+      .intConf
+      .checkValue(_ > 0, "maxEntriesPerSidecar must be positive.")
+      .createWithDefault(50000)
+
+  val AMT_NON_CONTENT_SIDECAR_PARALLEL_WRITE_ENABLED =
+    buildConf("amt.nonContentSidecar.parallelWrite.enabled")
+      .internal()
+      .doc("When enabled, an AMT manifest commit writes its non-content sidecars on a " +
+        "background thread while it writes the content manifest tree, and waits for both " +
+        "before it builds the checkpoint. When disabled, the sidecars are written after the " +
+        "content manifest tree. The checkpoint is the same either way.")
+      .booleanConf
+      .createWithDefault(true)
 
   val UNSUPPORTED_TESTING_FEATURES_ENABLED =
     buildConf("tableFeatures.dev.unsupportedTableFeatures.enabled")
@@ -1025,6 +1081,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .doc("Internal flag covering a fix for a regression in schema evolution inside nested " +
         "structs in MERGE. Disabling this fix may cause MERGE operations to fail when a new " +
         "field is added to a struct that is omitted in at least one MATCHED clause.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val DELTA_MERGE_SCHEMA_EVOLUTION_NEW_FIELDS_NULLABLE =
+    buildConf("merge.schemaEvolution.newFieldsNullable.enabled")
+      .internal()
+      .doc("When true, MERGE with schema evolution adds new columns and new nested fields as " +
+        "nullable during analysis, as they are stored, instead of keeping the NOT NULL, " +
+        "containsNull and valueContainsNull of the source. Null values can then be assigned " +
+        "to new ARRAY, STRUCT and MAP fields. Existing target fields keep their nullability."
+      )
       .booleanConf
       .createWithDefault(true)
 
@@ -1822,6 +1889,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .longConf
       .createWithDefault(10)
 
+  val DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS =
+    buildConf("snapshot.rejectDuplicateTxnAndDomainKeys.enabled")
+      .internal()
+      .doc("When enabled, Snapshot.setTransactions and Snapshot.domainMetadata fail with an " +
+        "internal error if their result holds two SetTransactions with the same appId or two " +
+        "DomainMetadatas with the same domain. The check runs on the driver over the result " +
+        "only and reads nothing.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_ALL_FILES_IN_CRC_THRESHOLD_FILES =
     buildConf("allFilesInCrc.thresholdNumFiles")
       .internal()
@@ -2207,6 +2284,29 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val DELTA_STREAMING_INITIAL_SNAPSHOT_MAX_FILES =
+    buildConf("streaming.initialSnapshotMaxFiles")
+      .internal()
+      .doc("Maximum number of files in the initial snapshot of a V2 streaming source. The V2 " +
+        "source collects these files on the driver, so above this limit the stream fails with " +
+        "DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE.")
+      .intConf
+      .checkValue(_ > 0, "The value of initialSnapshotMaxFiles should be positive.")
+      .createWithDefault(100000)
+
+  val STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY =
+    buildConf("streaming.cdf.admitMixedCommitsAtomically.enabled")
+      .internal()
+      .doc("When true, a rate-limited streaming CDF read puts all files of a commit that has " +
+        "both AddFile and RemoveFile actions and no AddCDCFile actions (for example, " +
+        "INSERT OVERWRITE) into one micro-batch. When false, such a commit can be split " +
+        "across micro-batches, unless another rule already admits it as one unit (for " +
+        "example, when it has deletion vectors), so a sink that applies the batches in order " +
+        "can end with wrong data. A change applies only to micro-batches that are not " +
+        "planned yet.")
+      .booleanConf
+      .createWithDefault(true)
+
   val LOAD_FILE_SYSTEM_CONFIGS_FROM_DATAFRAME_OPTIONS =
     buildConf("loadFileSystemConfigsFromDataFrameOptions")
       .internal()
@@ -2507,7 +2607,19 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .stringConf
       .transform(_.toUpperCase(Locale.ROOT))
       .checkValues(ValidateCheckConstraintsMode.values.map(_.toString))
-      .createWithDefault(ValidateCheckConstraintsMode.LOG_ONLY.toString)
+      .createWithDefault(ValidateCheckConstraintsMode.ASSERT.toString)
+
+  val CHECK_CONSTRAINTS_RESOLVE_PARENLESS_FUNCTIONS =
+    buildConf("checkConstraints.resolveParenlessFunctions.enabled")
+      .internal()
+      .doc(
+        """When true, the write-time checker of a CHECK constraint resolves a name that matches
+          |no column as the parenless function of that name, as the analyzer does when the
+          |constraint is added, if CHECK constraints allow that function: for example
+          |current_date or current_timestamp. When false, the name is evaluated as NULL, which
+          |makes a constraint like `d <= current_date` reject every row.""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
 
   val DELTA_CONVERT_ICEBERG_ENABLED =
     buildConf("convert.iceberg.enabled")
@@ -2584,6 +2696,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .doc("If true, allow Delta tables with GeometryType/GeographyType columns to use " +
         "IcebergCompatV3 (Uniform/DBI). Defaults to false until geospatial Uniform support " +
         "is fully validated.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val DELTA_UNIFORM_ICEBERG_QUOTE_TYPED_LITERAL_DEFAULTS_ENABLED =
+    buildConf("uniform.iceberg.quoteTypedLiteralDefaults.enabled")
+      .internal()
+      .doc("If true, IcebergCompatV3 and later accept a column default that is a typed literal " +
+        "of the column type, such as TIMESTAMP '1970-01-01 00:00:00', and store it as a quoted " +
+        "string. If false, they reject such a default.")
       .booleanConf
       .createWithDefault(false)
 
@@ -3808,6 +3929,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "on the sharing server, passing that version to the wrapped DeltaSource. When false, the " +
         "wrapped DeltaSource resolves the timestamp again on the local delta log, where an empty " +
         "version range fails with DELTA_TIMESTAMP_GREATER_THAN_COMMIT.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
+  val DELTA_SHARING_SNAPSHOT_DELTA_LOG_REUSE_ENABLED =
+    buildConf("spark.sql.delta.sharing.snapshotDeltaLogReuse.enabled")
+      .doc("If true, a Delta Sharing V1 snapshot query reuses the delta log and pre-signed urls " +
+        "of an identical earlier query on this cluster, skipping the queryTable RPC. Needs " +
+        "spark.delta.sharing.client.sparkParquetIOCache.enabled.")
       .internal()
       .booleanConf
       .createWithDefault(false)

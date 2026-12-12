@@ -18,7 +18,7 @@ package org.apache.spark.sql.delta.amt
 
 import scala.util.Try
 
-import org.apache.spark.sql.delta.actions.{Checkpoint, SidecarFile, SidecarType}
+import org.apache.spark.sql.delta.actions.{Checkpoint, DomainMetadata, SidecarFile, SidecarType}
 
 import org.apache.spark.SparkException
 
@@ -37,6 +37,26 @@ object AMTNonContentSidecars {
    * Optional tag on a non-content [[SidecarFile]] holding the number of entries in the file.
    */
   val NUM_ENTRIES_TAG = "numEntries"
+
+  /** Prefix of the system domains, which always stay inline. */
+  private val SYSTEM_DOMAIN_PREFIX = "delta."
+
+  /**
+   * Non-system domains that always stay inline because they are updated in the checkpoint after
+   * the AMT writer ran.
+   */
+  private val ALWAYS_INLINE_DOMAINS: Set[String] = Set(
+  )
+
+  /**
+   * Whether a domain always stays inline in an AMT checkpoint: the system domains, plus
+   * [[ALWAYS_INLINE_DOMAINS]].
+   */
+  def isAlwaysInlineDomain(domain: String): Boolean =
+    domain.startsWith(SYSTEM_DOMAIN_PREFIX) || ALWAYS_INLINE_DOMAINS.contains(domain)
+
+  /** Whether a domain metadata action belongs to the spillable (sidecar-eligible) set. */
+  def isSpillable(dm: DomainMetadata): Boolean = !isAlwaysInlineDomain(dm.domain)
 
   /** The sidecars of `checkpoint` of the given type. */
   def sidecarsOfType(checkpoint: Checkpoint, sidecarType: String): Seq[SidecarFile] =

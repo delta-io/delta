@@ -16,16 +16,18 @@
 
 package org.apache.spark.sql.delta.amt
 
-import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CatalogManagedTableFeature, ColumnMappingTableFeature, DeletionVectorsTableFeature, DeltaColumnMapping, DeltaConfigs, DomainMetadataTableFeature, RowTrackingFeature, TableFeature}
+import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CatalogManagedTableFeature, ColumnMappingTableFeature, DeletionVectorsTableFeature, DeltaColumnMapping, DeltaConfigs, DeltaLog, DomainMetadataTableFeature, RowTrackingFeature, TableFeature}
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.stats.DataSkippingDeltaTestsUtils
 import org.apache.spark.sql.delta.stats.DeltaStatistics.{TIGHT_BOUNDS, TIGHT_STATS}
 import org.apache.spark.sql.delta.util.JsonUtils
-import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.{DeserializationFeature, JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions.JsonToStructs
 import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
@@ -40,7 +42,7 @@ import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DateType, De
  * table that collects no statistics, and the file-level tightness flags -- run on synthesized
  * `(Metadata, Protocol)` fixtures (see [[metadataWithColumnIds]]).
  */
-class AMTContentStatsSuite extends AMTCheckpointTestBase {
+class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTestsUtils {
 
   import testImplicits._
 
@@ -817,4 +819,136 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
         assert(flagOf(restored, TIGHT_STATS).isEmpty, restored)
     }
   }
+
+  // Session confs that make the DECIMAL trigger INSERT write one single-row file per row.
+  private val oneRowPerFileConfs: Seq[(String, String)] = Seq(
+    "spark.sql.files.maxRecordsPerFile" -> "1",
+    DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED.key -> "false")
+
+  /** The files of the DECIMAL(38,18) tests: one leaf-packed file per value. */
+  private val decimalFileCount: Int = leafPackedFiles
+
+  /**
+   * The digits every DECIMAL(38,18) value of these tests shares: 20 integer digits, the decimal
+   * point and the first 16 fraction digits. The last two fraction digits hold a row's id, so the
+   * values differ from each other by 1e-18. A double's ulp at this magnitude is 2048, so the
+   * values are indistinguishable as doubles: a bound that goes through a double loses exactly the
+   * distinctions the test below asserts on.
+   */
+  private val decimalDigits: String = "12345678901234567890.1234567890123456"
+
+  private def decimalValue(id: Int): java.math.BigDecimal =
+    new java.math.BigDecimal(decimalDigits + "%02d".format(id))
+
+  /** Parses JSON floats as BigDecimal, so stats bounds compare at their exact value. */
+  private val exactStatsJson: ObjectMapper = {
+    val mapper = new ObjectMapper()
+    mapper.configure(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS, true)
+    mapper
+  }
+
+  /** The `statName` bound of `physicalName` in a Delta stats JSON, at its exact value. */
+  private def decimalBound(
+      stats: String,
+      statName: String,
+      physicalName: String): Option[java.math.BigDecimal] =
+    Option(exactStatsJson.readTree(stats).get(statName))
+      .flatMap(values => Option(values.get(physicalName)))
+      .map(_.decimalValue())
+
+  testAcrossAMTCheckpointScenarios(
+      "data skipping and MIN and MAX serve the exact bounds of a " +
+        "DECIMAL(38,18) column",
+      "amt_v2_decimal_bounds",
+      sqlConfs = leafPackingConfs ++ oneRowPerFileConfs ++ Seq(
+        DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "false",
+        DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "true",
+        DeltaSQLConf.TIGHT_BOUND_COLUMN_ON_FILE_INIT_DISABLED.key -> "false"),
+      tableSchema = "id INT, d DECIMAL(38,18)",
+      amtFeature = AdaptiveMetadataTableFeature)(
+      inlineCheckpointTriggerActionsOrSQL = Some(table => Right(
+        s"INSERT INTO $table SELECT CAST(id AS INT), " +
+          s"CAST(CONCAT('$decimalDigits', LPAD(CAST(id AS STRING), 2, '0')) AS DECIMAL(38,18)) " +
+          s"FROM range(0, $decimalFileCount, 1, 1)"))) { context =>
+    if (context.scenario == AMTCheckpointScenario.DeferredFull) {
+      assert(context.provider.liveLeafManifestAbsolutePaths.nonEmpty,
+        "the full rewrite must put entries in leaves, so the leaf read path is covered")
+    }
+
+    val values = (0 until decimalFileCount).map(decimalValue)
+    assert(values.map(_.toPlainString).distinct.size == decimalFileCount)
+    assert(values.map(_.doubleValue).distinct.size == 1)
+
+    // The commit JSON is the oracle: Delta wrote each file's exact value into its stats.
+    val deltaLog = context.postCheckpointSnapshot.deltaLog
+    val physicalD = DeltaColumnMapping.getPhysicalName(
+      context.postCheckpointSnapshot.metadata.dataSchema("d"))
+    val logged = liveAddFilesFromLog(deltaLog)
+    assert(logged.size == decimalFileCount)
+    logged.foreach { add =>
+      val min = decimalBound(add.stats, "minValues", physicalD)
+      val max = decimalBound(add.stats, "maxValues", physicalD)
+      val singleValue = min.zip(max).exists { case (lo, hi) => lo.compareTo(hi) == 0 }
+      val clue = s"each file holds one row, so its min and max are one value: ${add.stats}"
+      assert(singleValue, clue)
+    }
+    values.foreach { value =>
+      val loggedExactly = logged.exists { add =>
+        decimalBound(add.stats, "minValues", physicalD).exists(_.compareTo(value) == 0)
+      }
+      assert(loggedExactly, s"the commit JSON must carry $value exactly")
+    }
+
+    // A cold-loaded snapshot rebuilds its AddFiles from the tree; the decimal bounds it serves
+    // must be the commit JSON's exact values.
+    DeltaLog.clearCache()
+    val snapshot = deltaLogForName(context.tableName).update()
+    assert(amtProvider(snapshot).isDefined)
+    val treeStatsByPath = liveAddFiles(snapshot).map(add => add.path -> add.stats).toMap
+    assert(treeStatsByPath.keySet == logged.map(_.path).toSet)
+    logged.foreach { add =>
+      Seq("minValues", "maxValues").foreach { statName =>
+        val loggedBound = decimalBound(add.stats, statName, physicalD)
+        val treeBound = decimalBound(treeStatsByPath(add.path), statName, physicalD)
+        val matches =
+          loggedBound.zip(treeBound).exists { case (loggedValue, treeValue) =>
+            loggedValue.compareTo(treeValue) == 0
+          }
+        val clue = s"${context.scenario.name}: $statName of ${add.path}\n" +
+          s"  logged=$loggedBound\n  tree=$treeBound"
+        assert(matches, clue)
+      }
+    }
+
+    // An equality predicate on a value that lies in exactly one file: every other file's exact
+    // bounds exclude it, but as doubles all files' bounds are one value.
+    val lookupId = decimalFileCount / 2
+    val predicate = "d = " + decimalValue(lookupId).toPlainString
+    val matchingPath = logged
+      .find(add => decimalBound(add.stats, "minValues", physicalD)
+        .exists(_.compareTo(decimalValue(lookupId)) == 0))
+      .map(_.path)
+      .getOrElse(fail(s"no file carries the value of id $lookupId"))
+
+
+    DeltaLog.clearCache()
+    assert(getFilesRead(spark, deltaLogForName(context.tableName), predicate,
+      checkEmptyUnusedFilters = false).map(_.path).toSet == Set(matchingPath))
+
+    // A scan with skipping returns the row a scan with skipping disabled returns.
+    checkAnswer(
+      sql(s"SELECT id FROM ${context.tableName} WHERE $predicate"), Row(lookupId))
+    withConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
+      checkAnswer(
+        sql(s"SELECT id FROM ${context.tableName} WHERE $predicate"), Row(lookupId))
+    }
+
+    val minMax = "SELECT MIN(d), MAX(d) FROM " + context.tableName
+    val expectedMinMax = Row(decimalValue(0), decimalValue(decimalFileCount - 1))
+    withConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "false") {
+      checkAnswer(sql(minMax), expectedMinMax)
+    }
+  }
+
 }

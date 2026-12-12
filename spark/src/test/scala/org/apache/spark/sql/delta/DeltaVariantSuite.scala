@@ -532,10 +532,9 @@ class DeltaVariantSuite
 
   Seq("name", "id").foreach { mode =>
     Seq(false, true).foreach { pushVariantIntoScan =>
-      withSQLConf(
-        SQLConf.PUSH_VARIANT_INTO_SCAN.key -> pushVariantIntoScan.toString
-      ) {
-        test(s"column mapping works - $mode - $pushVariantIntoScan") {
+      test(s"column mapping works - $mode - $pushVariantIntoScan") {
+        withSQLConf(
+          SQLConf.PUSH_VARIANT_INTO_SCAN.key -> pushVariantIntoScan.toString) {
           withTable("tbl") {
             sql(s"""CREATE TABLE tbl USING DELTA
             TBLPROPERTIES (

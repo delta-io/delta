@@ -562,25 +562,25 @@ class CachedSnapshotManagerSuite
     }
   }
 
-  test("older loadSnapshotAt refreshes a stale cached latest snapshot") {
-    withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "0") {
-      withTempDir { dir =>
-        createDeltaTable(dir)
+  test("older loadSnapshotAt does not refresh a stale cached latest snapshot") {
+    withTempDir { dir =>
+      createDeltaTable(dir)
+      appendToDeltaTable(dir)
+      val mgr = createManager(dir)
+      try {
+        val cachedLatest = mgr.loadLatestSnapshot()
         appendToDeltaTable(dir)
-        val mgr = createManager(dir)
-        try {
-          val cachedLatest = mgr.loadLatestSnapshot()
-          appendToDeltaTable(dir)
 
-          val versioned = mgr.loadSnapshotAt(0L)
-          val latestAgain = mgr.loadLatestSnapshot()
-          assert(versioned.version == 0L)
-          assert(latestAgain.version == 2L)
-          assert(latestAgain ne versioned)
-          assert(latestAgain ne cachedLatest)
-        } finally {
-          mgr.retire()
+        // With no staleness allowed, cached version 1 is stale, but it is an upper bound for 0.
+        withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "0") {
+          assert(mgr.loadSnapshotAt(0L).version == 0L)
         }
+        // A refresh would have cached version 2. With staleness allowed, the cache is returned.
+        withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "1h") {
+          assert(mgr.loadLatestSnapshot() eq cachedLatest)
+        }
+      } finally {
+        mgr.retire()
       }
     }
   }

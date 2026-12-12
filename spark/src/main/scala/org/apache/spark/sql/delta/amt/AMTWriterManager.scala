@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.delta.{ConcurrentAMTCheckpointLandedException, CurrentTransactionInfo, DeltaErrors, DeltaLog, DeltaOperations, FullAMTWriteFailedWithConflict, LogSegment, MaintenanceOperation, Snapshot, WinningCommitMetrics}
-import org.apache.spark.sql.delta.actions.{Action, Checkpoint, ContentRoot, FileAction}
+import org.apache.spark.sql.delta.actions.{Action, Checkpoint, ContentRoot, FileAction, LastManifestCommit, Protocol, SidecarFile, SidecarType}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -29,6 +29,7 @@ import org.apache.spark.sql.delta.util.DeltaTestBarrier
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.hadoop.fs.FileStatus
 
+import org.apache.spark.SparkException
 import org.apache.spark.internal.MDC
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
@@ -191,7 +192,9 @@ case class SingleAMTWriteMetrics(
     materializeDurationMs: Long,
     // Size of the root manifest file, in bytes.
     contentRootSizeInBytes: Long,
-    // Effective checkpoint size: the root manifest plus the live leaf manifest files, in bytes.
+    // Effective checkpoint size: the root manifest, the live leaf manifest files and the
+    // non-content sidecars, in bytes, as previousCheckpointSizeInBytes counts the previous tree
+    // (see AMTCheckpointProvider.effectiveCheckpointSizeInBytes).
     checkpointSizeInBytes: Long,
     // Number of live (non-tombstoned) leaf-pointer manifests in the tree.
     numLeaves: Long,
@@ -200,9 +203,9 @@ case class SingleAMTWriteMetrics(
     numLiveDataEntries: Long,
     // Tombstoned data files: DELETED/REPLACED entries plus deletion-vector-masked ones.
     numTombstoneDataEntries: Long,
-    // Number of SetTransaction entries carried in the tree.
+    // Number of SetTransaction entries carried in the tree, inline plus non-content sidecars.
     numSetTransactions: Long,
-    // Number of DomainMetadata entries carried in the tree.
+    // Number of DomainMetadata entries carried in the tree, inline plus non-content sidecars.
     numDomainMetadata: Long,
     // Effective size of the previous AMT tree this write built on; -1 if none (the first
     // checkpoint).
@@ -212,7 +215,81 @@ case class SingleAMTWriteMetrics(
     // Number of json delta files in the pre-commit log segment folded into this checkpoint.
     numJsonsInSnapshotSinceLastCheckpoint: Long = -1L,
     // Detailed shape breakdown of an incremental write; None for a full rewrite.
-    incrementalWriteMetrics: Option[IncrementalAMTWriteMetrics] = None)
+    incrementalWriteMetrics: Option[IncrementalAMTWriteMetrics] = None,
+    // SetTransaction entries carried inline on the checkpoint action.
+    numInlineSetTransactions: Long = 0L,
+    // Non-content txn sidecars referenced by the new checkpoint, written plus reused.
+    numSetTransactionSidecars: Int = 0,
+    // Inline DomainMetadata entries of the domains that always stay inline: the system domains
+    // and the Iceberg domain (see AMTNonContentSidecars.isAlwaysInlineDomain).
+    numAlwaysInlineDomainMetadata: Long = 0L,
+    // Inline DomainMetadata entries of the other domains, which may spill to sidecars.
+    numInlineOtherDomainMetadata: Long = 0L,
+    // Non-content domain metadata sidecars referenced by the new checkpoint, written plus reused.
+    numDomainMetadataSidecars: Int = 0,
+    // Non-content txn sidecars written by this write.
+    numTxnSidecarsWritten: Int = 0,
+    // Non-content txn sidecars reused from the previous checkpoint by this write.
+    numTxnSidecarsReused: Int = 0,
+    // Non-content domain metadata sidecars written by this write.
+    numDomainMetadataSidecarsWritten: Int = 0,
+    // Non-content domain metadata sidecars reused from the previous checkpoint by this write.
+    numDomainMetadataSidecarsReused: Int = 0,
+    // The previous checkpoint's txn sidecars without a count tag, which block the reuse of the
+    // txn sidecars (see AMTNonContentSidecarWriter.planReuse). 0 for a full rewrite.
+    numTxnSidecarsWithoutCountTag: Int = 0,
+    // The previous checkpoint's domain metadata sidecars without a count tag, which block the
+    // reuse of the domain metadata sidecars (see AMTNonContentSidecarWriter.planReuse). 0 for a
+    // full rewrite.
+    numDomainMetadataSidecarsWithoutCountTag: Int = 0,
+    // Total size of the non-content sidecars referenced by the new checkpoint, in bytes.
+    nonContentSidecarSizeInBytes: Long = 0L,
+    // Wall-clock time to split the non-content state into inline entries and sidecars and to
+    // write those sidecars, in milliseconds. With the parallel sidecar write it overlaps
+    // materializeDurationMs.
+    sidecarWriteDurationMs: Long = 0L) {
+
+  /**
+   * These metrics with the inline and sidecar counts and the non-content sidecar fields set from
+   * the non-content part `nonContent` of the checkpoint, and the sidecar write time
+   * `sidecarWriteDurationMs`.
+   */
+  def withNonContentSidecarMetrics(
+      nonContent: AMTNonContentWriteResult,
+      sidecarWriteDurationMs: Long): SingleAMTWriteMetrics = {
+    val sidecarMetrics = nonContent.metrics
+    copy(
+      // Replaces the non-content sidecar size counted so far (none for the content tree alone).
+      checkpointSizeInBytes = checkpointSizeInBytes - nonContentSidecarSizeInBytes +
+        sidecarMetrics.nonContentSidecarSizeInBytes,
+      numInlineSetTransactions = nonContent.numInlineSetTransactions,
+      numSetTransactionSidecars = nonContent.numSetTransactionSidecars,
+      numAlwaysInlineDomainMetadata = nonContent.numAlwaysInlineDomainMetadata,
+      numInlineOtherDomainMetadata = nonContent.numInlineOtherDomainMetadata,
+      numDomainMetadataSidecars = nonContent.numDomainMetadataSidecars,
+      numTxnSidecarsWritten = sidecarMetrics.numTxnSidecarsWritten,
+      numTxnSidecarsReused = sidecarMetrics.numTxnSidecarsReused,
+      numDomainMetadataSidecarsWritten = sidecarMetrics.numDomainMetadataSidecarsWritten,
+      numDomainMetadataSidecarsReused = sidecarMetrics.numDomainMetadataSidecarsReused,
+      nonContentSidecarSizeInBytes = sidecarMetrics.nonContentSidecarSizeInBytes,
+      sidecarWriteDurationMs = sidecarWriteDurationMs)
+  }
+
+  /**
+   * These metrics with the counts of the previous checkpoint's non-content sidecars
+   * `oldSidecars` that have no count tag, per kind. Such a sidecar blocks the reuse of its kind
+   * (see [[AMTNonContentSidecarWriter.planReuse]]).
+   */
+  def withOldSidecarsWithoutCountTag(oldSidecars: Seq[SidecarFile]): SingleAMTWriteMetrics = {
+    def numWithoutCountTag(sidecarType: String): Int =
+      AMTNonContentSidecars.sidecarsOfType(oldSidecars, sidecarType)
+        .count(AMTNonContentSidecars.numEntries(_).isEmpty)
+    copy(
+      numTxnSidecarsWithoutCountTag = numWithoutCountTag(SidecarType.Type.Txn),
+      numDomainMetadataSidecarsWithoutCountTag =
+        numWithoutCountTag(SidecarType.Type.DomainMetadata))
+  }
+}
 
 object SingleAMTWriteMetrics {
   def apply(
@@ -235,6 +312,7 @@ object SingleAMTWriteMetrics {
       incremental = incremental,
       materializeDurationMs = materializeDurationMs,
       contentRootSizeInBytes = contentRoot.sizeInBytes,
+      // The content tree only; withNonContentSidecarMetrics adds the non-content sidecars.
       checkpointSizeInBytes = contentRoot.sizeInBytes + liveLeaves.map(_.file_size_in_bytes).sum,
       numLeaves = liveLeaves.size.toLong,
       numLiveDataEntries = numRootLiveDataEntries +
@@ -267,7 +345,8 @@ case class IncrementalAMTWriteMetrics(
     numLeavesExistingStatus: Int = 0,
     numLeavesModifiedStatus: Int = 0,
     numLeavesDeletedStatus: Int = 0,
-    numStaleDeletedLeavesDropped: Int = 0)
+    numStaleDeletedLeavesDropped: Int = 0,
+    numRootEntriesCopiedUndecoded: Int = 0)
 
 /**
  * The outcome of an AMT write for a single commit attempt.
@@ -294,10 +373,10 @@ class LazyAMTCheckpointProvider(
     readSnapshot: Snapshot,
     manifestCommitVersion: Long) {
   lazy val providerOpt: Option[AMTCheckpointProvider] = checkpointOpt.map { checkpoint =>
+    val tree = LastManifestCommit(manifestCommitVersion, checkpoint.contentRoot.version)
     readSnapshot.checkpointProvider match {
-      case amt: AMTCheckpointProvider if amt.checkpointAction.version == checkpoint.version => amt
-      case lazyAmt: LazyCompleteAMTCheckpointProvider
-          if lazyAmt.checkpointAction.version == checkpoint.version =>
+      case amt: AMTCheckpointProvider if amt.lastManifestCommit == tree => amt
+      case lazyAmt: LazyCompleteAMTCheckpointProvider if lazyAmt.lastManifestCommit == tree =>
         lazyAmt.underlyingCheckpointProvider
       case _ =>
         AMTCheckpointProvider.fromCheckpoint(
@@ -355,7 +434,10 @@ class AMTWriterManager(
    * This is updated after every round of [[ConflictChecker]] rebase.
    */
   private var preCommitLatestAMTCheckpointProvider: LazyAMTCheckpointProvider =
-    new LazyAMTCheckpointProvider(readSnapshotAMTCheckpointOpt, readSnapshot, readSnapshot.version)
+    new LazyAMTCheckpointProvider(
+      readSnapshotAMTCheckpointOpt,
+      readSnapshot,
+      readSnapshot.lastManifestCommitOpt.map(_.version).getOrElse(readSnapshot.version))
 
   /**
    * The folded-latest AMT provider the committed actions' back references are stamped against after
@@ -364,8 +446,8 @@ class AMTWriterManager(
   private[delta] def preCommitLatestAMTCheckpointProviderOpt: Option[AMTCheckpointProvider] =
     preCommitLatestAMTCheckpointProvider.providerOpt
 
-  /** The folded AMT tree version the committed actions were last re-stamped against. */
-  private var lastRebasedAMTVersion: Option[Long] = None
+  /** The folded AMT tree the committed actions were last re-stamped against. */
+  private var lastRebasedTree: Option[LastManifestCommit] = None
 
   /** The version this transaction's previous attempt targeted. */
   private var lastAttemptVersion: Long = readSnapshot.version + 1
@@ -699,18 +781,21 @@ class AMTWriterManager(
   /** True when there was a winning manifest commit concurrent to this transaction */
   private def winningCommitInstalledNewAMTTree(
       currentTransactionInfo: CurrentTransactionInfo): Boolean = {
-    val readSnapshotAMTVersion = readSnapshot.lastManifestCommitOpt.map(_.contentRootVersion)
-    val preCommitAMTVersion = currentTransactionInfo.preCommitLatestAMTCheckpointOpt.map(_.version)
-    (readSnapshotAMTVersion, preCommitAMTVersion) match {
+    val readTree = readSnapshot.lastManifestCommitOpt
+    val foldedTree = currentTransactionInfo.commitInfo.flatMap(_.lastManifestCommit)
+    (readTree, foldedTree) match {
       case (Some(_), None) =>
         throw new IllegalStateException(
           "The read snapshot has an AMT but the winning commits has no AMT -- this can happen " +
             "only during downgrade -- not supported yet")
-      case (Some(readVersion), Some(foldedVersion)) if readVersion > foldedVersion =>
-        throw new IllegalStateException(
-          s"The rebased AMT moved backwards: read-snapshot tree version $readVersion is newer " +
-            s"than the folded tree version $foldedVersion.")
-      case (readOpt, foldedOpt) => readOpt != foldedOpt
+      case (Some(read), Some(folded)) if read.contentRootVersion > folded.contentRootVersion =>
+        throw SparkException.internalError(
+          s"The rebased AMT moved backwards: read-snapshot tree version " +
+            s"${read.contentRootVersion} is newer than the folded tree version " +
+            s"${folded.contentRootVersion}.")
+      case (readOpt, foldedOpt) =>
+        // A winner can write a new tree with the read tree's contentRootVersion.
+        readOpt != foldedOpt
     }
   }
 
@@ -749,7 +834,12 @@ class AMTWriterManager(
         attemptVersion = commitVersion,
         actionsToCommit = currentTransactionInfo.actions,
         snapshotId = snapshotId,
-        trigger = trigger)
+        trigger = trigger,
+        // Drop the txns that expired under the retention of the metadata this commit writes, as
+        // the snapshot at commitVersion and a full rewrite of it do, with the same formula as
+        // Snapshot.minSetTransactionRetentionTimestamp.
+        minSetTransactionRetentionTimestamp = DeltaLog.minSetTransactionRetentionTimestamp(
+          currentTransactionInfo.metadata, deltaLog.clock))
     } else {
       assert(currentTransactionInfo.actions.isEmpty,
         "A full AMT rewrite must carry no actions, got " +
@@ -811,9 +901,16 @@ class AMTWriterManager(
    */
   def updatePreCommitLatestAMTCheckpointProvider(
       currentTransactionInfo: CurrentTransactionInfo): Unit = {
-    val manifestCommitVersion = currentTransactionInfo.commitInfo
-      .flatMap(_.lastManifestCommit).map(_.version)
-      .orElse(currentTransactionInfo.preCommitLatestAMTCheckpointOpt.map(_.version)).getOrElse(0L)
+    val manifestCommitVersion = (
+      currentTransactionInfo.preCommitLatestAMTCheckpointOpt,
+      currentTransactionInfo.commitInfo.flatMap(_.lastManifestCommit)) match {
+      case (Some(_), Some(lastManifestCommit)) => lastManifestCommit.version
+      case (Some(_), None) =>
+        throw SparkException.internalError(
+          "The folded AMT checkpoint has no lastManifestCommit in the transaction's commitInfo.")
+      // No tree, so LazyAMTCheckpointProvider never reads the version.
+      case (None, _) => -1L
+    }
     preCommitLatestAMTCheckpointProvider = new LazyAMTCheckpointProvider(
       currentTransactionInfo.preCommitLatestAMTCheckpointOpt, readSnapshot, manifestCommitVersion)
   }
@@ -854,8 +951,10 @@ class AMTWriterManager(
         BackRefRebaseMetrics(SKIP_REASON_NO_FILE_ACTIONS)
       return currentTransactionInfo
     }
-    val foldedAMTVersion = currentTransactionInfo.preCommitLatestAMTCheckpointOpt.map(_.version)
-    if (foldedAMTVersion == lastRebasedAMTVersion) {
+    val foldedTree = currentTransactionInfo.commitInfo.flatMap(_.lastManifestCommit)
+    val foldedAMTVersion = foldedTree.map(_.contentRootVersion)
+    // A full rewrite can keep the contentRootVersion of the last re-stamp target.
+    if (foldedTree == lastRebasedTree) {
       // No new tree was installed since the last rebase, so the actions are already re-stamped
       // against it -- nothing to re-derive.
       pendingBackRefRebaseMetrics =
@@ -864,7 +963,7 @@ class AMTWriterManager(
     }
     // The tree the actions were last stamped against: the previous rebase target, or -- on the
     // first rebase -- the read snapshot's own tree, which is what the writer originally stamped.
-    val oldAMTVersion = lastRebasedAMTVersion
+    val oldAMTVersion = lastRebasedTree.map(_.contentRootVersion)
       .orElse(readSnapshot.lastManifestCommitOpt.map(_.contentRootVersion))
       .getOrElse(0L)
     val foldedContentRootVersion =
@@ -891,7 +990,7 @@ class AMTWriterManager(
           BackRefRebaseMetrics(SKIP_REASON_NO_AMT_PROVIDER)
         actions
     }
-    lastRebasedAMTVersion = foldedAMTVersion
+    lastRebasedTree = foldedTree
     DeltaTestBarrier.waitIfEnabled(AMTWriterManager.REBASE_BACK_REFERENCES_TEST_BARRIER)
     currentTransactionInfo.copy(actions = restampedActions)
   }
@@ -1091,17 +1190,20 @@ object AMTWriterManager extends DeltaLogging {
   def planMaintenance(
       spark: SparkSession,
       readSnapshot: Snapshot,
+      committedProtocolOpt: Option[Protocol],
       initialOperation: DeltaOperations.Operation,
       commitVersion: Long,
       postCommitSnapshot: Snapshot): MaintenanceOperation = {
     require(AMTUtils.amtEnabled(postCommitSnapshot, isPreviewCompatible = true),
       s"AMT writes are off after commit $commitVersion; there is no AMT maintenance to plan.")
-    // The enablement commit of an upgrade: the table existed without AMT, and this commit added
-    // AMT. Its post-commit hook builds the first tree. This case comes before the check below,
-    // which schedules nothing for a commit whose read snapshot has AMT writes off.
+    // The enablement commit of an upgrade: the table existed without AMT, and this commit wrote
+    // the Protocol action that adds AMT. Its post-commit hook builds the first tree. A writer that
+    // read before the upgrade and rebased across it also has a read snapshot without AMT, but it
+    // writes no Protocol action. This case comes before the check below, which schedules nothing
+    // for a commit whose read snapshot has AMT writes off.
     val isUpgradeEnablementCommit = readSnapshot.version >= 0 &&
       !AMTUtils.amtSupported(readSnapshot.protocol, isPreviewCompatible = true) &&
-      AMTUtils.amtSupported(postCommitSnapshot.protocol, isPreviewCompatible = false)
+      committedProtocolOpt.exists(AMTUtils.amtSupported(_, isPreviewCompatible = false))
     if (isUpgradeEnablementCommit && spark.conf.get(DeltaSQLConf.AMT_UPGRADE_BUILD_FIRST_TREE)) {
       return MaintenanceOperation(
         shouldCheckpoint = true, amtTriggerModeOpt = Some(AMTTriggerMode.UpgradeFirstTree))

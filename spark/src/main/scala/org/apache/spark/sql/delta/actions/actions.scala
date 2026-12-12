@@ -1090,6 +1090,16 @@ trait HasNumRecords {
 }
 
 /**
+ * File identity for replay. The key must match the file's AddFile representation.
+ * Reading the key must not decode partition values or content stats.
+ */
+trait AddFileLike {
+  def toUniqueFileActionTuple(
+      tableRoot: Path,
+      useObjectIdentity: Boolean): FileAction.UniqueFileActionTuple
+}
+
+/**
  * Adds a new file to the table. When multiple [[AddFile]] file actions
  * are seen with the same `path` only the metadata from the last one is
  * kept.
@@ -1122,10 +1132,16 @@ case class AddFile(
     snapshotId: Option[Long] = None,
     @JsonDeserialize(contentAs = classOf[java.lang.Long])
     modifiedSnapshotId: Option[Long] = None
-) extends FileAction with HasNumRecords {
+) extends FileAction with AddFileLike with HasNumRecords {
   require(path.nonEmpty)
 
   override def wrap: SingleAction = SingleAction(add = this)
+
+  override def toUniqueFileActionTuple(
+      tableRoot: Path,
+      useObjectIdentity: Boolean): FileAction.UniqueFileActionTuple =
+    new FileAction.FileActionUniqueTupleOps(this)
+      .toUniqueFileActionTuple(tableRoot, useObjectIdentity)
 
   def remove: RemoveFile = removeWithTimestamp()
 

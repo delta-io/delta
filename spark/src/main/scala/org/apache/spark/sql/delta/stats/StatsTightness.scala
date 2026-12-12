@@ -61,6 +61,26 @@ object StatsTightness {
     coalesce(tightBounds, tightStats)
 
   /**
+   * A file's effective tight-bounds flag from the flags its stats schema has, or None if it has
+   * neither.
+   */
+  def effectiveTightBoundsOpt(
+      tightBoundsOpt: Option[Column],
+      tightStatsOpt: Option[Column]): Option[Column] =
+    (tightBoundsOpt, tightStatsOpt) match {
+      case (Some(tightBounds), Some(tightStats)) =>
+        Some(effectiveTightBounds(tightBounds, tightStats))
+      case _ => tightBoundsOpt.orElse(tightStatsOpt)
+    }
+
+  /** Throws an internal error if `pathToColumn` is set: `tightBounds` is a file-level stat. */
+  def checkFileLevel(pathToColumn: Seq[String]): Unit =
+    if (pathToColumn.nonEmpty) {
+      throw SparkException.internalError(
+        s"$TIGHT_BOUNDS is a file-level stat, but got column path $pathToColumn")
+    }
+
+  /**
    * Whether the parsed stats JSON `node` is tight: its effective tight-bounds flag (see the object
    * comment), or true if it has neither flag, since an absent `tightBounds` means tight.
    */

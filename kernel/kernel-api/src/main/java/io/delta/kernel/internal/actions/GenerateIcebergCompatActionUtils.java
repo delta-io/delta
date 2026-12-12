@@ -35,6 +35,7 @@ import io.delta.kernel.internal.data.TransactionStateRow;
 import io.delta.kernel.internal.fs.Path;
 import io.delta.kernel.internal.icebergcompat.IcebergCompatV2MetadataValidatorAndUpdater;
 import io.delta.kernel.internal.icebergcompat.IcebergCompatV3MetadataValidatorAndUpdater;
+import io.delta.kernel.internal.tablefeatures.TableFeatures;
 import io.delta.kernel.statistics.DataFileStatistics;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterable;
@@ -253,13 +254,15 @@ public final class GenerateIcebergCompatActionUtils {
    * @param partitionValues the partition values for the remove
    * @param dataChange whether or not the remove constitutes a dataChange (i.e. delete vs.
    *     compaction)
-   * @param deletionVectorDescriptor optional deletion vector descriptor for the add action
+   * @param deletionVectorDescriptor optional deletion vector that the table has for this file
    * @param physicalSchemaOpt An optional pre-parsed physical schema. Improves performance for batch
    *     operations by avoiding repeated JSON parsing. Recommended when generating many actions with
    *     the same schema.
    * @return remove action row that can be committed to the transaction
    * @throws UnsupportedOperationException if icebergWriterCompatV3 is not enabled
    * @throws UnsupportedOperationException if maxRetries != 0 in the transaction
+   * @throws UnsupportedOperationException if a deletion vector is given and the table protocol does
+   *     not support the deletionVectors table feature
    * @throws KernelException if the table is an append-only table and dataChange=true
    * @throws UnsupportedOperationException if the table is partitioned (currently unsupported)
    */
@@ -279,7 +282,9 @@ public final class GenerateIcebergCompatActionUtils {
     validateMaxRetriesSetToZero(transactionState);
 
     /* ----- Validate that deletion vector is passed in only when the table supports it ----- */
-    deletionVectorDescriptor.ifPresent(dv -> validateIcebergDeletionVectorsEnabled(config));
+    // An existing deletion vector stays valid after delta.enableDeletionVectors is set to false.
+    deletionVectorDescriptor.ifPresent(
+        dv -> validateDeletionVectorsFeatureSupported(transactionState, fileStatus));
 
     /* ----- Validate this is valid write given the table's protocol & configurations ----- */
     // We only allow removes with dataChange=false when appendOnly=true
@@ -348,8 +353,8 @@ public final class GenerateIcebergCompatActionUtils {
   }
 
   /**
-   * Validates that table feature `deletion vectors` is enabled. Checked when a deletion vector
-   * descriptor is passed to generateIcebergCompatWriterV3AddAction.
+   * Validates that deletion vector creation (`delta.enableDeletionVectors`) is enabled. Checked
+   * when a new deletion vector descriptor is passed to generateIcebergCompatWriterV3AddAction.
    */
   private static void validateIcebergDeletionVectorsEnabled(Map<String, String> config) {
     if (!TableConfig.DELETION_VECTORS_CREATION_ENABLED.fromMetadata(config)) {
@@ -358,6 +363,25 @@ public final class GenerateIcebergCompatActionUtils {
               "APIs within GenerateIcebergCompatActionUtils are only supported on tables with"
                   + " '%s' set to true",
               TableConfig.DELETION_VECTORS_CREATION_ENABLED.getKey()));
+    }
+  }
+
+  /**
+   * Validates that the table protocol supports the `deletionVectors` table feature. Checked when a
+   * deletion vector descriptor is passed to generateIcebergCompatWriterV3RemoveAction.
+   */
+  private static void validateDeletionVectorsFeatureSupported(
+      Row transactionState, DataFileStatus fileStatus) {
+    if (!TransactionStateRow.getProtocol(transactionState)
+        .supportsFeature(TableFeatures.DELETION_VECTORS_RW_FEATURE)) {
+      throw new UnsupportedOperationException(
+          String.format(
+              "Cannot remove file %s with a deletion vector from table %s: the table protocol"
+                  + " does not support the '%s' table feature, so the table has no deletion"
+                  + " vectors. Remove the file without a deletion vector.",
+              fileStatus.getPath(),
+              TransactionStateRow.getTablePath(transactionState),
+              TableFeatures.DELETION_VECTORS_RW_FEATURE.featureName()));
     }
   }
 

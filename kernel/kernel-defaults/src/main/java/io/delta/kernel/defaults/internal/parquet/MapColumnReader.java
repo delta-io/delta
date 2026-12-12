@@ -22,6 +22,7 @@ import static io.delta.kernel.internal.util.Preconditions.checkArgument;
 import io.delta.kernel.data.ColumnVector;
 import io.delta.kernel.defaults.internal.data.vector.DefaultMapVector;
 import io.delta.kernel.types.MapType;
+import io.delta.kernel.types.VoidType;
 import java.util.Optional;
 import org.apache.parquet.io.api.Converter;
 import org.apache.parquet.schema.GroupType;
@@ -63,6 +64,13 @@ class MapColumnReader extends RepeatedValueConverter {
         typeFromFile.getFieldCount() == 1,
         "Expected exactly one repeated field in the map type, but got: %s",
         typeFromFile);
+
+    // Map keys cannot be null, but VOID values are always null: a map with VOID keys can only be
+    // read as empty or null, which would silently drop the stored entries.
+    if (typeFromClient.getKeyType() instanceof VoidType) {
+      throw new UnsupportedOperationException(
+          "Reading a map with VOID keys is not supported: " + typeFromClient);
+    }
 
     GroupType innerMapType = typeFromFile.getType(0).asGroupType();
     Converter[] elemConverters = new Converter[2];

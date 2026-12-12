@@ -79,11 +79,31 @@ class DataTypeJsonSerDeSuite extends AnyFunSuite {
     ("\"geography\"", GeographyType.ofDefault()),
     ("\"geography(EPSG:4326)\"", new GeographyType("EPSG:4326", "spherical")),
     ("\"geography(vincenty)\"", new GeographyType("OGC:CRS84", "vincenty")),
-    ("\"geography(EPSG:3857, vincenty)\"", new GeographyType("EPSG:3857", "vincenty"))).foreach {
+    ("\"geography(EPSG:3857, vincenty)\"", new GeographyType("EPSG:3857", "vincenty")),
+    ("\"void\"", VoidType.VOID)).foreach {
     case (json, dataType) =>
       test("serialize/deserialize: " + dataType) {
         testRoundTrip(json, dataType)
       }
+  }
+
+  test("parseDataType: void type name is case-insensitive") {
+    assert(parse("\"VOID\"") === VoidType.VOID)
+    assert(serialize(VoidType.VOID) === "\"void\"")
+  }
+
+  test("serialize/deserialize: void type nested in complex types") {
+    testRoundTrip(
+      structTypeJson(Seq(
+        structFieldJson("a", "\"integer\"", true),
+        structFieldJson("b", "\"void\"", true),
+        structFieldJson("c", arrayTypeJson("\"void\"", true), true),
+        structFieldJson("d", mapTypeJson("\"string\"", "\"void\"", true), true))),
+      new StructType()
+        .add("a", IntegerType.INTEGER)
+        .add("b", VoidType.VOID)
+        .add("c", new ArrayType(VoidType.VOID, true))
+        .add("d", new MapType(StringType.STRING, VoidType.VOID, true)))
   }
 
   test("parseDataType: invalid primitive string data type") {

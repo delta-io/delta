@@ -17,7 +17,7 @@
 package org.apache.spark.sql.delta.amt
 
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions}
-import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
+import org.apache.spark.sql.delta.{DeltaIllegalStateException, DeltaLog, DeltaOperations}
 import org.apache.spark.sql.delta.actions.{Action, AddFile, Checkpoint, ContentRoot, Metadata, Protocol, RemoveFile}
 import org.apache.spark.sql.delta.deletionvectors.ManifestBitmap
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -34,17 +34,28 @@ class AMTIncrementalWriteInvariantSuite extends AMTIncrementalWriteTestBase {
 
   private def processedActions(
       oldRootAdds: Seq[AddFile],
-      actionsToCommit: Seq[Action]): ProcessedActions =
+      actionsToCommit: Seq[Action]): ProcessedActions = {
+    val tableRoot = new Path("s3://bucket/prefix/amt_test_table")
+    val metadata = Metadata()
+    val protocol = Protocol()
+    val entries = spark.createDataset(oldRootAdds.map(add =>
+      DataEntry.fromAddFile(add, AMTWriteHelper.existingTrackingForDataEntry(), tableRoot).wrap))
+      .toDF()
+    val persisted = AMTContentStats.forWrite(
+      AMTPartitionValues.forWrite(entries, metadata.partitionSchema), metadata, protocol)
     new ProcessedActions(
       oldAMTVersion = 0L,
-      oldRootAdds = oldRootAdds,
-      nonContentFromOldCheckpoint = Seq[Action](Protocol(), Metadata()),
+      oldRootRows = AMTRows(
+        persisted.queryExecution.executedPlan.executeCollect().toSeq, persisted.schema),
+      nonContentFromOldCheckpoint = Seq[Action](protocol, metadata),
       windowCommits = Nil,
       windowCommitActions = Nil,
       attemptVersion = 1L,
       actionsToCommit = actionsToCommit,
-      tableRoot = new org.apache.hadoop.fs.Path("s3://bucket/prefix/amt_test_table"),
-      useDeletionVectorObjectIdentity = true)
+      tableRoot = tableRoot,
+      useDeletionVectorObjectIdentity = true,
+      minSetTransactionRetentionTimestamp = None)
+  }
 
   test("writeIncremental rejects intermediate commits with a hole up to attemptVersion") {
     withSQLConf(leafPackingConfs: _*) {
@@ -107,20 +118,27 @@ class AMTIncrementalWriteInvariantSuite extends AMTIncrementalWriteTestBase {
     }
   }
 
-  test("an inline no-backref remove with no originating AddFile is rejected") {
+  test("an inline no-backref remove with no pre-commit live entry is rejected") {
     withSQLConf(leafPackingConfs: _*) {
       withTables() { (baselineDeltaLog, amtDeltaLog) =>
         commitBoth(baselineDeltaLog, amtDeltaLog, (1 to leafPackedFiles).map(fakeAdd))
         commitCheckpoint(amtDeltaLog, incremental = false)
-        // A no-backref remove for a path that was never added has no originating AddFile in
-        // root + window, so buildRootRemoveEntries cannot build a CDF entry, and rejects it.
-        val ex = intercept[IllegalStateException] {
+        // A file absent from the pre-commit live set has no metadata for its CDF entry.
+        val missingRemove = fakeAdd(999999).remove
+        val ex = intercept[DeltaIllegalStateException] {
           withInline {
-            amtDeltaLog.startTransaction().commit(Seq(fakeAdd(999999).remove), writeOperation)
+            amtDeltaLog.startTransaction().commit(Seq(missingRemove), writeOperation)
           }
         }
-        assert(ex.getMessage.contains("No originating AddFile"),
-          s"expected the missing-origin invariant; got: ${ex.getMessage}")
+        val removeKey = missingRemove.toUniqueFileActionTuple(
+          amtDeltaLog.dataPath, useObjectIdentity = true)
+        checkError(
+          exception = ex,
+          condition = "INTERNAL_ERROR",
+          sqlState = "XX000",
+          parameters = Map("message" ->
+            (s"No originating live entry for net-removed no-backref file ${missingRemove.path} " +
+              s"(key $removeKey); cannot build its CDF root entry.")))
       }
     }
   }

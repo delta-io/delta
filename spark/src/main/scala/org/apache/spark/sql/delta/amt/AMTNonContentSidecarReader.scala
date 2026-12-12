@@ -20,7 +20,7 @@ import org.apache.spark.sql.delta.{CheckpointProvider, DeltaLog}
 import org.apache.spark.sql.delta.actions.{Action, Checkpoint, DomainMetadata, SetTransaction, SidecarFile, SidecarType, SingleAction}
 import org.apache.spark.sql.delta.metering.DeltaLogging
 
-import org.apache.spark.sql.{Dataset, SparkSession}
+import org.apache.spark.sql.Dataset
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
 
 /**
@@ -67,7 +67,6 @@ object AMTNonContentSidecarReader extends DeltaLogging {
    * state reconstruction; None when the checkpoint has no non-content sidecars.
    */
   def loadSidecarActions(
-      spark: SparkSession,
       deltaLog: DeltaLog,
       checkpoint: Checkpoint): Option[Dataset[SingleAction]] = {
     if (!hasNonContentSidecars(checkpoint)) return None
@@ -103,8 +102,4 @@ object AMTNonContentSidecarReader extends DeltaLogging {
     collectSidecars(deltaLog,
       sidecarsOfType(sidecars, SidecarType.Type.DomainMetadata), SidecarType.Type.DomainMetadata)
       .map(_.domainMetadata)
-
-  /** The keys that appear more than once, sorted. */
-  def duplicateKeys(keys: Seq[String]): Seq[String] =
-    keys.groupBy(identity).collect { case (k, vs) if vs.size > 1 => k }.toSeq.sorted
 }

@@ -31,11 +31,12 @@ import io.delta.kernel.internal.TableImpl
 import io.delta.kernel.internal.fs.Path
 import io.delta.kernel.internal.util.{DateTimeConstants, FileNames}
 import io.delta.kernel.internal.util.InternalUtils.daysSinceEpoch
-import io.delta.kernel.types.{LongType, StructType}
+import io.delta.kernel.types.{IntegerType, LongType, StructType, VoidType}
 
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.apache.spark.sql.delta.actions.AddFile
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.shaded.org.apache.commons.io.FileUtils
 import org.apache.spark.sql.functions.col
 import org.scalatest.funsuite.AnyFunSuite
@@ -973,19 +974,51 @@ trait AbstractDeltaTableReadsSuite extends AnyFunSuite { self: AbstractTestUtils
     assert(e.getMessage.contains("Unsupported Delta protocol reader version"))
   }
 
-  test("table with void type - schema parsing is lazy") {
+  test("schema parsing is lazy - an unknown type does not block snapshot loading") {
     withTempDir { tempDir =>
       val path = tempDir.getCanonicalPath
-      spark.sql(s"CREATE TABLE delta.`${tempDir.getAbsolutePath}`(x INTEGER, y VOID) USING DELTA")
-      // Snapshot loading should succeed since schema parsing is now lazy
+      val schemaString = """{"type":"struct","fields":[""" +
+        """{"name":"x","type":"integer","nullable":true,"metadata":{}},""" +
+        """{"name":"y","type":"future_test_type","nullable":true,"metadata":{}}]}"""
+      val logDir = new File(tempDir, "_delta_log")
+      logDir.mkdirs()
+      val commit0 = Seq(
+        """{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}""",
+        s"""{"metaData":{"id":"test-id","format":{"provider":"parquet","options":{}},""" +
+          s""""schemaString":${new ObjectMapper().writeValueAsString(schemaString)},""" +
+          """"partitionColumns":[],"configuration":{},"createdTime":0}}""")
+      FileUtils.writeStringToFile(
+        new File(logDir, "00000000000000000000.json"),
+        commit0.mkString("\n"),
+        "UTF-8")
+
+      // Snapshot loading succeeds since schema parsing is lazy
       val snapshot = latestSnapshot(path)
-      assert(snapshot.getVersion >= 0)
-      // Accessing the schema should still throw KernelException due to VOID type
-      val e = intercept[KernelException] {
+      assert(snapshot.getVersion === 0)
+      // Accessing the schema fails because of the unknown type
+      val e = intercept[IllegalArgumentException] {
         snapshot.getSchema
       }
-      assert(e.getMessage.contains(
-        "Failed to parse the schema. Encountered unsupported Delta data type: VOID"))
+      assert(e.getMessage.contains("future_test_type is not a supported delta data type"))
+    }
+  }
+
+  test("table with void type - void columns are read as nulls") {
+    withTempDir { tempDir =>
+      val path = tempDir.getCanonicalPath
+      spark.sql(s"CREATE TABLE delta.`${tempDir.getAbsolutePath}`" +
+        "(x INTEGER, y VOID, s STRUCT<a: INT, v: VOID>) USING DELTA")
+      val snapshot = latestSnapshot(path)
+      assert(snapshot.getSchema ===
+        new StructType()
+          .add("x", IntegerType.INTEGER)
+          .add("y", VoidType.VOID)
+          .add("s", new StructType().add("a", IntegerType.INTEGER).add("v", VoidType.VOID)))
+      checkTable(path, Seq.empty)
+
+      spark.sql(s"INSERT INTO delta.`$path` SELECT 1, NULL, named_struct('a', 2, 'v', NULL)")
+      checkTable(path, Seq(TestRow(1, null, TestRow(2, null))))
+      checkTable(path, Seq(TestRow.fromSeq(Seq(null))), readCols = Seq("y"))
     }
   }
 

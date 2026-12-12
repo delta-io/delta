@@ -36,6 +36,7 @@ import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.types.TimestampType;
 import io.delta.kernel.types.VariantType;
+import io.delta.kernel.types.VoidType;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -203,6 +204,8 @@ public class SchemaUtils {
           (org.apache.spark.sql.types.StructType) sparkDataType);
     } else if (sparkDataType instanceof org.apache.spark.sql.types.VariantType) {
       return VariantType.VARIANT;
+    } else if (sparkDataType instanceof org.apache.spark.sql.types.NullType) {
+      return VoidType.VOID;
     } else {
       throw new IllegalArgumentException("unsupported data type " + sparkDataType);
     }

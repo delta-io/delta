@@ -340,12 +340,13 @@ abstract class AMTIncrementalWriteTestBase extends AMTCheckpointTestBase {
   }
 
 
-  /** Asserts `actual` matches `expected` on all fields but the derived numIntermediateCommits. */
+  /** Compares tree shape; dedicated tests check replay and row-copy counters. */
   protected def assertIncrementalAMTWriteMetrics(
       actualMetrics: IncrementalAMTWriteMetrics,
       expectedMetrics: IncrementalAMTWriteMetrics): Unit = {
-    val normalized =
-      expectedMetrics.copy(numIntermediateCommits = actualMetrics.numIntermediateCommits)
+    val normalized = expectedMetrics.copy(
+      numIntermediateCommits = actualMetrics.numIntermediateCommits,
+      numRootEntriesCopiedUndecoded = actualMetrics.numRootEntriesCopiedUndecoded)
     assert(actualMetrics == normalized,
       s"Incremental shape mismatch.\n  expected: $normalized\n  actual:   $actualMetrics")
   }

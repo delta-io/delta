@@ -21,7 +21,7 @@ import java.util.TimeZone
 
 import com.databricks.spark.util.{Log4jUsageLogger, UsageRecord}
 import org.apache.spark.sql.delta.DeltaTestUtils._
-import org.apache.spark.sql.delta.actions.{DeletionVectorDescriptor, LastManifestCommit, Metadata, Protocol}
+import org.apache.spark.sql.delta.actions.{DeletionVectorDescriptor, DomainMetadata, LastManifestCommit, Metadata, Protocol, SetTransaction}
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
@@ -742,6 +742,78 @@ class ChecksumSuite
         assert(crc.get.numFiles == 0L)
         assert(crc.get.tableSizeBytes == 0L)
       }
+    }
+  }
+
+  /** `snapshot` served from `checksum` instead of its own checksum. */
+  private def withChecksum(snapshot: Snapshot, checksum: VersionChecksum): Snapshot =
+    new Snapshot(
+      path = snapshot.path,
+      version = snapshot.version,
+      logSegment = snapshot.logSegment,
+      deltaLog = snapshot.deltaLog,
+      checksumOpt = Some(checksum)
+    )
+
+  test("Snapshot.setTransactions and Snapshot.domainMetadata reject duplicated keys") {
+    withCrcTable { tableName =>
+      spark.range(1).write.format("delta").saveAsTable(tableName)
+      val snapshot = freshSnapshot(tableName)
+      val checksum = snapshot.checksumOpt.getOrElse(snapshot.computeChecksum)
+      // app1 and domain1 appear twice in the checksum the snapshot is served from.
+      val txns = Seq(
+        SetTransaction("app1", 1L, Some(1L)),
+        SetTransaction("app2", 1L, Some(1L)),
+        SetTransaction("app1", 2L, Some(2L)))
+      val domains = Seq(
+        DomainMetadata("domain1", "{}", removed = false),
+        DomainMetadata("domain2", "{}", removed = false),
+        DomainMetadata("domain1", """{"a":1}""", removed = false))
+      val duplicated = withChecksum(snapshot,
+        checksum.copy(setTransactions = Some(txns), domainMetadata = Some(domains)))
+
+      def assertRejected(kind: String, key: String, read: () => Any): Unit = {
+        val logs = Log4jUsageLogger.track {
+          val error = intercept[DeltaIllegalStateException](read())
+          checkError(
+            exception = error,
+            condition = "INTERNAL_ERROR",
+            sqlState = Some("XX000"),
+            parameters = Map("message" ->
+              s"The snapshot at version ${snapshot.version} has 1 duplicated keys in its $kind."))
+          assert(!error.getMessage.contains(key), error)
+        }
+        val records = filterUsageRecords(logs, "delta.assertions.snapshot.duplicateTxnOrDomainKeys")
+        assert(records.size == 1)
+        assert(!records.head.blob.contains(key), records.head.blob)
+      }
+      val reads = Seq(
+        ("setTransactions", "app1", () => duplicated.setTransactions),
+        ("domainMetadata", "domain1", () => duplicated.domainMetadata))
+
+      // A rejected result is never remembered as checked: every read fails again.
+      reads.foreach { case (kind, key, read) =>
+        assertRejected(kind, key, read)
+        assertRejected(kind, key, read)
+      }
+
+      // With the check off, the duplicated keys are returned as they are.
+      withSQLConf(
+          DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS.key -> "false") {
+        assert(duplicated.setTransactions == txns)
+        assert(duplicated.domainMetadata == domains)
+      }
+      // A read with the check off does not count as checked: with the check on again, it fails.
+      reads.foreach { case (kind, key, read) => assertRejected(kind, key, read) }
+
+      // Results without duplicated keys pass the check.
+      val unique = withChecksum(snapshot, checksum.copy(
+        setTransactions = Some(txns.take(2)), domainMetadata = Some(domains.take(2))))
+      assert(unique.setTransactions == txns.take(2))
+      assert(unique.domainMetadata == domains.take(2))
+      // A result that passed is checked once per snapshot: later reads return the same object.
+      assert(unique.setTransactions eq unique.setTransactions)
+      assert(unique.domainMetadata eq unique.domainMetadata)
     }
   }
 }

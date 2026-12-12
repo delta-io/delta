@@ -94,10 +94,15 @@ class ParquetSchemaUtils {
    *
    * @param groupType Parquet group type coming from the file schema.
    * @param field Sub field given as Delta Kernel's {@link StructField}
-   * @return {@link Type} of the Parquet field. Returns {@code null}, if not found.
+   * @return {@link Type} of the Parquet field. Returns {@code null}, if not found or if {@code
+   *     field} is VOID.
    */
   static Type findSubFieldType(
       GroupType groupType, StructField field, Map<Integer, Type> parquetFieldIdToTypeMap) {
+    if (field.getDataType() instanceof VoidType) {
+      // VOID columns are read as nulls even if a file stores a column with the same name or id.
+      return null;
+    }
 
     // First search by the field id. If not found, search by case-sensitive name. Finally
     // by the case-insensitive name.
@@ -192,7 +197,15 @@ class ParquetSchemaUtils {
     if (type instanceof GroupType && deltaType instanceof StructType) {
       GroupType groupType = (GroupType) type;
       StructType structType = (StructType) deltaType;
-      return groupType.withNewFields(pruneFields(groupType, structType));
+      List<Type> prunedFields = pruneFields(groupType, structType);
+      if (prunedFields.isEmpty() && groupType.getFieldCount() > 0) {
+        // None of the requested fields are in the file (e.g. they are all VOID or were added
+        // later). Parquet does not support empty groups, and without any column we cannot tell a
+        // null struct from a non-null struct. Keep one column from the file so the struct's
+        // null state is still read; its values are ignored by the reader.
+        prunedFields = Collections.singletonList(firstLeafOnlyType(groupType.getType(0)));
+      }
+      return groupType.withNewFields(prunedFields);
     } else if (type instanceof GroupType && deltaType instanceof ArrayType) {
       GroupType arrayGroupType = (GroupType) type;
       ArrayType deltaArrayType = (ArrayType) deltaType;
@@ -205,10 +218,27 @@ class ParquetSchemaUtils {
           listGroup.withNewFields(
               Collections.singletonList(prunedType(elementType, deltaArrayType.getElementType())));
       return arrayGroupType.withNewFields(Collections.singletonList(newListGroup));
-      // TODO: check if we need to fix map type.
     } else {
+      // TODO: prune map key and value types. Until then, a struct inside a map is read with its
+      // full file group, and the reader discards the values of the stored fields that are not read.
       return type;
     }
+  }
+
+  /**
+   * Returns the given type pruned down to its first leaf column, following the first field of plain
+   * groups. Annotated groups (e.g. lists and maps) are returned unchanged to keep a valid
+   * structure.
+   */
+  private static Type firstLeafOnlyType(Type type) {
+    if (type.isPrimitive()
+        || type.getLogicalTypeAnnotation() != null
+        || type.asGroupType().getFieldCount() == 0) {
+      return type;
+    }
+    GroupType groupType = type.asGroupType();
+    return groupType.withNewFields(
+        Collections.singletonList(firstLeafOnlyType(groupType.getType(0))));
   }
 
   /**

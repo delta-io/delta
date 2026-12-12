@@ -3116,6 +3116,12 @@
     ],
     "sqlState" : "42KD4"
   },
+  "DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE" : {
+    "message" : [
+      "Cannot stream <tablePath>: initial snapshot version <snapshotVersion> has over <maxFiles> files. Raise the limit, or set 'startingVersion' in a new query."
+    ],
+    "sqlState" : "54000"
+  },
   "DELTA_STREAMING_METADATA_EVOLUTION" : {
     "message" : [
       "The schema, table configuration or protocol of your Delta table has changed during streaming.",
@@ -3908,6 +3914,24 @@
       "Found NullType in column <columnName> which is of <userClass> user-defined type. Delta doesn't support writing NullType in user-defined types."
     ],
     "sqlState" : "22005"
+  },
+  "DELTA_V2_INTERNAL_ERROR" : {
+    "message" : [
+      "An internal error occurred in the Delta V2 connector:"
+    ],
+    "subClass" : {
+      "INVALID_READ_PLAN" : {
+        "message" : [
+          "The plan to read the table has a step that cannot run: <step>. This is a bug."
+        ]
+      },
+      "INVALID_SNAPSHOT" : {
+        "message" : [
+          "The snapshot of the table loaded for the query is not valid. This is a bug."
+        ]
+      }
+    },
+    "sqlState" : "XXKDS"
   },
   "DELTA_VACUUM_RETENTION_PERIOD_NEGATIVE" : {
     "message" : [
