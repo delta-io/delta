@@ -236,6 +236,7 @@ public class TransactionBuilderImpl implements TransactionBuilder {
           latestSnapshot,
           engineInfo,
           operation,
+          false /* isBlindAppend */,
           Optional.empty(), // newProtocol
           Optional.empty(), // newMetadata
           committer,
@@ -270,6 +271,7 @@ public class TransactionBuilderImpl implements TransactionBuilder {
               latestSnapshot.get(),
               tableProperties,
               unsetTablePropertiesKeys,
+              Optional.empty() /* newDescription */,
               schema,
               inputLogicalClusteringColumns);
     } else if (latestSnapshot.isPresent()) { // is REPLACE
@@ -280,6 +282,7 @@ public class TransactionBuilderImpl implements TransactionBuilder {
               // when isCreateOrReplace we know schema is present
               schema.get(),
               tableProperties.orElse(emptyMap()),
+              Optional.empty() /* description */,
               partitionColumns,
               inputLogicalClusteringColumns);
     } else {
@@ -289,6 +292,7 @@ public class TransactionBuilderImpl implements TransactionBuilder {
               // when isCreateOrReplace we know schema is present
               schema.get(),
               tableProperties.orElse(emptyMap()),
+              Optional.empty() /* description */,
               partitionColumns,
               inputLogicalClusteringColumns,
               Optional.empty() /* committerOpt */);
@@ -300,6 +304,7 @@ public class TransactionBuilderImpl implements TransactionBuilder {
         latestSnapshot,
         engineInfo,
         operation,
+        false /* isBlindAppend */,
         outputMetadata.newProtocol,
         outputMetadata.newMetadata,
         committer,

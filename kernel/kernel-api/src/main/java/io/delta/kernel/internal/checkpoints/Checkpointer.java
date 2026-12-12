@@ -20,6 +20,7 @@ import static io.delta.kernel.internal.TableConfig.EXPIRED_LOG_CLEANUP_ENABLED;
 import static io.delta.kernel.internal.TableConfig.LOG_RETENTION;
 import static io.delta.kernel.internal.snapshot.MetadataCleanup.cleanupExpiredLogs;
 import static io.delta.kernel.internal.tablefeatures.TableFeatures.CHECKPOINT_PROTECTION_W_FEATURE;
+import static io.delta.kernel.internal.util.Preconditions.checkArgument;
 import static io.delta.kernel.internal.util.Utils.singletonCloseableIterator;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -40,6 +41,7 @@ import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.FileStatus;
 import java.io.*;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.NoSuchFileException;
 import java.util.*;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -55,6 +57,9 @@ public class Checkpointer {
   private static final Logger logger = LoggerFactory.getLogger(Checkpointer.class);
 
   private static final int READ_LAST_CHECKPOINT_FILE_MAX_RETRIES = 3;
+
+  /** Default number of versions searched per batch when finding a checkpoint. */
+  public static final int DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE = 1000;
 
   /** The name of the last checkpoint file */
   public static final String LAST_CHECKPOINT_FILE_NAME = "_last_checkpoint";
@@ -173,8 +178,8 @@ public class Checkpointer {
 
   /** Find the last complete checkpoint before (strictly less than) a given version. */
   public static Optional<CheckpointInstance> findLastCompleteCheckpointBefore(
-      Engine engine, Path tableLogPath, long version) {
-    return findLastCompleteCheckpointBeforeHelper(engine, tableLogPath, version)._1;
+      Engine engine, Path tableLogPath, long version, int batchSize) {
+    return findLastCompleteCheckpointBeforeHelper(engine, tableLogPath, version, batchSize)._1;
   }
 
   /**
@@ -182,7 +187,8 @@ public class Checkpointer {
    * searched. This helps in testing
    */
   public static Tuple2<Optional<CheckpointInstance>, Long> findLastCompleteCheckpointBeforeHelper(
-      Engine engine, Path tableLogPath, long version) {
+      Engine engine, Path tableLogPath, long version, int batchSize) {
+    checkArgument(batchSize > 0, "checkpoint search batch size must be > 0");
     CheckpointInstance upperBoundCheckpoint = new CheckpointInstance(version);
     logger.info("Try to find the last complete checkpoint before version {}", version);
 
@@ -190,22 +196,18 @@ public class Checkpointer {
     long numberOfFilesSearched = 0;
     long currentVersion = version;
 
-    // Some cloud storage APIs make a calls to fetch 1000 at a time.
-    // To make use of that observation and to avoid making more listing calls than
-    // necessary, list 1000 at a time (backwards from the given version). Search
-    // within that list if a checkpoint is found. If found stop, otherwise list the previous
-    // 1000 entries. Repeat until a checkpoint is found or there are no more delta commits.
+    // Multipart checkpoints can add many files per version. Start each pass at most batchSize
+    // versions before currentVersion, and search earlier if no complete checkpoint is found.
     while (currentVersion >= 0) {
-      try {
-        long searchLowerBound = Math.max(0, currentVersion - 1000);
-        CloseableIterator<FileStatus> deltaLogFileIter =
-            wrapEngineExceptionThrowsIO(
-                () ->
-                    engine
-                        .getFileSystemClient()
-                        .listFrom(FileNames.listingPrefix(tableLogPath, searchLowerBound)),
-                "Listing from %s",
-                FileNames.listingPrefix(tableLogPath, searchLowerBound));
+      long searchLowerBound = Math.max(0, currentVersion - batchSize);
+      try (CloseableIterator<FileStatus> deltaLogFileIter =
+          wrapEngineExceptionThrowsIO(
+              () ->
+                  engine
+                      .getFileSystemClient()
+                      .listFrom(FileNames.listingPrefix(tableLogPath, searchLowerBound)),
+              "Listing from %s",
+              FileNames.listingPrefix(tableLogPath, searchLowerBound))) {
 
         List<CheckpointInstance> checkpoints = new ArrayList<>();
         while (deltaLogFileIter.hasNext()) {
@@ -250,7 +252,10 @@ public class Checkpointer {
               latestCheckpoint.get());
           return new Tuple2<>(latestCheckpoint, numberOfFilesSearched);
         }
-        currentVersion -= 1000; // search for checkpoint in previous 1000 entries
+        if (searchLowerBound == 0) {
+          break;
+        }
+        currentVersion -= batchSize;
       } catch (IOException e) {
         String msg =
             String.format(
@@ -279,9 +284,13 @@ public class Checkpointer {
     this.lastCheckpointFilePath = new Path(logPath, LAST_CHECKPOINT_FILE_NAME);
   }
 
-  /** Returns information about the most recent checkpoint. */
+  /**
+   * Returns information about the most recent checkpoint.
+   *
+   * @throws KernelEngineException if reading the hint fails with an I/O error after retries
+   */
   public Optional<CheckpointMetaData> readLastCheckpointFile(Engine engine) {
-    return loadMetadataFromFile(engine, 0 /* tries */);
+    return loadMetadataFromFile(engine);
   }
 
   /** Reads {@code _last_checkpoint} as an opaque JSON blob. */
@@ -312,28 +321,14 @@ public class Checkpointer {
         lastCheckpointFilePath);
   }
 
-  /**
-   * Loads the checkpoint metadata from the _last_checkpoint file.
-   *
-   * @param engine {@link Engine instance to use}
-   * @param tries Number of times already tried to load the metadata before this call.
-   */
-  private Optional<CheckpointMetaData> loadMetadataFromFile(Engine engine, int tries) {
-    if (tries >= READ_LAST_CHECKPOINT_FILE_MAX_RETRIES) {
-      // We have tried 3 times and failed. Assume the checkpoint metadata file is corrupt.
-      logger.warn(
-          "Failed to load checkpoint metadata from file {} after {} attempts.",
-          lastCheckpointFilePath,
+  /** Loads the checkpoint metadata from the _last_checkpoint file. */
+  private Optional<CheckpointMetaData> loadMetadataFromFile(Engine engine) {
+    for (int tries = 0; tries < READ_LAST_CHECKPOINT_FILE_MAX_RETRIES; tries++) {
+      logger.info(
+          "Loading last checkpoint from the _last_checkpoint file. Attempt: {} / {}",
+          tries + 1,
           READ_LAST_CHECKPOINT_FILE_MAX_RETRIES);
-      return Optional.empty();
-    }
 
-    logger.info(
-        "Loading last checkpoint from the _last_checkpoint file. Attempt: {} / {}",
-        tries + 1,
-        READ_LAST_CHECKPOINT_FILE_MAX_RETRIES);
-
-    try {
       // Use arbitrary values for size and mod time as they are not available.
       // We could list and find the values, but it is an unnecessary FS call.
       FileStatus lastCheckpointFile =
@@ -367,26 +362,56 @@ public class Checkpointer {
           Thread.currentThread().interrupt();
           return Optional.empty();
         }
-        return loadMetadataFromFile(engine, tries + 1);
+      } catch (IOException | RuntimeException e) {
+        // KernelEngineException carries the original engine failure as its cause.
+        Throwable cause = e instanceof KernelEngineException ? e.getCause() : e;
+        // Lazy readers may use UncheckedIOException; the default reader's close helper uses
+        // plain RuntimeException. Unwrap these only when they directly carry an IOException.
+        if ((cause instanceof UncheckedIOException || cause.getClass() == RuntimeException.class)
+            && cause.getCause() instanceof IOException) {
+          cause = cause.getCause();
+        }
+        // The hint is optional. A missing file allows checkpoint discovery through log listing.
+        if (cause instanceof FileNotFoundException || cause instanceof NoSuchFileException) {
+          return Optional.empty();
+        }
+        // JsonProcessingException extends IOException, but malformed hints may be ignored.
+        // After the final read attempt, propagate storage I/O failures: treating them as a
+        // missing hint could trigger an unbounded listing of the transaction log.
+        if (cause instanceof IOException && !(cause instanceof JsonProcessingException)) {
+          boolean shouldFail = tries + 1 == READ_LAST_CHECKPOINT_FILE_MAX_RETRIES;
+          if (!shouldFail) {
+            // Overwriting the hint may expose partial data or a stale filesystem checksum.
+            // Give the writer time to finish before the next read attempt.
+            try {
+              Thread.sleep(100);
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              shouldFail = true;
+            }
+          }
+          if (shouldFail) {
+            // Avoid double-wrapping engine errors and retain the original exception chain.
+            if (e instanceof KernelEngineException) {
+              throw (KernelEngineException) e;
+            }
+            throw new KernelEngineException(
+                String.format("read checkpoint hint at %s", lastCheckpointFilePath), e);
+          }
+        }
+        logger.warn(
+            "Failed to load checkpoint metadata from file {} (attempt {} of {}).",
+            lastCheckpointFilePath,
+            tries + 1,
+            READ_LAST_CHECKPOINT_FILE_MAX_RETRIES,
+            e);
       }
-    } catch (Exception e) {
-      if (e instanceof FileNotFoundException
-          || (e instanceof KernelEngineException
-              && e.getCause() instanceof FileNotFoundException)) {
-        return Optional.empty(); // there's no point in retrying
-      }
-      String msg =
-          String.format(
-              "Failed to load checkpoint metadata from file %s. "
-                  + "It must be in the process of being written. "
-                  + "Retrying after 1sec. (current attempt of %s (max 3)",
-              lastCheckpointFilePath, tries);
-      logger.warn(msg, e);
-      // we can retry until max tries are exhausted. It saves latency as the alternative
-      // is to list files and find the last checkpoint file. And the `_last_checkpoint`
-      // file is possibly being written to.
-      return loadMetadataFromFile(engine, tries + 1);
     }
+    logger.warn(
+        "Failed to load checkpoint metadata from file {} after {} attempts.",
+        lastCheckpointFilePath,
+        READ_LAST_CHECKPOINT_FILE_MAX_RETRIES);
+    return Optional.empty();
   }
 
   /**

@@ -60,6 +60,19 @@ class DefaultExpressionUtils {
   private DefaultExpressionUtils() {}
 
   /**
+   * Compares floats with SQL ordering: -0.0 equals 0.0, and NaN equals NaN and is greater than all
+   * other values. {@link Float#compare} alone orders -0.0 below 0.0, which SQL treats as equal.
+   */
+  static int compareFloats(float x, float y) {
+    return x == y ? 0 : Float.compare(x, y);
+  }
+
+  /** Compares doubles with SQL ordering. See {@link #compareFloats}. */
+  static int compareDoubles(double x, double y) {
+    return x == y ? 0 : Double.compare(x, y);
+  }
+
+  /**
    * Utility method that calculates the nullability result from given two vectors. Result is null if
    * at least one side is a null.
    */
@@ -148,11 +161,11 @@ class DefaultExpressionUtils {
     } else if (dataType instanceof FloatType) {
       vectorValueComparator =
           rowId ->
-              booleanComparator.test(Float.compare(left.getFloat(rowId), right.getFloat(rowId)));
+              booleanComparator.test(compareFloats(left.getFloat(rowId), right.getFloat(rowId)));
     } else if (dataType instanceof DoubleType) {
       vectorValueComparator =
           rowId ->
-              booleanComparator.test(Double.compare(left.getDouble(rowId), right.getDouble(rowId)));
+              booleanComparator.test(compareDoubles(left.getDouble(rowId), right.getDouble(rowId)));
     } else if (dataType instanceof DecimalType) {
       vectorValueComparator =
           rowId ->
@@ -168,6 +181,12 @@ class DefaultExpressionUtils {
           rowId ->
               booleanComparator.test(
                   BINARY_COMPARTOR.compare(left.getBinary(rowId), right.getBinary(rowId)));
+    } else if (dataType instanceof VoidType) {
+      // VOID values are always null, and the comparator is only called for non-null values.
+      vectorValueComparator =
+          rowId -> {
+            throw new IllegalStateException("VOID values are always null");
+          };
     } else {
       throw new UnsupportedOperationException(dataType + " can not be compared.");
     }

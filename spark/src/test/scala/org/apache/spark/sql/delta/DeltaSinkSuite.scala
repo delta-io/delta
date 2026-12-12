@@ -29,6 +29,7 @@ import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.test.shims.StreamingTestShims.{MemoryStream, MicroBatchExecution, StreamingQueryWrapper}
 import io.delta.tables.{DeltaTable => IODeltaTable}
 import org.apache.commons.io.FileUtils
+import org.apache.parquet.hadoop.ParquetFileReader
 import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.SparkConf
@@ -50,7 +51,7 @@ abstract class DeltaSinkTest
   with StreamTest {
 
   override val streamingTimeout = 60.seconds
-  import testImplicits._
+  import deltaImplicits._
 
   // Before we start running the tests in this suite, we should let Spark perform all necessary set
   // up that needs to be done for streaming. Without this, the first test in the suite may be flaky
@@ -83,7 +84,7 @@ class DeltaSinkSuite
   with CatalogOwnedTestBaseSuite
   with DeltaSQLTestUtils {
 
-  import testImplicits._
+  import deltaImplicits._
 
   /**
    * When true, reads and writes route through the V2 Kernel connector (DeltaV2Table) instead of V1
@@ -504,6 +505,70 @@ class DeltaSinkSuite
     }
   }
 
+  test("streaming write shreds variant columns only when the table enables it") {
+    // Runs on V1 here and, via DeltaV2SinkSuite's classification, on the V2 Kernel sink.
+    withSQLConf("spark.sql.variant.writeShredding.enabled" -> "true") {
+      Seq(true, false).foreach { shreddingEnabled =>
+        withClue(s"${DeltaConfigs.ENABLE_VARIANT_SHREDDING.key}=$shreddingEnabled") {
+          withSinkTarget { (target, checkpointDir) =>
+            createPreexistingTableAtSinkTarget(
+              target,
+              Seq(
+                IODeltaTable.columnBuilder(spark, "id").dataType("int").build(),
+                IODeltaTable.columnBuilder(spark, "v").dataType("variant").build()),
+              Map(DeltaConfigs.ENABLE_VARIANT_SHREDDING.key -> shreddingEnabled.toString))
+            val inputData = MemoryStream[(Int, String)]
+            val query = startStream(
+              inputData.toDF()
+                .toDF("id", "json")
+                .selectExpr("id", "parse_json(json) AS v")
+                .writeStream
+                .option("checkpointLocation", checkpointDir.getCanonicalPath)
+                .format("delta"),
+              target)
+            try {
+              inputData.addData((1, """{"a":1,"b":"xy"}"""))
+              failAfter(streamingTimeout) {
+                query.processAllAvailable()
+              }
+            } finally {
+              query.stop()
+            }
+
+            assert(
+              targetHasShreddedVariant(target) == shreddingEnabled,
+              "the shredded layout must follow the table property")
+            checkAnswer(
+              readTarget(target).selectExpr(
+                "id", "variant_get(v, '$.a', 'int')", "variant_get(v, '$.b', 'string')"),
+              Row(1, 1, "xy"))
+          }
+        }
+      }
+    }
+  }
+
+  /** Whether any data file in `target`'s current snapshot stores variant column `v` shredded. */
+  private def targetHasShreddedVariant(target: String): Boolean = {
+    val deltaLog = deltaLogForTarget(target)
+    val snapshot = deltaLog.update()
+    // Parquet footers carry physical column names, which differ from `v` under column mapping.
+    val physicalName = DeltaColumnMapping.getPhysicalName(snapshot.schema("v"))
+    val files = snapshot.allFiles.collect().map(_.absolutePath(deltaLog).toString)
+    assert(files.nonEmpty, s"expected at least one data file in $target")
+    files.exists { file =>
+      val reader =
+        ParquetFileReader.open(deltaLog.newDeltaHadoopConf(), new org.apache.hadoop.fs.Path(file))
+      try {
+        val schema = reader.getFooter.getFileMetaData.getSchema
+        schema.getType(schema.getFieldIndex(physicalName)).asGroupType()
+          .containsField("typed_value")
+      } finally {
+        reader.close()
+      }
+    }
+  }
+
   test("work with aggregation + watermark") {
     withSinkTarget { (target, checkpointDir) =>
       val inputData = MemoryStream[Long]
@@ -858,16 +923,17 @@ class DeltaSinkSuite
    */
   private def createPreexistingTableAtSinkTarget(
       target: String,
-      columns: Seq[StructField]
+      columns: Seq[StructField],
+      properties: Map[String, String] = Map.empty
   ): Unit = {
     val builder = IODeltaTable.create(spark)
     if (useNameBasedAccess) builder.tableName(target) else builder.location(target)
     columns.foreach(builder.addColumn)
+    properties.foreach { case (key, value) => builder.property(key, value) }
     builder.execute()
   }
 
   test("DeltaSink rejects streaming write to table with generated void column") {
-    assume(DeltaTestUtilsBase.nullTypeColumnsSupported)
     failAfter(streamingTimeout) {
       withSinkTarget { (target, checkpointDir) =>
         val columns = Seq(
@@ -903,7 +969,6 @@ class DeltaSinkSuite
   }
 
   test("DeltaSink allows streaming write to table with non-generated void column") {
-    assume(DeltaTestUtilsBase.nullTypeColumnsSupported)
     failAfter(streamingTimeout) {
       withSinkTarget { (target, checkpointDir) =>
         val columns = Seq(
@@ -1025,7 +1090,7 @@ class DeltaSinkWithCatalogManagedBatch100Suite extends DeltaSinkSuite {
 
 abstract class DeltaSinkColumnMappingSuiteBase extends DeltaSinkSuite
   with DeltaColumnMappingSelectedTestMixin {
-  import testImplicits._
+  import deltaImplicits._
 
   override protected def runOnlyTests = Seq(
     "append mode",

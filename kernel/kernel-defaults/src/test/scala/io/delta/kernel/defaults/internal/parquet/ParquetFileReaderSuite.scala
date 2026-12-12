@@ -373,7 +373,7 @@ class ParquetFileReaderSuite extends AnyFunSuite
     Seq[Optional[Predicate]](
       Optional.empty(),
       Optional.of(gt(col("id"), ofLong(5000L)))).foreach { predicate =>
-      val fileIO = new FooterReadCountingFileIO(new HadoopFileIO(configuration))
+      val fileIO = new CountingFileIO(new HadoopFileIO(configuration))
       val reader = new ParquetFileReader(fileIO)
       // Drain the iterator (the implicit `forEach` closes it) so all row groups are read.
       reader.read(fileStatus, readSchema, predicate).forEach(_ => ())
@@ -382,6 +382,41 @@ class ParquetFileReaderSuite extends AnyFunSuite
         fileIO.footerReadCount(filePath) === 1,
         s"Expected the footer to be read exactly once for predicate=$predicate, " +
           s"but it was read ${fileIO.footerReadCount(filePath)} times")
+    }
+  }
+
+  test("streams are closed when converter construction fails after the file is opened") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath + "/data"
+      spark.sql("SELECT map(1, 10, 2, 20) AS m").coalesce(1).write.parquet(path)
+      val fileStatus = parquetFiles(path).head
+
+      // The tracker counts streams on a successful read.
+      val okFileIO = new CountingFileIO(new HadoopFileIO(configuration))
+      new ParquetFileReader(okFileIO)
+        .read(
+          fileStatus,
+          new StructType().add("m", new MapType(IntegerType.INTEGER, IntegerType.INTEGER, true)),
+          Optional.empty())
+        .forEach(_ => ())
+      assert(okFileIO.openedStreamCount > 0)
+      assert(okFileIO.closedStreamCount === okFileIO.openedStreamCount)
+
+      // Reading the keys as VOID fails while building the converters, after the file is opened.
+      val failingFileIO = new CountingFileIO(new HadoopFileIO(configuration))
+      val iter = new ParquetFileReader(failingFileIO)
+        .read(
+          fileStatus,
+          new StructType().add("m", new MapType(VoidType.VOID, IntegerType.INTEGER, true)),
+          Optional.empty())
+      try {
+        val e = intercept[UnsupportedOperationException](iter.hasNext)
+        assert(e.getMessage.contains("Reading a map with VOID keys is not supported"))
+      } finally {
+        iter.close()
+      }
+      assert(failingFileIO.openedStreamCount > 0)
+      assert(failingFileIO.closedStreamCount === failingFileIO.openedStreamCount)
     }
   }
 
@@ -445,11 +480,17 @@ class ParquetFileReaderSuite extends AnyFunSuite
 
 /**
  * A [[FileIO]] that delegates to an underlying [[FileIO]] but counts how many times the Parquet
- * footer is read for each file. A footer read is detected by a seek to the footer-length index
- * (`fileLength - 8`), which is where `parquet-mr` starts reading the footer trailer.
+ * footer is read for each file, and how many streams are opened and closed. A footer read is
+ * detected by a seek to the footer-length index (`fileLength - 8`), which is where `parquet-mr`
+ * starts reading the footer trailer.
  */
-class FooterReadCountingFileIO(delegate: FileIO) extends FileIO {
+class CountingFileIO(delegate: FileIO) extends FileIO {
   private val footerReadCounts = new ConcurrentHashMap[String, AtomicInteger]()
+  private val openedStreams = new AtomicInteger(0)
+  private val closedStreams = new AtomicInteger(0)
+
+  def openedStreamCount: Int = openedStreams.get()
+  def closedStreamCount: Int = closedStreams.get()
 
   def footerReadCount(path: String): Int =
     Option(footerReadCounts.get(path)).map(_.get()).getOrElse(0)
@@ -468,10 +509,13 @@ class FooterReadCountingFileIO(delegate: FileIO) extends FileIO {
 
       override def newStream(): SeekableInputStream = {
         val delegateStream = delegateInputFile.newStream()
+        openedStreams.incrementAndGet()
         // `fileLength - 8` == fileLength - MAGIC(4) - FOOTER_LENGTH_SIZE(4), the position
         // parquet-mr seeks to when it reads the footer.
         val footerIndex = delegateInputFile.length() - 8
         new SeekableInputStream {
+          private var isClosed = false
+
           override def getPos(): Long = delegateStream.getPos()
 
           override def seek(newPos: Long): Unit = {
@@ -489,7 +533,13 @@ class FooterReadCountingFileIO(delegate: FileIO) extends FileIO {
           override def read(b: Array[Byte], off: Int, len: Int): Int =
             delegateStream.read(b, off, len)
 
-          override def close(): Unit = delegateStream.close()
+          override def close(): Unit = {
+            if (!isClosed) {
+              isClosed = true
+              closedStreams.incrementAndGet()
+            }
+            delegateStream.close()
+          }
         }
       }
     }

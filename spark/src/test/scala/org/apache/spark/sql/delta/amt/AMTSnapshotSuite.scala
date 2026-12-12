@@ -16,18 +16,23 @@
 
 package org.apache.spark.sql.delta.amt
 
-import org.apache.spark.sql.delta.{Checkpoints, DeletionVectorsTestUtils, DeltaLog, DeltaOperations, Snapshot}
+import scala.collection.JavaConverters._
+
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, Checkpoints, DeletionVectorsTestUtils, DeltaColumnMapping, DeltaIllegalStateException, DeltaLog, DeltaOperations, Snapshot}
+import org.apache.spark.sql.delta.CatalogManagedTableMaintenanceOperation
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
-import org.apache.spark.sql.delta.actions.{AddFile, Checkpoint, ContentRoot}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, Checkpoint, ContentRoot, RemoveFile}
 import org.apache.spark.sql.delta.actions.DeletionVectorDescriptor
 import org.apache.spark.sql.delta.deletionvectors.ManifestBitmap
 import org.apache.spark.sql.delta.deletionvectors.RoaringBitmapArray
+import org.apache.spark.sql.delta.deletionvectors.RoaringBitmapArrayFormat
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.util.FileNames
+import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.col
 
@@ -43,7 +48,7 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
   ///////////////////////////
 
   testAcrossAMTCheckpointScenarios(
-      "snapshot.allFiles reflects a DELETE on the checkpoint boundary",
+      "snapshot and filtered scans reflect a DELETE on the checkpoint boundary",
       "amt_delete_boundary")(
       setup = name => (1 to 3).foreach(i => sql(s"INSERT INTO $name VALUES ($i)")),
       inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
@@ -52,22 +57,127 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
     checkAnswer(spark.read.table(context.tableName), Seq(Row(2), Row(3)))
     // The manifest tree captures exactly the post-DELETE live files (computePostCommitState applied
     // the RemoveFile), i.e. it matches snapshot.allFiles.
-    assertReconstructsLiveFileSet(context)
+    assertLiveAddFilesRoundTrip(context)
+
+    // SQL data-skipping reconstruction is disabled for AMT tables, so reads go through the
+    // allFiles-based reconstruction: the leaves supply state up to the checkpoint and the
+    // trimmed deltas supply the rest. Each row must appear exactly once -- a double-count would
+    // surface as duplicate rows or wrong counts.
+    val table = spark.read.table(context.tableName)
+    val expectedRows = Seq(Row(2), Row(3))
+    checkAnswer(table.filter("id >= 2"), expectedRows)
+    checkAnswer(
+      table.groupBy().count(), Seq(Row(expectedRows.size.toLong)))
   }
 
   testAcrossAMTCheckpointScenarios(
-      "plain AMT tables reconstruct AddFiles with no amtPassthrough",
-      "amt_passthrough_roundtrip")(
-      setup = name => sql(s"INSERT INTO $name VALUES (1)"),
+      "snapshot provenance tracks a repeated DV update",
+      "amt_snapshot_id_repeated_dv")(
+      setup = name =>
+        Seq(1, 2, 3).toDF("id").coalesce(1).write.mode("append").insertInto(name),
       inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
-        s"INSERT INTO $name VALUES (2)"))) { context =>
-    // These are plain parquet/v4 files with no Iceberg passthrough, so `toAddFile` carries
-    // nothing (avoids per-file overhead).
-    val files = context.postCheckpointSnapshot.allFiles.collect()
-    assert(files.nonEmpty)
-    assert(files.forall(_.amtPassthrough.isEmpty),
-      s"plain AMT files must carry no passthrough; got " +
-        s"${files.map(_.amtPassthrough).mkString(", ")}")
+        s"DELETE FROM $name WHERE id = 1"))) { context =>
+    val deltaLog = context.postCheckpointSnapshot.deltaLog
+    val priorAdd = context.postCheckpointSnapshot.allFiles.collect()
+      .find(_.deletionVector != null)
+      .getOrElse(fail("expected the first DELETE to produce a deletion vector."))
+    assert(priorAdd.snapshotId.isDefined)
+    assert(priorAdd.modifiedSnapshotId.isDefined)
+
+    // A second DELETE preserves the data-file lifecycle, retires the old DV, and creates a new DV.
+    val versionBefore = deltaLog.update().version
+    sql(s"DELETE FROM ${context.tableName} WHERE id = 2")
+    val versionAfter = deltaLog.update().version
+    assert(versionAfter == versionBefore + 1)
+    val actions = actionsAt(deltaLog, versionAfter)
+    val add = actions.collectFirst {
+      case action: AddFile if action.path == priorAdd.path => action
+    }.getOrElse(fail("expected a superseding AddFile for the repeated DV update."))
+    val remove = actions.collectFirst {
+      case action: RemoveFile if action.path == priorAdd.path => action
+    }.getOrElse(fail("expected a paired RemoveFile for the repeated DV update."))
+
+    // The AddFile keeps the data-file SID. The RemoveFile keeps the old modification SID, while
+    // its removal SID becomes the new AddFile's modification SID.
+    assert(add.snapshotId == priorAdd.snapshotId)
+    assert(remove.modifiedSnapshotId == priorAdd.modifiedSnapshotId)
+    assert(remove.snapshotId.isDefined)
+    assert(add.modifiedSnapshotId == remove.snapshotId)
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "first DV provenance and metadata-only re-add without CDF",
+      "amt_snapshot_id_metadata_readd")(
+      setup = name =>
+        Seq(1, 2).toDF("id").coalesce(1).write.mode("append").insertInto(name),
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"DELETE FROM $name WHERE id = 1"))) { context =>
+    // The first DELETE terminates the no-DV tuple and adds a DV to the same data file. The old
+    // tuple's removal and the new DV are created in the same snapshot.
+    val actions = actionsAt(
+      context.postCheckpointSnapshot.deltaLog,
+      context.checkpoint.version)
+    val add = actions.collectFirst {
+      case action: AddFile if action.deletionVector != null => action
+    }.getOrElse(fail("expected a superseding AddFile with a deletion vector."))
+    val remove = actions.collectFirst {
+      case action: RemoveFile if action.path == add.path => action
+    }.getOrElse(fail("expected a paired RemoveFile for the DV update."))
+
+    assert(add.snapshotId.isDefined)
+    assert(remove.snapshotId.isDefined)
+    assert(add.modifiedSnapshotId == remove.snapshotId)
+    assert(remove.modifiedSnapshotId.isEmpty)
+
+    // Verify that the top-level IDs survive the AddFile -> DataEntry -> AddFile round-trip.
+    val reconstructed = context.postCheckpointSnapshot.allFiles.collect()
+      .find(_.path == add.path)
+      .getOrElse(fail("the DV-bearing AddFile must reconstruct from the AMT."))
+    assert(reconstructed.snapshotId == add.snapshotId)
+    assert(reconstructed.modifiedSnapshotId == add.modifiedSnapshotId)
+    assert(reconstructed.amtPassthrough == add.amtPassthrough)
+
+    val deltaLog = context.postCheckpointSnapshot.deltaLog
+    val current = context.postCheckpointSnapshot.allFiles.collect()
+      .find(_.deletionVector != null)
+      .getOrElse(fail("expected the first DELETE to produce a deletion vector."))
+    val versionBefore = deltaLog.update().version
+
+    // Simulate a metadata-only re-add of an upgraded file whose provenance was not materialized.
+    // The file and DV tuple remain unchanged, so this should only fill missing provenance.
+    withSQLConf(
+        DeltaSQLConf.AMT_LARGE_COMMIT_ACTIONS_COUNT_THRESHOLD_FOR_INLINE_MANIFEST_COMMIT.key ->
+          "1") {
+      deltaLog.startTransaction().commit(
+        Seq(current.copy(dataChange = false, snapshotId = None, modifiedSnapshotId = None)),
+        DeltaOperations.ComputeStats(predicate = Nil))
+    }
+
+    val committed = actionsAt(deltaLog, versionBefore + 1).collectFirst {
+      case add: AddFile if add.path == current.path => add
+    }.getOrElse(fail("expected the metadata-only AddFile."))
+    assert(committed.snapshotId.isDefined)
+    assert(committed.modifiedSnapshotId == committed.snapshotId)
+
+    val snapshot = deltaLog.update()
+    val provider = amtProvider(snapshot).getOrElse(fail("expected an inline AMT checkpoint."))
+    val root = provider.checkpointAction.contentRoot.getAbsolutePath(deltaLog.dataPath).toString
+    withManifestDataEntries(Seq(root)) { entries =>
+      // Since the file and DV tuple did not change, the manifest entry remains EXISTING and does
+      // not carry deletion or replacement positions.
+      val tracking = entries.select(
+        col("tracking.status"),
+        col("tracking.snapshot_id"),
+        col("tracking.modified_snapshot_id"),
+        col("tracking.deleted_positions"),
+        col("tracking.replaced_positions")).collect()
+      assert(tracking.length == 1)
+      assert(tracking.head.getInt(0) == Tracking.Status.Existing)
+      assert(tracking.head.getLong(1) == committed.snapshotId.get)
+      assert(tracking.head.getLong(2) == committed.modifiedSnapshotId.get)
+      assert(tracking.head.isNullAt(3))
+      assert(tracking.head.isNullAt(4))
+    }
   }
 
   testAcrossAMTCheckpointScenarios(
@@ -85,7 +195,7 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
     assert(context.postCheckpointSnapshot.allFiles.count() == 1,
       "Only the surviving overwrite file should be live.")
     // The tree must capture exactly the surviving live files after overwrite + delete.
-    assertReconstructsLiveFileSet(context)
+    assertLiveAddFilesRoundTrip(context)
   }
 
   // AMT inline or not should be irrelevant to test result.
@@ -393,12 +503,21 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
   }
 
   testAcrossAMTCheckpointScenarios(
-      "snapshot replays trailing append after an AMT checkpoint",
+      "snapshot provenance and trailing append after an AMT checkpoint",
       "amt_tail_append")(
       setup = name => sql(s"INSERT INTO $name VALUES (1)"),
       inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
         s"INSERT INTO $name VALUES (2)"))) { context =>
-    val addFilesAtCheckpointVersion = context.postCheckpointSnapshot.allFiles.collect()
+    // Both INSERTs create plain data files. Reconstruction must retain each file's creation SID,
+    // while modifiedSnapshotId stays empty because neither file has modification metadata.
+    val files = context.postCheckpointSnapshot.allFiles.collect()
+    assert(files.nonEmpty)
+    assert(files.forall(_.snapshotId.isDefined),
+      s"every AMT file must carry snapshot provenance; got " +
+        s"${files.map(file => (file.snapshotId, file.modifiedSnapshotId)).mkString(", ")}")
+    assert(files.forall(_.modifiedSnapshotId.isEmpty))
+
+    val addFilesAtCheckpointVersion = files
     val addFilePathsAtCheckpointVersion = addFilesAtCheckpointVersion.map(_.path).toSet
     assert(addFilePathsAtCheckpointVersion.size == 2)
 
@@ -685,24 +804,6 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
   }
 
   testAcrossAMTCheckpointScenarios(
-      "filtered scan is correct after emission (trimmed deltas + leaves)",
-      "amt_filtered_scan")(
-      setup = name => (1 to 3).foreach(i => sql(s"INSERT INTO $name VALUES ($i)")),
-      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
-        s"DELETE FROM $name WHERE id = 1"))) { context =>
-    // SQL data-skipping reconstruction is disabled for AMT tables, so reads go through the
-    // allFiles-based reconstruction: the leaves supply state up to the checkpoint and the
-    // trimmed deltas supply the rest. Each row must appear exactly once -- a double-count would
-    // surface as duplicate rows or wrong counts.
-    val table = spark.read.table(context.tableName)
-    val expectedRows = Seq(Row(2), Row(3))
-    checkAnswer(table.filter("id >= 2"), expectedRows)
-    checkAnswer(
-      table.groupBy().count(), Seq(Row(expectedRows.size.toLong)))
-    checkAnswer(table, expectedRows)
-  }
-
-  testAcrossAMTCheckpointScenarios(
       "deletion vector round-trips through the leaves as a relative-path DV",
       "amt_dv",
       sqlConfs = Seq(DeltaSQLConf.DELTA_HISTORY_METRICS_ENABLED.key -> "false"))(
@@ -765,6 +866,152 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
       "Reconstructed physical record count must match the committed file.")
     assert(reconstructed.head.numLogicalRecords.contains(2L),
       "Reconstructed logical record count must match the committed file.")
+  }
+
+
+  testAcrossAMTCheckpointScenarios(
+      "REORG APPLY (PURGE) leaves the next incremental and full trees without DVs or removals",
+      "amt_back_ref_purge_tree",
+      sqlConfs = leafPackingConfs ++ Seq(
+        DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true"))(
+      setup = name => {
+        appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles, rowsPerFile = 2)
+        // Deleting one row of a file leaves a DV on it; deleting both rows removes the file.
+        sql(s"DELETE FROM $name WHERE id IN (0, 2, 4)")
+        sql(s"DELETE FROM $name WHERE id IN (6, 7)")
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (99)"))) { context =>
+    val name = context.tableName
+    val deltaLog = context.postCheckpointSnapshot.deltaLog
+    val dvFiles = liveAddFiles(context.postCheckpointSnapshot).filter(_.deletionVector != null)
+    assert(dvFiles.size == 3 && dvFiles.forall(_.backReference.isDefined),
+      "precondition: three leaf-derived files must carry a DV before PURGE.")
+    val removedBeforePurge = getJsonOnlyChanges(deltaLog, 0).flatMap(_._2).collect {
+      case r: RemoveFile => r.path
+    }.toSet
+    val expectedIds = (0 until 2 * leafPackedFiles).filterNot(Set(0, 2, 4, 6, 7).contains) :+ 99
+    val expectedRows = expectedIds.map(Row(_))
+
+    val catalog = spark.sessionState.catalog
+    val identifier = TableIdentifier(name)
+    val catalogTable = catalog.getTableMetadata(identifier)
+    catalog.alterTable(catalogTable.copy(storage = catalogTable.storage.copy(
+      properties = catalogTable.storage.properties +
+        (CatalogManagedTableMaintenanceOperation.ALLOWED_OPERATIONS_PROPERTY ->
+          CatalogManagedTableMaintenanceOperation.DATA_REORGANIZATION))))
+    catalog.invalidateCachedTable(identifier)
+
+    sql(s"REORG TABLE $name APPLY (PURGE)")
+    val purgeSnapshot = deltaLog.update()
+    val purgeVersion = purgeSnapshot.version
+    val purgedFiles = liveAddFiles(purgeSnapshot)
+    val purgedWithDv = purgedFiles.filter(_.deletionVector != null).map(_.path)
+    assert(purgedWithDv.isEmpty, s"PURGE must leave no live file with a DV; got $purgedWithDv.")
+    checkAnswer(spark.read.table(name), expectedRows)
+
+    Seq(true, false).foreach { incremental =>
+      commitCheckpoint(deltaLogForName(name), incremental = incremental)
+      // Reads the table from a cold log, so the files come from the tree.
+      DeltaLog.clearCache()
+      val snapshot = deltaLogForName(name).update()
+      val provider = amtProvider(snapshot).getOrElse(
+        fail(s"incremental=$incremental: expected an AMT tree."))
+      assert(provider.checkpointAction.contentRoot.isIncremental.contains(incremental),
+        s"incremental=$incremental: the checkpoint must be incremental=$incremental.")
+      assert(provider.checkpointVersion >= purgeVersion,
+        s"incremental=$incremental: the tree at v${provider.checkpointVersion} must cover " +
+          s"the PURGE commit at v$purgeVersion.")
+      val treeFiles = amtFilesInTree(snapshot)
+      val treeWithDv = treeFiles.filter(_.deletionVector != null).map(_.path)
+      assert(treeWithDv.isEmpty,
+        s"incremental=$incremental: the tree must hold no file with a DV; got $treeWithDv.")
+      assert(!treeFiles.exists(f => removedBeforePurge.contains(f.path)),
+        s"incremental=$incremental: the tree must hold no removed file.")
+      assert(treeFiles.map(_.path).toSet == purgedFiles.map(_.path).toSet,
+        s"incremental=$incremental: the tree must hold the files PURGE left live.")
+      val crc = snapshot.deltaLog.readChecksum(snapshot.version).getOrElse(
+        fail(s"expected a CRC at version ${snapshot.version}."))
+      assert(crc.numFiles == treeFiles.size && crc.tableSizeBytes == treeFiles.map(_.size).sum,
+        s"incremental=$incremental: the CRC must count the tree's live files; got " +
+          s"${crc.numFiles} files and ${crc.tableSizeBytes} bytes.")
+      checkAnswer(spark.read.table(name), expectedRows)
+    }
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "REORG APPLY (PURGE) rewrites files without a dropped column's stats",
+      "amt_back_ref_purge_dropped_column",
+      sqlConfs = leafPackingConfs,
+      tableSchema = "id INT, c INT")(
+      setup = name => {
+        appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles,
+          columnExprs = Seq("CAST(id AS INT)", "CAST(id AS INT)"))
+        sql(s"ALTER TABLE $name DROP COLUMN c")
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (99)"))) { context =>
+    val name = context.tableName
+    val deltaLog = context.postCheckpointSnapshot.deltaLog
+    val idPhysical = DeltaColumnMapping.getPhysicalName(
+      context.postCheckpointSnapshot.metadata.schema("id"))
+    // The tree drops the stats of a column that is no longer in the schema, so the dropped
+    // column's stats are read from the commit files, which still carry them.
+    val droppedPhysical = liveAddFilesFromLog(deltaLog)
+      .flatMap(add => JsonUtils.mapper.readTree(add.stats).path("minValues").fieldNames().asScala)
+      .find(_ != idPhysical)
+      .getOrElse(fail("precondition: a file must carry stats for the dropped column."))
+    // Paths of the files live before PURGE whose stats still hold the dropped column.
+    val pathsWithDropped = liveAddFilesFromLog(deltaLog)
+      .filter(_.stats.contains(droppedPhysical)).map(_.path).toSet
+    assert(context.provider.leaves.size >= 2, "precondition: expected at least two leaves.")
+    val leafPaths = liveAddFiles(context.postCheckpointSnapshot)
+      .filter(_.backReference.isDefined).map(_.path).toSet
+    assert(pathsWithDropped.intersect(leafPaths).nonEmpty,
+      "precondition: a leaf file must carry the dropped column.")
+    val expectedRows = ((0 until leafPackedFiles) :+ 99).map(Row(_))
+
+    val catalog = spark.sessionState.catalog
+    val identifier = TableIdentifier(name)
+    val catalogTable = catalog.getTableMetadata(identifier)
+    catalog.alterTable(catalogTable.copy(storage = catalogTable.storage.copy(
+      properties = catalogTable.storage.properties +
+        (CatalogManagedTableMaintenanceOperation.ALLOWED_OPERATIONS_PROPERTY ->
+          CatalogManagedTableMaintenanceOperation.DATA_REORGANIZATION))))
+    catalog.invalidateCachedTable(identifier)
+
+    sql(s"REORG TABLE $name APPLY (PURGE)")
+    val purgeSnapshot = deltaLog.update()
+    val purgeVersion = purgeSnapshot.version
+    val rewritten = actionsAt(deltaLog, purgeVersion).collect { case a: AddFile => a }
+    assert(rewritten.nonEmpty, "PURGE must rewrite files with the dropped column.")
+    val rewrittenWithDropped = rewritten.filter(_.stats.contains(droppedPhysical)).map(_.path)
+    assert(rewrittenWithDropped.isEmpty,
+      s"the rewritten files must carry no stats of the dropped column; got $rewrittenWithDropped.")
+    val purgedFiles = liveAddFiles(purgeSnapshot)
+    val purgedWithDropped = purgedFiles.map(_.path).filter(pathsWithDropped.contains)
+    assert(purgedWithDropped.isEmpty,
+      s"PURGE must leave no live file that carried the dropped column's stats; " +
+        s"got $purgedWithDropped.")
+    checkAnswer(spark.read.table(name), expectedRows)
+
+    Seq(true, false).foreach { incremental =>
+      commitCheckpoint(deltaLogForName(name), incremental = incremental)
+      // Reads the table from a cold log, so the files come from the tree.
+      DeltaLog.clearCache()
+      val snapshot = deltaLogForName(name).update()
+      val provider = amtProvider(snapshot).getOrElse(
+        fail(s"incremental=$incremental: expected an AMT tree."))
+      assert(provider.checkpointAction.contentRoot.isIncremental.contains(incremental),
+        s"incremental=$incremental: the checkpoint must be incremental=$incremental.")
+      assert(provider.checkpointVersion >= purgeVersion,
+        s"incremental=$incremental: the tree at v${provider.checkpointVersion} must cover " +
+          s"the PURGE commit at v$purgeVersion.")
+      val treeFiles = amtFilesInTree(snapshot)
+      assert(treeFiles.map(_.path).toSet == purgedFiles.map(_.path).toSet,
+        s"incremental=$incremental: the tree must hold the rewritten files.")
+      checkAnswer(spark.read.table(name), expectedRows)
+    }
   }
 
   testAcrossAMTCheckpointScenarios(
@@ -920,6 +1167,44 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
     assert(filesWithDvs.length == 4)
   }
 
+  testAcrossAMTCheckpointScenarios(
+      "DESCRIBE DETAIL numFiles and sizeInBytes match the delta log on a tree",
+      "amt_describe_detail_tree",
+      sqlConfs = leafPackingConfs ++ Seq(
+        DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS.key -> "true",
+        // DESCRIBE DETAIL reads numFiles and sizeInBytes from the checksum only on the fast path.
+        DeltaSQLConf.FAST_QUERY_PATH_ENABLED.key -> "false"))(
+      setup = name => {
+        appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles, rowsPerFile = 2)
+        // A DV on a surviving file, then a removal of a whole file.
+        sql(s"DELETE FROM $name WHERE id = 0")
+        sql(s"DELETE FROM $name WHERE id IN (2, 3)")
+      },
+      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
+        s"INSERT INTO $name VALUES (99)"))) { context =>
+    val log = context.postCheckpointSnapshot.deltaLog
+    // The delta log alone (commit JSON, no tree) gives the table's current live files.
+    val logFiles = liveAddFilesFromLog(log)
+    // The setup deleted one row of a file (a DV) and both rows of another (a removed file), and
+    // the trigger added one: leafPackedFiles files, one of them with a DV.
+    assert(logFiles.size == leafPackedFiles,
+      s"precondition: the whole-file DELETE must remove a file; got ${logFiles.size} files.")
+    assert(logFiles.count(_.deletionVector != null) == 1,
+      "precondition: the partial DELETE must leave exactly one file with a DV.")
+    assert(liveAddFiles(log.update()).count(_.deletionVector != null) == 1,
+      "precondition: the tree must serve the file with the DV.")
+    val detail = sql(s"DESCRIBE DETAIL ${context.tableName}")
+      .select("numFiles", "sizeInBytes").head()
+    assert(detail.getLong(0) == logFiles.size,
+      s"DESCRIBE DETAIL numFiles must match the delta log: ${detail.getLong(0)} vs " +
+        s"${logFiles.size}.")
+    assert(detail.getLong(1) == logFiles.map(_.size).sum,
+      s"DESCRIBE DETAIL sizeInBytes must match the delta log: ${detail.getLong(1)} vs " +
+        s"${logFiles.map(_.size).sum}.")
+    assert(liveAddFiles(log.update()).size == logFiles.size,
+      "the tree-read snapshot must hold the same number of files as the delta log.")
+  }
+
   test("DV with shallow cloned table") {
     withSQLConf(DeltaSQLConf.DELTA_HISTORY_METRICS_ENABLED.key -> "false") {
       withTable("amt_dv_clone_src", "amt_dv_clone_tgt") {
@@ -984,7 +1269,7 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
   }
 
   testAcrossAMTCheckpointScenarios(
-      "distributed reconstruction returns every action exactly once",
+      "distributed reconstruction and per-leaf manifest deletion vectors",
       "amt_dist_reconstruction",
       sqlConfs = leafPackingConfs)(
       setup = name => {
@@ -994,13 +1279,13 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
       inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
         s"INSERT INTO $name VALUES (${2 * leafPackedFiles - 1})"))) { context =>
     val snapshot = context.postCheckpointSnapshot
-    val provider = context.provider
+    val base = context.provider
     val expectedRows = 0 until 2 * leafPackedFiles
     checkAnswer(spark.read.table(context.tableName), expectedRows.map(Row(_)))
     val committedPaths = snapshot.allFiles.select("path").as[String].collect().toSet
     assert(committedPaths.size == expectedRows.size)
-    assertLeafCount(provider.leaves, numFiles = 2 * leafPackedFiles)
-    val df = provider.loadActionsForStateReconstruction(spark, snapshot.deltaLog)
+    assertLeafCount(base.leaves, numFiles = 2 * leafPackedFiles)
+    val df = base.loadActionsForStateReconstruction(spark, snapshot.deltaLog)
       .getOrElse(fail("AMT provider must contribute leaf-derived actions."))
 
     // The leaves must be read through a distributed parquet scan, not a driver-side collected
@@ -1014,11 +1299,63 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
 
     // Every leaf entry must surface exactly once across the leaves, plus the inline protocol and
     // metadata actions.
-    assertReconstructsLiveFileSet(context)
+    assertLiveAddFilesRoundTrip(context)
     assert(df.where("protocol.minReaderVersion is not null").count() == 1,
       "Reconstruction must carry the inline protocol action.")
     assert(df.where("metaData.id is not null").count() == 1,
       "Reconstruction must carry the inline metadata action.")
+
+    val full = reconstructedPaths(base, snapshot.deltaLog)
+    assert(full.size == 2 * leafPackedFiles)
+
+    // The leaf-local row-index -> entry-location map for each observed leaf.
+    val locs = base.leaves.map(leafPosToLoc(_, base.tableRoot))
+    def withMdv(idx: Int, positions: Seq[Long]): DataManifestEntry = {
+      val leaf = base.leaves(idx)
+      leaf.copy(manifest_info = leaf.manifest_info.copy(
+        dv = Some(mdvBytesFor(positions: _*))))
+    }
+    // Exercise every MDV shape in one tree (positions are leaf-local row indices):
+    //   - one leaf: drop a single position (pos 0),
+    //   - one leaf: drop all its positions (whole leaf),
+    //   - one leaf: drop two positions (its 2nd and 4th, i.e. sorted indices 1 and 3),
+    //   - one leaf: an empty MDV (no-op),
+    //   - the remaining leaves: no MDV.
+    // The clustered rewrite does not guarantee a fixed leaf order/size, so the shapes are bound
+    // to leaves chosen by observed size (largest first); the two-position shape needs >= 4
+    // entries.
+    val bySizeDesc = locs.indices.sortBy(i => -locs(i).size)
+    val twoLeaf = bySizeDesc(0)
+    val wholeLeaf = bySizeDesc(1)
+    val singleLeaf = bySizeDesc(2)
+    val emptyLeaf = bySizeDesc(3)
+    def sortedPos(idx: Int): Seq[Long] = locs(idx).keys.toSeq.sorted
+    assert(sortedPos(twoLeaf).size >= 4,
+      s"the largest leaf must hold >= 4 entries for the two-position MDV; " +
+        s"got ${sortedPos(twoLeaf).size}.")
+    val twoPositions = Seq(sortedPos(twoLeaf)(1), sortedPos(twoLeaf)(3))
+    val patched = base.leaves.zipWithIndex.map { case (leaf, idx) =>
+      idx match {
+        case `twoLeaf` => withMdv(idx, twoPositions)
+        case `wholeLeaf` => withMdv(idx, sortedPos(idx))
+        case `singleLeaf` => withMdv(idx, Seq(sortedPos(idx).head))
+        case `emptyLeaf` => withMdv(idx, Seq.empty)
+        case _ => leaf
+      }
+    }
+    val provider = AMTCheckpointProvider(
+      base.manifestCommitVersion, base.checkpointAction, patched, base.tableRoot)
+
+    val dropped =
+      twoPositions.map(locs(twoLeaf)).toSet ++
+        locs(wholeLeaf).values.toSet +
+        locs(singleLeaf)(sortedPos(singleLeaf).head)
+    val reconstructed = reconstructedPaths(provider, snapshot.deltaLog)
+    assert(reconstructed == full -- dropped,
+      "Each MDV must drop exactly its marked positions from its own leaf, and nothing else.")
+    assert(reconstructed.size == full.size - dropped.size)
+    assert(reconstructedPaths(base, snapshot.deltaLog) == full,
+      "Reading an MDV-patched provider must not change the original reconstruction.")
   }
 
   // The large multi-leaf tree is covered above; this is the small deterministic case, where the
@@ -1039,6 +1376,98 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
     assert(reconstruction.queryExecution.optimizedPlan.collectFirst {
       case relation: LogicalRelation => relation
     }.isDefined, "Reconstruction must read leaves through a distributed file scan.")
+  }
+
+  test("RESTORE reconciles u / r DV of the same blob by object identity") {
+    withTable("amt_restore_dv") {
+      val t = "amt_restore_dv"
+      createAMTTable(t, checkpointInterval = 100)
+      Seq(1, 2).toDF("id").coalesce(1).write.mode("append").insertInto(t)
+
+      val log = deltaLogForName(t)
+      val filesV1 = log.update().allFiles.collect()
+      assert(filesV1.length == 1, "the two rows must land in a single file")
+
+      // Commit an u DV.
+      val dvActions = writeFileWithDVOnDisk(log, filesV1.head, RoaringBitmapArray(0L))
+      withSQLConf(DeltaSQLConf.DELTA_HISTORY_METRICS_ENABLED.key -> "false") {
+        log.startTransaction().commit(dvActions, DeltaOperations.Delete(predicate = Nil))
+      }
+      val dvVersion = log.update().version
+      val jsonDv = log.update().allFiles.collect().head.deletionVector
+      assert(jsonDv != null && jsonDv.storageType == DeletionVectorDescriptor.UUID_DV_MARKER,
+        "the DV committed to the log must be in `u` form")
+
+      // Materialize an AMT full checkpoint.
+      commitCheckpoint(log, incremental = false)
+      val latest = log.unsafeVolatileSnapshot
+      amtProvider(latest).getOrElse(
+        fail("latest snapshot must be AMT-backed after the checkpoint"))
+      val amtDv = latest.allFiles.collect().head.deletionVector
+      assert(amtDv != null && amtDv.storageType == DeletionVectorDescriptor.RELATIVE_DV_MARKER,
+        "after the checkpoint the same blob must be read back in `r` form")
+      assert(dvVersion < latest.version, "there must be a newer version to restore from")
+
+      // Restore back to the u DV. We assert the restore commit is empty.
+      locally {
+        val metrics = sql(s"RESTORE TABLE $t VERSION AS OF $dvVersion")
+          .select("num_restored_files", "num_removed_files")
+          .head()
+        assert(metrics.getLong(0) == 0L && metrics.getLong(1) == 0L)
+
+        // The restored table still reads the single surviving logical row.
+        checkAnswer(spark.table(t), Seq(Row(2)))
+      }
+    }
+  }
+
+  /** Returns `dvActions` with each [[AddFile]]'s DV replaced by an inline DV over `bitmap`. */
+  private def withInlineDv(dvActions: Seq[Action], bitmap: RoaringBitmapArray): Seq[Action] = {
+    val inlineDv = DeletionVectorDescriptor.inlineInLog(
+      bitmap.serializeAsByteArray(RoaringBitmapArrayFormat.Portable), bitmap.cardinality)
+    dvActions.map {
+      case a: AddFile => a.copy(deletionVector = inlineDv)
+      case other => other
+    }
+  }
+
+  for (useCommitLarge <- Seq(false, true))
+  test(s"commit rejects an inline DV on an AMT table, useCommitLarge=$useCommitLarge") {
+    withTable("amt_inline_dv") {
+      val t = "amt_inline_dv"
+      createAMTTable(t, checkpointInterval = 100)
+      Seq(1, 2).toDF("id").coalesce(1).write.mode("append").insertInto(t)
+      val log = deltaLogForName(t)
+      val file = log.update().allFiles.collect().head
+      val bitmap = RoaringBitmapArray(0L)
+      val versionBefore = log.update().version
+
+      val ex = withSQLConf(DeltaSQLConf.DELTA_HISTORY_METRICS_ENABLED.key -> "false") {
+        intercept[DeltaIllegalStateException] {
+          val actions = withInlineDv(writeFileWithDVOnDisk(log, file, bitmap), bitmap)
+          val op = DeltaOperations.Delete(predicate = Nil)
+          if (useCommitLarge) {
+            log.startTransaction().commitLarge(
+              spark,
+              nonProtocolMetadataActions = actions.iterator,
+              newProtocolOpt = None,
+              op = op,
+              context = Map.empty,
+              metrics = Map.empty,
+              dataChange = true)
+          } else {
+            log.startTransaction().commit(actions, op)
+          }
+        }
+      }
+      checkError(
+        ex,
+        condition = "DELTA_ADAPTIVE_METADATA_INLINE_DELETION_VECTOR_DISALLOWED",
+        sqlState = "XXKDS",
+        parameters = Map("feature" -> AdaptiveMetadataTableFeature.name))
+      assert(log.update().version == versionBefore)
+      checkAnswer(spark.table(t), Seq(Row(1), Row(2)))
+    }
   }
 
   test("reconstruction surfaces DATA entries that live directly in the root") {
@@ -1066,7 +1495,7 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
         checkpointWithSyntheticRoot(deltaLog, provider.checkpointAction, rootDataRows)
 
       val rootProvider = AMTCheckpointProvider.fromCheckpoint(
-        deltaLog, checkpoint, manifestCommitVersion = provider.manifestCommitVersion)
+        spark, deltaLog, checkpoint, manifestCommitVersion = provider.manifestCommitVersion)
       assert(rootProvider.leaves.isEmpty, "A DATA-only root must yield no leaf pointers.")
 
       val expected = rootAdds.map(_.path).toSet
@@ -1107,9 +1536,9 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
     // Patch the first leaf's pointer with an MDV marking `deletedPos` deleted, then reconstruct.
     val patchedLeaves =
       leaf.copy(manifest_info =
-        leaf.manifest_info.copy(dv = Some(mdvBytesFor(deletedPos)), dv_cardinality = Some(1L))) +:
+        leaf.manifest_info.copy(dv = Some(mdvBytesFor(deletedPos)))) +:
         base.leaves.tail
-    val provider = new AMTCheckpointProvider(
+    val provider = AMTCheckpointProvider(
       base.manifestCommitVersion, base.checkpointAction, patchedLeaves, base.tableRoot)
 
     val reconstructed = reconstructedPaths(provider, snapshot.deltaLog)
@@ -1119,70 +1548,6 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
       "The MDV-marked file must not resurface as a live AddFile.")
     assert(reconstructed == full - deletedLoc,
       "Only the MDV-marked entry may be dropped; all other live files must survive.")
-  }
-
-  testAcrossAMTCheckpointScenarios(
-      "manifest deletion vectors apply per leaf across a multi-leaf tree",
-      "amt_mdv_multi",
-      sqlConfs = leafPackingConfs)(
-      setup = name => {
-        appendRowsAsSeparateFiles(name, leafPackedFiles)
-        appendRowsAsSeparateFiles(name, leafPackedFiles - 1, startId = leafPackedFiles)
-      },
-      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
-        s"INSERT INTO $name VALUES (${2 * leafPackedFiles - 1})"))) { context =>
-    val base = context.provider
-    assertLeafCount(base.leaves, numFiles = 2 * leafPackedFiles)
-    val deltaLog = context.postCheckpointSnapshot.deltaLog
-    val full = reconstructedPaths(base, deltaLog)
-    assert(full.size == 2 * leafPackedFiles)
-
-    // The leaf-local row-index -> entry-location map for each observed leaf.
-    val locs = base.leaves.map(leafPosToLoc(_, base.tableRoot))
-    def withMdv(idx: Int, positions: Seq[Long]): DataManifestEntry = {
-      val leaf = base.leaves(idx)
-      leaf.copy(manifest_info = leaf.manifest_info.copy(
-        dv = Some(mdvBytesFor(positions: _*)), dv_cardinality = Some(positions.size.toLong)))
-    }
-    // Exercise every MDV shape in one tree (positions are leaf-local row indices):
-    //   - one leaf: drop a single position (pos 0),
-    //   - one leaf: drop all its positions (whole leaf),
-    //   - one leaf: drop two positions (its 2nd and 4th, i.e. sorted indices 1 and 3),
-    //   - one leaf: an empty MDV (no-op),
-    //   - the remaining leaves: no MDV.
-    // The clustered rewrite does not guarantee a fixed leaf order/size, so the shapes are bound
-    // to leaves chosen by observed size (largest first); the two-position shape needs >= 4
-    // entries.
-    val bySizeDesc = locs.indices.sortBy(i => -locs(i).size)
-    val twoLeaf = bySizeDesc(0)
-    val wholeLeaf = bySizeDesc(1)
-    val singleLeaf = bySizeDesc(2)
-    val emptyLeaf = bySizeDesc(3)
-    def sortedPos(idx: Int): Seq[Long] = locs(idx).keys.toSeq.sorted
-    assert(sortedPos(twoLeaf).size >= 4,
-      s"the largest leaf must hold >= 4 entries for the two-position MDV; " +
-        s"got ${sortedPos(twoLeaf).size}.")
-    val twoPositions = Seq(sortedPos(twoLeaf)(1), sortedPos(twoLeaf)(3))
-    val patched = base.leaves.zipWithIndex.map { case (leaf, idx) =>
-      idx match {
-        case `twoLeaf` => withMdv(idx, twoPositions)
-        case `wholeLeaf` => withMdv(idx, sortedPos(idx))
-        case `singleLeaf` => withMdv(idx, Seq(sortedPos(idx).head))
-        case `emptyLeaf` => withMdv(idx, Seq.empty)
-        case _ => leaf
-      }
-    }
-    val provider = new AMTCheckpointProvider(
-      base.manifestCommitVersion, base.checkpointAction, patched, base.tableRoot)
-
-    val dropped =
-      twoPositions.map(locs(twoLeaf)).toSet ++
-        locs(wholeLeaf).values.toSet +
-        locs(singleLeaf)(sortedPos(singleLeaf).head)
-    val reconstructed = reconstructedPaths(provider, deltaLog)
-    assert(reconstructed == full -- dropped,
-      "Each MDV must drop exactly its marked positions from its own leaf, and nothing else.")
-    assert(reconstructed.size == full.size - dropped.size)
   }
 
   testAcrossAMTCheckpointScenarios(
@@ -1239,10 +1604,10 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
     val patched = base.leaves.map { leaf =>
       if (leaf eq bLeafAndPos._1) {
         leaf.copy(manifest_info = leaf.manifest_info.copy(
-          dv = Some(mdvBytesFor(bLeafAndPos._2)), dv_cardinality = Some(1L)))
+          dv = Some(mdvBytesFor(bLeafAndPos._2))))
       } else leaf
     }
-    val provider = new AMTCheckpointProvider(
+    val provider = AMTCheckpointProvider(
       base.manifestCommitVersion, base.checkpointAction, patched, base.tableRoot)
 
     val survivors = provider.loadActionsForStateReconstruction(spark, snapshot.deltaLog)
@@ -1262,31 +1627,6 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
       "The surviving entry must retain its deletion vector after MDV filtering.")
     assert(a.getString(2) == aStats,
       "The surviving entry's stats must be unchanged by MDV filtering.")
-  }
-
-  testAcrossAMTCheckpointScenarios(
-      "a manifest DV with only one of dv/dv_cardinality set is rejected",
-      "amt_mdv_malformed",
-      sqlConfs = leafPackingConfs)(
-      setup = name => appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles - 1),
-      inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
-        s"INSERT INTO $name VALUES (${leafPackedFiles - 1})"))) { context =>
-    val base = context.provider
-
-    // `dv` set but `dv_cardinality` missing: the AMT spec requires both or neither.
-    val patched =
-      base.leaves.head.copy(manifest_info = base.leaves.head.manifest_info.copy(
-        dv = Some(mdvBytesFor(0L)), dv_cardinality = None)) +:
-        base.leaves.tail
-    val provider = new AMTCheckpointProvider(
-      base.manifestCommitVersion, base.checkpointAction, patched, base.tableRoot)
-
-    val e = intercept[IllegalStateException] {
-      provider.loadActionsForStateReconstruction(
-        spark, context.postCheckpointSnapshot.deltaLog)
-    }
-    assert(e.getMessage.contains("dv and dv_cardinality must both be set or both unset"),
-      s"Unexpected message: ${e.getMessage}")
   }
 
   /** Reconstructed live `add.path`s from the (possibly MDV-patched) provider. */
@@ -1316,7 +1656,7 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
   private def addedTracking: Tracking = Tracking(
     status = Tracking.Status.Added,
     snapshot_id = None,
-    dv_snapshot_id = None,
+    modified_snapshot_id = None,
     sequence_number = None,
     file_sequence_number = None,
     first_row_id = None,
@@ -1346,9 +1686,11 @@ class AMTSnapshotSuite extends AMTCheckpointTestBase with DeletionVectorsTestUti
       hadoopConf,
       useRename,
       outputSchema = Some(AMTSingleAction.persistedSchema(metadata, protocol)),
-      writeAsIcebergManifest = true)
+      format = new AMTParquetFileFormat)
     val size = rootFile.getFileSystem(hadoopConf).getFileStatus(rootFile).getLen
-    base.copy(contentRoot = ContentRoot(
-      path = rootFile.toString, sizeInBytes = size, version = base.version))
+    updateCheckpointActions(base) {
+      case _: ContentRoot =>
+        ContentRoot(path = rootFile.toString, sizeInBytes = size, version = base.version)
+    }
   }
 }

@@ -15,24 +15,29 @@
  */
 package io.delta.kernel.internal.checkpoints
 
-import java.io.{ByteArrayInputStream, FileNotFoundException, IOException}
+import java.io.{ByteArrayInputStream, FileNotFoundException, IOException, UncheckedIOException}
 import java.nio.charset.StandardCharsets
+import java.nio.file.NoSuchFileException
 import java.util.Optional
+import java.util.concurrent.TimeUnit
 
 import scala.util.control.NonFatal
 
+import io.delta.kernel.TableManager
 import io.delta.kernel.data.{ColumnarBatch, ColumnVector}
 import io.delta.kernel.engine.FileReadRequest
 import io.delta.kernel.exceptions.KernelEngineException
 import io.delta.kernel.expressions.Predicate
 import io.delta.kernel.internal.checkpoints.Checkpointer.findLastCompleteCheckpointBeforeHelper
 import io.delta.kernel.internal.fs.Path
+import io.delta.kernel.internal.util.FileNames
 import io.delta.kernel.internal.util.FileNames.checkpointFileSingular
 import io.delta.kernel.internal.util.Utils
-import io.delta.kernel.test.{BaseMockFileSystemClient, BaseMockJsonHandler, MockFileSystemClientUtils, VectorTestUtils}
+import io.delta.kernel.test.{BaseMockFileSystemClient, BaseMockJsonHandler, MockFileSystemClientUtils, MockListFromFileSystemClient, VectorTestUtils}
 import io.delta.kernel.types.StructType
 import io.delta.kernel.utils.{CloseableIterator, FileStatus}
 
+import com.fasterxml.jackson.core.JsonParseException
 import org.scalatest.funsuite.AnyFunSuite
 
 class CheckpointerSuite extends AnyFunSuite with MockFileSystemClientUtils {
@@ -51,6 +56,13 @@ class CheckpointerSuite extends AnyFunSuite with MockFileSystemClientUtils {
       maxFailures: Int): (io.delta.kernel.engine.Engine, MockLastCheckpointFileSystemClient) = {
     val fsClient = new MockLastCheckpointFileSystemClient(maxFailures)
     (mockEngine(fileSystemClient = fsClient), fsClient)
+  }
+
+  private def wrapIoError(error: IOException, wrapping: String): Exception = wrapping match {
+    case "direct" => error
+    case "engine" => new KernelEngineException("read checkpoint hint", error)
+    case "unchecked" => new UncheckedIOException(error)
+    case "runtime" => new RuntimeException(error)
   }
 
   test("load a valid last checkpoint metadata file") {
@@ -79,18 +91,108 @@ class CheckpointerSuite extends AnyFunSuite with MockFileSystemClientUtils {
 
   test("retry last checkpoint metadata loading - succeeds at third attempt") {
     val (engine, jsonHandler) = mockLastCheckpointEngine(maxFailures = 2)
+    val start = System.nanoTime()
     val lastCheckpoint = new Checkpointer(VALID_LAST_CHECKPOINT_FILE_TABLE)
       .readLastCheckpointFile(engine)
     assertValidCheckpointMetadata(lastCheckpoint)
     assert(jsonHandler.currentFailCount == 2)
+    // Allow a concurrently overwritten hint to settle instead of exhausting retries immediately.
+    assert(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(200))
   }
 
   test("retry last checkpoint metadata loading - exceeds max failures") {
     val (engine, jsonHandler) = mockLastCheckpointEngine(maxFailures = 4)
-    val lastCheckpoint = new Checkpointer(VALID_LAST_CHECKPOINT_FILE_TABLE)
-      .readLastCheckpointFile(engine)
-    assert(!lastCheckpoint.isPresent)
-    assert(jsonHandler.currentFailCount == 3) // 3 is the max retries
+    val error = intercept[KernelEngineException] {
+      new Checkpointer(VALID_LAST_CHECKPOINT_FILE_TABLE).readLastCheckpointFile(engine)
+    }
+    assert(error.getCause.isInstanceOf[IOException])
+    assert(error.getCause.getMessage == "Retryable exception")
+    assert(jsonHandler.currentFailCount == 3)
+  }
+
+  for {
+    failurePoint <- Seq("open", "hasNext", "next", "close")
+    wrapping <- Seq("direct", "engine", "unchecked", "runtime")
+  } {
+    test(s"snapshot load fails without listing on hint I/O error: $failurePoint, $wrapping") {
+      val ioError = new IOException("Cannot read checkpoint hint")
+      val failure = wrapIoError(ioError, wrapping)
+      var attempts = 0
+      var closed = 0
+      val jsonHandler = new BaseMockJsonHandler {
+        override def readJsonFiles(
+            files: CloseableIterator[FileStatus],
+            schema: StructType,
+            predicate: Optional[Predicate]): CloseableIterator[ColumnarBatch] = {
+          assert(files.next().getPath.endsWith("/_last_checkpoint"))
+          attempts += 1
+          if (failurePoint == "open") throw failure
+          new CloseableIterator[ColumnarBatch] {
+            private var consumed = false
+
+            override def hasNext: Boolean = {
+              if (failurePoint == "hasNext") throw failure
+              !consumed
+            }
+
+            override def next(): ColumnarBatch = {
+              if (failurePoint == "next") throw failure
+              consumed = true
+              SAMPLE_LAST_CHECKPOINT_FILE_CONTENT
+            }
+
+            override def close(): Unit = {
+              closed += 1
+              if (failurePoint == "close") throw failure
+            }
+          }
+        }
+      }
+      val fsClient = new MockListFromFileSystemClient(_ => Seq.empty)
+      val engine = mockEngine(fileSystemClient = fsClient, jsonHandler = jsonHandler)
+
+      val error = intercept[KernelEngineException] {
+        TableManager.loadSnapshot(dataPath.toString).build(engine)
+      }
+      assert(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
+        .exists(_ eq ioError))
+      assert(attempts == 3)
+      assert(closed == (if (failurePoint == "open") 0 else 3))
+      assert(fsClient.getListFromCalls.isEmpty)
+    }
+  }
+
+  for (wrapping <- Seq("direct", "engine", "unchecked", "runtime")) {
+    test(s"interrupting a hint I/O retry fails without listing: $wrapping") {
+      val ioError = new IOException("Cannot read checkpoint hint")
+      val failure = wrapIoError(ioError, wrapping)
+      var attempts = 0
+      val jsonHandler = new BaseMockJsonHandler {
+        override def readJsonFiles(
+            files: CloseableIterator[FileStatus],
+            schema: StructType,
+            predicate: Optional[Predicate]): CloseableIterator[ColumnarBatch] = {
+          attempts += 1
+          Thread.currentThread().interrupt()
+          throw failure
+        }
+      }
+      val fsClient = new MockListFromFileSystemClient(_ => Seq.empty)
+      val engine = mockEngine(fileSystemClient = fsClient, jsonHandler = jsonHandler)
+
+      try {
+        val error = intercept[KernelEngineException] {
+          TableManager.loadSnapshot(dataPath.toString).build(engine)
+        }
+        assert(Thread.currentThread().isInterrupted)
+        assert(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
+          .exists(_ eq ioError))
+        assert(attempts == 1)
+        assert(fsClient.getListFromCalls.isEmpty)
+      } finally {
+        Thread.interrupted()
+      }
+    }
   }
 
   test("try to load last checkpoint metadata when the file is missing") {
@@ -99,6 +201,26 @@ class CheckpointerSuite extends AnyFunSuite with MockFileSystemClientUtils {
       .readLastCheckpointFile(engine)
     assert(!lastCheckpoint.isPresent)
     assert(jsonHandler.currentFailCount == 0)
+  }
+
+  for (wrapping <- Seq("direct", "engine", "unchecked", "runtime")) {
+    test(s"a missing NIO checkpoint hint allows fallback: $wrapping") {
+      val failure = wrapIoError(new NoSuchFileException("_last_checkpoint"), wrapping)
+      var attempts = 0
+      val jsonHandler = new BaseMockJsonHandler {
+        override def readJsonFiles(
+            files: CloseableIterator[FileStatus],
+            schema: StructType,
+            predicate: Optional[Predicate]): CloseableIterator[ColumnarBatch] = {
+          attempts += 1
+          throw failure
+        }
+      }
+      val lastCheckpoint = new Checkpointer(logPath)
+        .readLastCheckpointFile(mockEngine(jsonHandler = jsonHandler))
+      assert(!lastCheckpoint.isPresent)
+      assert(attempts == 1)
+    }
   }
 
   test("readLastCheckpointSerialized returns the opaque JSON blob") {
@@ -141,6 +263,57 @@ class CheckpointerSuite extends AnyFunSuite with MockFileSystemClientUtils {
       case (beforeVersion, expNumFilesListed) =>
         assertNoLastCheckpoint(files, beforeVersion, expNumFilesListed)
     }
+  }
+
+  test("findLastCompleteCheckpointBefore - small batches list zero prefix once") {
+    val deltas = deltaFileStatuses(0L until 25L)
+    val incompleteCheckpoint = multiCheckpointFileStatuses(Seq(10L), 3).take(2)
+
+    Seq(Seq.empty[FileStatus], incompleteCheckpoint).foreach { checkpoints =>
+      val fileSystemClient = new MockListFromFileSystemClient(
+        listFromProvider(deltas ++ checkpoints))
+      val result = findLastCompleteCheckpointBeforeHelper(
+        mockEngine(fileSystemClient = fileSystemClient),
+        logPath,
+        25L,
+        5)
+
+      assert(!result._1.isPresent)
+      assert(fileSystemClient.getListFromCalls === Seq(20L, 15L, 10L, 5L, 0L)
+        .map(version => FileNames.listingPrefix(logPath, version)))
+    }
+  }
+
+  test("findLastCompleteCheckpointBefore - closes listing iterators across batches") {
+    val files = deltaFileStatuses(0L until 25L) ++ singularCheckpointFileStatuses(Seq(10L))
+    var events = Seq.empty[String]
+    val fileSystemClient = new MockListFromFileSystemClient(listFromProvider(files)) {
+      override def listFrom(filePath: String): CloseableIterator[FileStatus] = {
+        events = events :+ s"open $filePath"
+        val delegate = super.listFrom(filePath)
+        new CloseableIterator[FileStatus] {
+          override def hasNext: Boolean = delegate.hasNext
+          override def next(): FileStatus = delegate.next()
+          override def close(): Unit = {
+            events = events :+ s"close $filePath"
+            delegate.close()
+          }
+        }
+      }
+    }
+
+    val result = findLastCompleteCheckpointBeforeHelper(
+      mockEngine(fileSystemClient = fileSystemClient),
+      logPath,
+      25L,
+      5)
+
+    assert(result._1.isPresent && result._1.get().version == 10L)
+    val expectedEvents = Seq(20L, 15L, 10L).flatMap { version =>
+      val prefix = FileNames.listingPrefix(logPath, version)
+      Seq(s"open $prefix", s"close $prefix")
+    }
+    assert(events === expectedEvents)
   }
 
   test("findLastCompleteCheckpointBefore - single checkpoint") {
@@ -279,7 +452,11 @@ class CheckpointerSuite extends AnyFunSuite with MockFileSystemClientUtils {
       expCheckpointVersion: Long,
       expNumFilesListed: Long): Unit = {
     val engine = createMockFSListFromEngine(deltaLogFiles)
-    val result = findLastCompleteCheckpointBeforeHelper(engine, logPath, beforeVersion)
+    val result = findLastCompleteCheckpointBeforeHelper(
+      engine,
+      logPath,
+      beforeVersion,
+      Checkpointer.DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE)
     assert(result._1.isPresent, s"Checkpoint should be found for version=$beforeVersion")
     assert(
       result._1.get().version === expCheckpointVersion,
@@ -292,7 +469,11 @@ class CheckpointerSuite extends AnyFunSuite with MockFileSystemClientUtils {
       beforeVersion: Long,
       expNumFilesListed: Long): Unit = {
     val engine = createMockFSListFromEngine(deltaLogFiles)
-    val result = findLastCompleteCheckpointBeforeHelper(engine, logPath, beforeVersion)
+    val result = findLastCompleteCheckpointBeforeHelper(
+      engine,
+      logPath,
+      beforeVersion,
+      Checkpointer.DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE)
     assert(!result._1.isPresent, s"No checkpoint should be found for version=$beforeVersion")
     assert(result._2 == expNumFilesListed, s"Invalid number of files listed: $beforeVersion")
   }
@@ -411,7 +592,7 @@ class MockLastCheckpointMetadataFileReader(maxFailures: Int) extends BaseMockJso
           case VALID_LAST_CHECKPOINT_FILE_TABLE => SAMPLE_LAST_CHECKPOINT_FILE_CONTENT
           case ZERO_SIZED_LAST_CHECKPOINT_FILE_TABLE => ZERO_ENTRIES_COLUMNAR_BATCH
           case INVALID_LAST_CHECKPOINT_FILE_TABLE =>
-            throw new IOException("Invalid last checkpoint file")
+            throw new JsonParseException(null, "Invalid last checkpoint file")
           case LAST_CHECKPOINT_FILE_NOT_FOUND_TABLE =>
             throw new FileNotFoundException("File not found")
           case _ => throw new IOException("Unknown table")

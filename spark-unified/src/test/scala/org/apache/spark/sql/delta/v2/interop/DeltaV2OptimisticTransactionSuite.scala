@@ -18,59 +18,84 @@ package org.apache.spark.sql.delta.v2.interop
 
 import java.io.File
 import java.nio.file.{Files, StandardCopyOption}
+import java.util.Collections
 
-import org.apache.spark.sql.delta.DeltaOperations
-import org.apache.spark.sql.delta.actions.{AddFile, SetTransaction}
-import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
-import io.delta.spark.internal.v2.kernel.KernelEngineFactory
-import io.delta.kernel.Table
-import io.delta.kernel.internal.SnapshotImpl
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaOperations, OptimisticTransactionSuite}
+import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol, SetTransaction}
+import org.apache.spark.sql.delta.test.V2ForceTest
+import org.apache.spark.sql.delta.v2.tablemanager.{DeltaV2TableManager, DeltaV2TableManagerCache}
+import org.apache.hadoop.fs.Path
 
-import org.apache.spark.sql.QueryTest
-import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{LongType, StructType}
 import org.apache.spark.util.SystemClock
 
 /**
- * Tests for [[DeltaV2OptimisticTransaction]]. Two groups:
- *  - Construction: a transaction builds over a Kernel snapshot (with a null V1 `deltaLog`) and its
- *    read state (`readVersion`, `metadata`, `protocol`, `snapshot`) resolves from the wrapped
- *    [[DeltaV2Snapshot]].
- *  - Commit: [[AddFile]] actions commit through Kernel's `Transaction.commit` while the surrounding
- *    commit machinery runs unchanged; the durable log is asserted by re-loading the table through
- *    Kernel as a [[DeltaV2Snapshot]]. Non-AddFile actions fail loudly.
+ * Tests for [[DeltaV2OptimisticTransaction]]. Extends [[OptimisticTransactionSuite]] and forces the
+ * V2 connector via [[V2ForceTest]]; inherited cases not yet supported on the V2 path are listed in
+ * [[shouldFailTests]]. Also covers construction, AddFile, commits, stats, and retry.
  */
 class DeltaV2OptimisticTransactionSuite
-    extends QueryTest
-    with SharedSparkSession
-    with DeltaSQLCommandTest {
+    extends OptimisticTransactionSuite
+    with V2ForceTest {
 
   import testImplicits._
 
-  /** Builds a Kernel-backed transaction over the latest snapshot of the table at `dir`. */
-  private def startKernelTxn(dir: File): DeltaV2OptimisticTransaction = {
-    // scalastyle:off deltahadoopconfiguration
-    // No DeltaLog here (the snapshot is loaded via Kernel), so use the session Hadoop conf.
-    val engine = KernelEngineFactory.createDefaultEngine(spark.sessionState.newHadoopConf())
-    // scalastyle:on deltahadoopconfiguration
-    val kernelSnap = Table
-      .forPath(engine, dir.getCanonicalPath)
-      .getLatestSnapshot(engine)
-      .asInstanceOf[SnapshotImpl]
-    val deltaV2Snapshot = new DeltaV2Snapshot(kernelSnap)
-    new DeltaV2OptimisticTransaction(catalogTable = None, deltaV2Snapshot, engine)
+  override protected def withTempDir(f: File => Unit): Unit = withTempDir(prefix = "spark")(f)
+
+  /**
+   * Creates the transaction under test as a Kernel-backed [[DeltaV2OptimisticTransaction]] for the
+   * inherited V1 conflict test cases.
+   */
+  override protected def startTestTransaction(dataPath: Path): DeltaV2OptimisticTransaction = {
+    val tableManager = tableManagerFor(dataPath)
+    val snapshot = tableManager.loadLatestSnapshot(DeltaV2QueryContext.empty)
+      .asInstanceOf[DeltaV2Snapshot]
+    new DeltaV2OptimisticTransaction(catalogTable = None, snapshot, tableManager)
   }
 
-  private def latestKernelSnapshot(dir: File): DeltaV2Snapshot = {
-    // scalastyle:off deltahadoopconfiguration
-    val engine = KernelEngineFactory.createDefaultEngine(spark.sessionState.newHadoopConf())
-    // scalastyle:on deltahadoopconfiguration
-    val kernelSnap = Table
-      .forPath(engine, dir.getCanonicalPath)
-      .getLatestSnapshot(engine)
-      .asInstanceOf[SnapshotImpl]
-    new DeltaV2Snapshot(kernelSnap)
-  }
+  override protected def testDefaultMetadata(): Metadata =
+    Metadata(schemaString = new StructType().add("id", LongType).json)
+  override protected def testDefaultProtocol(): Protocol = Protocol(1, 2)
+
+  override protected def shouldFailTests: Set[String] = Set(
+    // Conflict-checking: DelatV2 unsupported operations gaps
+    "conflicting txns - should conflict",
+    "disjoint txns - should not conflict",
+    "delete / delete - should conflict",
+    "upgrade / upgrade - should conflict",
+    // V2 write-path gaps that STRICT reroutes through the connector (deletion vectors):
+    "Duplicate action - remove file twice - same DV",
+    "Duplicate action - remove file twice - DV vs. no DV",
+    "Duplicate action - remove file twice - different DVs",
+    "Duplicate action - add file twice - same DV",
+    "Duplicate action - add file twice - DV vs. no DV",
+    "Duplicate action - add file twice - different DVs",
+    "Duplicate action - remove and add file - same DV",
+    "DVs cannot be added to files without numRecords stat",
+    // V2 write-path gaps that STRICT reroutes through the connector (SQL/DML/DDL, CLONE):
+    "preCommitLogSegment is updated during conflict checking",
+    "CommitInfo does not contain fully qualified column names",
+    "partition column changes not thrown for sql error on new path table",
+    "partition column changes not thrown for sql overwrite on new path table",
+    "partition column changes not thrown for sql append on path",
+    "partition column changes allowed for CLONE operations"
+    ,
+    "partition column changes allowed for RenameColumn when partition column renamed"
+    ,
+    "Limited retries for non-conflict retryable CommitFailedExceptions",
+    "No retries for FileAlreadyExistsException with commit-coordinator",
+    "commitLarge should handle Commit Failed Exception with conflict: true",
+    "commitLarge should handle Commit Failed Exception with conflict: false"
+    )
+
+  override protected def shouldFail(testName: String): Boolean = shouldFailTests.contains(testName)
+
+  private def tableManagerFor(dataPath: Path): DeltaV2TableManager =
+    DeltaV2TableManagerCache.forTable(spark, dataPath.toString, Collections.emptyMap(), None)
+
+  private def latestKernelSnapshot(dir: File): DeltaV2Snapshot =
+    tableManagerFor(new Path(dir.getCanonicalPath))
+      .loadLatestSnapshot(DeltaV2QueryContext.empty).asInstanceOf[DeltaV2Snapshot]
 
   /** Seeds a simple (unpartitioned) V1 Delta table at `dir`. */
   private def seedTable(dir: File): Unit = {
@@ -81,18 +106,18 @@ class DeltaV2OptimisticTransactionSuite
   test("constructor succeeds and readVersion matches the seeded version") {
     withTempDir { dir =>
       seedTable(dir) // version 0
-      assert(startKernelTxn(dir).readVersion === 0L)
+      assert(startTestTransaction(new Path(dir.getCanonicalPath)).readVersion === 0L)
 
       spark.range(0, 1).toDF("id")
         .write.format("delta").mode("append").save(dir.getCanonicalPath) // version 1
-      assert(startKernelTxn(dir).readVersion === 1L)
+      assert(startTestTransaction(new Path(dir.getCanonicalPath)).readVersion === 1L)
     }
   }
 
   test("metadata and protocol resolve from the Kernel snapshot") {
     withTempDir { dir =>
       seedTable(dir)
-      val txn = startKernelTxn(dir)
+      val txn = startTestTransaction(new Path(dir.getCanonicalPath))
 
       // Read state reflects the seeded table: a single LONG `id` column, unpartitioned.
       assert(txn.metadata.schema.fieldNames.toSeq === Seq("id"))
@@ -114,7 +139,7 @@ class DeltaV2OptimisticTransactionSuite
   test("null-deltaLog construction overrides resolve without a V1 DeltaLog") {
     withTempDir { dir =>
       seedTable(dir)
-      val txn = startKernelTxn(dir)
+      val txn = startTestTransaction(new Path(dir.getCanonicalPath))
 
       // newDeltaHadoopConf: sourced from the session conf (no V1 deltaLog); non-null and usable.
       val conf = txn.newDeltaHadoopConf()
@@ -134,7 +159,7 @@ class DeltaV2OptimisticTransactionSuite
         .selectExpr("id", "id % 2 as p")
         .write.format("delta").partitionBy("p").save(dir.getCanonicalPath)
 
-      val txn = startKernelTxn(dir)
+      val txn = startTestTransaction(new Path(dir.getCanonicalPath))
       assert(txn.snapshot.isInstanceOf[DeltaV2Snapshot])
       assert(txn.metadata.partitionColumns === Seq("p"))
     }
@@ -143,7 +168,7 @@ class DeltaV2OptimisticTransactionSuite
   test("blind append of a synthetic AddFile commits through Kernel") {
     withTempDir { dir =>
       seedTable(dir)
-      val txn = startKernelTxn(dir)
+      val txn = startTestTransaction(new Path(dir.getCanonicalPath))
       assert(txn.readVersion === 0L)
 
       val add = AddFile(
@@ -178,7 +203,7 @@ class DeltaV2OptimisticTransactionSuite
       val target = new File(dir, targetName)
       Files.copy(parquetFile.toPath, target.toPath, StandardCopyOption.REPLACE_EXISTING)
 
-      val txn = startKernelTxn(dir)
+      val txn = startTestTransaction(new Path(dir.getCanonicalPath))
       val add = AddFile(
         path = targetName,
         partitionValues = Map.empty,
@@ -197,7 +222,7 @@ class DeltaV2OptimisticTransactionSuite
     withTempDir { dir =>
       seedTable(dir)
       (1 to 3).foreach { i =>
-        val txn = startKernelTxn(dir)
+        val txn = startTestTransaction(new Path(dir.getCanonicalPath))
         assert(txn.readVersion === (i - 1).toLong)
         val add = AddFile(s"synthetic-$i", Map.empty, 1L, 1L, dataChange = true)
         txn.commit(add :: Nil, DeltaOperations.ManualUpdate)
@@ -211,12 +236,13 @@ class DeltaV2OptimisticTransactionSuite
   test("unsupported actions fail loudly") {
     withTempDir { dir =>
       seedTable(dir)
-      val txn = startKernelTxn(dir)
+      val txn = startTestTransaction(new Path(dir.getCanonicalPath))
       val setTxn = SetTransaction("test-app", 1L, Some(1L))
       val e = intercept[UnsupportedOperationException] {
         txn.commit(setTxn :: Nil, DeltaOperations.ManualUpdate)
       }
-      assert(e.getMessage.contains("kernel wrapper gap"))
+      assert(e.getMessage ==
+        "DeltaV2 unsupported operation: cannot commit action SetTransaction")
     }
   }
 
@@ -225,7 +251,7 @@ class DeltaV2OptimisticTransactionSuite
    * below to drive `kernelStatistics` with a chosen stats payload.
    */
   private def commitWithStats(dir: File, statsJson: String): Unit = {
-    val txn = startKernelTxn(dir)
+    val txn = startTestTransaction(new Path(dir.getCanonicalPath))
     val add = AddFile(
       path = "synthetic-stats-file",
       partitionValues = Map.empty,
@@ -305,38 +331,50 @@ class DeltaV2OptimisticTransactionSuite
   /**
    * Seeds a table partitioned by a single column `p` of `partitionType`, inserts one row with
    * `partitionValueSql`, then commits a synthetic [[AddFile]] through Kernel reusing the seeded
-   * row's serialized partition values. Asserts the commit succeeds and advances the version.
+   * row's serialized partition values. Asserts the commit advances the version and preserves
+   * the physical partition keys and values when column mapping is enabled.
    *
-   * This exercises the partition-value typing in `generateKernelAppendActionRows`: Kernel's
+   * This exercises the partition-value typing in `kernelAppendActionsIterable`: Kernel's
    * `getWriteContext` validates each literal's type against the partition schema with exact
    * type-equality, so a non-string partition column would fail if values were still typed as
    * strings.
    */
   private def checkTypedPartitionAppend(
-      partitionType: String, partitionValueSql: String): Unit = {
+      partitionType: String,
+      partitionValueSql: String,
+      mappingMode: Option[String] = None): Unit = {
     withTempDir { dir =>
       val path = dir.getCanonicalPath
+      val columnMappingProperty = mappingMode
+        .map(mode => s" TBLPROPERTIES ('delta.columnMapping.mode' = '$mode')")
+        .getOrElse("")
       spark.sql(
         s"""CREATE TABLE delta.`$path` (id LONG, p $partitionType)
-           |USING delta PARTITIONED BY (p)""".stripMargin)
+           |USING delta PARTITIONED BY (p)$columnMappingProperty""".stripMargin)
       spark.sql(s"INSERT INTO delta.`$path` VALUES (1, $partitionValueSql)")
 
       val base = latestKernelSnapshot(dir)
-      val baseVersion = base.version
       val sample = base.allFiles.collect().head
+      val physicalPartitionName = DeltaColumnMapping.getPhysicalName(base.metadata.schema("p"))
+      assert(sample.partitionValues.keySet === Set(physicalPartitionName))
+      if (mappingMode.isDefined) {
+        assert(physicalPartitionName.startsWith("col-"))
+      }
 
-      val txn = startKernelTxn(dir)
       val add = AddFile(
         path = s"synthetic-${sample.path}",
         partitionValues = sample.partitionValues,
         size = 1L,
         modificationTime = 1L,
         dataChange = true)
-      txn.commit(add :: Nil, DeltaOperations.ManualUpdate)
+      startTestTransaction(new Path(dir.getCanonicalPath))
+        .commit(add :: Nil, DeltaOperations.ManualUpdate)
 
       val post = latestKernelSnapshot(dir)
-      assert(post.version === baseVersion + 1)
-      assert(post.allFiles.collect().map(_.path).exists(_.startsWith("synthetic-")))
+      assert(post.version === base.version + 1)
+      val committedAdds = post.allFiles.collect().filter(_.path == add.path)
+      assert(committedAdds.length === 1)
+      assert(committedAdds.head.partitionValues === sample.partitionValues)
     }
   }
 
@@ -368,15 +406,32 @@ class DeltaV2OptimisticTransactionSuite
     checkTypedPartitionAppend("STRING", "'foo'")
   }
 
+  for {
+    mappingMode <- Seq("name", "id")
+    partitionValueSql <- Seq("5", "NULL")
+  } {
+    test(s"append with column mapping $mappingMode preserves INT partition $partitionValueSql") {
+      checkTypedPartitionAppend("INT", partitionValueSql, Some(mappingMode))
+    }
+  }
+
+  private def concurrentAppend(
+      dir: File, fileName: String, partitionValues: Map[String, String] = Map.empty): Unit = {
+    val txn = startTestTransaction(new Path(dir.getCanonicalPath))
+    txn.commit(
+      AddFile(fileName, partitionValues, 1L, 1L, dataChange = true) :: Nil,
+      DeltaOperations.ManualUpdate)
+  }
+
   test("multiple AddFiles per partition all commit through Kernel") {
     withTempDir { dir =>
       val path = dir.getCanonicalPath
       spark.sql(
         s"""CREATE TABLE delta.`$path` (id LONG, p INT)
-           |USING delta PARTITIONED BY (p)""".stripMargin)
-      // Two partitions (p=0, p=1), each with a real data file so we can reuse their serialized
-      // partition values below.
-      spark.sql(s"INSERT INTO delta.`$path` VALUES (1, 0), (2, 1)")
+           |USING delta PARTITIONED BY (p)""".stripMargin) // version 0
+
+      concurrentAppend(dir, "p=0/seed", Map("p" -> "0")) // version 1
+      concurrentAppend(dir, "p=1/seed", Map("p" -> "1")) // version 2
 
       val base = latestKernelSnapshot(dir)
       val baseVersion = base.version
@@ -387,9 +442,7 @@ class DeltaV2OptimisticTransactionSuite
         }
       assert(samplesByPartition.size === 2, "expected one file per partition to reuse")
 
-      // Stage two synthetic AddFiles per partition (four total) so the per-partition grouping in
-      // generateKernelAppendActionRows must emit multiple append action rows for the same write
-      // context, not just one.
+      // Stage two synthetic AddFiles per partition (four total)
       val adds = samplesByPartition.toSeq.flatMap { case (partitionValues, sample) =>
         (1 to 2).map { i =>
           AddFile(
@@ -402,13 +455,12 @@ class DeltaV2OptimisticTransactionSuite
       }
       assert(adds.size === 4)
 
-      val txn = startKernelTxn(dir)
+      val txn = startTestTransaction(new Path(dir.getCanonicalPath))
       txn.commit(adds.toList, DeltaOperations.ManualUpdate)
 
       val post = latestKernelSnapshot(dir)
       assert(post.version === baseVersion + 1)
       val committedPaths = post.allFiles.collect().map(_.path)
-      // All four synthetic files landed, spread across both partitions.
       adds.foreach(add => assert(committedPaths.contains(add.path), s"missing ${add.path}"))
       assert(committedPaths.count(_.startsWith("synthetic-p0")) === 2)
       assert(committedPaths.count(_.startsWith("synthetic-p1")) === 2)

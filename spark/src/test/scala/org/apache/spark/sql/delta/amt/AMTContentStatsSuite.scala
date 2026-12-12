@@ -16,30 +16,39 @@
 
 package org.apache.spark.sql.delta.amt
 
-import org.apache.spark.sql.delta.{CatalogOwnedTableFeature, ColumnMappingTableFeature, DeletionVectorsTableFeature, DeltaColumnMapping, DeltaConfigs, DomainMetadataTableFeature, RowTrackingFeature}
+import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CatalogManagedTableFeature, ColumnMappingTableFeature, DeletionVectorsTableFeature, DeltaColumnMapping, DeltaConfigs, DeltaLog, DomainMetadataTableFeature, RowTrackingFeature, TableFeature}
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.stats.DataSkippingDeltaTestsUtils
+import org.apache.spark.sql.delta.stats.DeltaStatistics.{TIGHT_BOUNDS, TIGHT_STATS}
 import org.apache.spark.sql.delta.util.JsonUtils
+import com.fasterxml.jackson.databind.{DeserializationFeature, JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.expressions.JsonToStructs
+import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructField, StructType, TimestampNTZType, TimestampType, VariantType}
 
 /**
  * Tests for [[AMTContentStats]] -- the conversion between Delta's stats JSON string and the typed
  * Iceberg V4 `content_stats` struct. `forWrite` and `forRead` are exercised end to end against a
  * real all-types table (see [[withAllTypesTable]]); the edge cases -- unsupported bound types, a
- * table that collects no statistics, and the `tightBounds` reconstruction -- run on synthesized
+ * table that collects no statistics, and the file-level tightness flags -- run on synthesized
  * `(Metadata, Protocol)` fixtures (see [[metadataWithColumnIds]]).
  */
-class AMTContentStatsSuite extends AMTCheckpointTestBase {
+class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTestsUtils {
 
   import testImplicits._
 
   /**
    * The `content_stats` sub-struct field name for logical column `name`. Sub-structs are named by
-   * the logical name with the (unique) field id attached (see `StatsLeaf.fieldName`) -- e.g.
+   * the logical name with the (unique) field id attached (see `StatsColumn.fieldName`) -- e.g.
    * `d_int_1` -- so a test refers to a column by its logical name and this resolves the id suffix.
    * The logical names used here are unique, so exactly one sub-struct matches.
    */
@@ -76,7 +85,9 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
   }
 
   test("forWrite persists content_stats as the typed struct the delta log's stats fill") {
-    withAllTypesTable("amt_content_stats_write", numFiles = 1) { deltaLog =>
+    withAllTypesTable("amt_content_stats_write") { deltaLog =>
+      appendRowsAsSeparateFiles(
+        "amt_content_stats_write", numFiles = 1, columnExprs = allTypesTableColumnExprs)
       val snapshot = deltaLog.update()
       val metadata = snapshot.metadata
       val protocol = snapshot.protocol
@@ -90,35 +101,71 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
         "d_int", "d_long", "d_short", "d_byte", "d_str", "d_date", "d_ts", "d_ts_ntz", "d_dec",
         "d_bool", "d_float", "d_double", "d_binary", "d_arr", "d_nested_inner"))
 
-      def bounded(name: String, dataType: DataType, value: String, tight: Boolean): Unit =
+      def bounded(name: String, dataType: DataType, value: String): Unit =
         assertStatFields(persisted, name, Map(
           "lower_bound" -> (dataType, value),
           "upper_bound" -> (dataType, value),
-          "tight_bounds" -> (BooleanType, tight.toString),
           "null_value_count" -> (LongType, "0")))
       def boundless(name: String): Unit =
         assertStatFields(persisted, name, Map("null_value_count" -> (LongType, "0")))
 
-      bounded("d_int", IntegerType, "0", tight = true)
-      bounded("d_long", LongType, "0", tight = true)
-      bounded("d_short", ShortType, "0", tight = true)
-      bounded("d_byte", ByteType, "0", tight = true)
-      bounded("d_str", StringType, "row0", tight = false)
-      bounded("d_date", DateType, "2026-07-25", tight = true)
-      bounded("d_ts", TimestampType, "2026-07-25 01:02:03.456", tight = false)
-      bounded("d_ts_ntz", TimestampNTZType, "2026-07-25T01:02:03.456", tight = false)
-      bounded("d_dec", DecimalType(9, 3), "0.000", tight = true)
-      bounded("d_float", FloatType, "0.0", tight = true)
-      bounded("d_double", DoubleType, "0.0", tight = true)
-      bounded("d_nested_inner", IntegerType, "0", tight = true)
+      bounded("d_int", IntegerType, "0")
+      bounded("d_long", LongType, "0")
+      bounded("d_short", ShortType, "0")
+      bounded("d_byte", ByteType, "0")
+      bounded("d_str", StringType, "row0")
+      bounded("d_date", DateType, "2026-07-25")
+      bounded("d_dec", DecimalType(9, 3), "0.000")
+      bounded("d_float", FloatType, "0.0")
+      bounded("d_double", DoubleType, "0.0")
+      bounded("d_nested_inner", IntegerType, "0")
+      boundless("d_ts")
+      boundless("d_ts_ntz")
       boundless("d_bool")
       boundless("d_binary")
       boundless("d_arr")
+      // Delta's `tightStats` is kept as-is, and its legacy `tightBounds` is dropped. Stats without
+      // `tightStats`, such as those of this preview AMT table, keep `tight_stats = false`.
+      assert(!protocol.isFeatureSupported(AdaptiveMetadataTableFeature))
+      assert(flagOf(add.stats, TIGHT_STATS).isEmpty, add.stats)
+      assert(persistedTightStats(persisted).contains(false))
+    }
+  }
+
+  test("forWrite parses each entry's stats JSON once, however many statistics it reads") {
+    // Four bounded columns read eight bounds and four null counts out of the parsed stats; all of
+    // them must come from one from_json. ConvertToLocalRelation is excluded so the optimized plan
+    // keeps the projections instead of precomputing the local input into a new local relation.
+    val metadata = metadataWithColumnIds(schema = new StructType()
+      .add("a", LongType).add("b", LongType).add("c", StringType).add("d", IntegerType))
+    withSQLConf(
+      SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConvertToLocalRelation.ruleName,
+      SQLConf.COLLAPSE_PROJECT_ALWAYS_INLINE.key -> "false") {
+      val persisted =
+        writeStats(getSampleStatsJson(metadata, tightBounds = true), metadata, amtProtocol)
+      val optimizedPlan = persisted.queryExecution.optimizedPlan
+      val numJsonParses = optimizedPlan.collect { case node =>
+        node.expressions.map(_.collect { case parse: JsonToStructs => parse }.size).sum
+      }.sum
+      assert(numJsonParses == 1, s"expected one from_json in the plan:\n$optimizedPlan")
+
+      assert(persisted.columns.forall(_ != "__amt_parsed_stats"))
+      assertStatFields(persisted, "a", Map(
+        "lower_bound" -> (LongType, "1"),
+        "upper_bound" -> (LongType, "9"),
+        "null_value_count" -> (LongType, "0")))
+      assertStatFields(persisted, "c", Map(
+        "lower_bound" -> (StringType, "apple"),
+        "upper_bound" -> (StringType, "pear"),
+        "null_value_count" -> (LongType, "0")))
     }
   }
 
   test("forRead reconstructs the stats JSON the delta log holds, for every type") {
-    withAllTypesTable("amt_content_stats_roundtrip", numFiles = leafPackedFiles) { deltaLog =>
+    withAllTypesTable("amt_content_stats_roundtrip") { deltaLog =>
+      appendRowsAsSeparateFiles(
+        "amt_content_stats_roundtrip", numFiles = leafPackedFiles,
+        columnExprs = allTypesTableColumnExprs)
       commitCheckpoint(deltaLog, incremental = false)
       val snapshot = deltaLog.update()
       val provider = amtProvider(snapshot).getOrElse(fail("expected AMTCheckpointProvider"))
@@ -132,12 +179,26 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
       // itself. Compare as parsed JSON trees so field order and formatting do not matter.
       val loggedSchema = StructType(Seq(StructField("add", StructType(Seq(
         StructField("stats", StringType))))))
+      // Two things do not survive AMT, so adjust the logged stats to what forRead reconstructs:
+      // AMT persists no timestamp bounds (see `isSupportedBoundType`), so the timestamp min/max are
+      // dropped; and AMT drops Delta's legacy `tightBounds`, so a file without `tightStats` reads
+      // back with `tightBounds = false`.
+      val timestampColumns = metadata.dataSchema.filter(f =>
+        f.dataType.isInstanceOf[TimestampType] || f.dataType.isInstanceOf[TimestampNTZType])
+      def asReconstructed(stats: JsonNode): JsonNode = {
+        Seq("minValues", "maxValues").foreach { stat =>
+          val values = stats.get(stat).asInstanceOf[ObjectNode]
+          timestampColumns.foreach(f => values.remove(DeltaColumnMapping.getPhysicalName(f)))
+        }
+        if (!stats.has(TIGHT_STATS)) stats.asInstanceOf[ObjectNode].put(TIGHT_BOUNDS, false)
+        stats
+      }
       val logged = spark.read.schema(loggedSchema)
         .json(new Path(deltaLog.logPath, "*.json").toString)
         .where(col("add").isNotNull)
         .select(col("add.stats"))
         .as[String].collect()
-        .map(JsonUtils.mapper.readTree).toSet
+        .map(json => asReconstructed(JsonUtils.mapper.readTree(json))).toSet
       assert(logged.size == leafPackedFiles,
         s"Expected one logged stats per file, got ${logged.size}.")
 
@@ -169,11 +230,18 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
   /**
    * A [[Protocol]] representative of a real AMT table: it carries every
    * feature `AdaptiveMetadataTableFeature` requires. In particular it is
-   * DV-capable, so Delta's derived stats schema always carries `tightBounds`.
+   * DV-capable, so Delta's derived stats schema always carries `tightBounds`, and its stats schema
+   * carries `tightStats`.
    */
-  private def amtProtocol: Protocol =
+  private def amtProtocol: Protocol = protocolWith(AdaptiveMetadataTableFeature)
+
+  /** [[amtProtocol]] with the preview AMT feature, whose stats schema has no `tightStats`. */
+  private def previewAMTProtocol: Protocol = protocolWith(AdaptiveMetadataPreviewTableFeature)
+
+  private def protocolWith(amtFeature: TableFeature): Protocol =
     Protocol(3, 7)
-      .withFeature(CatalogOwnedTableFeature)
+      .withFeature(amtFeature)
+      .withFeature(CatalogManagedTableFeature)
       .withFeature(RowTrackingFeature)
       .withFeature(DomainMetadataTableFeature)
       .withFeature(DeletionVectorsTableFeature)
@@ -216,6 +284,8 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
       case _: StringType => Some(("\"apple\"", "\"pear\""))
       case _: TimestampType =>
         Some(("\"2020-01-01T00:00:00.000Z\"", "\"2020-12-31T00:00:00.000Z\""))
+      case _: TimestampNTZType =>
+        Some(("\"2020-01-01T00:00:00.000\"", "\"2020-12-31T00:00:00.000\""))
       case _: VariantType => None
       case other => fail(s"getSampleStatsJson has no placeholder for $other")
     }
@@ -259,7 +329,7 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
 
   test("variant columns persist a null count but no bounds") {
     // Delta collects min/max for VARIANT, but AMTContentStats has no Iceberg V4 bound
-    // representation for it yet, so `isBoundTypeSupported` rejects it. It is still counted for
+    // representation for it yet, so `isSupportedBoundType` rejects it. It is still counted for
     // nulls, so it surfaces with a `null_value_count` only -- like a plain array column.
     val metadata = metadataWithColumnIds(
       new StructType()
@@ -271,9 +341,57 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
     assertStatFields(persisted, "id", Map(
       "lower_bound" -> (LongType, "1"),
       "upper_bound" -> (LongType, "9"),
-      "tight_bounds" -> (BooleanType, "true"),
       "null_value_count" -> (LongType, "0")))
     assertStatFields(persisted, "v", Map("null_value_count" -> (LongType, "0")))
+  }
+
+  test("timestamp columns persist a null count but no bounds") {
+    // Delta truncates timestamp stats to milliseconds, so its max can sit below the file's true
+    // max; persisted as-is it would be an unsafe Iceberg upper_bound. `isSupportedBoundType`
+    // therefore rejects both timestamp types, which keep only a `null_value_count`, and reading
+    // back reconstructs no min/max for them (Delta just does not skip on those columns).
+    val metadata = metadataWithColumnIds(
+      new StructType()
+        .add("id", LongType)
+        .add("ts", TimestampType)
+        .add("ts_ntz", TimestampNTZType))
+    val persisted =
+      writeStats(getSampleStatsJson(metadata, tightBounds = true), metadata, amtProtocol)
+    assertStatFields(persisted, "ts", Map("null_value_count" -> (LongType, "0")))
+    assertStatFields(persisted, "ts_ntz", Map("null_value_count" -> (LongType, "0")))
+
+    val reconstructed = JsonUtils.mapper.readTree(readStats(persisted, metadata, amtProtocol))
+    Seq("ts", "ts_ntz").foreach { name =>
+      val physical = DeltaColumnMapping.getPhysicalName(metadata.dataSchema(name))
+      assert(!reconstructed.get("minValues").has(physical), s"$name must have no min")
+      assert(!reconstructed.get("maxValues").has(physical), s"$name must have no max")
+      assert(reconstructed.get("nullCount").get(physical).asLong == 0,
+        s"$name keeps its null count")
+    }
+  }
+
+  test("forRead leaves out minValues and maxValues when no column has bounds") {
+    // Delta's stats schema has min/max for these columns, but AMT persists no bounds for them, so
+    // the groups (here, also the nested struct's) must be left out rather than written as {}.
+    val metadata = metadataWithColumnIds(
+      new StructType()
+        .add("ts", TimestampType)
+        .add("nested", new StructType().add("inner_ts", TimestampType)))
+    val ts = DeltaColumnMapping.getPhysicalName(metadata.dataSchema("ts"))
+    val nestedField = metadata.dataSchema("nested")
+    val nested = DeltaColumnMapping.getPhysicalName(nestedField)
+    val innerTs = DeltaColumnMapping.getPhysicalName(
+      nestedField.dataType.asInstanceOf[StructType]("inner_ts"))
+    val nullCount = s"""{"$ts":1,"$nested":{"$innerTs":2}}"""
+    val bounds = s"""{"$ts":"2020-01-01T00:00:00.000Z","$nested":""" +
+      s"""{"$innerTs":"2020-01-01T00:00:00.000Z"}}"""
+    val persisted = writeStats(
+      s"""{"numRecords":10,"minValues":$bounds,"maxValues":$bounds,""" +
+        s""""nullCount":$nullCount,"tightBounds":true}""",
+      metadata, amtProtocol)
+    assert(JsonUtils.mapper.readTree(readStats(persisted, metadata, amtProtocol)) ==
+      JsonUtils.mapper.readTree(
+        s"""{"numRecords":10,"nullCount":$nullCount,"tightBounds":false}"""))
   }
 
   test("content stats adapter round-trips a table that collects no statistics") {
@@ -289,11 +407,20 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
         "content_stats"),
       "a table with no per-column statistics omits content_stats from the persisted schema")
 
-    val persisted = writeStats("""{"numRecords":7}""", metadata, protocol)
-    // record_count alone reconstructs the stats Delta had.
-    val restoredJson = readStats(persisted, metadata, protocol)
-    assert(JsonUtils.mapper.readTree(restoredJson) ==
-      JsonUtils.mapper.readTree("""{"numRecords":7}"""))
+    val persisted = writeStats("""{"numRecords":7,"tightBounds":true}""", metadata, protocol)
+    assert(persistedTightStats(persisted).contains(false),
+      "tight_stats is set even when content_stats is dropped")
+    // record_count and tight_stats alone reconstruct the stats. tightBounds must be spelled out
+    // here too: an absent one would read as tight.
+    Seq(Some(true) -> true, Some(false) -> false, None -> false).foreach {
+      case (tightStats, expected) =>
+        val flag = tightStats.map(lit).getOrElse(lit(null).cast(BooleanType))
+        val restoredJson =
+          readStats(persisted.withColumn("tight_stats", flag), metadata, protocol)
+        assert(JsonUtils.mapper.readTree(restoredJson) ==
+          JsonUtils.mapper.readTree(s"""{"numRecords":7,"tightBounds":$expected}"""),
+          s"tight_stats=$tightStats must reconstruct tightBounds=$expected")
+    }
   }
 
   test("content stats cover only the indexed columns, not every column") {
@@ -313,15 +440,15 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
     assertStatFields(persisted, "a", Map(
       "lower_bound" -> (LongType, "1"),
       "upper_bound" -> (LongType, "9"),
-      "tight_bounds" -> (BooleanType, "true"),
       "null_value_count" -> (LongType, "0")))
   }
 
   test("reading back with fewer indexed columns than were written keeps only the read subset") {
     // Written with 3 indexed columns, then read back after the stats-columns config was lowered to
-    // 2 (same table, physical names/ids unchanged). `forRead` derives its leaves from the read
-    // metadata, so it projects only a and b; c's typed sub-struct is still on disk but drops out of
-    // the reconstructed Delta stats. A superset of persisted stats is never an error, just unused.
+    // 2 (same table, physical names/ids unchanged). `forRead` derives its stats columns from the
+    // read metadata, so it projects only a and b; c's typed sub-struct is still on disk but drops
+    // out of the reconstructed Delta stats. A superset of persisted stats is never an error, just
+    // unused.
     val schema = new StructType().add("a", LongType).add("b", LongType).add("c", LongType)
     val writeMetadata = metadataWithColumnIds(
       schema, configuration = Map(DeltaConfigs.DATA_SKIPPING_NUM_INDEXED_COLS.key -> "3"))
@@ -345,8 +472,32 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
       s"reading back with 2 indexed columns keeps only a and b, dropping c; got $minValues")
   }
 
-  test("content stats round-trip a schema whose flattened leaf names collide") {
-    // A top-level column `a_b` and a nested leaf `a`.`b` both flatten to the logical name "a_b".
+  test("the dataSkippingStatsColumns allowlist selects which columns get content_stats") {
+    // The `delta.dataSkippingStatsColumns` table property is an explicit allowlist that overrides
+    // the first-N-columns default (`dataSkippingNumIndexedCols`). Allowlisting `b,c` (skipping the
+    // leading `a`) proves the selection follows the property, not a column prefix.
+    val metadata = metadataWithColumnIds(
+      schema = new StructType().add("a", LongType).add("b", LongType).add("c", LongType),
+      configuration = Map(DeltaConfigs.DATA_SKIPPING_STATS_COLUMNS.key -> "b,c"))
+    val protocol = amtProtocol
+    val persisted =
+      writeStats(getSampleStatsJson(metadata, tightBounds = true), metadata, protocol)
+
+    assert(contentStatsLogicalNames(persisted) == Seq("b", "c"),
+      s"only the allowlisted columns get content_stats; got " +
+        s"${contentStatsLogicalNames(persisted)}")
+    assertStatFields(persisted, "b", Map(
+      "lower_bound" -> (LongType, "1"),
+      "upper_bound" -> (LongType, "9"),
+      "null_value_count" -> (LongType, "0")))
+    assertStatFields(persisted, "c", Map(
+      "lower_bound" -> (LongType, "1"),
+      "upper_bound" -> (LongType, "9"),
+      "null_value_count" -> (LongType, "0")))
+  }
+
+  test("content stats round-trip a schema whose flattened column names collide") {
+    // A top-level column `a_b` and a nested column `a`.`b` both flatten to the logical name "a_b".
     // Naming each content_stats sub-struct by that flattened name makes the two collide: the
     // persisted struct gets two "a_b" fields and `forRead`'s by-name lookup is ambiguous. Keying
     // the sub-structs by the (unique) column id keeps them distinct. This asserts each column's
@@ -383,92 +534,421 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase {
       s"nested a.b stats must reconstruct into its own slot; got $reconstructed")
   }
 
-  /** The persisted Iceberg `tight_bounds` of the sub-struct for logical column `column`. */
-  private def persistedTightBounds(persisted: DataFrame, column: String): Boolean = {
-    val sub = col("content_stats").getField(contentStatsField(persisted, column))
-    persisted.select(sub.getField("tight_bounds")).as[Boolean].head()
-  }
+  test("nested null counts: null parents are counted and required fields keep a zero count") {
+    val tableName = "amt_content_stats_null_parent"
+    withTable(tableName) {
+      createAMTTable(
+        tableName,
+        checkpointInterval = Int.MaxValue,
+        tableSchema = "s STRUCT<i: INT, f: FLOAT>, s2 STRUCT<i: INT, f: FLOAT>, " +
+          "req STRUCT<i: INT NOT NULL, f: FLOAT NOT NULL> NOT NULL")
+      // One file, three rows. In `s` the children are never independently null, so its count comes
+      // only from the null parent in row 1. In `s2` the inner fields are null in row 0 and the
+      // parent is null in row 1, so its count combines both. `req` is NOT NULL at the field and
+      // across its whole ancestor chain, so it can never be null, yet still keeps a null count:
+      //
+      // | row | s               | s2                 | req             |
+      // |-----|-----------------|--------------------|-----------------|
+      // | 0   | {i: 0,  f: 0.0} | {i: null, f: null} | {i: 0,  f: 0.0} |
+      // | 1   | null            | null               | {i: 10, f: 1.0} |
+      // | 2   | {i: 20, f: 2.0} | {i: 20, f: 2.0}    | {i: 20, f: 2.0} |
+      appendRowsAsSeparateFiles(
+        tableName,
+        numFiles = 1,
+        rowsPerFile = 3,
+        columnExprs = Seq(
+          "IF(id = 1, NULL, named_struct('i', CAST(id * 10 AS INT), 'f', CAST(id AS FLOAT)))",
+          "IF(id = 1, NULL, named_struct(" +
+            "'i', IF(id = 0, NULL, CAST(id * 10 AS INT)), " +
+            "'f', IF(id = 0, NULL, CAST(id AS FLOAT))))",
+          "named_struct('i', CAST(id * 10 AS INT), 'f', CAST(id AS FLOAT))"))
+      val deltaLog = deltaLogForName(tableName)
+      val snapshot = deltaLog.update()
+      val add = liveAddFiles(snapshot).head
+      val entry = DataEntry.fromAddFile(
+        add, AMTWriteHelper.addedTrackingForDataEntry(), deltaLog.dataPath)
+      val input = Seq(entry.wrap).toDS().toDF()
+      val persisted = AMTContentStats.forWrite(input, snapshot.metadata, snapshot.protocol)
 
-  /** The file-level `tightBounds` recorded in a Delta stats JSON, or None if absent. */
-  private def tightBoundsOf(statsJson: String): Option[Boolean] =
-    Option(JsonUtils.mapper.readTree(statsJson).get("tightBounds")).map(_.asBoolean)
-
-  test("all columns have truncated type: Delta tightBounds is reconstructed conservatively false") {
-    // The only bounded columns are string/timestamp. Each is forced to tight_bounds=false on write,
-    // and on read there is no untruncated column to recover the file flag from, so it falls back
-    // to false -- a safe precision loss even though the source file was tight.
-    val metadata = metadataWithColumnIds(
-      new StructType().add("s", StringType).add("ts", TimestampType))
-    Seq(true, false).foreach { tight =>
-      val persisted =
-        writeStats(getSampleStatsJson(metadata, tightBounds = tight), metadata, amtProtocol)
-      assert(!persistedTightBounds(persisted, "s"), "a string column is never tight")
-      assert(!persistedTightBounds(persisted, "ts"), "a timestamp column is never tight")
-      assert(tightBoundsOf(readStats(persisted, metadata, amtProtocol)).contains(false),
-        "with no untruncated column to vouch for it, the file flag reconstructs to false")
+      def nullCount(name: String): Long = {
+        val sub = col("content_stats").getField(contentStatsField(persisted, name))
+        persisted.select(sub.getField("null_value_count")).as[Long].head()
+      }
+      // `s`: only the null parent (row 1) is counted, int and float alike.
+      assert(nullCount("s_i") == 1, "int child: the null parent row must be counted")
+      assert(nullCount("s_f") == 1, "float child: the null parent row must be counted, same as int")
+      // `s2`: null inner (row 0) plus null parent (row 1) both counted, int and float alike.
+      assert(nullCount("s2_i") == 2, "int child: null inner and null parent are both counted")
+      assert(nullCount("s2_f") == 2, "float child: null inner and null parent are both counted")
+      // `req`: a required field (NOT NULL up the whole chain) still keeps null_value_count, as 0.
+      assert(nullCount("req_i") == 0, "required int field: null_value_count is kept, as 0")
+      assert(nullCount("req_f") == 0, "required float field: null_value_count is kept, as 0")
     }
   }
 
-  test("no truncated column types: the Delta tightBounds round-trips exactly") {
-    // Every column is untruncated, so each carries the file flag verbatim and the
-    // reconstructed flag matches -- tight and wide both round-trip unchanged.
+  /**
+   * The sample stats of [[getSampleStatsJson]] with the given file-level tightness flags; a flag
+   * that is None is absent.
+   */
+  private def sampleStatsWithFlags(
+      metadata: Metadata,
+      tightBounds: Option[Boolean],
+      tightStats: Option[Boolean]): String = {
+    val node = JsonUtils.mapper.readTree(getSampleStatsJson(metadata, tightBounds = true))
+      .asInstanceOf[ObjectNode]
+    node.remove(TIGHT_BOUNDS)
+    tightBounds.foreach(flag => node.put(TIGHT_BOUNDS, flag))
+    tightStats.foreach(flag => node.put(TIGHT_STATS, flag))
+    JsonUtils.mapper.writeValueAsString(node)
+  }
+
+  /** The value of the flag `name` in a Delta stats JSON, or None if absent. */
+  private def flagOf(statsJson: String, name: String): Option[Boolean] =
+    Option(JsonUtils.mapper.readTree(statsJson).get(name)).map(_.asBoolean)
+
+  /** The persisted Iceberg `tight_stats` of the single entry in `persisted`, or None if null. */
+  private def persistedTightStats(persisted: DataFrame): Option[Boolean] =
+    persisted.select(col("tight_stats")).as[Option[Boolean]].head()
+
+  test("AMT keeps the tightStats of a file and drops its tightBounds") {
+    // Strings are never tight, whatever the flags say, so a string column must not affect them.
     val metadata = metadataWithColumnIds(
-      new StructType().add("id", LongType).add("n", IntegerType))
-    Seq(true, false).foreach { tight =>
-      val persisted =
-        writeStats(getSampleStatsJson(metadata, tightBounds = tight), metadata, amtProtocol)
-      assert(persistedTightBounds(persisted, "id") == tight)
-      assert(persistedTightBounds(persisted, "n") == tight)
-      assert(tightBoundsOf(readStats(persisted, metadata, amtProtocol)).contains(tight),
-        s"an all-untruncated table must round-trip tightBounds=$tight unchanged")
+      new StructType().add("id", LongType).add("name", StringType).add("ts", TimestampType))
+    for {
+      tightBounds <- Seq(None, Some(true), Some(false))
+      tightStats <- Seq(None, Some(true), Some(false))
+    } {
+      val stats = sampleStatsWithFlags(metadata, tightBounds, tightStats)
+      val persisted = writeStats(stats, metadata, amtProtocol)
+      assert(persistedTightStats(persisted) == tightStats, stats)
+      val restored = readStats(persisted, metadata, amtProtocol)
+      assert(flagOf(restored, TIGHT_STATS) == tightStats, restored)
+      // An absent `tightBounds` means tight, which a file without `tightStats` can't claim once
+      // its `tightBounds` is dropped.
+      val expectedTightBounds = if (tightStats.isEmpty) Some(false) else None
+      assert(flagOf(restored, TIGHT_BOUNDS) == expectedTightBounds, restored)
     }
   }
 
-  test("mixed column types: the Delta tightBounds round-trips via the untruncated column") {
-    // A mix of an untruncated (long) and a truncated (string) column. The untruncated column
-    // carries the file flag, the string is never tight, and the reconstructed flag comes back from
-    // the untruncated column -- so both tight and wide round-trip unchanged.
-    val metadata = metadataWithColumnIds(
-      new StructType().add("id", LongType).add("name", StringType))
-    Seq(true, false).foreach { tight =>
-      val persisted =
-        writeStats(getSampleStatsJson(metadata, tightBounds = tight), metadata, amtProtocol)
-      assert(persistedTightBounds(persisted, "id") == tight,
-        "the untruncated column carries the file flag")
-      assert(!persistedTightBounds(persisted, "name"), "a string column is never tight")
-      assert(tightBoundsOf(readStats(persisted, metadata, amtProtocol)).contains(tight),
-        s"a mixed table must round-trip tightBounds=$tight via the untruncated column")
+  test("an entry with Iceberg's tight_stats set reads back with that tightStats") {
+    // An Iceberg writer may set `tight_stats` on an entry whose stats AMT did not write.
+    val metadata = metadataWithColumnIds(new StructType().add("id", LongType))
+    val persisted = writeStats(
+      sampleStatsWithFlags(metadata, tightBounds = Some(true), tightStats = None),
+      metadata, amtProtocol)
+    BOOLEAN_DOMAIN.foreach { tightStats =>
+      val restored =
+        readStats(persisted.withColumn("tight_stats", lit(tightStats)), metadata, amtProtocol)
+      assert(flagOf(restored, TIGHT_BOUNDS).isEmpty, restored)
+      assert(flagOf(restored, TIGHT_STATS).contains(tightStats), restored)
     }
   }
 
-  test("reading back to Delta ignores a string column's Iceberg tight_bounds") {
-    val metadata = metadataWithColumnIds(new StructType().add("name", StringType))
-    // `forWrite` never marks a string tight, so this happens only when an external writer sets a
-    // string column with tight_bounds=true.
-    val persisted =
-      writeStats(getSampleStatsJson(metadata, tightBounds = true), metadata, amtProtocol)
-    val tampered = persisted.withColumn("content_stats",
-      col("content_stats").withField(s"${contentStatsField(persisted, "name")}.tight_bounds",
-        lit(true)))
-    assert(persistedTightBounds(tampered, "name"), "the tampered Iceberg flag reads back as true")
-    assert(tightBoundsOf(readStats(tampered, metadata, amtProtocol)).contains(false),
-      "Delta ignores a truncated column's tightness, so the reconstructed flag stays false")
+  private val rowsPerClusteredFile = 2
+
+  /** Session confs that cap an INSERT at `rowsPerClusteredFile` rows per file. */
+  private def clusteredFileConfs: Seq[(String, String)] = Seq(
+    "spark.sql.files.maxRecordsPerFile" -> rowsPerClusteredFile.toString,
+    DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED.key -> "false")
+
+  /** A checkpoint trigger that inserts `numFiles` files, one row per `range` id. */
+  private def insertFilesTrigger(
+      numFiles: Int, columnExprs: Seq[String]): Option[AMTCheckpointTrigger] =
+    Some(table => Right(
+      s"INSERT INTO $table SELECT ${columnExprs.mkString(", ")} " +
+        s"FROM range(0, ${numFiles * rowsPerClusteredFile}, 1, 1)"))
+
+  /**
+   * The `content_stats` logical column names of each manifest (root and live leaves) of the
+   * checkpoint that holds data entries.
+   */
+  private def contentStatsColumnsOnDisk(context: AMTCheckpointScenarioContext): Seq[Seq[String]] = {
+    val root = context.checkpoint.contentRoot.getAbsolutePath(context.provider.tableRoot)
+    val manifests = (root +: context.provider.liveLeafManifestAbsolutePaths).map(_.toString)
+    manifests.flatMap { manifest =>
+      withManifestDataEntries(Seq(manifest)) { entries =>
+        if (entries.isEmpty) None else Some(contentStatsLogicalNames(entries))
+      }
+    }
   }
 
-  test("reading back to Delta ANDs untruncated columns, so a mix reconstructs tightBounds false") {
-    // Two untruncated columns. A tight file makes both tight_bounds=true, but if a manifest carries
-    // a mix (one column not tight), `forRead` ANDs the untruncated columns, so the reconstructed
-    // Delta tightBounds is false even though the other column is still tight.
-    val metadata = metadataWithColumnIds(
-      new StructType().add("id", LongType).add("id2", LongType))
-    val persisted =
-      writeStats(getSampleStatsJson(metadata, tightBounds = true), metadata, amtProtocol)
-    val tampered = persisted.withColumn("content_stats",
-      col("content_stats").withField(s"${contentStatsField(persisted, "id2")}.tight_bounds",
-        lit(false)))
-    assert(persistedTightBounds(tampered, "id"), "the untouched column stays tight")
-    assert(!persistedTightBounds(tampered, "id2"), "the tampered column is not tight")
-    assert(tightBoundsOf(readStats(tampered, metadata, amtProtocol)).contains(false),
-      "a mix of tight and non-tight untruncated columns reconstructs to false")
+  /**
+   * Asserts that, for every live file, the stats of `columns` rebuilt from the AMT match the stats
+   * in the commit log. With `boundsSurvive = false`, the min/max must be absent after the
+   * checkpoint and only the null count must match. Each column must have a logged min/max in at
+   * least one file, so the bound comparison is not vacuous.
+   */
+  private def assertColumnStatsSurviveCheckpoint(
+      context: AMTCheckpointScenarioContext,
+      columns: Seq[String],
+      boundsSurvive: Boolean): Unit = {
+    val snapshot = context.postCheckpointSnapshot
+    def statsByPath(files: Seq[AddFile]): Map[String, JsonNode] =
+      files.map(add => add.path -> JsonUtils.mapper.readTree(add.stats)).toMap
+    // The commit JSON is the oracle: the snapshot rebuilds its AddFiles from the AMT.
+    val logged = statsByPath(liveAddFilesFromLog(snapshot.deltaLog))
+    val reconstructed = statsByPath(liveAddFiles(snapshot))
+    assert(reconstructed.keySet == logged.keySet,
+      s"${context.scenario.name}: live file paths changed across the checkpoint")
+    assert(logged.nonEmpty, s"${context.scenario.name}: expected live files")
+
+    def stat(stats: JsonNode, statName: String, physicalName: String): Option[JsonNode] =
+      Option(stats.get(statName)).flatMap(values => Option(values.get(physicalName)))
+    for {
+      column <- columns
+      physicalName = DeltaColumnMapping.getPhysicalName(snapshot.metadata.dataSchema(column))
+      statName <- Seq("minValues", "maxValues")
+    } {
+      val hasLoggedBound = logged.values.exists(stat(_, statName, physicalName).isDefined)
+      assert(hasLoggedBound,
+        s"${context.scenario.name}: no file in the log records $statName for $column")
+    }
+    for {
+      column <- columns
+      physicalName = DeltaColumnMapping.getPhysicalName(snapshot.metadata.dataSchema(column))
+      (path, loggedStats) <- logged
+    } {
+      val reconstructedStats = reconstructed(path)
+      // Build the clue outside `assert`: on Scala 2.12 the macro fails to expand when its message
+      // interpolates JsonNode values.
+      val clue = s"${context.scenario.name}: column $column of $path\n" +
+        s"  logged=$loggedStats\n  reconstructed=$reconstructedStats"
+      val nullCountMatches = stat(reconstructedStats, "nullCount", physicalName) ==
+        stat(loggedStats, "nullCount", physicalName)
+      assert(nullCountMatches, clue)
+      Seq("minValues", "maxValues").foreach { statName =>
+        val loggedBound = stat(loggedStats, statName, physicalName)
+        val boundMatches =
+          stat(reconstructedStats, statName, physicalName) == loggedBound.filter(_ => boundsSurvive)
+        assert(boundMatches, clue)
+      }
+    }
   }
+
+  testAcrossAMTCheckpointScenarios(
+      "liquid clustering columns keep their stats across an AMT checkpoint",
+      "amt_content_stats_liquid",
+      sqlConfs = leafPackingConfs ++ clusteredFileConfs,
+      tableSchema = "id INT, c_long LONG, c_str STRING, c_date DATE, value STRING")(
+      setup = table => sql(s"ALTER TABLE $table CLUSTER BY (c_long, c_str, c_date)"),
+      inlineCheckpointTriggerActionsOrSQL = insertFilesTrigger(
+        numFiles = leafPackedFiles,
+        columnExprs = Seq(
+          "CAST(id AS INT)",
+          "CAST(id AS LONG)",
+          // Every other file holds only NULLs, so it has a null count and no bounds. The files
+          // between them hold no NULLs.
+          "IF(id % 4 < 2, NULL, CONCAT('row', LPAD(CAST(id AS STRING), 3, '0')))",
+          "DATE '2026-07-25' + CAST(id AS INT)",
+          "CAST(id AS STRING)"))) { context =>
+    if (context.scenario == AMTCheckpointScenario.DeferredFull) {
+      assert(context.provider.liveLeafManifestAbsolutePaths.nonEmpty,
+        "the full rewrite must put entries in leaves, so the leaf read path is covered")
+    }
+    val columnsOnDisk = contentStatsColumnsOnDisk(context)
+    assert(columnsOnDisk.nonEmpty, "expected a manifest with data entries")
+    columnsOnDisk.foreach { names =>
+      assert(names == Seq("id", "c_long", "c_str", "c_date", "value"),
+        s"${context.scenario.name}: unexpected content_stats columns $names")
+    }
+    assertColumnStatsSurviveCheckpoint(
+      context, Seq("c_long", "c_str", "c_date"), boundsSurvive = true)
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "a TIMESTAMP clustering column keeps only its null count across an AMT checkpoint",
+      "amt_content_stats_liquid_ts",
+      sqlConfs = clusteredFileConfs,
+      tableSchema = "id INT, c_ts TIMESTAMP")(
+      setup = table => sql(s"ALTER TABLE $table CLUSTER BY (c_ts)"),
+      inlineCheckpointTriggerActionsOrSQL = insertFilesTrigger(
+        numFiles = 3,
+        columnExprs = Seq(
+          "CAST(id AS INT)",
+          // Some files hold one NULL, so the null count is not always 0.
+          "IF(id % 4 = 0, NULL, " +
+            "TIMESTAMP '2026-07-25 01:02:03.456' + MAKE_INTERVAL(0, 0, 0, CAST(id AS INT)))"))) {
+      context =>
+    val columnsOnDisk = contentStatsColumnsOnDisk(context)
+    assert(columnsOnDisk.nonEmpty, "expected a manifest with data entries")
+    columnsOnDisk.foreach { names =>
+      assert(names == Seq("id", "c_ts"),
+        s"${context.scenario.name}: unexpected content_stats columns $names")
+    }
+    // AMT stores no timestamp bounds (see `isSupportedBoundType`), so the clustering column loses
+    // its min/max on read.
+    assertColumnStatsSurviveCheckpoint(context, Seq("c_ts"), boundsSurvive = false)
+  }
+
+  testAcrossAMTCheckpointScenarios(
+      "content_stats follows a dataSkippingStatsColumns allowlist that names the clustering column",
+      "amt_content_stats_liquid_allowlist",
+      sqlConfs = clusteredFileConfs,
+      tableSchema = "id INT, c_a LONG, c_b LONG")(
+      setup = table => {
+        sql(s"ALTER TABLE $table SET TBLPROPERTIES " +
+          s"('${DeltaConfigs.DATA_SKIPPING_STATS_COLUMNS.key}' = 'c_b')")
+        sql(s"ALTER TABLE $table CLUSTER BY (c_b)")
+      },
+      inlineCheckpointTriggerActionsOrSQL = insertFilesTrigger(
+        numFiles = 3,
+        columnExprs = Seq("CAST(id AS INT)", "CAST(id AS LONG)", "CAST(-id AS LONG)"))) {
+      context =>
+    val columnsOnDisk = contentStatsColumnsOnDisk(context)
+    assert(columnsOnDisk.nonEmpty, "expected a manifest with data entries")
+    columnsOnDisk.foreach { names =>
+      assert(names == Seq("c_b"),
+        s"${context.scenario.name}: only the allowlisted clustering column gets content_stats; " +
+          s"got $names")
+    }
+    assertColumnStatsSurviveCheckpoint(context, Seq("c_b"), boundsSurvive = true)
+  }
+
+  test("an entry of a preview AMT table reads back with its tight_stats as tightBounds") {
+    // Preview tables keep `tightBounds`, and their manifests hold `tight_stats = false`.
+    val metadata = metadataWithColumnIds(new StructType().add("id", LongType))
+    val persisted = writeStats(
+      sampleStatsWithFlags(metadata, tightBounds = Some(false), tightStats = None),
+      metadata, previewAMTProtocol)
+    Seq(Some(true) -> true, Some(false) -> false, None -> false).foreach {
+      case (tightStats, expected) =>
+        val flag = tightStats.map(lit).getOrElse(lit(null).cast(BooleanType))
+        val restored = readStats(
+          persisted.withColumn("tight_stats", flag), metadata, previewAMTProtocol)
+        assert(flagOf(restored, TIGHT_BOUNDS).contains(expected), restored)
+        assert(flagOf(restored, TIGHT_STATS).isEmpty, restored)
+    }
+  }
+
+  // Session confs that make the DECIMAL trigger INSERT write one single-row file per row.
+  private val oneRowPerFileConfs: Seq[(String, String)] = Seq(
+    "spark.sql.files.maxRecordsPerFile" -> "1",
+    DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED.key -> "false")
+
+  /** The files of the DECIMAL(38,18) tests: one leaf-packed file per value. */
+  private val decimalFileCount: Int = leafPackedFiles
+
+  /**
+   * The digits every DECIMAL(38,18) value of these tests shares: 20 integer digits, the decimal
+   * point and the first 16 fraction digits. The last two fraction digits hold a row's id, so the
+   * values differ from each other by 1e-18. A double's ulp at this magnitude is 2048, so the
+   * values are indistinguishable as doubles: a bound that goes through a double loses exactly the
+   * distinctions the test below asserts on.
+   */
+  private val decimalDigits: String = "12345678901234567890.1234567890123456"
+
+  private def decimalValue(id: Int): java.math.BigDecimal =
+    new java.math.BigDecimal(decimalDigits + "%02d".format(id))
+
+  /** Parses JSON floats as BigDecimal, so stats bounds compare at their exact value. */
+  private val exactStatsJson: ObjectMapper = {
+    val mapper = new ObjectMapper()
+    mapper.configure(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS, true)
+    mapper
+  }
+
+  /** The `statName` bound of `physicalName` in a Delta stats JSON, at its exact value. */
+  private def decimalBound(
+      stats: String,
+      statName: String,
+      physicalName: String): Option[java.math.BigDecimal] =
+    Option(exactStatsJson.readTree(stats).get(statName))
+      .flatMap(values => Option(values.get(physicalName)))
+      .map(_.decimalValue())
+
+  testAcrossAMTCheckpointScenarios(
+      "data skipping and MIN and MAX serve the exact bounds of a " +
+        "DECIMAL(38,18) column",
+      "amt_v2_decimal_bounds",
+      sqlConfs = leafPackingConfs ++ oneRowPerFileConfs ++ Seq(
+        DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "false",
+        DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "true",
+        DeltaSQLConf.TIGHT_BOUND_COLUMN_ON_FILE_INIT_DISABLED.key -> "false"),
+      tableSchema = "id INT, d DECIMAL(38,18)",
+      amtFeature = AdaptiveMetadataTableFeature)(
+      inlineCheckpointTriggerActionsOrSQL = Some(table => Right(
+        s"INSERT INTO $table SELECT CAST(id AS INT), " +
+          s"CAST(CONCAT('$decimalDigits', LPAD(CAST(id AS STRING), 2, '0')) AS DECIMAL(38,18)) " +
+          s"FROM range(0, $decimalFileCount, 1, 1)"))) { context =>
+    if (context.scenario == AMTCheckpointScenario.DeferredFull) {
+      assert(context.provider.liveLeafManifestAbsolutePaths.nonEmpty,
+        "the full rewrite must put entries in leaves, so the leaf read path is covered")
+    }
+
+    val values = (0 until decimalFileCount).map(decimalValue)
+    assert(values.map(_.toPlainString).distinct.size == decimalFileCount)
+    assert(values.map(_.doubleValue).distinct.size == 1)
+
+    // The commit JSON is the oracle: Delta wrote each file's exact value into its stats.
+    val deltaLog = context.postCheckpointSnapshot.deltaLog
+    val physicalD = DeltaColumnMapping.getPhysicalName(
+      context.postCheckpointSnapshot.metadata.dataSchema("d"))
+    val logged = liveAddFilesFromLog(deltaLog)
+    assert(logged.size == decimalFileCount)
+    logged.foreach { add =>
+      val min = decimalBound(add.stats, "minValues", physicalD)
+      val max = decimalBound(add.stats, "maxValues", physicalD)
+      val singleValue = min.zip(max).exists { case (lo, hi) => lo.compareTo(hi) == 0 }
+      val clue = s"each file holds one row, so its min and max are one value: ${add.stats}"
+      assert(singleValue, clue)
+    }
+    values.foreach { value =>
+      val loggedExactly = logged.exists { add =>
+        decimalBound(add.stats, "minValues", physicalD).exists(_.compareTo(value) == 0)
+      }
+      assert(loggedExactly, s"the commit JSON must carry $value exactly")
+    }
+
+    // A cold-loaded snapshot rebuilds its AddFiles from the tree; the decimal bounds it serves
+    // must be the commit JSON's exact values.
+    DeltaLog.clearCache()
+    val snapshot = deltaLogForName(context.tableName).update()
+    assert(amtProvider(snapshot).isDefined)
+    val treeStatsByPath = liveAddFiles(snapshot).map(add => add.path -> add.stats).toMap
+    assert(treeStatsByPath.keySet == logged.map(_.path).toSet)
+    logged.foreach { add =>
+      Seq("minValues", "maxValues").foreach { statName =>
+        val loggedBound = decimalBound(add.stats, statName, physicalD)
+        val treeBound = decimalBound(treeStatsByPath(add.path), statName, physicalD)
+        val matches =
+          loggedBound.zip(treeBound).exists { case (loggedValue, treeValue) =>
+            loggedValue.compareTo(treeValue) == 0
+          }
+        val clue = s"${context.scenario.name}: $statName of ${add.path}\n" +
+          s"  logged=$loggedBound\n  tree=$treeBound"
+        assert(matches, clue)
+      }
+    }
+
+    // An equality predicate on a value that lies in exactly one file: every other file's exact
+    // bounds exclude it, but as doubles all files' bounds are one value.
+    val lookupId = decimalFileCount / 2
+    val predicate = "d = " + decimalValue(lookupId).toPlainString
+    val matchingPath = logged
+      .find(add => decimalBound(add.stats, "minValues", physicalD)
+        .exists(_.compareTo(decimalValue(lookupId)) == 0))
+      .map(_.path)
+      .getOrElse(fail(s"no file carries the value of id $lookupId"))
+
+
+    DeltaLog.clearCache()
+    assert(getFilesRead(spark, deltaLogForName(context.tableName), predicate,
+      checkEmptyUnusedFilters = false).map(_.path).toSet == Set(matchingPath))
+
+    // A scan with skipping returns the row a scan with skipping disabled returns.
+    checkAnswer(
+      sql(s"SELECT id FROM ${context.tableName} WHERE $predicate"), Row(lookupId))
+    withConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
+      checkAnswer(
+        sql(s"SELECT id FROM ${context.tableName} WHERE $predicate"), Row(lookupId))
+    }
+
+    val minMax = "SELECT MIN(d), MAX(d) FROM " + context.tableName
+    val expectedMinMax = Row(decimalValue(0), decimalValue(decimalFileCount - 1))
+    withConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "false") {
+      checkAnswer(sql(minMax), expectedMinMax)
+    }
+  }
+
 }

@@ -21,13 +21,13 @@ import java.util.concurrent.TimeUnit
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.delta.actions.{DeletionVectorDescriptor, RemoveFile}
+import org.apache.spark.sql.delta.amt.AMTDowngrade
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.{AlterTableSetPropertiesDeltaCommand, AlterTableUnsetPropertiesDeltaCommand, DeltaReorgTableCommand, DeltaReorgTableMode, DeltaReorgTableSpec}
 import org.apache.spark.sql.delta.commands.backfill.RowTrackingUnBackfillCommand
 import org.apache.spark.sql.delta.commands.columnmapping.RemoveColumnMappingCommand
 import org.apache.spark.sql.delta.commands.optimize.OptimizeMetrics
 import org.apache.spark.sql.delta.constraints.Constraints
-import org.apache.spark.sql.delta.coordinatedcommits.CoordinatedCommitsUtils
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
@@ -275,7 +275,7 @@ case class DeletionVectorsPreDowngradeCommand(table: DeltaTableV2)
         // The commit is only DV tombstones: RemoveFiles whose path is a deletion vector file
         // rather than a data file, written so that VACUUM can delete those DVs. They drop no
         // rows so dataChange is false.
-        dataChange = Some(false))
+        dataChange = false)
     } else {
       table.startTransaction(Some(snapshotToUse))
         .commit(actionsToCommit.toList, DeltaOperations.AddDeletionVectorsTombstones)
@@ -340,6 +340,19 @@ case class DeletionVectorsPreDowngradeCommand(table: DeltaTableV2)
       opType = "delta.deletionVectorsFeatureRemovalMetrics",
       data = metrics)
     PreDowngradeStatus(performedChanges = tracesFound)
+  }
+}
+
+/** Drops the AMT table feature `feature` from `table`. */
+case class AdaptiveMetadataPreDowngradeCommand(table: DeltaTableV2, feature: TableFeature)
+  extends PreDowngradeTableFeatureCommand {
+
+  override def removeFeatureTracesIfNeeded(spark: SparkSession): PreDowngradeStatus = {
+    if (feature != AdaptiveMetadataTableFeature) {
+      throw new UnsupportedOperationException(
+        s"Dropping the ${feature.name} table feature is not yet supported.")
+    }
+    PreDowngradeStatus(performedChanges = AMTDowngrade.commitPreDowngrade(spark, table))
   }
 }
 
@@ -445,73 +458,6 @@ case class VacuumProtocolCheckPreDowngradeCommand(table: DeltaTableV2)
     PreDowngradeStatus.DID_NOT_PERFORM_CHANGES
 }
 
-case class CoordinatedCommitsPreDowngradeCommand(table: DeltaTableV2)
-  extends PreDowngradeTableFeatureCommand
-  with DeltaLogging {
-
-  /**
-   * We disable the feature by removing the following table properties:
-   *    1. DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.key
-   *    2. DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.key
-   *    3. DeltaConfigs.COORDINATED_COMMITS_TABLE_CONF.key
-   * If these properties have been removed but unbackfilled commits are still present, we
-   * backfill them.
-   *
-   * @return true if any change to the metadata (the three properties listed above) was made OR
-   *         if there were any unbackfilled commits that were backfilled.
-   *         false otherwise.
-   */
-  override def removeFeatureTracesIfNeeded(spark: SparkSession): PreDowngradeStatus = {
-    val startTimeNs = System.nanoTime()
-
-    var traceRemovalNeeded = false
-    var exceptionOpt = Option.empty[Throwable]
-    val propertyPresenceLogs = CoordinatedCommitsUtils.TABLE_PROPERTY_KEYS.map( key =>
-      key -> table.initialSnapshot.metadata.configuration.contains(key).toString
-    )
-    if (CoordinatedCommitsUtils.tablePropertiesPresent(table.initialSnapshot.metadata)) {
-      traceRemovalNeeded = true
-      try {
-        AlterTableUnsetPropertiesDeltaCommand(
-          table,
-          CoordinatedCommitsUtils.TABLE_PROPERTY_KEYS,
-          ifExists = true,
-          fromDropFeatureCommand = true
-        ).run(spark)
-      } catch {
-        case NonFatal(e) =>
-          exceptionOpt = Some(e)
-      }
-    }
-    var postDisablementUnbackfilledCommitsPresent = false
-    if (exceptionOpt.isEmpty) {
-      val snapshotAfterDisabling = table.update()
-      assert(snapshotAfterDisabling.getTableCommitCoordinatorForWrites.isEmpty)
-      postDisablementUnbackfilledCommitsPresent =
-        CoordinatedCommitsUtils.unbackfilledCommitsPresent(snapshotAfterDisabling)
-      if (postDisablementUnbackfilledCommitsPresent) {
-        traceRemovalNeeded = true
-        // Coordinated commits have already been disabled but there are unbackfilled commits.
-        CoordinatedCommitsUtils.backfillWhenCoordinatedCommitsDisabled(snapshotAfterDisabling)
-      }
-    }
-    recordDeltaEvent(
-      table,
-      opType = "delta.coordinatedCommitsFeatureRemovalMetrics",
-      data = Map(
-          "downgradeTimeMs" -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTimeNs),
-          "traceRemovalNeeded" -> traceRemovalNeeded.toString,
-          "traceRemovalSuccess" -> exceptionOpt.isEmpty.toString,
-          "traceRemovalException" -> exceptionOpt.map(_.getMessage).getOrElse(""),
-          "postDisablementUnbackfilledCommitsPresent" ->
-            postDisablementUnbackfilledCommitsPresent.toString
-      ) ++ propertyPresenceLogs
-    )
-    exceptionOpt.foreach(throw _)
-    PreDowngradeStatus(performedChanges = traceRemovalNeeded)
-  }
-}
-
 case class TypeWideningPreDowngradeCommand(table: DeltaTableV2)
   extends PreDowngradeTableFeatureCommand
   with DeltaLogging {
@@ -613,6 +559,19 @@ case class GeospatialPreDowngradeCommand(table: DeltaTableV2)
     // can be dropped.
     throw DeltaErrors.cannotDropGeospatialFeature(geospatialCols)
   }
+}
+
+case class FileTypePreDowngradeCommand(table: DeltaTableV2)
+  extends PreDowngradeTableFeatureCommand {
+
+  /**
+   * There is no `file` type in the schema yet, so a table can never contain `file` columns and
+   * there are never any traces of the feature to remove. Once `file` column support lands, this
+   * must remove or reject remaining `file` usages before the feature can be dropped (mirroring
+   * [[GeospatialPreDowngradeCommand]]).
+   */
+  override def removeFeatureTracesIfNeeded(spark: SparkSession): PreDowngradeStatus =
+    PreDowngradeStatus.DID_NOT_PERFORM_CHANGES
 }
 
 case class ColumnMappingPreDowngradeCommand(table: DeltaTableV2)

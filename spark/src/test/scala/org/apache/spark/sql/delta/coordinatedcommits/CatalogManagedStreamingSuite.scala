@@ -21,6 +21,7 @@ import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.shims.StreamingTestShims.MemoryStream
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.streaming.StreamTest
 
@@ -34,11 +35,11 @@ trait CatalogManagedStreamingSuiteBase
   extends QueryTest
   with DeltaSQLCommandTest
   with DeltaSQLTestUtils
-  with CatalogOwnedTestBaseSuite
+  with CatalogManagedTestBaseSuite
   with StreamTest {
 
 
-  import testImplicits._
+  import deltaImplicits._
   import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 
   protected def assertNumCommitsCalled(expectedNumCommits: Int): Unit = {
@@ -54,9 +55,9 @@ trait CatalogManagedStreamingSuiteBase
   }
 
   protected def getTrackingClient: Option[TrackingCommitCoordinatorClient] =
-    if (catalogOwnedDefaultCreationEnabledInTests) {
-      Some(getCatalogOwnedCommitCoordinatorClient(
-        CatalogOwnedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING)
+    if (catalogManagedDefaultCreationEnabledInTests) {
+      Some(getCatalogManagedCommitCoordinatorClient(
+        CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING)
           .asInstanceOf[TrackingCommitCoordinatorClient])
     } else {
       None
@@ -65,6 +66,15 @@ trait CatalogManagedStreamingSuiteBase
   protected def resetTrackingClient(): Unit = {
     getTrackingClient.foreach(_.reset())
   }
+
+
+  /** Runs test-data setup through V1 when a subclass forces Delta V2. */
+  protected def withV1Mode(f: => Unit): Unit = f
+
+  protected def useDsv2: Boolean = false
+
+  /** Resolves a streaming source in the connector mode selected by the suite. */
+  protected def resolveStreamingSource(read: => DataFrame): DataFrame = read
 
   /**
    * Provides a checkpoint location for streaming tests. Defaults to a local temp dir; subclasses
@@ -83,16 +93,18 @@ trait CatalogManagedStreamingSuiteBase
       withTempTable(createTable = false) { sourceTableName =>
         sql(s"CREATE TABLE $sourceTableName (value INT) USING delta")
 
-        val df = spark.readStream
-          .format("delta")
-          .table(sourceTableName)
+        val df = resolveStreamingSource {
+          spark.readStream.format("delta").table(sourceTableName)
+        }
 
         resetTrackingClient()
 
         testStream(df)(
           StartStream(checkpointLocation = checkpointPath),
           Execute{ _ =>
-            Seq(1, 2).toDF().write.format("delta").mode("append").saveAsTable(sourceTableName)
+            withV1Mode {
+              Seq(1, 2).toDF().write.format("delta").mode("append").saveAsTable(sourceTableName)
+            }
           },
           ProcessAllAvailable(),
           CheckAnswer(1, 2),
@@ -175,7 +187,9 @@ trait CatalogManagedStreamingSuiteBase
           assertNumGetCommitsCalled(expectedNumGetCommits)
 
           try {
-            Seq(1).toDF().write.format("delta").mode("append").saveAsTable(sourceTableName)
+            withV1Mode {
+              Seq(1).toDF().write.format("delta").mode("append").saveAsTable(sourceTableName)
+            }
             query.processAllAvailable()
             // One commit to the source table and one commit to the sink table
             expectedNumCommits += 2
@@ -188,7 +202,9 @@ trait CatalogManagedStreamingSuiteBase
             assertNumCommitsCalled(expectedNumCommits)
             assertNumGetCommitsCalled(expectedNumGetCommits)
 
-            Seq(2).toDF().write.format("delta").mode("append").saveAsTable(sourceTableName)
+            withV1Mode {
+              Seq(2).toDF().write.format("delta").mode("append").saveAsTable(sourceTableName)
+            }
             query.processAllAvailable()
             // One commit to the source table and one commit to the sink table
             expectedNumCommits += 2
