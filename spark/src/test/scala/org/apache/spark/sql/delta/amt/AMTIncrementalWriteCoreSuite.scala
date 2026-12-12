@@ -16,11 +16,17 @@
 
 package org.apache.spark.sql.delta.amt
 
+import java.util.UUID
+
 // scalastyle:off import.ordering.noEmptyLine
 import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaConfigs, DeltaLog, DeltaOperations}
+import org.apache.spark.sql.delta.AdaptiveMetadataTableFeature
 import org.apache.spark.sql.delta.actions.Action
+import org.apache.spark.sql.delta.actions.AddFile
+import org.apache.spark.sql.delta.deletionvectors.ManifestBitmap
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.FileNames
+import org.apache.spark.sql.delta.util.JsonUtils
 import org.apache.hadoop.fs.Path
 
 /**
@@ -652,25 +658,42 @@ class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
   }
 
 
-  test("native root replay preserves distinct data and file sequence numbers") {
+  test("native root replay preserves content metadata and normalizes tracking") {
     import testImplicits._
     withSQLConf(
         DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "16",
         DeltaSQLConf.AMT_ROOT_CACHE_MAX_NUM_ENTRIES.key -> "50000") {
-      withAmtTable { deltaLog =>
+      val tableName = s"amt_native_root_tracking_${UUID.randomUUID().toString.replace('-', '_')}"
+      withTable(tableName) {
+        createAMTTable(tableName, checkpointInterval = Int.MaxValue,
+          tableSchema = "id INT, p INT", partitionColumns = Seq("p"))
+        val deltaLog = deltaLogForName(tableName)
         val snapshot = deltaLog.update()
+        val physicalPartition = DeltaColumnMapping.getPhysicalName(snapshot.metadata.schema("p"))
+        val stalePositions = AMTUtils.serializeMdv(ManifestBitmap.fromPositions(Seq(0)))
         val entries = (1 to 9).map { id =>
+          val add = fakeAdd(id, dataChange = true, numRecords = 10L).copy(
+            partitionValues = Map(physicalPartition -> id.toString),
+            deletionVector = syntheticDv(s"native-root-tracking-dv-$id"),
+            tags = Map("tag" -> s"value-$id")
+          )
           DataEntry.fromAddFile(
-            fakeAdd(id), AMTWriteHelper.existingTrackingForDataEntry(), deltaLog.dataPath)
+            add, AMTWriteHelper.existingTrackingForDataEntry(), deltaLog.dataPath)
             .copy(tracking = AMTWriteHelper.addedTrackingForDataEntry().copy(
               snapshot_id = Some(1L),
               sequence_number = Some(10L),
               file_sequence_number = Some(11L),
-              first_row_id = Some(100L + id)))
+              first_row_id = Some(100L + id),
+              deleted_positions = Some(stalePositions),
+              replaced_positions = Some(stalePositions)))
         }
         val expectedTracking = entries.map { entry =>
-          entry.location -> entry.tracking.copy(status = Tracking.Status.Existing)
+          entry.location -> entry.tracking.copy(
+            status = Tracking.Status.Existing,
+            deleted_positions = None,
+            replaced_positions = None)
         }.toMap
+        val expectedByLocation = entries.map(entry => entry.location -> entry).toMap
         val persisted = AMTContentStats.forWrite(
           AMTPartitionValues.forWrite(spark.createDataset(entries.map(_.wrap)).toDF(),
             snapshot.metadata.partitionSchema),
@@ -684,9 +707,11 @@ class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
           override def load(): BaseAMTActionsResult =
             base.copy(liveRootDataRows = rootRows, version = 11L)
         }
-        val rootWriteCases = Seq("copy" -> entries.size, "spill" -> 1, "schema change" -> 0)
+        val rootWriteCases = Seq(
+          "copy" -> entries.size, "spill" -> 1, "schema change" -> 0, "schema change spill" -> 0)
         rootWriteCases.foreach { case (reason, expectedCopiedRows) =>
-          val schemaChange = reason == "schema change"
+          val schemaChange = reason.startsWith("schema change")
+          val spill = reason.endsWith("spill")
           val metadata = if (schemaChange) {
             snapshot.metadata.copy(configuration = snapshot.metadata.configuration +
               (DeltaConfigs.DATA_SKIPPING_NUM_INDEXED_COLS.key -> "0"))
@@ -696,7 +721,7 @@ class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
           val newRootSchema = AMTSingleAction.persistedSchema(metadata, snapshot.protocol)
           assert((newRootSchema != rootRows.schema) === schemaChange)
           val result = withSQLConf(
-              DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> (if (reason == "spill") "8" else "16")) {
+              DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> (if (spill) "8" else "16")) {
             new IncrementalAMTWriter(spark, deltaLog).writeIncremental(
               oldAMTActionsProvider = baseProvider,
               intermediateLogCommits = Seq.empty,
@@ -705,14 +730,17 @@ class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
               snapshotId = 2L,
               trigger = "native-root-tracking-test")
           }
-          assert(result.amtWriteMetrics.incrementalWriteMetrics.get
-            .numRootEntriesCopiedUndecoded === expectedCopiedRows)
-          assert(result.leaves.size === (if (reason == "spill") 1 else 0))
+          val metrics = result.amtWriteMetrics.incrementalWriteMetrics.get
+          assert(metrics.numRootEntriesCopiedUndecoded === expectedCopiedRows)
+          assert(metrics.numRootEntriesSpilledUndecoded === (if (spill && !schemaChange) 8 else 0))
+          assert(metrics.numNewLeaves === (if (spill) 1 else 0))
+          assert(result.leaves.size === (if (spill) 1 else 0))
           val provider = AMTCheckpointProvider.fromWriteResult(
             deltaLog, result, result.contentRootVersion)
           val rootEntries = AMTCheckpointProvider.decodeRootDataRows(
             spark, provider.readLiveRootDataRows(spark, deltaLog), metadata, snapshot.protocol)
           val leafEntries = result.leaves.flatMap { leaf =>
+            assert(leaf.record_count === 8L)
             assert(leaf.manifest_info.min_sequence_number === 10L)
             withManifestDataEntries(Seq(leaf.getAbsolutePath(deltaLog.dataPath).toString)) { rows =>
               AMTCheckpointProvider.decodeRootDataRows(
@@ -725,6 +753,16 @@ class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
           assert(writtenEntries.size === entries.size)
           assert(writtenEntries.map(entry => entry.location -> entry.tracking).toMap ===
             expectedTracking)
+          assert(writtenEntries.map(entry => entry.location -> entry.record_count).toMap ===
+            entries.map(entry => entry.location -> entry.record_count).toMap)
+          assert(writtenEntries.map(entry => entry.location -> entry.file_size_in_bytes).toMap ===
+            entries.map(entry => entry.location -> entry.file_size_in_bytes).toMap)
+          writtenEntries.foreach { entry =>
+            val expected = expectedByLocation(entry.location)
+            assert(entry.partition === expected.partition)
+            assert(entry.deletion_vector === expected.deletion_vector)
+            assert(entry.tags === expected.tags)
+          }
         }
       }
     }
@@ -799,6 +837,7 @@ class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
           val copiedRootRows = rootPaths.intersect(oldRootPaths).size
           assert(copiedRootRows >= 2)
           assert(metrics.numRootEntriesCopiedUndecoded === copiedRootRows)
+          assert(metrics.numRootEntriesSpilledUndecoded === 10 - copiedRootRows)
           val spilledLeaf = result.leaves.find(_.tracking.status == Tracking.Status.Added).get
           assert(spilledLeaf.record_count === 8L)
           assert(spilledLeaf.manifest_info.existing_files_count === 8)
@@ -829,8 +868,86 @@ class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
     }
   }
 
-  Seq("spill", "schema change").foreach { reason =>
-    test(s"native root rows are decoded directly to DataEntry for $reason") {
+  test("uncached dev AMT root rows keep tightStats across multiple mixed leaf spills") {
+    withSQLConf(
+        DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "24",
+        DeltaSQLConf.AMT_ROOT_CACHE_MAX_NUM_ENTRIES.key -> "0",
+        DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true") {
+      val tableName = s"amt_dev_spill_${UUID.randomUUID().toString.replace('-', '_')}"
+      withTable(tableName) {
+        createAMTTable(tableName, checkpointInterval = Int.MaxValue,
+          amtFeature = AdaptiveMetadataTableFeature)
+        val deltaLog = deltaLogForName(tableName)
+        setupAmt(deltaLog, entriesPerLeaf = 24, initialIdRangeInLeaf = 1 to 48)
+        val snapshot = deltaLog.update()
+        assert(snapshot.protocol.isFeatureSupported(AdaptiveMetadataTableFeature))
+        val physicalId = DeltaColumnMapping.getPhysicalName(snapshot.metadata.schema("id"))
+        def addWithStats(id: Int): AddFile = fakeAdd(id).copy(
+          stats = s"""{"numRecords":1,"minValues":{"$physicalId":$id},""" +
+            s""""maxValues":{"$physicalId":$id},"nullCount":{"$physicalId":0},""" +
+            s""""tightStats":${id % 2 == 0}}""")
+        commitAmt(deltaLog, (49 to 62).map(addWithStats))
+        commitCheckpoint(deltaLog, incremental = true)
+        commitAmt(deltaLog, (63 to 73).map(addWithStats))
+        val idByPath = (49 to 73).map(id => fakeAdd(id).path -> id).toMap
+        val expectedEntries = liveAddFilesInLatestSnapshot(deltaLog)
+          .filter(add => idByPath.contains(add.path)).map { add =>
+            DataEntry.fromAddFile(add, AMTWriteHelper.existingTrackingForDataEntry(),
+              deltaLog.dataPath).copy(
+              content_stats = None, tight_stats = Some(idByPath(add.path) % 2 == 0))
+          }
+        withSQLConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "8") {
+          val result = writeUncommittedIncremental(deltaLog, Seq.empty)
+          val metrics = result.amtWriteMetrics.incrementalWriteMetrics.get
+          assert(!result.rootInfo.hasCachedRootRows)
+          assert(metrics.numNewLeaves === 3)
+          assert(result.leaves.filter(_.tracking.status == Tracking.Status.Added)
+            .map(_.record_count) === Seq(8L, 8L, 8L))
+          assert(result.checkpoint.contentRoot.numRootEntries.contains(6L))
+
+          val provider = AMTCheckpointProvider.fromWriteResult(
+            deltaLog, result, result.contentRootVersion)
+          val rootEntries = AMTCheckpointProvider.decodeRootDataRows(
+            spark, provider.readLiveRootDataRows(spark, deltaLog),
+            result.checkpoint.metaData, result.checkpoint.protocol)
+          val oldRootPaths = (49 to 62).map(fakeAdd(_).path).toSet
+          val copiedRootRows = rootEntries.count(entry => oldRootPaths.contains(entry.location))
+          assert(metrics.numRootEntriesCopiedUndecoded === copiedRootRows)
+          assert(metrics.numRootEntriesSpilledUndecoded === 14 - copiedRootRows)
+          assert(metrics.numRootEntriesSpilledUndecoded > 0)
+          val leafEntries = result.leaves.filter(_.tracking.status == Tracking.Status.Added)
+            .flatMap { leaf =>
+              val path = leaf.getAbsolutePath(deltaLog.dataPath).toString
+              withManifestDataEntries(Seq(path)) { rows =>
+                AMTCheckpointProvider.decodeRootDataRows(spark,
+                  AMTRows(rows.queryExecution.executedPlan.executeCollect().toSeq, rows.schema),
+                  result.checkpoint.metaData, result.checkpoint.protocol)
+              }
+            }
+          val writtenEntries = rootEntries ++ leafEntries
+          assert(writtenEntries.size === idByPath.size)
+          assert(writtenEntries.map(entry => entry.copy(content_stats = None)).toSet ===
+            expectedEntries.toSet)
+          writtenEntries.foreach { entry =>
+            val id = idByPath(entry.location)
+            val stats = JsonUtils.mapper.readTree(entry.content_stats.get)
+            assert(stats.get("minValues").get(physicalId).asInt() === id)
+            assert(stats.get("maxValues").get(physicalId).asInt() === id)
+            assert(stats.get("nullCount").get(physicalId).asLong() === 0L)
+            assert(stats.get("tightStats").asBoolean() === (id % 2 == 0))
+          }
+
+          import testImplicits._
+          val actual = provider.loadActionsForStateReconstruction(spark, deltaLog).get
+            .where("add is not null").select("add.path").as[String].collect().toSet
+          assert(actual === (1 to 73).map(fakeAdd(_).path).toSet)
+        }
+      }
+    }
+  }
+
+  Seq("spill" -> "encoded", "schema change" -> "decoded").foreach { case (reason, expectedPath) =>
+    test(s"native root rows use the $expectedPath path for $reason") {
       val tableName = s"amt_native_root_${reason.replace(' ', '_')}"
       withSQLConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> "8") {
         withTable(tableName) {
@@ -844,8 +961,9 @@ class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
             sql(s"ALTER TABLE $tableName ADD COLUMN extra INT")
           }
           val result = writeUncommittedIncremental(deltaLog, Seq.empty)
-          assert(result.amtWriteMetrics.incrementalWriteMetrics.get
-            .numRootEntriesCopiedUndecoded === 0)
+          val metrics = result.amtWriteMetrics.incrementalWriteMetrics.get
+          assert(metrics.numRootEntriesCopiedUndecoded === 0)
+          assert(metrics.numRootEntriesSpilledUndecoded === (if (reason == "spill") 4 else 0))
           val provider = AMTCheckpointProvider.fromWriteResult(
             deltaLog, result, result.contentRootVersion)
           import testImplicits._

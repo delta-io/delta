@@ -346,7 +346,8 @@ abstract class AMTIncrementalWriteTestBase extends AMTCheckpointTestBase {
       expectedMetrics: IncrementalAMTWriteMetrics): Unit = {
     val normalized = expectedMetrics.copy(
       numIntermediateCommits = actualMetrics.numIntermediateCommits,
-      numRootEntriesCopiedUndecoded = actualMetrics.numRootEntriesCopiedUndecoded)
+      numRootEntriesCopiedUndecoded = actualMetrics.numRootEntriesCopiedUndecoded,
+      numRootEntriesSpilledUndecoded = actualMetrics.numRootEntriesSpilledUndecoded)
     assert(actualMetrics == normalized,
       s"Incremental shape mismatch.\n  expected: $normalized\n  actual:   $actualMetrics")
   }
