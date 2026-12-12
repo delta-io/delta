@@ -18,9 +18,12 @@ package org.apache.spark.sql.delta.uniform
 
 import java.util.UUID
 
+import scala.collection.JavaConverters._
+
 import com.databricks.spark.util.Log4jUsageLogger
 import shadedForDelta.org.apache.iceberg.BaseTable
 import shadedForDelta.org.apache.iceberg.hadoop.HadoopTables
+import shadedForDelta.org.apache.iceberg.types.Conversions
 
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.Row
@@ -31,11 +34,12 @@ import org.apache.spark.sql.delta.DeltaTestUtils.filterUsageRecords
 import org.apache.spark.sql.delta.NonSparkReadIceberg
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, DeletionVectorDescriptor, DomainMetadata, Metadata}
 import org.apache.spark.sql.delta.deletionvectors.RoaringBitmapArray
-import org.apache.spark.sql.delta.icebergShaded.{CREATE_TABLE, IcebergConversionTransaction, IcebergConverter, UNIFORM_CC_MODE, UNIFORM_POST_COMMIT_MODE}
+import org.apache.spark.sql.delta.icebergShaded.{CREATE_TABLE, IcebergConversionTransaction, IcebergConverter, IcebergStatsConverter, UNIFORM_CC_MODE, UNIFORM_POST_COMMIT_MODE}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.util.JsonUtils
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.LongType
 
 class IcebergConverterForTest extends IcebergConverter {
   /**
@@ -754,6 +758,84 @@ class UniFormConverterSuite extends
           convertRebasedOptimize(tableName, addedDeletionVector = dvFile.deletionVector)
         assert(operation === "replace")
       }
+    }
+  }
+
+  test("Iceberg conversion writes lower and upper bounds for BIGINT columns") {
+    assert(IcebergStatsConverter.isMinMaxStatTypeSupported(LongType))
+
+    val tableName = "test_iceberg_bigint_bounds"
+    withTable(tableName) {
+      withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED.key -> "true") {
+        spark.sql(
+          s"""CREATE TABLE $tableName (
+             |  id BIGINT,
+             |  b TINYINT,
+             |  sh SMALLINT,
+             |  i INT,
+             |  l BIGINT,
+             |  s STRUCT<nested_l: BIGINT>
+             |) USING DELTA
+             |TBLPROPERTIES (
+             |  'delta.columnMapping.mode' = 'name',
+             |  'delta.enableIcebergCompatV2' = 'true',
+             |  'delta.universalFormat.enabledFormats' = 'iceberg'
+             |)""".stripMargin)
+        spark.sql(
+          s"""INSERT INTO $tableName VALUES
+             |  (1, -128, -32768, -2147483648, -9223372036854775808,
+             |   named_struct('nested_l', -5000000000L)),
+             |  (100, 127, 32767, 2147483647, 9223372036854775807,
+             |   named_struct('nested_l', 5000000000L))
+             |""".stripMargin)
+      }
+
+      val tableId = TableIdentifier(tableName)
+      val deltaLog = DeltaLog.forTable(spark, tableId)
+      val snapshot = deltaLog.update()
+      val catalogTable = spark.sessionState.catalog.getTableMetadata(tableId)
+
+      val converter = new IcebergConverterForTest()
+      val metadataPath = converter.convertSnapshotAndReturnMetadataPath(snapshot, catalogTable)
+      val icebergTable =
+        new HadoopTables(deltaLog.newDeltaHadoopConf()).load(metadataPath)
+      val icebergSchema = icebergTable.schema()
+
+      val dataFiles =
+        icebergTable.currentSnapshot().addedDataFiles(icebergTable.io()).asScala.toSeq
+      assert(dataFiles.nonEmpty)
+
+      // Every data file must carry a bound for the column; aggregate across files so the test does
+      // not depend on how many files the INSERT produced.
+      def decodeBounds(
+          colName: String,
+          bounds: shadedForDelta.org.apache.iceberg.DataFile => java.util.Map[
+            Integer, java.nio.ByteBuffer]): Seq[Long] = {
+        val field = icebergSchema.findField(colName)
+        dataFiles.map { file =>
+          val fileBounds = bounds(file)
+          assert(
+            fileBounds != null && fileBounds.containsKey(field.fieldId()),
+            s"Missing bound for column $colName in ${file.path()}")
+          Conversions.fromByteBuffer(field.`type`(), fileBounds.get(field.fieldId()))
+            .asInstanceOf[Number].longValue()
+        }
+      }
+      def lowerBound(colName: String): Long = decodeBounds(colName, _.lowerBounds()).min
+      def upperBound(colName: String): Long = decodeBounds(colName, _.upperBounds()).max
+
+      assert(lowerBound("id") === 1L)
+      assert(upperBound("id") === 100L)
+      assert(lowerBound("l") === Long.MinValue)
+      assert(upperBound("l") === Long.MaxValue)
+      assert(lowerBound("s.nested_l") === -5000000000L)
+      assert(upperBound("s.nested_l") === 5000000000L)
+      assert(lowerBound("b") === -128L)
+      assert(upperBound("b") === 127L)
+      assert(lowerBound("sh") === -32768L)
+      assert(upperBound("sh") === 32767L)
+      assert(lowerBound("i") === Int.MinValue.toLong)
+      assert(upperBound("i") === Int.MaxValue.toLong)
     }
   }
 
