@@ -52,7 +52,7 @@ import org.apache.spark.sql.{Column, DataFrame, Dataset, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{Cast, ElementAt, Literal}
+import org.apache.spark.sql.catalyst.expressions.{ElementAt, Literal}
 import org.apache.spark.sql.delta.expressions.DecodeNestedZ85EncodedVariant
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.shims.VariantShreddingShims
@@ -1824,14 +1824,8 @@ object Checkpoints
     val partitionValues = partitionSchema.map { field =>
       val physicalName = DeltaColumnMapping.getPhysicalName(field)
       val attribute = UnresolvedAttribute.quotedString(partitionValuesColName)
-      Column(Cast(
-        ElementAt(
-          attribute,
-          Literal(physicalName),
-          failOnError = false),
-        field.dataType,
-        ansiEnabled = false)
-      ).as(physicalName)
+      val value = ElementAt(attribute, Literal(physicalName), failOnError = false)
+      Column(DeltaLog.castPartitionValue(value, field.dataType)).as(physicalName)
     }
     if (partitionValues.isEmpty) {
       None
