@@ -24,6 +24,7 @@ import scala.collection.mutable.ArrayBuffer
 import org.apache.spark.sql.delta.DeltaHistoryManager.BufferingLogDeletionIterator
 import org.apache.spark.sql.delta.TruncationGranularity.{DAY, HOUR, MINUTE, TruncationGranularity}
 import org.apache.spark.sql.delta.actions.{Action, Metadata}
+import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -79,12 +80,35 @@ trait MetadataCleanup extends DeltaLogging {
     }
   }
 
+  /**
+   * Returns whether metadata cleanup must be skipped because `snapshotToCleanup` belongs to an AMT
+   * table. Metadata cleanup only knows classic and V2 checkpoints, so on an AMT table it can pick
+   * a cleanup boundary that no AMT checkpoint backs and try to write a non-AMT checkpoint there.
+   */
+  protected def shouldSkipMetadataCleanupForAMT(snapshotToCleanup: Snapshot): Boolean = {
+    val skip = AMTUtils.amtSupported(snapshotToCleanup.protocol, isPreviewCompatible = true)
+    if (skip) {
+      logInfo(log"Skipping metadata cleanup for AMT table " +
+        log"${MDC(DeltaLogKeys.PATH, dataPath)}")
+    }
+    skip
+  }
+
+  /**
+   * Whether `snapshot` belongs to a table that supports AMT, whether AMT writes are on or not.
+   */
+  protected def isAMTSupported(snapshot: Snapshot): Boolean =
+    AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)
+
   /** Clean up expired delta and checkpoint logs. Exposed for testing. */
   private[delta] def cleanUpExpiredLogs(
       snapshotToCleanup: Snapshot,
       catalogTableOpt: Option[CatalogTable] = None,
       deltaRetentionMillisOpt: Option[Long] = None,
       cutoffTruncationGranularity: TruncationGranularity = DAY): Unit = {
+    // This classic cleanup doesn't handle AMT tables yet.
+    if (isAMTSupported(snapshotToCleanup)) return
+    if (shouldSkipMetadataCleanupForAMT(snapshotToCleanup)) return
     DeltaErrors.checkCatalogManagedTableOperationAllowed(
       CatalogManagedTableMaintenanceOperation.METADATA_CLEANUP,
       snapshotToCleanup,
@@ -385,6 +409,10 @@ trait MetadataCleanup extends DeltaLogging {
       metrics: SidecarDeletionMetrics): Unit = {
     val startTimeMs = System.currentTimeMillis()
     // If v2 checkpoints are not enabled on the table, we don't need to attempt the sidecar cleanup.
+    // AMT checkpoints also keep their non-content (txn and domain metadata) sidecars in this
+    // directory, referenced only from the AMT Checkpoint action that this listing does not read.
+    // This cleanup is safe for them only because V2 checkpoints and AMT cannot both be enabled
+    // on a table; any change to that rule must teach this cleanup about AMT sidecars first.
     if (!CheckpointProvider.isV2CheckpointEnabled(snapshotToCleanup)) return
 
     val hadoopConf = newDeltaHadoopConf()

@@ -29,6 +29,7 @@ import org.apache.spark.sql.delta.commands.{AlterTableDropFeatureDeltaCommand, D
 import org.apache.spark.sql.delta.constraints.Constraints
 import org.apache.spark.sql.delta.hooks.AutoCompactType
 import org.apache.spark.sql.delta.hooks.PostCommitHook
+import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.redirect.NoRedirectRule
 import org.apache.spark.sql.delta.redirect.RedirectSpec
@@ -40,7 +41,8 @@ import io.delta.exceptions
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.fs.{ChecksumException, Path}
 
-import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkThrowable}
+import org.apache.spark.{ReadOnlySparkConf, SparkConf, SparkEnv, SparkException, SparkThrowable}
+import org.apache.spark.internal.MDC
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
@@ -51,15 +53,75 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.apache.spark.sql.types.{
+  BinaryType,
+  BooleanType,
+  ByteType,
+  DataType,
+  DateType,
+  DecimalType,
+  DoubleType,
+  FloatType,
+  IntegerType,
+  LongType,
+  ShortType,
+  StringType,
+  StructField,
+  StructType,
+  TimestampNTZType,
+  TimestampType
+}
 
+
+/**
+ * Enumerates the ways a data type change can be rejected. Each violation maps to an error
+ * subclass shared by `DELTA_CANNOT_CHANGE_DATA_TYPE` and
+ * `DELTA_UNSUPPORTED_ALTER_TABLE_REPLACE_COL_OP`.
+ */
+sealed trait DataTypeChangeViolation {
+  /** Name of the error subclass that describes this violation. */
+  def subClass: String
+
+  /** Message parameters for this violation, in the order placeholders appear in the subclass. */
+  def parameters: Array[String]
+}
+
+object DataTypeChangeViolation {
+  case class TightenNullability(column: String) extends DataTypeChangeViolation {
+    override val subClass: String = "TIGHTEN_NULLABILITY"
+    override def parameters: Array[String] = Array(column)
+  }
+
+  case class AddNonNullableColumn(column: String) extends DataTypeChangeViolation {
+    override val subClass: String = "ADD_NON_NULLABLE_COLUMN"
+    override def parameters: Array[String] = Array(column)
+  }
+
+  case class DropColumns(columns: Seq[String]) extends DataTypeChangeViolation {
+    override val subClass: String = "DROP_COLUMNS"
+    override def parameters: Array[String] = Array(columns.mkString(", "))
+  }
+
+  case class ChangeDataType(column: String, fromType: DataType, toType: DataType)
+    extends DataTypeChangeViolation {
+    override val subClass: String = "CHANGE_DATA_TYPE"
+    // Render the types with their SQL names (e.g. INT, BIGINT) rather than the internal
+    // `DataType.toString` (IntegerType, LongType) for a user-facing message.
+    override def parameters: Array[String] = Array(column, fromType.sql, toType.sql)
+  }
+}
+
+class DeltaCannotChangeDataTypeException(val violation: DataTypeChangeViolation)
+  extends DeltaAnalysisException(
+    errorClass = s"DELTA_CANNOT_CHANGE_DATA_TYPE.${violation.subClass}",
+    messageParameters = violation.parameters)
 
 trait DocsPath {
   /**
    * The URL for the base path of Delta's docs. When changing this path, ensure that the new path
    * works with the error messages below.
    */
-  protected def baseDocsPath(conf: SparkConf): String = "https://docs.delta.io/latest"
+  protected def baseDocsPath(conf: ReadOnlySparkConf): String = "https://docs.delta.io/latest"
 
   def assertValidCallingFunction(): Unit = {
     val callingMethods = Thread.currentThread.getStackTrace
@@ -85,7 +147,7 @@ trait DocsPath {
    * @return The entire URL of the documentation link
    */
   def generateDocsLink(
-      conf: SparkConf,
+      conf: ReadOnlySparkConf,
       relativePath: String,
       skipValidation: Boolean = false): String = {
     require(conf != null)
@@ -99,7 +161,7 @@ trait DocsPath {
       relativePath: String,
       skipValidation: Boolean = false): Option[String] =
     Option(spark.sparkContext)
-      .map(context => generateDocsLink(context.getConf, relativePath, skipValidation))
+      .map(context => generateDocsLink(context.getReadOnlyConf, relativePath, skipValidation))
 
   /**
    * List of error function names for all errors that have URLs. When adding your error to this list
@@ -124,7 +186,6 @@ trait DocsPath {
     "concurrentModificationExceptionMsg",
     "incorrectLogStoreImplementationException",
     "sourceNotDeterministicInMergeException",
-    "columnMappingAdviceMessage",
     "icebergClassMissing",
     "tableFeatureReadRequiresWriteException",
     "tableFeatureRequiresHigherReaderProtocolVersion",
@@ -146,7 +207,7 @@ trait DeltaErrorsBase
     with DeltaLogging
     with QueryErrorsBase {
 
-  def baseDocsPath(spark: SparkSession): String = baseDocsPath(spark.sparkContext.getConf)
+  def baseDocsPath(spark: SparkSession): String = baseDocsPath(spark.sparkContext.getReadOnlyConf)
 
   val faqRelativePath: String = "/delta-intro.html#frequently-asked-questions"
 
@@ -173,24 +234,11 @@ trait DeltaErrorsBase
 
   def initialSnapshotTooLargeForStreaming(
       snapshotVersion: Long,
-      numFiles: Long,
       maxFiles: Int,
       tablePath: String): Throwable = {
     new DeltaUnsupportedOperationException(
       errorClass = "DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE",
-      messageParameters = Array(
-        tablePath,
-        snapshotVersion.toString,
-        numFiles.toString,
-        maxFiles.toString,
-        s"""To fix this issue, choose one of:
-           |
-           |  1. Increase spark.databricks.delta.streaming.initialSnapshotMaxFiles
-           |     (current: $maxFiles)
-           |
-           |  2. Use 'startingVersion' option to skip the initial snapshot and start
-           |     from a specific version""".stripMargin
-      )
+      messageParameters = Array(tablePath, snapshotVersion.toString, maxFiles.toString)
     )
   }
 
@@ -272,6 +320,17 @@ trait DeltaErrorsBase
   def tableAlreadyContainsCDCColumns(columns: Seq[String]): Throwable = {
     new DeltaIllegalStateException(errorClass = "DELTA_TABLE_ALREADY_CONTAINS_CDC_COLUMNS",
       messageParameters = Array(columns.mkString("[", ",", "]")))
+  }
+
+  def unexpectedCommittedDataChange(
+      operation: String,
+      actionType: String,
+      actualDataChange: Boolean,
+      expectedDataChange: Boolean): Throwable = {
+    new DeltaIllegalStateException(
+      errorClass = "DELTA_COMMIT_UNEXPECTED_DATA_CHANGE",
+      messageParameters =
+        Array(operation, actionType, actualDataChange.toString, expectedDataChange.toString))
   }
 
   /**
@@ -662,7 +721,7 @@ trait DeltaErrorsBase
 
   /**
    * Read-time CDF batch read rejected because the table resolved by the catalog is not a V2
-   * [[io.delta.spark.internal.v2.catalog.DeltaV2Table]]. The V2 connector is the only path that
+   * [[org.apache.spark.sql.delta.v2.catalog.DeltaV2Table]]. The V2 connector is the only path that
    * implements the catalog-driven CHANGES surface. V1 Delta tables (`DeltaTableV2`) continue to
    * use the legacy CDF path that does not go through `TableCatalog.loadChangelog`. Use
    * `AUTO`/`STRICT` mode so the catalog re-resolves V1 tables to the V2 connector for CHANGES.
@@ -967,10 +1026,11 @@ trait DeltaErrorsBase
   def alterTableReplaceColumnsException(
       oldSchema: StructType,
       newSchema: StructType,
-      reason: String): Throwable = {
+      violation: DataTypeChangeViolation): Throwable = {
     new DeltaAnalysisException(
-      errorClass = "DELTA_UNSUPPORTED_ALTER_TABLE_REPLACE_COL_OP",
-      messageParameters = Array(reason, formatSchema(oldSchema), formatSchema(newSchema))
+      errorClass = s"DELTA_UNSUPPORTED_ALTER_TABLE_REPLACE_COL_OP.${violation.subClass}",
+      messageParameters =
+        Array(formatSchema(oldSchema), formatSchema(newSchema)) ++ violation.parameters
     )
   }
 
@@ -1039,11 +1099,7 @@ trait DeltaErrorsBase
       messageParameters = Array(
         toSQLType(from), // sourceType
         toSQLType(to), // targetType
-        toSQLId(columnName), // columnName
-        SQLConf.STORE_ASSIGNMENT_POLICY.key, // storeAssignmentPolicyFlag
-        // updateAndMergeCastingFollowsAnsiEnabledFlag
-        DeltaSQLConf.UPDATE_AND_MERGE_CASTING_FOLLOWS_ANSI_ENABLED_FLAG.key,
-        SQLConf.ANSI_ENABLED.key // ansiEnabledFlag
+        toSQLId(columnName) // columnName
       )
     )
   }
@@ -1304,11 +1360,87 @@ trait DeltaErrorsBase
       messageParameters = Array(file))
   }
 
-  def illegalDeltaOptionException(name: String, input: String, explain: String): Throwable = {
+  private def illegalDeltaOption(
+      subClass: String,
+      name: String,
+      input: String,
+      subclassParameters: Map[String, String] = Map.empty,
+      cause: Throwable = null): Throwable = {
+    val errorClass = s"DELTA_ILLEGAL_OPTION.$subClass"
+    val allParameters = Map("input" -> input, "name" -> name) ++ subclassParameters
+    // Order the parameter values to match the parameter names in the (combined main and
+    // subclass) message template, so callers pass parameters by name rather than by position.
+    val orderedParameters =
+      DeltaThrowableHelper.getParameterNames(errorClass, errorSubClass = null).map(allParameters)
     new DeltaIllegalArgumentException(
-      errorClass = "DELTA_ILLEGAL_OPTION",
-      messageParameters = Array(input, name, explain))
+      errorClass = errorClass,
+      messageParameters = orderedParameters,
+      cause = cause)
   }
+
+  def illegalDeltaOptionMustBeOneOf(
+      name: String, input: String, validValues: Seq[String]): Throwable =
+    illegalDeltaOption(
+      "MUST_BE_ONE_OF", name, input, Map("validValues" -> validValues.mkString(", ")))
+
+  def illegalDeltaOptionMustBeBoolean(name: String, input: String): Throwable =
+    illegalDeltaOptionMustBeOneOf(name, input, Seq("'true'", "'false'"))
+
+  def illegalDeltaOptionMustBeInteger(name: String, input: String): Throwable =
+    illegalDeltaOption("MUST_BE_INTEGER", name, input)
+
+  def illegalDeltaOptionMustBeNonNegativeNumber(name: String, input: String): Throwable =
+    illegalDeltaOption("MUST_BE_NON_NEGATIVE_NUMBER", name, input)
+
+  def illegalDeltaOptionMustBePositiveNumber(name: String, input: String): Throwable =
+    illegalDeltaOption("MUST_BE_POSITIVE_NUMBER", name, input)
+
+  def illegalDeltaOptionNoEmptyColumnNames(name: String, input: String): Throwable =
+    illegalDeltaOption("NO_EMPTY_COLUMN_NAMES", name, input)
+
+  def illegalDeltaOptionMustBeSizeConfiguration(name: String, input: String): Throwable =
+    illegalDeltaOption("MUST_BE_SIZE_CONFIGURATION", name, input)
+
+  def illegalDeltaOptionDynamicPartitionOverwriteOnly(name: String, input: String): Throwable =
+    illegalDeltaOption("DYNAMIC_PARTITION_OVERWRITE_ONLY", name, input)
+
+  def illegalDeltaOptionSchemaModeWithTimeTravel(name: String, input: String): Throwable =
+    illegalDeltaOption("SCHEMA_MODE_WITH_TIME_TRAVEL", name, input)
+
+  def illegalDeltaOptionInvalidReorgParquetFormatVersion(
+      name: String, input: String, cause: Throwable): Throwable =
+    illegalDeltaOption("INVALID_REORG_PARQUET_FORMAT_VERSION", name, input, cause = cause)
+
+  def illegalDeltaOptionInvalidParquetFormatVersion(
+      name: String, input: String, cause: Throwable): Throwable =
+    illegalDeltaOption(
+      "INVALID_PARQUET_FORMAT_VERSION", name, input,
+      subclassParameters = Map("causeExceptionMessage" -> cause.getMessage), cause = cause)
+
+  def illegalDeltaOptionUnrecognizedNamedArgument(
+      name: String, input: String, functionName: String, validArguments: String): Throwable =
+    illegalDeltaOption(
+      "UNRECOGNIZED_NAMED_ARGUMENT", name, input,
+      Map("functionName" -> functionName, "validArguments" -> validArguments))
+
+  def illegalDeltaOptionParquetCompressionCodecConflict(
+      name: String, input: String, property: String, propertyValue: String): Throwable =
+    illegalDeltaOption(
+      "PARQUET_COMPRESSION_CODEC_CONFLICT", name, input,
+      Map("property" -> property, "propertyValue" -> propertyValue))
+
+  def illegalDeltaOptionParquetWriterVersionConflict(
+      name: String,
+      input: String,
+      property: String,
+      propertyValue: String,
+      resolvedVersion: String): Throwable =
+    illegalDeltaOption(
+      "PARQUET_WRITER_VERSION_CONFLICT", name, input,
+      Map(
+        "property" -> property,
+        "propertyValue" -> propertyValue,
+        "resolvedVersion" -> resolvedVersion))
 
   def invalidIdempotentWritesMissingWriteOptionsException(): Throwable = {
     new DeltaIllegalArgumentException(
@@ -1422,11 +1554,28 @@ trait DeltaErrorsBase
     }
   }
 
+  def streamingPartitionSchemaMismatchOnRestart(
+      tableId: String,
+      analyzedPartitionSchema: StructType,
+      currentPartitionSchema: StructType): RuntimeException = {
+    new DeltaIllegalStateException(
+      errorClass =
+        "DELTA_STREAMING_RESTART_REQUIRED_WITH_NEW_DATAFRAME.PARTITION_SCHEMA_CHANGED",
+      messageParameters = Array(
+        tableId,
+        formatSchema(analyzedPartitionSchema),
+        formatColumnList(
+          analyzedPartitionSchema.fields.toSeq.map(DeltaColumnMapping.getPhysicalName)),
+        formatSchema(currentPartitionSchema),
+        formatColumnList(
+          currentPartitionSchema.fields.toSeq.map(DeltaColumnMapping.getPhysicalName))))
+  }
+
   def streamingSchemaMismatchOnRestart(
       querySchema: StructType,
       tableSchema: StructType): RuntimeException = {
     new DeltaIllegalStateException(
-      errorClass = "DELTA_STREAMING_SCHEMA_MISMATCH_ON_RESTART",
+      errorClass = "DELTA_STREAMING_RESTART_REQUIRED_WITH_NEW_DATAFRAME.SCHEMA_CHANGED",
       messageParameters = Array(formatSchema(querySchema), formatSchema(tableSchema)))
   }
 
@@ -2185,6 +2334,85 @@ trait DeltaErrorsBase
       cause = originalException)
   }
 
+  def deltaV2TransactionCatalogMismatch(): Throwable = {
+    new DeltaAnalysisException(
+      errorClass = "DELTAV2_TRANSACTIONS_INCONSISTENT_CONFIG.CATALOG_MISMATCH",
+      messageParameters = Array.empty)
+  }
+
+  def deltaV2TransactionsRequireV2Connector(): Throwable = {
+    new DeltaAnalysisException(
+      errorClass = "DELTAV2_TRANSACTIONS_INCONSISTENT_CONFIG.REQUIRES_V2_CONNECTOR",
+      messageParameters = Array.empty)
+  }
+
+  /**
+   * A step of the plan to read a V2 table cannot run, for example a Kernel plan node with a
+   * missing field, an unknown operator or a wrong number of inputs. `step` is a fixed name, written
+   * at the throw site, of the plan element that failed, such as `ValuesNode.rows`; it is the only
+   * message parameter, so no internal text reaches the user. `detail` describes the failure for
+   * debugging: it is logged here, with `cause`, and is not part of the returned exception, which
+   * keeps `cause` as its cause. The returned exception is an [[IllegalArgumentException]], as
+   * thrown at these sites before, so callers that catch that type still work.
+   */
+  def deltaV2InvalidReadPlan(
+      step: String,
+      detail: String,
+      cause: Throwable): DeltaIllegalArgumentException = {
+    logInvalidReadPlan(step, detail, cause)
+    new DeltaIllegalArgumentException(
+      errorClass = "DELTA_V2_INTERNAL_ERROR.INVALID_READ_PLAN",
+      messageParameters = Array(step),
+      cause = cause)
+  }
+
+  def deltaV2InvalidReadPlan(step: String, detail: String): DeltaIllegalArgumentException =
+    deltaV2InvalidReadPlan(step, detail, cause = null)
+
+  /** Like [[deltaV2InvalidReadPlan]], for a site that threw an [[IllegalStateException]]. */
+  def deltaV2InvalidReadPlanState(
+      step: String,
+      detail: String,
+      cause: Throwable): DeltaIllegalStateException = {
+    logInvalidReadPlan(step, detail, cause)
+    new DeltaIllegalStateException(
+      errorClass = "DELTA_V2_INTERNAL_ERROR.INVALID_READ_PLAN",
+      messageParameters = Array(step),
+      cause = cause)
+  }
+
+  def deltaV2InvalidReadPlanState(step: String, detail: String): DeltaIllegalStateException =
+    deltaV2InvalidReadPlanState(step, detail, cause = null)
+
+  /**
+   * Like [[deltaV2InvalidReadPlan]], for a plan element that the V2 connector does not run, such
+   * as an operator that this version cannot run. The returned exception is an
+   * [[UnsupportedOperationException]], as thrown at these sites before.
+   */
+  def deltaV2UnrunnableReadPlanStep(
+      step: String,
+      detail: String): DeltaUnsupportedOperationException = {
+    logInvalidReadPlan(step, detail, cause = null)
+    new DeltaUnsupportedOperationException(
+      errorClass = "DELTA_V2_INTERNAL_ERROR.INVALID_READ_PLAN",
+      messageParameters = Array(step))
+  }
+
+  /**
+   * The snapshot that the V2 connector loaded for a read is missing or is not a V2 snapshot.
+   * Like [[deltaV2InvalidReadPlan]], the message has no internal text: `detail` is only logged.
+   */
+  def deltaV2InvalidSnapshot(detail: String): DeltaIllegalStateException = {
+    logWarning(log"Delta V2 snapshot is not valid: ${MDC(DeltaLogKeys.ERROR, detail)}")
+    new DeltaIllegalStateException(errorClass = "DELTA_V2_INTERNAL_ERROR.INVALID_SNAPSHOT")
+  }
+
+  /** Logs the detail of `DELTA_V2_INTERNAL_ERROR.INVALID_READ_PLAN`, which the message omits. */
+  private def logInvalidReadPlan(step: String, detail: String, cause: Throwable): Unit = {
+    logWarning(log"Delta V2 read plan step ${MDC(DeltaLogKeys.OP_NAME, step)} cannot run: " +
+      log"${MDC(DeltaLogKeys.ERROR, detail)}", cause)
+  }
+
   def duplicateColumnsOnUpdateTable(originalException: Throwable): Throwable = {
     new DeltaAnalysisException(
       errorClass = "DELTA_DUPLICATE_COLUMNS_ON_UPDATE_TABLE",
@@ -2308,11 +2536,9 @@ trait DeltaErrorsBase
     )
   }
 
-  def cannotChangeDataType(msg: String): Throwable = {
-    new DeltaAnalysisException(
-      errorClass = "DELTA_CANNOT_CHANGE_DATA_TYPE",
-      messageParameters = Array(msg)
-    )
+  def cannotChangeDataType(
+      violation: DataTypeChangeViolation): DeltaCannotChangeDataTypeException = {
+    new DeltaCannotChangeDataTypeException(violation)
   }
 
   def ambiguousDataTypeChange(column: String, from: StructType, to: StructType): Throwable = {
@@ -2509,11 +2735,24 @@ trait DeltaErrorsBase
     )
   }
 
+  def adaptiveMetadataNotEnabled(featureName: String): Throwable = {
+    new DeltaAnalysisException(
+      errorClass = "DELTA_ADAPTIVE_METADATA_NOT_ENABLED",
+      messageParameters = Array(featureName)
+    )
+  }
+
   def adaptiveMetadataUpgradeNotSupported(featureName: String): Throwable = {
     new DeltaAnalysisException(
       errorClass = "DELTA_ADAPTIVE_METADATA_UPGRADE_NOT_SUPPORTED",
       messageParameters = Array(featureName)
     )
+  }
+
+  def adaptiveMetadataInlineDeletionVectorDisallowed(featureName: String): Throwable = {
+    new DeltaIllegalStateException(
+      errorClass = "DELTA_ADAPTIVE_METADATA_INLINE_DELETION_VECTOR_DISALLOWED",
+      messageParameters = Array(featureName))
   }
 
   def maxColumnIdNotSetCorrectly(tableMax: Long, fieldMax: Long): Throwable = {
@@ -2556,29 +2795,32 @@ trait DeltaErrorsBase
         mode.name))
   }
 
-  protected def columnMappingAdviceMessage(
-      requiredProtocol: Protocol = ColumnMappingTableFeature.minProtocolVersion): String = {
-    val readerVersion = requiredProtocol.minReaderVersion
-    val writerVersion = requiredProtocol.minWriterVersion
-    s"""
-       |Please enable Column Mapping on your Delta table with mapping mode 'name'.
-       |You can use one of the following commands.
-       |
-       |ALTER TABLE table_name SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
-       |
-       |Note, if your table is not on the required protocol version it will be upgraded.
-       |Column mapping requires at least protocol ($readerVersion, $writerVersion)
-       |""".stripMargin
+  /**
+   * Returns the error class (either `mainErrorClass` or `mainErrorClass.<subClass>`) and message
+   * parameters for the "enable Column Mapping" advice. When `suggestUpgrade` is false the advice is
+   * omitted and the bare `mainErrorClass` is returned.
+   */
+  protected def withColumnMappingAdviceSubClass(
+      mainErrorClass: String, suggestUpgrade: Boolean): (String, Array[String]) = {
+    if (!suggestUpgrade) {
+      return (mainErrorClass, Array.empty[String])
+    }
+    val readerVersion = ColumnMappingTableFeature.minProtocolVersion.minReaderVersion
+    val writerVersion = ColumnMappingTableFeature.minProtocolVersion.minWriterVersion
+    (s"$mainErrorClass.ENABLE_COLUMN_MAPPING",
+      Array(readerVersion.toString, writerVersion.toString))
   }
 
   def columnRenameNotSupported: Throwable = {
-    val adviceMsg = columnMappingAdviceMessage()
-    new DeltaAnalysisException("DELTA_UNSUPPORTED_RENAME_COLUMN", Array(adviceMsg))
+    val (errorClass, params) =
+      withColumnMappingAdviceSubClass("DELTA_UNSUPPORTED_RENAME_COLUMN", suggestUpgrade = true)
+    new DeltaAnalysisException(errorClass, params)
   }
 
   def dropColumnNotSupported(suggestUpgrade: Boolean): Throwable = {
-    val adviceMsg = if (suggestUpgrade) columnMappingAdviceMessage() else ""
-    new DeltaAnalysisException("DELTA_UNSUPPORTED_DROP_COLUMN", Array(adviceMsg))
+    val (errorClass, params) =
+      withColumnMappingAdviceSubClass("DELTA_UNSUPPORTED_DROP_COLUMN", suggestUpgrade)
+    new DeltaAnalysisException(errorClass, params)
   }
 
   def dropNestedColumnsFromNonStructTypeException(struct : DataType) : Throwable = {
@@ -2678,6 +2920,16 @@ trait DeltaErrorsBase
     )
   }
 
+  def fullAMTWriteFailedWithConflict(
+      conflictingCommitVersion: Long): FullAMTWriteFailedWithConflict =
+    new FullAMTWriteFailedWithConflict(conflictingCommitVersion)
+
+  def concurrentAMTCheckpointLandedException(
+      latestManifestCommitVersion: Long,
+      latestContentRootVersion: Long): ConcurrentAMTCheckpointLandedException =
+    new ConcurrentAMTCheckpointLandedException(
+      latestManifestCommitVersion, latestContentRootVersion)
+
   def metadataChangedException(
       table: String,
       conflictingCommit: Option[CommitInfo]): io.delta.exceptions.MetadataChangedException = {
@@ -2697,21 +2949,17 @@ trait DeltaErrorsBase
 
   def protocolChangedException(
       conflictingCommit: Option[CommitInfo]): io.delta.exceptions.ProtocolChangedException = {
-    val additionalInfo = conflictingCommit.map { v =>
-      if (v.version.getOrElse(-1) == 0) {
-        "This happens when multiple writers are writing to an empty directory. " +
-          "Creating the table ahead of time will avoid this conflict. "
-      } else {
-        ""
-      }
-    }.getOrElse("")
-    new io.delta.exceptions.ProtocolChangedException(
-      Array(
-        additionalInfo,
-        conflictingCommit.map(ci => s"\nConflicting commit: ${JsonUtils.toJson(ci)}").getOrElse(""),
-        DeltaErrors.generateDocsLink(SparkEnv.get.conf, "/concurrency-control.html")
-      )
-    )
+    val docLink = DeltaErrors.generateDocsLink(SparkEnv.get.conf, "/concurrency-control.html")
+    conflictingCommit match {
+      case Some(ci) if ci.version.getOrElse(-1L) == 0 =>
+        io.delta.exceptions.ProtocolChangedException(
+          "WRITE_TO_EMPTY_DIRECTORY", Array(docLink, JsonUtils.toJson(ci)))
+      case Some(ci) =>
+        io.delta.exceptions.ProtocolChangedException(
+          "CONFLICTING_COMMIT", Array(docLink, JsonUtils.toJson(ci)))
+      case None =>
+        new io.delta.exceptions.ProtocolChangedException(Array(docLink))
+    }
   }
 
   def unsupportedReaderTableFeaturesInTableException(
@@ -2796,6 +3044,19 @@ trait DeltaErrorsBase
       messageParameters = Array(
         unsupportedFeatures.map(_.name).toSeq.sorted.mkString(", "),
         supportedFeatures.map(_.name).toSeq.sorted.mkString(", ")))
+  }
+
+  /**
+   * Thrown when a transaction makes a table support both `feature1` and `feature2`, while Delta
+   * declares these features as incompatible.
+   */
+  def incompatibleTableFeatures(
+      tableName: String,
+      feature1: String,
+      feature2: String): Throwable = {
+    new DeltaUnsupportedOperationException(
+      errorClass = "DELTA_INCOMPATIBLE_TABLE_FEATURES",
+      messageParameters = Array(tableName, feature1, feature2))
   }
 
   case class LogRetentionConfig(key: String, value: String, truncateHistoryRetention: String)
@@ -3470,6 +3731,19 @@ trait DeltaErrorsBase
     )
   }
 
+  def blockBatchCdfReadWithIncompatibleStartingCommitSchema(
+      start: Long,
+      incompatVersion: Long,
+      operation: Option[String]): Throwable = {
+    val (subClass, operationParameters) = operation.flatMap(Option(_)).filter(_.nonEmpty) match {
+      case Some(operationName) => ("KNOWN_OPERATION", Array(operationName))
+      case None => ("UNKNOWN_OPERATION", Array.empty[String])
+    }
+    new DeltaUnsupportedOperationException(
+      s"DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_STARTING_COMMIT_SCHEMA.$subClass",
+      messageParameters = Array(start.toString, incompatVersion.toString) ++ operationParameters)
+  }
+
   def blockStreamingReadsWithIncompatibleNonAdditiveSchemaChanges(
       spark: SparkSession,
       readSchema: StructType,
@@ -3572,6 +3846,27 @@ trait DeltaErrorsBase
         generateDocsLink(
           sparkConf, "/delta-utility.html#convert-a-parquet-table-to-a-delta-table")),
       cause = cause)
+  }
+
+  /**
+   * Returns a schema-tracking error for file versions older than the latest snapshot at source
+   * initialization. Otherwise, returns a restart error.
+   *
+   * @param version the commit version of the file that requires deletion-vector filtering.
+   * @param snapshotAtSourceInitVersion the latest snapshot version at source initialization,
+   *                                   not the tracked read snapshot version.
+   */
+  def streamingDeletionVectorsNotReadableException(
+      version: Long,
+      snapshotAtSourceInitVersion: Long): DeltaRuntimeException = {
+    val errorClass = if (version < snapshotAtSourceInitVersion) {
+      "DELTA_STREAMING_DELETION_VECTORS_REQUIRE_SCHEMA_TRACKING"
+    } else {
+      "DELTA_STREAMING_DELETION_VECTORS_REQUIRE_RESTART"
+    }
+    new DeltaRuntimeException(
+      errorClass = errorClass,
+      messageParameters = Array.empty)
   }
 
   def streamingMetadataEvolutionException(
@@ -3901,12 +4196,26 @@ trait DeltaErrorsBase
     )
   }
 
-  def icebergCompatUnsupportedFieldException(
-      version: Int, field: StructField, schema: StructType): Throwable = {
+  def icebergCompatUnsupportedColumnDefaultException(
+      version: Int, field: StructField): Throwable = {
+    // The cases match DeltaColumnDefaults.isLiteral, so each error gives only the forms that the
+    // check accepts for the column type. Date and time types need one exact format, and the
+    // types that isLiteral does not list accept no default.
+    val columnType = toSQLType(field.dataType)
+    val (subClass, typeParameter) = field.dataType match {
+      case DateType => ("UNSUPPORTED_DATE_COLUMN_DEFAULT", None)
+      case TimestampType => ("UNSUPPORTED_TIMESTAMP_LTZ_COLUMN_DEFAULT", None)
+      case TimestampNTZType => ("UNSUPPORTED_TIMESTAMP_NTZ_COLUMN_DEFAULT", None)
+      case StringType | LongType | IntegerType | ShortType | ByteType | FloatType | DoubleType |
+          _: DecimalType | BooleanType | BinaryType =>
+        ("UNSUPPORTED_COLUMN_DEFAULT", Some(columnType))
+      case _ => ("UNSUPPORTED_COLUMN_DEFAULT_TYPE", Some(columnType))
+    }
     new DeltaUnsupportedOperationException(
-      errorClass = "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE",
-      messageParameters = Array(version.toString, version.toString,
-        s"${field.dataType.typeName}:${field.name}", schema.treeString)
+      errorClass = s"DELTA_ICEBERG_COMPAT_VIOLATION.$subClass",
+      messageParameters = Array(version.toString,
+        field.getCurrentDefaultValue().getOrElse(""),
+        SchemaUtils.prettyFieldName(Seq(field.name))) ++ typeParameter
     )
   }
 
@@ -4196,8 +4505,15 @@ trait DeltaErrorsBase
       operation: String,
       snapshot: SnapshotDescriptor,
       catalogTableOpt: Option[CatalogTable]): Unit = {
-    if (snapshot.isCatalogOwned) {
-      throw operationBlockedOnCatalogManagedTable(operation)
+    if (snapshot.isCatalogManaged) {
+      val allowedOperations = catalogTableOpt
+        .flatMap(_.storage.properties.get(
+          CatalogManagedTableMaintenanceOperation.ALLOWED_OPERATIONS_PROPERTY))
+        .map(_.split(","))
+        .getOrElse(Array.empty[String])
+      if (!allowedOperations.contains(operation)) {
+        throw operationBlockedOnCatalogManagedTable(operation)
+      }
     }
   }
 
@@ -4306,6 +4622,41 @@ class ConcurrentWriteException(message: String)
         s"read the table. Please try the operation again.",
       conflictingCommit))
 }
+
+/**
+ * Thrown by the AMT write path when a losing full maintenance OPTIMIZE checkpoint
+ * cannot be rebased and the commit fails. The caller could retry the full maintenance
+ * OPTIMIZE checkpoint if needed.
+ *
+ * @param conflictingCommitVersion the version at which the conflicting winner committed.
+ */
+class FullAMTWriteFailedWithConflict(
+    val conflictingCommitVersion: Long)
+  extends io.delta.exceptions.DeltaConcurrentModificationException(
+    s"A concurrent commit at version $conflictingCommitVersion changed content this full AMT " +
+      "checkpoint describes; it must be regenerated against the updated snapshot.")
+
+/**
+ * Thrown by the AMT write path when a losing maintenance OPTIMIZE checkpoint finds that a
+ * concurrent winning commit already installed a new AMT tree that makes this checkpoint redundant.
+ *
+ * Unlike [[io.delta.exceptions.ConcurrentWriteException]], this is never surfaced to the caller:
+ * the maintenance checkpoint commit site ([[org.apache.spark.sql.delta.amt.AMTUtils]]
+ * `emitAMTCheckpoint`) catches it and treats the checkpoint as a graceful no-op, because the
+ * winner's tree -- committed at `manifestCommitVersion`, describing content-root version
+ * `contentRootVersion` -- already provides an up-to-date AMT.
+ * Since this is not user-facing, it does not use an `errorClass`.
+ *
+ * @param manifestCommitVersion the version at which the winner committed the superseding AMT tree.
+ * @param contentRootVersion    the table version that winner's content root describes.
+ */
+class ConcurrentAMTCheckpointLandedException(
+    val manifestCommitVersion: Long,
+    val contentRootVersion: Long)
+  extends io.delta.exceptions.DeltaConcurrentModificationException(
+    s"A concurrent commit already installed an up-to-date AMT tree (manifest commit version " +
+      s"$manifestCommitVersion, content-root version $contentRootVersion); the losing " +
+      "maintenance checkpoint is redundant and was skipped.")
 
 /**
  * Thrown when time travelling to a version that does not exist in the Delta Log.

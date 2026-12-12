@@ -30,8 +30,8 @@ import scala.util.control.NonFatal
 // scalastyle:off import.ordering.noEmptyLine
 import com.databricks.spark.util.TagDefinitions.TAG_ASYNC
 import org.apache.spark.sql.delta.actions.{Checkpoint, Metadata}
-import org.apache.spark.sql.delta.amt.AMTCheckpointProvider
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogOwnedTableUtils, CoordinatedCommitsUsageLogs, CoordinatedCommitsUtils, TableCommitCoordinatorClient}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTUsageLogs, AMTUtils, UninitializedAMTCheckpointProvider}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CoordinatedCommitsUsageLogs, CoordinatedCommitsUtils, TableCommitCoordinatorClient}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -124,10 +124,18 @@ trait SnapshotManagement { self: DeltaLog =>
     } catch {
       case _: FileNotFoundException => None
     }
+    val filterStagedCommits = spark.conf.get(
+      DeltaSQLConf.DELTA_SNAPSHOT_FILESYSTEM_LISTING_FILTER_STAGED_COMMITS_ENABLED)
     val files =
       filesOpt.map {
       _.flatMap {
-        case DeltaFile(f, fileVersion) =>
+        // A recursive listing can return files from `_staged_commits`. A file in this directory is
+        // not a valid commit until the commit coordinator approves it. By default, accept only
+        // backfilled commit files from the listing. If filtering is disabled, accept all Delta
+        // commit file names as before.
+        case DeltaFile(f, fileVersion) if !filterStagedCommits =>
+          Some((f, FileType.DELTA, fileVersion))
+        case BackfilledDeltaFile(f, fileVersion) =>
           Some((f, FileType.DELTA, fileVersion))
         case CompactedDeltaFile(f, startVersion, endVersion)
             if includeMinorCompactions && versionToLoad.forall(endVersion <= _) =>
@@ -439,7 +447,7 @@ trait SnapshotManagement { self: DeltaLog =>
    *                            no checkpoint is selected.
    * @param versionToLoad - version for which we want to create the Snapshot.
    */
-  private def validateDeltaVersions(
+  protected def validateDeltaVersions(
       selectedDeltas: Array[FileStatus],
       checkpointVersion: Long,
       versionToLoad: Option[Long]): Unit = {
@@ -547,6 +555,34 @@ trait SnapshotManagement { self: DeltaLog =>
             lastCheckpointVersion, new FileNotFoundException(
               s"Checkpoint file to load version: $lastCheckpointVersion is missing."))
         }
+        // For AMT tables, the AMT checkpoint has no file in the listing, so without a hint it is
+        // not found here.
+        // If the log no longer starts at version 0, find the AMT checkpoint from the last commit.
+        if (deltas.headOption.exists(deltaVersion(_) > 0)) {
+          val firstDeltaVersion = deltaVersion(deltas.head)
+          DeltaHistoryManager
+            .getCommitInfoOpt(store, deltas.last.getPath, newDeltaHadoopConf())
+            .flatMap(_.lastManifestCommit)
+            .foreach { lastManifestCommit =>
+              if (lastManifestCommit.contentRootVersion >= firstDeltaVersion) {
+                deltas.find(deltaVersion(_) == lastManifestCommit.version)
+                  .foreach { manifestCommitFile =>
+                    val checkpoint = readCheckpointActionFromCommit(
+                      manifestCommitFile.getPath, lastManifestCommit)
+                    val amtCheckpointProvider = new UninitializedAMTCheckpointProvider(
+                      this, checkpoint, lastManifestCommit.version)
+                    return getLogSegmentForVersion(
+                      versionToLoad,
+                      files,
+                      validateLogSegmentWithoutCompactedDeltas,
+                      tableCommitCoordinatorClientOpt,
+                      catalogTableOpt,
+                      oldCheckpointProviderOpt = Some(amtCheckpointProvider),
+                      lastCheckpointInfo = None)
+                  }
+              }
+            }
+        }
         -1L
       }
 
@@ -554,6 +590,9 @@ trait SnapshotManagement { self: DeltaLog =>
       // it will list all existing delta files.
       val deltasAfterCheckpoint = deltas.filter { file =>
         deltaVersion(file) > newCheckpointVersion
+      }
+      val deltaAtCheckpointVersionOpt = deltas.find { file =>
+        deltaVersion(file) == newCheckpointVersion
       }
 
       // Here we validate that we are able to create a valid LogSegment by just using commit deltas
@@ -584,7 +623,7 @@ trait SnapshotManagement { self: DeltaLog =>
       // In the case where `deltasAfterCheckpoint` is empty, `deltas` should still not be empty,
       // they may just be before the checkpoint version unless we have a bug in log cleanup.
       if (deltas.isEmpty) {
-        throw new IllegalStateException(s"Could not find any delta files for version $newVersion")
+        throw DeltaErrors.logFileNotFoundException(logPath, versionToLoad, newCheckpointVersion)
       }
       if (versionToLoad.exists(_ != newVersion)) {
         throwNonExistentVersionError(versionToLoad.get)
@@ -602,17 +641,26 @@ trait SnapshotManagement { self: DeltaLog =>
         checkpointVersion = newCheckpointVersion,
         versionToLoad = versionToLoad)
 
+      // Supply the non-compacted deltas only when the validation flag is true, which indicates that
+      // the deltas are continuous without gaps.
+      val nonCompactedDeltasOpt = Option.when(validateLogSegmentWithoutCompactedDeltas)(
+        deltasAfterCheckpoint.toSeq)
+
       Some(LogSegment(
         logPath,
         newVersion,
-        deltasAndCompactedDeltasForLogSegment,
-        checkpointProviderOpt,
+        deltas = deltasAndCompactedDeltasForLogSegment,
+        nonCompactedDeltasOpt = nonCompactedDeltasOpt,
+        deltaAtCheckpointVersionOpt = deltaAtCheckpointVersionOpt,
+        checkpointProviderOpt = checkpointProviderOpt,
         lastCommitTimestamp))
     }
   }
 
   /**
-   * @param deltasAndCompactedDeltas - all deltas or compacted deltas which could be used
+   * @param deltasAndCompactedDeltas - all deltas or compacted deltas which could be used, assumed
+   *                                   to be sorted lexicographically by filename, e.g.:
+   *                                   [v4.json, v5.v10.compacted.json, v5.json, v6.json, ...]
    * @param deltasAfterCheckpoint - deltas after the last checkpoint file
    * @param latestCommitVersion - commit version for which we are trying to create Snapshot for
    * @param checkpointVersionToUse - underlying checkpoint version to use in Snapshot, -1 if no
@@ -620,7 +668,7 @@ trait SnapshotManagement { self: DeltaLog =>
    * @return Returns a list of deltas/compacted-deltas which can be used to construct the
    *         [[LogSegment]] instead of `deltasAfterCheckpoint`.
    */
-  protected def useCompactedDeltasForLogSegment(
+  protected[delta] def useCompactedDeltasForLogSegment(
       deltasAndCompactedDeltas: Seq[FileStatus],
       deltasAfterCheckpoint: Array[FileStatus],
       latestCommitVersion: Long,
@@ -631,7 +679,15 @@ trait SnapshotManagement { self: DeltaLog =>
     val commitRangeCovered = mutable.ArrayBuffer.empty[Long]
     // track if there is at least 1 compacted delta in `deltasAndCompactedDeltas`
     var hasCompactedDeltas = false
+    // track if `deltasAndCompactedDeltas` is already sorted
+    var lastFileNameSeen = ""
+    var isDeltasAndCompactedDeltasSorted = true
     for (file <- deltasAndCompactedDeltas) {
+      if (file.getPath.getName < lastFileNameSeen) {
+        isDeltasAndCompactedDeltasSorted = false
+      }
+      lastFileNameSeen = file.getPath.getName
+
       val (startVersion, endVersion) = file match {
         case CompactedDeltaFile(_, startVersion, endVersion) =>
           hasCompactedDeltas = true
@@ -642,6 +698,8 @@ trait SnapshotManagement { self: DeltaLog =>
 
       // select the compacted delta if the startVersion doesn't straddle `highestVersionSeen` and
       // the endVersion doesn't cross the latestCommitVersion.
+      // When a compacted delta and a non-compacted delta have the same start version, we need the
+      // compacted delta to be evaluated first to prioritize selecting the compacted delta.
       if (highestVersionSeen < startVersion && endVersion <= latestCommitVersion) {
         commitRangeCovered.appendAll(startVersion to endVersion)
         selectedDeltas += file
@@ -660,7 +718,9 @@ trait SnapshotManagement { self: DeltaLog =>
     // either represented by compacted delta or by the delta.
     val requiredCommits = (checkpointVersionToUse + 1) to latestCommitVersion
     val missingCommits = requiredCommits.toSet -- coveredCommits
-    if (!hasDuplicates && missingCommits.isEmpty) return selectedDeltas.toArray
+    if (!hasDuplicates && missingCommits.isEmpty && isDeltasAndCompactedDeltasSorted) {
+      return selectedDeltas.toArray
+    }
 
     // If the above check failed, that means the compacted delta validation failed.
     // Just record that event and return just the deltas (deltasAfterCheckpoint).
@@ -670,8 +730,15 @@ trait SnapshotManagement { self: DeltaLog =>
       "latestCommitVersion" -> latestCommitVersion,
       "checkpointVersionToUse" -> checkpointVersionToUse,
       "hasDuplicates" -> hasDuplicates,
-      "missingCommits" -> missingCommits
+      "missingCommits" -> missingCommits,
+      "isDeltasAndCompactedDeltasSorted" -> isDeltasAndCompactedDeltasSorted
     )
+    deltaAssert(
+      check = isDeltasAndCompactedDeltasSorted,
+      name = "v4amt.useCompactedDeltasForLogSegment.isDeltasAndCompactedDeltasSorted",
+      msg = s"Deltas and compacted deltas are not sorted. [${JsonUtils.toJson(eventData)}]",
+      deltaLog = this,
+      data = eventData)
     recordDeltaEvent(
       provider = this,
       opType = "delta.getLogSegmentForVersion.compactedDeltaValidationFailed",
@@ -760,7 +827,7 @@ trait SnapshotManagement { self: DeltaLog =>
       // Start reading the latest commit's CommitInfo (the fallback source of the last manifest
       // commit reference, used when no CRC is available) in parallel with the CRC read below.
       val lastCommitInfoFutureOpt = maybeReadLastCommitInfoAsync(
-        segment, shouldReconcileAMTCheckpointProvider)
+        segment, checksumOpt, shouldReconcileAMTCheckpointProvider)
       val checksumOptAfterRead = checksumOpt.orElse(
         readChecksum(segment.version, lastSeenChecksumFileStatusOpt))
       val finalLogSegment = if (shouldReconcileAMTCheckpointProvider) {
@@ -844,9 +911,13 @@ trait SnapshotManagement { self: DeltaLog =>
         Some(LogSegment(
           logPath,
           snapshotVersion,
-          deltas,
-          Some(checkpointProvider),
-          deltas.last.getModificationTime))
+          deltas = deltasAfterCheckpoint,
+          // `deltasAfterCheckpoint` comes from a listing with `includeMinorCompactions = false`,
+          // so it must not contain compacted deltas.
+          nonCompactedDeltasOpt = Some(deltasAfterCheckpoint),
+          deltaAtCheckpointVersionOpt = deltas.find(deltaVersion(_) == cp.version),
+          checkpointProviderOpt = Some(checkpointProvider),
+          deltasAfterCheckpoint.last.getModificationTime))
       case None =>
         val listFromResult =
           listDeltaCompactedDeltaAndCheckpointFiles(
@@ -877,6 +948,11 @@ trait SnapshotManagement { self: DeltaLog =>
           logPath = logPath,
           version = snapshotVersion,
           deltas = deltas,
+          // `deltas` came from a listing with `includeMinorCompactions = false`, so it must not
+          // contain compacted deltas.
+          nonCompactedDeltasOpt = Some(deltas),
+          // No checkpoint here, so there is no delta at a checkpoint version to track.
+          deltaAtCheckpointVersionOpt = None,
           checkpointProviderOpt = None,
           lastCommitTimestamp = deltas.last.getModificationTime))
     }
@@ -894,28 +970,25 @@ trait SnapshotManagement { self: DeltaLog =>
       tableCommitCoordinatorClientOpt: Option[TableCommitCoordinatorClient],
       catalogTableOpt: Option[CatalogTable],
       oldCheckpointProvider: CheckpointProvider,
-      amtCheckpointProviderOpt: Option[CheckpointProvider] = None
-      ): LogSegment = recordFrameProfile(
-    "Delta", "SnapshotManagement.getLogSegmentAfterCommit") {
+      amtCheckpointProviderForPostCommitSnapshot: Option[AMTCheckpointProvider] = None)
+    : LogSegment = recordFrameProfile(
+      "Delta", "SnapshotManagement.getLogSegmentAfterCommit") {
     // If the table doesn't have any competing updates, then go ahead and use the optimized
     // incremental logSegment computation to fetch the LogSegment for the committedVersion.
     // See the comment in the getLogSegmentAfterCommit overload for why we can't always safely
     // return the committedVersion's snapshot when there is contention.
-    // AMT commits carry their checkpoint as an inline action in the commit JSON, which the slow
-    // re-listing path cannot see, so always use the fast incremental path when installing an AMT
-    // provider.
+    // An AMT checkpoint written by this commit or discovered during conflict resolution may be
+    // newer than the pre-commit segment's provider. The slow re-listing path cannot discover
+    // inline checkpoint actions, so use the incremental path when installing an AMT provider.
     val useFastSnapshotConstruction =
-      !snapshotLock.hasQueuedThreads || amtCheckpointProviderOpt.isDefined
+      !snapshotLock.hasQueuedThreads || amtCheckpointProviderForPostCommitSnapshot.isDefined
     if (useFastSnapshotConstruction) {
       val segment = SnapshotManagement.appendCommitToLogSegment(
         preCommitLogSegment, commit.getFileStatus, committedVersion)
       // The AMT manifest tree is authoritative for state up to its checkpoint version, so install
       // the provider and trim the segment's deltas to versions after it.
-      amtCheckpointProviderOpt.map { cp =>
-        segment.copy(
-          checkpointProvider = cp,
-          deltas = segment.deltas.filter(f => deltaVersion(f) > cp.version))
-      }.getOrElse(segment)
+      amtCheckpointProviderForPostCommitSnapshot
+        .map(trimLogSegmentToAMTCheckpoint(segment, _)).getOrElse(segment)
     } else {
       val latestCheckpointProvider =
         Seq(preCommitLogSegment.checkpointProvider, oldCheckpointProvider).maxBy(_.version)
@@ -1038,16 +1111,29 @@ trait SnapshotManagement { self: DeltaLog =>
     // isCheckpointFile / isCompactedDeltaFile / isDeltaFile, otherwise it fails classifying it.
     val checkpointTopLevelFiles =
       oldLogSegment.checkpointProvider.topLevelFiles.filter(isCheckpointFile)
+    // Collect the compacted and non-compacted deltas from the old log segment. The result should be
+    // identical to a listing within this window, which is sorted by the file name.
+    // In `getLogSegmentForVersion`, `oldLogSegment.deltaAtCheckpointVersionOpt` will be filtered
+    // out from the final field `deltas` of the returned segment, so the LogSegment structure is
+    // still maintained (checkpoint + deltas **after** checkpoint). It still needs to be supplied as
+    // part of `allFiles` though, because it needs to be reused as the `deltaAtCheckpointVersionOpt`
+    // of the returned segment when the checkpoint provider remains unchanged.
+    val deltasAndCompactedDeltas = oldLogSegment.deltaAtCheckpointVersionOpt.toSeq ++
+      (oldLogSegment.deltas ++ oldLogSegment.nonCompactedDeltasOpt.getOrElse(Seq.empty))
+        .distinct
+        .sortBy(_.getPath.getName)
     val allFiles = (
       checkpointTopLevelFiles ++
-        oldLogSegment.deltas ++
+        deltasAndCompactedDeltas ++
         newFiles
       ).toArray
     val lastCheckpointInfo = Option.empty[LastCheckpointInfo]
     val newLogSegment = getLogSegmentForVersion(
       versionToLoad = None,
       files = Some(allFiles),
-      validateLogSegmentWithoutCompactedDeltas = false,
+      // If the old segment's non-compacted deltas are defined, the deltas in `allFiles` will be
+      // continuous without gaps, and hence validatable.
+      validateLogSegmentWithoutCompactedDeltas = oldLogSegment.nonCompactedDeltasOpt.isDefined,
       tableCommitCoordinatorClientOpt = tableCommitCoordinatorClientOpt,
       catalogTableOpt = catalogTableOpt,
       lastCheckpointInfo = lastCheckpointInfo,
@@ -1242,12 +1328,12 @@ trait SnapshotManagement { self: DeltaLog =>
       newSnapshot.tableCommitCoordinatorClientOpt.exists { newStore =>
         initialTableCommitCoordinatorClient.forall(!_.semanticsEquals(newStore))
       }
-    // If the snapshot is catalog owned and if this call site is invoked from initial snapshot
-    // creation, we can only identify that this is CatalogOwned table after reading it from
-    // filesystem. In this case, now we know that this is CatalogOwned table, do another read to get
-    // the commits from the catalog's commit-coordinator.
+    // If the snapshot is catalog managed and if this call site is invoked from initial snapshot
+    // creation, we can only identify that this is CatalogManaged table after reading it from
+    // filesystem. In this case, now we know that this is CatalogManaged table, do another read to
+    // get the commits from the catalog's commit-coordinator.
     val needToReadSnapshotUsingCatalogCommitCoordinator =
-      newSnapshot.isCatalogOwned && initialTableCommitCoordinatorClient.isEmpty
+      newSnapshot.isCatalogManaged && initialTableCommitCoordinatorClient.isEmpty
     if (usedStaleCommitCoordinator || needToReadSnapshotUsingCatalogCommitCoordinator) {
       val commitCoordinatorOpt =
         populateCommitCoordinator(spark, catalogTableOpt, newSnapshot)
@@ -1402,7 +1488,8 @@ trait SnapshotManagement { self: DeltaLog =>
       newChecksumOpt: Option[VersionChecksum],
       tableCommitCoordinatorClientOpt: Option[TableCommitCoordinatorClient],
       catalogTableOpt: Option[CatalogTable],
-      committedVersion: Long): Snapshot = {
+      committedVersion: Long,
+      shouldReconcileAMTCheckpointProvider: Boolean): Snapshot = {
     logInfo(
       log"Creating a new snapshot v${MDC(DeltaLogKeys.VERSION, initSegment.version)} " +
         log"for commit version ${MDC(DeltaLogKeys.VERSION2, committedVersion)}")
@@ -1424,7 +1511,7 @@ trait SnapshotManagement { self: DeltaLog =>
         catalogTableOpt,
         checksumOpt,
         // The AMT checkpoint provider installed here comes from the commit and is authoritative.
-        shouldReconcileAMTCheckpointProvider = false)
+        shouldReconcileAMTCheckpointProvider)
     }
 
     var newSnapshot = createSnapshotWithCrc(snapChecksumOpt)
@@ -1477,16 +1564,19 @@ trait SnapshotManagement { self: DeltaLog =>
    *
    * @param committedVersion the version that was committed
    * @param commit information about the commit file.
-   * @param newChecksumOpt the checksum for the new commit, if available.
-   *                       Usually None, since the commit would have just finished.
+   * @param newChecksumOpt the checksum for the new commit, if available. Typically computed
+   *                       incrementally during commit.
    * @param preCommitLogSegment the log segment of the table prior to commit
    * @param catalogTableOpt the current catalog table
-   * @param amtCheckpointOpt the inline Checkpoint action emitted with this commit, if any for AMT
-   *                      tables. When present, it is installed in the underlying post-commit
-   *                      snapshot as it must be the latest checkpoint in the commit range
-   *                      [0, committedVersion]. None otherwise.
+   * @param amtCheckpointProviderForPostCommitSnapshot the authoritative AMT checkpoint provider to
+   *                                                   install on the post-commit snapshot. When
+   *                                                   empty on an AMT table, the post-commit
+   *                                                   snapshot reconciles its provider with the
+   *                                                   last manifest commit. Must be empty on an
+   *                                                   idempotent retry.
    * @param isIdempotentRetry when true, this is an idempotent retry of a commit that already
-   *                          landed
+   *                          landed; `amtCheckpointProviderForPostCommitSnapshot` must then be
+   *                          empty
    */
   def updateAfterCommit(
       committedVersion: Long,
@@ -1494,8 +1584,16 @@ trait SnapshotManagement { self: DeltaLog =>
       newChecksumOpt: Option[VersionChecksum],
       preCommitLogSegment: LogSegment,
       catalogTableOpt: Option[CatalogTable],
-      amtCheckpointWrittenInCommitOpt: Option[Checkpoint] = None,
-      isIdempotentRetry: Boolean = false): Snapshot = {
+      amtCheckpointProviderForPostCommitSnapshot: Option[AMTCheckpointProvider] = None,
+      isIdempotentRetry: Boolean = false
+  ): Snapshot = {
+    // An idempotent retry reuses the pre-commit log segment, which is not AMT aware, so its
+    // post-commit snapshot always reconciles the AMT provider and a supplied one is never used.
+    if (isIdempotentRetry && amtCheckpointProviderForPostCommitSnapshot.isDefined) {
+      throw SparkException.internalError(
+        "An idempotent retry must not supply an AMT checkpoint provider for the post-commit " +
+          "snapshot.")
+    }
     var previousSnapshot: Snapshot = null
     recordDeltaOperation(this, "delta.log.updateAfterCommit") {
       val updatedSnapshot = withSnapshotLockInterruptibly {
@@ -1506,12 +1604,10 @@ trait SnapshotManagement { self: DeltaLog =>
         val commitCoordinatorOpt = populateCommitCoordinator(
           spark, catalogTableOpt, previousSnapshot
         )
-        val amtCheckpointProviderOpt = amtCheckpointWrittenInCommitOpt.map(
-          AMTCheckpointProvider.fromCheckpoint(this, _, committedVersion))
         val segment = if (isIdempotentRetry) {
           // The commit already landed and the preCommitLogSegment has been advanced to a
           // segment at  >= committedVersion by conflict checking, so it is already the
-          // post-commit segment.
+          // post-commit segment. This log segment is not AMT aware and must be reconciled later.
           preCommitLogSegment
         } else {
           val commit = commitOpt.getOrElse {
@@ -1531,7 +1627,7 @@ trait SnapshotManagement { self: DeltaLog =>
             commitCoordinatorOpt,
             catalogTableOpt,
             previousSnapshot.checkpointProvider,
-            amtCheckpointProviderOpt = amtCheckpointProviderOpt)
+            amtCheckpointProviderForPostCommitSnapshot)
           var fetched = fetchSegment()
           while (attempt < maxRetries && fetched.version < committedVersion) {
             val backoffMs = math.min(30.seconds.toMillis, 1000L << attempt)
@@ -1561,12 +1657,18 @@ trait SnapshotManagement { self: DeltaLog =>
           throw DeltaErrors.invalidCommittedVersion(committedVersion, segment.version)
         }
 
+        // A supplied provider is the latest checkpoint through committedVersion; without one
+        // (always the case on an idempotent retry) the provider is reconciled.
+        val shouldReconcileAMTCheckpointProvider =
+          AMTUtils.amtSupported(previousSnapshot.protocol, isPreviewCompatible = true) &&
+          amtCheckpointProviderForPostCommitSnapshot.isEmpty
         val newSnapshot = createSnapshotAfterCommit(
           segment,
           newChecksumOpt,
           commitCoordinatorOpt,
           catalogTableOpt,
-          committedVersion)
+          committedVersion,
+          shouldReconcileAMTCheckpointProvider)
         installSnapshot(newSnapshot, updateTimestamp)
       }
       logMetadataTableIdChange(previousSnapshot, updatedSnapshot)
@@ -1638,6 +1740,12 @@ trait SnapshotManagement { self: DeltaLog =>
       case Some(checkpointProvider) if checkpointProvider.version <= version =>
         // Prefer the last checkpoint provider hint, because it doesn't require any I/O to use.
         None -> Some(checkpointProvider)
+      // For AMT tables, we can avoid the blind backward listing to find the latest checkpoint,
+      // because we have the precise pointer to the last manifest commit as of the target version.
+      // We assume that there is no AMT upgrade/downgrade for now, and if the upper-bound snapshot
+      // is AMT-enabled, then the target version is also AMT-enabled.
+      case _ if AMTUtils.amtEnabled(upperBoundSnapshot, isPreviewCompatible = true) =>
+        computeLastCheckpointHintsForAMT(version, upperBoundSnapshot)
       case _ =>
         val lastCheckpointInfoForListing = lastCheckpointHint
             .filter(_.version <= version)
@@ -1707,12 +1815,14 @@ trait SnapshotManagement { self: DeltaLog =>
     }
   }
 
-  // Populate commit coordinator using catalogOpt if the snapshot is catalog owned.
+  // Populate commit coordinator using catalogOpt if the snapshot is catalog managed.
   protected def populateCommitCoordinator(
-    spark: SparkSession, catalogTableOpt: Option[CatalogTable], snapshot: Snapshot)
-  : Option[TableCommitCoordinatorClient] = {
-    if (snapshot.isCatalogOwned) {
-      CatalogOwnedTableUtils.populateTableCommitCoordinatorFromCatalog(
+      spark: SparkSession,
+      catalogTableOpt: Option[CatalogTable],
+      snapshot: Snapshot
+  ): Option[TableCommitCoordinatorClient] = {
+    if (snapshot.isCatalogManaged) {
+      CatalogManagedTableUtils.populateTableCommitCoordinatorFromCatalog(
         spark,
         catalogTableOpt,
         snapshot
@@ -1813,6 +1923,7 @@ object SnapshotManagement extends DeltaLogging {
     oldLogSegment.copy(
       version = committedVersion,
       deltas = oldLogSegment.deltas :+ commitFileStatus,
+      nonCompactedDeltasOpt = oldLogSegment.nonCompactedDeltasOpt.map(_ :+ commitFileStatus),
       lastCommitFileModificationTimestamp = commitFileStatus.getModificationTime)
   }
 }
@@ -1861,7 +1972,13 @@ object SerializableFileStatus {
  *
  * @param logPath The path to the _delta_log directory
  * @param version The Snapshot version to generate
- * @param deltas The delta commit files (.json) to read
+ * @param deltas The delta commit files (.json) to read; may include compacted deltas.
+ * @param nonCompactedDeltasOpt The full list of non-compacted delta commit files, if known. When
+ *                              provided, it must represent all the individual delta files in range
+ *                              [checkpointProvider.version + 1, version].
+ * @param deltaAtCheckpointVersionOpt The commit file at checkpoint version, maybe unbackfilled
+ *                                    for AMT tables. Tracked separately for filename resolution.
+ *                                    Absent when the checkpoint provider is empty with version -1.
  * @param checkpointProvider provider to give information about Checkpoint files.
  * @param lastCommitFileModificationTimestamp The "unadjusted" file modification timestamp of the
  *          last commit within this segment. By unadjusted, we mean that the commit timestamps may
@@ -1871,8 +1988,10 @@ case class LogSegment(
     logPath: Path,
     version: Long,
     deltas: Seq[FileStatus],
+    nonCompactedDeltasOpt: Option[Seq[FileStatus]],
+    deltaAtCheckpointVersionOpt: Option[FileStatus],
     checkpointProvider: UninitializedCheckpointProvider,
-    lastCommitFileModificationTimestamp: Long) {
+    lastCommitFileModificationTimestamp: Long) extends DeltaLogging {
 
   override def hashCode(): Int =
     logPath.hashCode() * 31 + (lastCommitFileModificationTimestamp % 10000).toInt
@@ -1912,12 +2031,108 @@ case class LogSegment(
       }
   }
 
-  private[delta] lazy val lastBackfilledVersionInSegment =
+  private[delta] lazy val lastBackfilledVersionInSegment: Long =
     // This works if the last backfilled file is a minor-compaction, because
     // FileNames.getFileVersion returns the minor-compaction end version,
     // which correctly initializes the lastBackfilledVersionInSegment.
     CoordinatedCommitsUtils.getLastBackfilledFile(deltas).map(getFileVersion)
-      .getOrElse(checkpointProvider.version)
+      // All files are unbackfilled after the checkpoint version. For AMT tables, the file at the
+      // checkpoint version may or may not have been backfilled, hence the following match cases.
+      .getOrElse {
+        (checkpointProvider.version, deltaAtCheckpointVersionOpt) match {
+          // `deltaAtCheckpointVersionOpt` can only be None when the checkpoint provider is empty
+          // with version -1, and no corresponding delta file exists.
+          // The last backfilled version is still the checkpoint version.
+          case (cpVersion, None) => cpVersion
+
+          case (-1, Some(delta)) =>
+            throw new IllegalStateException(s"Unexpected delta file for empty checkpoint: $delta.")
+
+          case (0, Some(delta)) if isUnbackfilledDeltaFile(delta) =>
+            // Commit-0 must go through filesystem and can never be unbackfilled.
+            throw new IllegalStateException(s"Unexpected unbackfilled delta file at v0: $delta.")
+
+          case (cpVersion, Some(delta)) if isBackfilledDeltaFile(delta) => cpVersion
+          case (cpVersion, Some(delta)) if isUnbackfilledDeltaFile(delta) => cpVersion - 1
+
+          case (cpVersion, Some(file)) =>
+            throw new IllegalStateException(
+              s"Unexpected deltaAtCheckpointVersionOpt for checkpoint version $cpVersion: $file."
+            )
+        }
+      }
+
+  /**
+   * Returns the unbackfilled commits in the [[LogSegment]]. Presumptions:
+   *  - All commits before the checkpoint version (exclusive) must already be backfilled.
+   *  - For non-AMT tables, the commit at the checkpoint version itself must also be backfilled.
+   *  - For AMT tables, the commit at the checkpoint version may still be unbackfilled.
+   */
+  lazy val unbackfilledDeltas: Seq[(FileStatus, Long, String)] =
+    // If `deltas` contains a compacted delta [X...Y], then every commit up to Y must be backfilled.
+    // (guaranteed by minor-compaction hook), so collecting from `deltas` is sufficient.
+    // If `deltas` contains no compacted deltas, then for AMT tables, `deltaAtCheckpointVersionOpt`
+    // (must be defined for AMT tables) might still be unbackfilled, so we collect from it as well.
+    (deltaAtCheckpointVersionOpt.toSeq ++ deltas).collect {
+      case UnbackfilledDeltaFile(file, version, uuid) => (file, version, uuid)
+    }
+
+  // Override the case-class toString so logging a LogSegment cannot OOM the driver: the generated
+  // toString expands the full deltas / nonCompactedDeltasOpt collections, which can be very large.
+  // The per-element rendering matches the generated toString (each file's FileStatus); only the
+  // number of files is capped. See [[LogSegment.truncatedDeltaString]].
+  override def toString: String = {
+    def renderDeltas(files: Seq[FileStatus]): String =
+      LogSegment.truncatedDeltaString(files)(_.toString)
+    val nonCompactedDeltasStr =
+      nonCompactedDeltasOpt.map(files => s"Some(${renderDeltas(files)})").getOrElse("None")
+    val deltaAtCheckpointStr = deltaAtCheckpointVersionOpt.map(_.getPath.toString).getOrElse("None")
+    s"LogSegment($logPath, $version, ${renderDeltas(deltas)}, $nonCompactedDeltasStr, " +
+      s"$deltaAtCheckpointStr, $checkpointProvider, $lastCommitFileModificationTimestamp)"
+  }
+
+  private def assertAMTInvariants(): Unit = {
+    deltaAtCheckpointVersionOpt.foreach { delta =>
+      val deltaFileVersion = deltaVersion(delta)
+      deltaAssert(
+        check = deltaFileVersion == checkpointProvider.version,
+        name = AMTUsageLogs.DELTA_AT_CHECKPOINT_VERSION_MISMATCH,
+        msg = s"deltaAtCheckpointVersionOpt must correspond to the checkpoint version " +
+          s"${checkpointProvider.version}, but got ${delta.getPath}.",
+        data = Map(
+          "logPath" -> logPath.toString,
+          "version" -> version,
+          "checkpointVersion" -> checkpointProvider.version,
+          "checkpointProviderType" -> checkpointProvider.getClass.getSimpleName,
+          "numNonCompactedDeltas" -> nonCompactedDeltasOpt.map(_.size),
+          "deltaVersion" -> deltaFileVersion),
+        path = Some(logPath)
+      )
+    }
+    // Full coverage validation parses every delta filename, so keep it off the production path.
+    if (DeltaUtils.isTesting) {
+      nonCompactedDeltasOpt.foreach { nonCompactedDeltas =>
+        if (nonCompactedDeltas.exists(!isDeltaFile(_))) {
+          throw new IllegalArgumentException(
+            "nonCompactedDeltasOpt must contain only non-compacted delta files, but got " +
+              s"${nonCompactedDeltas.map(_.getPath.getName)}.")
+        }
+        val actualVersions = nonCompactedDeltas.map(deltaVersion).toList
+        val expectedVersions = ((checkpointProvider.version + 1) to version).toList
+        if (actualVersions != expectedVersions) {
+          throw new IllegalArgumentException(
+            s"Expected nonCompactedDeltasOpt to be $expectedVersions, but got $actualVersions.")
+        }
+      }
+    }
+  }
+
+  AMTUtils.runInvariantsSafely(
+      checkName = "LogSegment.assertAMTInvariants",
+      deltaLog = None,
+      logPath = logPath) {
+    assertAMTInvariants()
+  }
 }
 
 /** Exception thrown When [[TableCommitCoordinatorClient.getCommits]] fails due to any reason. */
@@ -1929,10 +2144,19 @@ object LogSegment {
       logPath: Path,
       version: Long,
       deltas: Seq[FileStatus],
+      nonCompactedDeltasOpt: Option[Seq[FileStatus]],
+      deltaAtCheckpointVersionOpt: Option[FileStatus],
       checkpointProviderOpt: Option[UninitializedCheckpointProvider],
       lastCommitTimestamp: Long): LogSegment = {
     val checkpointProvider = checkpointProviderOpt.getOrElse(EmptyCheckpointProvider)
-    LogSegment(logPath, version, deltas, checkpointProvider, lastCommitTimestamp)
+    LogSegment(
+      logPath,
+      version,
+      deltas,
+      nonCompactedDeltasOpt,
+      deltaAtCheckpointVersionOpt,
+      checkpointProvider,
+      lastCommitTimestamp)
   }
 
   /** The LogSegment for an empty transaction log directory. */
@@ -1940,6 +2164,30 @@ object LogSegment {
     logPath = path,
     version = -1L,
     deltas = Nil,
+    nonCompactedDeltasOpt = Some(Nil),
+    deltaAtCheckpointVersionOpt = None,
     checkpointProviderOpt = None,
     lastCommitTimestamp = -1L)
+
+  /**
+   * Renders `elems` for a log/error message, keeping at most
+   * [[DeltaSQLConf.DELTA_LOG_SEGMENT_DELTAS_TO_STRING_LIMIT]] entries. Rendering every element of a
+   * very large collection can materialize a huge string and OOM the driver, so only the retained
+   * entries are stringified; this is safe to call on an arbitrarily large collection.
+   */
+  private[delta] def truncatedDeltaString[T](elems: Seq[T])(render: T => String): String = {
+    val truncationThresholdKey = DeltaSQLConf.DELTA_LOG_SEGMENT_DELTAS_TO_STRING_LIMIT
+    val truncationThreshold = SparkSession.getActiveSession
+      .map(_.sessionState.conf.getConf(truncationThresholdKey))
+      .getOrElse(truncationThresholdKey.defaultValue.get)
+    val size = elems.size
+    // -1 (or any negative value) disables truncation; otherwise the threshold is below `size`
+    // here, so it fits in an Int for `take`.
+    if (truncationThreshold >= 0 && size > truncationThreshold) {
+      elems.iterator.take(truncationThreshold.toInt).map(render)
+        .mkString("[", ", ", s", ... (${size - truncationThreshold} of $size deltas omitted)]")
+    } else {
+      elems.iterator.map(render).mkString("[", ", ", "]")
+    }
+  }
 }
