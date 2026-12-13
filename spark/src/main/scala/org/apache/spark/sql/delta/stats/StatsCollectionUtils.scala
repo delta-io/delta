@@ -94,6 +94,8 @@ object StatsCollectionUtils
     val skipFloatingPointStats =
       spark.sessionState.conf.getConf(
         DeltaSQLConf.DELTA_COLLECT_STATS_SKIP_FLOATING_POINT_FROM_FOOTER)
+    val unsignedIntFooterStatsFix = spark.sessionState.conf.getConf(
+      DeltaSQLConf.DELTA_COLLECT_STATS_UNSIGNED_INT_FOOTER_FIX_ENABLED)
 
     val statsCollector = StatsCollector(
       snapshot.columnMappingMode,
@@ -102,7 +104,8 @@ object StatsCollectionUtils
       parquetRebaseMode,
       ignoreMissingStats,
       Some(stringTruncateLength),
-      skipFloatingPointStats)
+      skipFloatingPointStats,
+      unsignedIntFooterStatsFix)
 
     val serializableConf = new SerializableConfiguration(conf)
     val broadcastConf = spark.sparkContext.broadcast(serializableConf)
@@ -238,6 +241,8 @@ object ParallelFetchPool {
  * @param stringTruncateLength The optional max length of string stats to be truncated into.
  * @param skipFloatingPointStats When true, drop float/double min/max for writers that may exclude
  *                               NaN from footer stats (see writerIncludesNaNInFloatingPointStats).
+ * @param unsignedIntFooterStatsFix When true, read unsigned Parquet integer min/max as unsigned;
+ *                                  when false, read them as signed (the old, wrong behavior).
  *
  * Scala Example:
  * {{{
@@ -267,7 +272,8 @@ abstract class StatsCollector(
     parquetRebaseMode: String,
     ignoreMissingStats: Boolean,
     stringTruncateLength: Option[Int],
-    skipFloatingPointStats: Boolean)
+    skipFloatingPointStats: Boolean,
+    unsignedIntFooterStatsFix: Boolean)
   extends Serializable
 {
 
@@ -495,6 +501,13 @@ abstract class StatsCollector(
     val columnMetadata = blocks.head.getColumns.get(index)
     val primitiveType = columnMetadata.getPrimitiveType
     val logicalType = primitiveType.getLogicalTypeAnnotation
+    // Footers keep unsigned ints as raw bits: compare and widen them as unsigned, like Spark's
+    // Parquet reader does (unsignedIntFooterStatsFix = false keeps the old signed reading).
+    val unsignedBitWidth = logicalType match {
+      case intType: IntLogicalTypeAnnotation if !intType.isSigned => intType.getBitWidth
+      case _ => 0
+    }
+    val readAsUnsigned = unsignedIntFooterStatsFix && unsignedBitWidth > 0
     // None is recorded as null, which the read side treats as missing and keeps the file.
     if (dropFloatingPointStats &&
         (primitiveType.getPrimitiveTypeName == PrimitiveType.PrimitiveTypeName.FLOAT ||
@@ -523,7 +536,13 @@ abstract class StatsCollector(
         if (aggregatedValue == None) {
           aggregatedValue = currentValue
         } else {
-          val compareResult = currentValue.asInstanceOf[Comparable[Any]].compareTo(aggregatedValue)
+          val compareResult = (currentValue, aggregatedValue) match {
+            case (current: Integer, aggregated: Integer) if readAsUnsigned =>
+              Integer.compareUnsigned(current, aggregated)
+            case (current: java.lang.Long, aggregated: java.lang.Long) if readAsUnsigned =>
+              java.lang.Long.compareUnsigned(current, aggregated)
+            case _ => currentValue.asInstanceOf[Comparable[Any]].compareTo(aggregatedValue)
+          }
           if ((isMax && compareResult > 0) || (!isMax && compareResult < 0)) {
             aggregatedValue = currentValue
           }
@@ -560,12 +579,18 @@ abstract class StatsCollector(
       // Byte, Short, Integer and Long
       case intValue @ (_: Integer | _: java.lang.Long)
         if logicalType.isInstanceOf[IntLogicalTypeAnnotation] =>
-          logicalType.asInstanceOf[IntLogicalTypeAnnotation].getBitWidth match {
-            case 8 => intValue.asInstanceOf[Int].toByte
-            case 16 => intValue.asInstanceOf[Int].toShort
-            case 32 => intValue.asInstanceOf[Int]
-            case 64 => intValue.asInstanceOf[Long]
-            case other => throw new UnsupportedOperationException(
+          val intType = logicalType.asInstanceOf[IntLogicalTypeAnnotation]
+          // Unsigned types widen to the type Spark reads them as (ParquetSchemaConverter):
+          // UINT_8 -> SHORT, UINT_16 -> INT, UINT_32 -> LONG and UINT_64 -> DECIMAL(20, 0).
+          (intType.getBitWidth, readAsUnsigned) match {
+            case (8, false) => intValue.asInstanceOf[Int].toByte
+            case (16, false) | (8, true) => intValue.asInstanceOf[Int].toShort
+            case (32, false) | (16, true) => intValue.asInstanceOf[Int]
+            case (64, false) => intValue.asInstanceOf[Long]
+            case (32, true) => Integer.toUnsignedLong(intValue.asInstanceOf[Int])
+            case (64, true) =>
+              new java.math.BigDecimal(java.lang.Long.toUnsignedString(intValue.asInstanceOf[Long]))
+            case (other, _) => throw new UnsupportedOperationException(
               s"max/min stats is not supported for $other-bits Integer: ${columnMetadata.getPath}")
           }
       // Decimal
@@ -616,16 +641,17 @@ object StatsCollector {
       parquetRebaseMode: String,
       ignoreMissingStats: Boolean = true,
       stringTruncateLength: Option[Int] = None,
-      skipFloatingPointStats: Boolean = false): StatsCollector = {
+      skipFloatingPointStats: Boolean = false,
+      unsignedIntFooterStatsFix: Boolean = true): StatsCollector = {
     columnMappingMode match {
       case NoMapping | NameMapping =>
         StatsCollectorNameMapping(
           dataSchema, statsSchema, parquetRebaseMode, ignoreMissingStats, stringTruncateLength,
-          skipFloatingPointStats)
+          skipFloatingPointStats, unsignedIntFooterStatsFix)
       case IdMapping =>
         StatsCollectorIdMapping(
           dataSchema, statsSchema, parquetRebaseMode, ignoreMissingStats, stringTruncateLength,
-          skipFloatingPointStats)
+          skipFloatingPointStats, unsignedIntFooterStatsFix)
       case _ =>
         throw new UnsupportedOperationException(
           s"$columnMappingMode mapping is currently not supported")
@@ -638,10 +664,11 @@ object StatsCollector {
       parquetRebaseMode: String,
       ignoreMissingStats: Boolean,
       stringTruncateLength: Option[Int],
-      skipFloatingPointStats: Boolean)
+      skipFloatingPointStats: Boolean,
+      unsignedIntFooterStatsFix: Boolean)
     extends StatsCollector(
       dataSchema, statsSchema, parquetRebaseMode, ignoreMissingStats, stringTruncateLength,
-      skipFloatingPointStats) {
+      skipFloatingPointStats, unsignedIntFooterStatsFix) {
 
     /**
      * Maps schema physical field path to parquet metadata column index via parquet metadata column
@@ -735,10 +762,11 @@ object StatsCollector {
       parquetRebaseMode: String,
       ignoreMissingStats: Boolean,
       stringTruncateLength: Option[Int],
-      skipFloatingPointStats: Boolean)
+      skipFloatingPointStats: Boolean,
+      unsignedIntFooterStatsFix: Boolean)
     extends StatsCollector(
       dataSchema, statsSchema, parquetRebaseMode, ignoreMissingStats, stringTruncateLength,
-      skipFloatingPointStats) {
+      skipFloatingPointStats, unsignedIntFooterStatsFix) {
 
     // Define a FieldId type to better disambiguate between ids and indices in the code
     type FieldId = Int
