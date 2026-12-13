@@ -21,6 +21,10 @@ import java.net.SocketTimeoutException
 import java.util.UUID
 import java.util.concurrent.TimeUnit.NANOSECONDS
 
+import scala.concurrent.duration.Duration
+import scala.util.Try
+import scala.util.control.NonFatal
+
 // scalastyle:off import.ordering.noEmptyLine
 import org.apache.spark.sql.delta.{Checkpoints, DataFrameUtils, DeltaLog, RowId, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddFile, Checkpoint, ContentRoot, DomainMetadata, Metadata, Protocol, SetTransaction}
@@ -29,6 +33,7 @@ import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.FileNames
+import org.apache.spark.sql.delta.util.threads.DeltaThreadPool
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.hadoop.mapred.{JobConf, TaskAttemptContextImpl, TaskAttemptID}
@@ -82,27 +87,35 @@ object AMTWriteHelper extends DeltaLogging {
     // stamped, so writing the leaf does not issue any new row IDs.
     val firstRowIdForNewLeaves =
       firstRowIdAfter(RowId.extractHighWatermark(readSnapshot))
-    val clusteredWrite = writeClusteredManifestTree(
+    // A full rewrite recomputes both non-content kinds from the snapshot, whose state already
+    // includes the entries of any old sidecars, and writes fresh sidecars for a spilled kind. The
+    // sidecar write may overlap the tree write.
+    val ((clusteredWrite, materializeDurationMs), nonContentWrite) = withNonContentSidecarWrite(
       spark = spark,
       deltaLog = deltaLog,
-      readSnapshot = readSnapshot,
-      hadoopConf = hadoopConf,
-      metadata = postCommitMetadata,
-      protocol = postCommitProtocol,
-      entriesPerLeaf = entriesPerLeaf,
-      contentTreeVersion = contentTreeVersion,
-      snapshotId = snapshotId,
-      firstRowIdForNewLeaves = firstRowIdForNewLeaves)
-    val materializeDurationMs = NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+      postCommitProtocol = postCommitProtocol,
+      writeVersion = contentTreeVersion,
+      txns = readSnapshot.setTransactions,
+      domainMetadata = readSnapshot.domainMetadata) {
+      val written = writeClusteredManifestTree(
+        spark = spark,
+        deltaLog = deltaLog,
+        readSnapshot = readSnapshot,
+        hadoopConf = hadoopConf,
+        metadata = postCommitMetadata,
+        protocol = postCommitProtocol,
+        entriesPerLeaf = entriesPerLeaf,
+        contentTreeVersion = contentTreeVersion,
+        snapshotId = snapshotId,
+        firstRowIdForNewLeaves = firstRowIdForNewLeaves)
+      (written, NANOSECONDS.toMillis(System.nanoTime() - startNanos))
+    }
     buildResult(
-      spark = spark,
-      deltaLog = deltaLog,
       contentTreeVersion = contentTreeVersion,
       clusteredWrite = clusteredWrite,
       postCommitProtocol = postCommitProtocol,
       postCommitMetadata = postCommitMetadata,
-      contentRootVersionDomainMetadata = readSnapshot.domainMetadata,
-      contentRootVersionSetTxns = readSnapshot.setTransactions,
+      nonContentWrite = nonContentWrite,
       trigger = trigger,
       materializeDurationMs = materializeDurationMs)
   }
@@ -113,26 +126,15 @@ object AMTWriteHelper extends DeltaLogging {
    * checkpoint action and write result.
    */
   private def buildResult(
-      spark: SparkSession,
-      deltaLog: DeltaLog,
       contentTreeVersion: Long,
       clusteredWrite: AMTClusteredWriteResult,
       postCommitProtocol: Protocol,
       postCommitMetadata: Metadata,
-      contentRootVersionDomainMetadata: Seq[DomainMetadata],
-      contentRootVersionSetTxns: Seq[SetTransaction],
+      nonContentWrite: TimedNonContentWrite,
       trigger: String,
       materializeDurationMs: Long): AMTWriteResult = {
     val contentRoot = clusteredWrite.contentRoot
-    // A full rewrite recomputes both non-content kinds from the snapshot, whose state already
-    // includes the entries of any old sidecars, and writes fresh sidecars for a spilled kind.
-    val nonContentWriteResult = writeNonContentSidecarsIfNeeded(
-      spark = spark,
-      deltaLog = deltaLog,
-      postCommitProtocol = postCommitProtocol,
-      contentRootVersion = contentTreeVersion,
-      contentRootVersionSetTxns = contentRootVersionSetTxns,
-      contentRootVersionDomainMetadata = contentRootVersionDomainMetadata)
+    val nonContentWriteResult = nonContentWrite.nonContent
     val checkpoint = Checkpoint(
       version = contentTreeVersion,
       contentRoot = contentRoot,
@@ -152,7 +154,7 @@ object AMTWriteHelper extends DeltaLogging {
       numSetTransactions = nonContentWriteResult.numSetTransactions,
       numDomainMetadata = nonContentWriteResult.numDomainMetadata,
       incrementalWriteMetrics = None)
-      .withNonContentSidecarMetrics(nonContentWriteResult)
+      .withNonContentSidecarMetrics(nonContentWriteResult, nonContentWrite.writeDurationMs)
     AMTWriteResult(
       contentRootVersion = contentTreeVersion,
       checkpoint = checkpoint,
@@ -186,7 +188,7 @@ object AMTWriteHelper extends DeltaLogging {
       : AMTNonContentWriteResult = {
     // Non-content sidecars are not written for PrPr tables (adaptiveMetadata-preview), as older
     // releases have no read support for them.
-    if (AMTUtils.amtSupported(postCommitProtocol, isPreviewCompatible = false)) {
+    if (writesNonContentSidecars(postCommitProtocol)) {
       AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
         spark = spark,
         deltaLog = deltaLog,
@@ -207,6 +209,106 @@ object AMTWriteHelper extends DeltaLogging {
         sidecars = Seq.empty,
         metrics = AMTNonContentSidecarMetrics.none)
     }
+  }
+
+  /** Whether a table with `protocol` may write non-content sidecars (adaptiveMetadata-dev). */
+  private def writesNonContentSidecars(protocol: Protocol): Boolean =
+    AMTUtils.amtSupported(protocol, isPreviewCompatible = false)
+
+  private[amt] case class TimedNonContentWrite(
+      nonContent: AMTNonContentWriteResult, writeDurationMs: Long)
+
+  /**
+   * The threads that write the non-content sidecars of AMT manifest commits while the committing
+   * threads write the content manifest trees (see [[withNonContentSidecarWrite]]). A commit uses
+   * at most one of them; when all are busy, a commit writes its sidecars on the committing thread.
+   */
+  private[amt] lazy val nonContentSidecarWritePool = {
+    DeltaThreadPool("delta-amt-sidecar-write", 8)
+  }
+
+  /**
+   * Runs `writeContentTree`, which writes the content manifest tree of a manifest commit at
+   * `writeVersion`, and the non-content sidecar write of that commit (see
+   * [[writeNonContentSidecarsIfNeeded]]), and returns both results.
+   *
+   * Based on the Spark confs, both writes are done in parallel. A commit that writes no new
+   * sidecar (every kind stays inline or is reused), or that finds every thread of the sidecar
+   * write pool busy, does both on the committing thread.
+   */
+  private[amt] def withNonContentSidecarWrite[T](
+      spark: SparkSession,
+      deltaLog: DeltaLog,
+      postCommitProtocol: Protocol,
+      writeVersion: Long,
+      txns: Seq[SetTransaction],
+      domainMetadata: Seq[DomainMetadata],
+      reusePlan: AMTNonContentSidecarReusePlan = AMTNonContentSidecarReusePlan.none)(
+      writeContentTree: => T): (T, TimedNonContentWrite) = {
+    def writeNonContent(): TimedNonContentWrite = {
+      val startNanos = System.nanoTime()
+      val nonContent = writeNonContentSidecarsIfNeeded(
+        spark = spark,
+        deltaLog = deltaLog,
+        postCommitProtocol = postCommitProtocol,
+        contentRootVersion = writeVersion,
+        contentRootVersionSetTxns = txns,
+        contentRootVersionDomainMetadata = domainMetadata,
+        reusePlan = reusePlan)
+      TimedNonContentWrite(nonContent, NANOSECONDS.toMillis(System.nanoTime() - startNanos))
+    }
+    def writeTree(): T = {
+      writeContentTree
+    }
+    val conf = spark.sessionState.conf
+    // Without a new sidecar to write, the non-content write runs no Spark job, so it does not
+    // need a pool thread.
+    val writeNonContentMetadataInParallel =
+      conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_PARALLEL_WRITE_ENABLED) &&
+      writesNonContentSidecars(postCommitProtocol) &&
+      AMTNonContentSidecarWriter.writesAnySidecar(spark, txns, domainMetadata, reusePlan) &&
+      hasFreeNonContentSidecarWriteThread(deltaLog, writeVersion)
+    if (writeNonContentMetadataInParallel) {
+      // The future returns a non-fatal failure instead of throwing it: a failed
+      // NonFateSharingFuture runs its function again on the waiting thread, and a failed sidecar
+      // write must fail the commit with its own error instead of being written a second time.
+      val pendingNonContent = spark.withActive {
+        nonContentSidecarWritePool.submitNonFateSharing { _ => Try(writeNonContent()) }
+      }
+      def awaitNonContent(): Try[TimedNonContentWrite] =
+        pendingNonContent.get(Duration.Inf)
+      val treeResult = try writeTree() catch {
+        case NonFatal(treeError) =>
+          awaitNonContent().failed.foreach(treeError.addSuppressed)
+          throw treeError
+      }
+      (treeResult, awaitNonContent().get)
+    } else {
+      val treeResult = writeTree()
+      (treeResult, writeNonContent())
+    }
+  }
+
+  /**
+   * Whether the sidecar write pool has a free thread for the non-content sidecar write of AMT
+   * version `writeVersion`. When it does not, the write would wait in the queue behind other
+   * commits, so it runs on the committing thread instead, as other Delta thread pool users do
+   * when their pool is full.
+   */
+  private def hasFreeNonContentSidecarWriteThread(
+      deltaLog: DeltaLog, writeVersion: Long): Boolean = {
+    val pool = nonContentSidecarWritePool
+    val hasFreeThread = pool.getActiveCount < pool.getMaximumPoolSize
+    if (!hasFreeThread) {
+      logInfo(log"The sidecar write thread pool is full, so the non-content sidecars of AMT " +
+        log"version ${MDC(DeltaLogKeys.VERSION, writeVersion)} of " +
+        log"${MDC(DeltaLogKeys.PATH, deltaLog.logPath)} are written on the committing thread.")
+      recordDeltaEvent(
+        deltaLog,
+        opType = AMTUsageLogs.NON_CONTENT_SIDECAR_WRITE_POOL_FULL,
+        data = Map("version" -> writeVersion))
+    }
+    hasFreeThread
   }
 
   // The ContentRoot of the AMT tree `snapshot` is already backed by, if any. Used to carry forward

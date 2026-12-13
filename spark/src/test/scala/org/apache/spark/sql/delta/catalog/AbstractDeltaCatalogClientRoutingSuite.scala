@@ -28,21 +28,133 @@ import io.delta.storage.commit.uccommitcoordinator.{UCClient, UCDeltaClient, UCD
 import io.delta.storage.commit.uccommitcoordinator.UCDeltaModels.{DeltaProtocol, StagingTableInfo, TableInfo, TableType => UcTableType}
 import io.delta.storage.commit.uccommitcoordinator.exceptions.{CredentialFetchFailedException, UnsupportedTableFormatException, NoSuchTableException => StorageNoSuchTableException}
 import io.delta.storage.commit.uniform.{IcebergMetadata, UniformMetadata}
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
-import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, V1Table}
-import org.apache.spark.sql.delta.{CatalogManagedTableMaintenanceOperation, IcebergConstants}
+import org.apache.spark.sql.connector.catalog.{Identifier, SupportsWrite, Table, TableCatalog, V1Table}
+import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.connector.write.{LogicalWriteInfoImpl, V1Write}
+import org.apache.spark.sql.delta.{CatalogManagedTableMaintenanceOperation, DeltaLog, DeltaOptions, IcebergConstants}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 /**
- * Unit tests for the UC Delta API client wiring on [[AbstractDeltaCatalog]]. These verify
- * only the catalog-option / initialize plumbing and the loadTable dispatch decision; they do
- * not require a UC server.
+ * Unit tests for UC Delta API client wiring and staged write options on
+ * [[AbstractDeltaCatalog]]. These do not require a UC server.
  */
 class AbstractDeltaCatalogClientRoutingSuite extends QueryTest with DeltaSQLCommandTest {
+
+  test("staged V1 overwrite keeps UC filesystem options alongside the writer marker") {
+    val marker = "__v1_save_as_table_overwrite"
+    val credentialProvider = "fs.s3a.aws.credentials.provider"
+    val merged = AbstractDeltaCatalog.mergeStagedWriteOptions(
+      writeOptions = Map(marker -> "true", "compression" -> "zstd"),
+      sqlWriteOptions = Map(
+        credentialProvider -> "catalog.provider",
+        "fs.s3a.session.token" -> "catalog-token",
+        "COMPRESSION" -> "snappy",
+        "mergeSchema" -> "true"),
+      isUnityCatalog = true)
+
+    assert(merged(marker) == "true")
+    assert(merged(credentialProvider) == "catalog.provider")
+    assert(merged("fs.s3a.session.token") == "catalog-token")
+    assert(merged("compression") == "zstd")
+    assert(!merged.contains("COMPRESSION"))
+    assert(!merged.contains("mergeSchema"))
+  }
+
+  test("writer filesystem options win collisions with UC options") {
+    val credentialProvider = "fs.s3a.aws.credentials.provider"
+    val merged = AbstractDeltaCatalog.mergeStagedWriteOptions(
+      writeOptions = Map(credentialProvider -> "writer.provider"),
+      sqlWriteOptions = Map(credentialProvider -> "catalog.provider"),
+      isUnityCatalog = true)
+
+    assert(merged == Map(credentialProvider -> "writer.provider"))
+  }
+
+  test("uppercase catalog filesystem prefix cannot displace a usable writer option") {
+    val credentialProvider = "fs.s3a.aws.credentials.provider"
+    val merged = AbstractDeltaCatalog.mergeStagedWriteOptions(
+      writeOptions = Map(credentialProvider -> "writer.provider"),
+      sqlWriteOptions = Map("FS.S3A.AWS.CREDENTIALS.PROVIDER" -> "catalog.provider"),
+      isUnityCatalog = true)
+
+    assert(merged == Map(credentialProvider -> "writer.provider"))
+  }
+
+  test("staged V2 create or replace keeps UC options without writer options") {
+    val catalogOptions = Map(
+      "fs.s3a.aws.credentials.provider" -> "catalog.provider",
+      "compression" -> "snappy")
+    val merged = AbstractDeltaCatalog.mergeStagedWriteOptions(
+      writeOptions = Map.empty,
+      sqlWriteOptions = catalogOptions,
+      isUnityCatalog = true)
+
+    assert(merged == catalogOptions)
+  }
+
+  test("staged non-UC writes keep writer option precedence") {
+    val merged = AbstractDeltaCatalog.mergeStagedWriteOptions(
+      writeOptions = Map("fs.file.impl.disable.cache" -> "false"),
+      sqlWriteOptions = Map("fs.file.impl.disable.cache" -> "true", "mergeSchema" -> "true"),
+      isUnityCatalog = false)
+
+    assert(merged == Map("fs.file.impl.disable.cache" -> "false"))
+  }
+
+  test("staged UC write uses filesystem options without persisting credentials") {
+    withTempDir { dir =>
+      val delegate = new io.unitycatalog.spark.TestUCDelegateCatalog(
+        new Path(dir.getCanonicalPath))
+      delegate.initialize("test_uc", options())
+      val catalog = new AbstractDeltaCatalog
+      catalog.initialize("test_uc", options("deltaRestApi.enabled" -> "false"))
+      catalog.setDelegateCatalog(delegate)
+
+      val df = spark.range(1).toDF()
+      val credentialKey = "fs.unitycatalog.test.token"
+      val credentialValue = "temporary-credential"
+      val staged = catalog.stageCreateOrReplace(
+        Identifier.of(Array("default"), "staged_uc_credentials"),
+        df.schema,
+        Array.empty[Transform],
+        stageProps(
+          TableCatalog.PROP_PROVIDER -> "delta",
+          TableCatalog.PROP_LOCATION -> dir.getCanonicalPath,
+          credentialKey -> credentialValue,
+          TableCatalog.OPTION_PREFIX + credentialKey -> credentialValue))
+      val writeInfo = LogicalWriteInfoImpl(
+        "staged-uc-credentials",
+        df.schema,
+        options(DeltaOptions.IS_DATAFRAME_WRITER_V1_SAVE_AS_TABLE_OVERWRITE -> "true"))
+      val write = staged.asInstanceOf[SupportsWrite].newWriteBuilder(writeInfo).build()
+        .asInstanceOf[V1Write]
+      write.toInsertableRelation().insert(df, overwrite = true)
+
+      withSQLConf(DeltaSQLConf.DELTA_LEGACY_STORE_WRITER_OPTIONS_AS_PROPS.key -> "true") {
+        staged.commitStagedChanges()
+      }
+
+      val stagedWriteLog = DeltaLog.getOrCreateCache(spark.sessionState.conf)
+        .asMap().values().asScala.find { log =>
+          log.dataPath.toUri.getPath == dir.getCanonicalPath &&
+            log.options.get(credentialKey).contains(credentialValue)
+        }
+      assert(stagedWriteLog.exists(_.newDeltaHadoopConf().get(credentialKey) == credentialValue))
+
+      val metadata = DeltaLog.forTable(spark, new Path(dir.getCanonicalPath))
+        .update().metadata.configuration
+      assert(!metadata.contains(credentialKey))
+      assert(!delegate.savedProperties.keys.exists(_.contains(credentialKey)))
+      // The marker confirms that the legacy option-to-property path ran during the commit.
+      assert(metadata(DeltaOptions.IS_DATAFRAME_WRITER_V1_SAVE_AS_TABLE_OVERWRITE) == "true")
+    }
+  }
 
   private def options(kv: (String, String)*): CaseInsensitiveStringMap = {
     val m = new util.HashMap[String, String]()

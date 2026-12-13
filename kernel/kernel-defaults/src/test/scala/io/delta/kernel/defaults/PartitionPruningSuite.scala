@@ -17,12 +17,16 @@ package io.delta.kernel.defaults
 
 import java.math.{BigDecimal => BigDecimalJ}
 
+import scala.jdk.CollectionConverters._
+
 import io.delta.golden.GoldenTableUtils.goldenTablePath
 import io.delta.kernel.defaults.utils.{ExpressionTestUtils, TestRow, TestUtils}
-import io.delta.kernel.expressions.{Column, Literal, Predicate}
+import io.delta.kernel.expressions.{Column, Expression, In, Literal, Predicate}
 import io.delta.kernel.expressions.Literal._
 import io.delta.kernel.types._
 import io.delta.kernel.types.TimestampNTZType.TIMESTAMP_NTZ
+
+import org.apache.spark.sql.delta.DeltaLog
 
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -274,6 +278,49 @@ class PartitionPruningSuite extends AnyFunSuite with TestUtils with ExpressionTe
           filter = greaterThan(col("a"), Literal.ofInt(3)))
         checkAnswer(result, Seq(TestRow(4, "d"), TestRow(5, "e"), TestRow(6, "f")))
       }
+    }
+  }
+
+  test("partition pruning: float/double partition values -0.0 and 0.0 are equal") {
+    withTempDir { tempDir =>
+      val tablePath = tempDir.getCanonicalPath
+      spark.sql(
+        s"CREATE TABLE delta.`$tablePath` (id INT, pd DOUBLE, pf FLOAT) USING delta " +
+          "PARTITIONED BY (pd, pf)")
+      spark.sql(s"INSERT INTO delta.`$tablePath` " +
+        "VALUES (1, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT))")
+      spark.sql(s"INSERT INTO delta.`$tablePath` " +
+        "VALUES (2, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT))")
+
+      val partitionValues = DeltaLog.forTable(spark, tablePath).update().allFiles
+        .collect().map(_.partitionValues).toSet
+      assert(partitionValues === Set(
+        Map("pd" -> "-0.0", "pf" -> "-0.0"),
+        Map("pd" -> "0.0", "pf" -> "0.0")))
+
+      // SQL treats -0.0 as equal to 0.0, so both partitions match a zero filter.
+      // (kernel predicate, equivalent Spark predicate, expected ids)
+      Seq(
+        (predicate("=", col("pd"), ofDouble(0.0)), "pd = 0.0D", Seq(1, 2)),
+        (predicate(">=", col("pd"), ofDouble(0.0)), "pd >= 0.0D", Seq(1, 2)),
+        (
+          new In(col("pd"), Seq[Expression](ofDouble(0.0)).asJava),
+          "pd IN (0.0D)",
+          Seq(1, 2)),
+        (predicate(">", col("pd"), ofDouble(-0.0)), "pd > -0.0D", Seq.empty),
+        (predicate("=", col("pf"), ofFloat(0.0f)), "pf = CAST(0.0 AS FLOAT)", Seq(1, 2)))
+        .foreach { case (kernelPredicate, sparkPredicate, expectedIds) =>
+          val sparkIds = spark.sql(s"SELECT id FROM delta.`$tablePath` WHERE $sparkPredicate")
+            .collect().map(_.getInt(0)).toSeq.sorted
+          assert(sparkIds === expectedIds, s"Spark result for $sparkPredicate")
+
+          checkTable(
+            tablePath,
+            expectedAnswer = expectedIds.map(TestRow(_)),
+            readCols = Seq("id"),
+            filter = kernelPredicate,
+            expectedRemainingFilter = null)
+        }
     }
   }
 

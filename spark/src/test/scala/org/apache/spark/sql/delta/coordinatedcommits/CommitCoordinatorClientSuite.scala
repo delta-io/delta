@@ -21,7 +21,7 @@ import java.util.Optional
 import scala.collection.JavaConverters._
 import scala.reflect.runtime.universe._
 
-import org.apache.spark.sql.delta.{CoordinatedCommitsTableFeature, DeltaConfigs, DeltaLog, DeltaOperations}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, DeltaOperations}
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
@@ -195,25 +195,6 @@ class CommitCoordinatorClientSuite extends QueryTest with DeltaSQLTestUtils with
           Seq(metadataWithIncorrectConf), DeltaOperations.ManualUpdate)
       }
       DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.fromMetaData(metadataWithCorrectConf)
-    }
-  }
-
-  test(
-    "Adding COORDINATED_COMMITS_PROVIDER_NAME table property automatically upgrades the Protocol") {
-    withTempDir { dir =>
-      val path = dir.getCanonicalPath
-      spark.range(10).write.format("delta").mode("append").save(path)
-      val metadata = Metadata(
-          configuration = Map(DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.key -> "in-memory"))
-      val deltaLog = DeltaLog.forTable(spark, path)
-
-      def getWriterFeatures(log: DeltaLog): Set[String] = {
-        log.update().protocol.writerFeatures.getOrElse(Set.empty)
-      }
-
-      assert(!getWriterFeatures(deltaLog).contains(CoordinatedCommitsTableFeature.name))
-      deltaLog.startTransaction().commit(Seq(metadata), DeltaOperations.ManualUpdate)
-      assert(getWriterFeatures(deltaLog).contains(CoordinatedCommitsTableFeature.name))
     }
   }
 

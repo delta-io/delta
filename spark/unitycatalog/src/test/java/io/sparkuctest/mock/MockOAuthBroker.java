@@ -52,14 +52,14 @@ import lombok.Setter;
  * roles that would be separate parties in a real deployment:
  *
  * <ul>
- *   <li><b>Client-credentials token endpoint</b> (faces the connector): {@code POST /token} accepts
- *       the connector's plain client-credentials grant.
+ *   <li><b>Client-credentials token endpoint</b> (faces the connector): {@code POST /token/<id>}
+ *       accepts the connector's plain client-credentials grant.
  *   <li><b>OIDC identity provider</b> (faces UC): {@code GET /.well-known/openid-configuration} and
  *       {@code GET /jwks} let UC discover + trust this issuer (put it in {@code
- *       server.allowed-issuers}), and {@code /token} mints an id_token for {@link #SUBJECT} signed
- *       by this server's key.
- *   <li><b>Token-exchange client</b> (faces UC's STS): {@code /token} exchanges that id_token at
- *       UC's token-exchange endpoint for a UC-internal token, which it returns as {@code
+ *       server.allowed-issuers}), and {@code /token/<id>} mints an id_token for {@link #SUBJECT}
+ *       signed by this server's key.
+ *   <li><b>Token-exchange client</b> (faces UC's STS): {@code /token/<id>} exchanges that id_token
+ *       at UC's token-exchange endpoint for a UC-internal token, which it returns as {@code
  *       access_token}.
  * </ul>
  *
@@ -92,6 +92,10 @@ public class MockOAuthBroker {
   private RSAPublicKey publicKey;
   private Algorithm algorithm;
   private String keyId;
+  // Unique per-instance path under /token so UC's JVM-wide OAuth TokenProvider cache (keyed by
+  // oauth.uri, clientId, clientSecret) never reuses a cached token signed by an earlier suite's UC
+  // server if the OS reassigns the same ephemeral localhost port.
+  private String tokenPath;
 
   // UC base URI (ends with '/'); Must be set after the UC server starts so /token can call the
   // exchange.
@@ -111,11 +115,12 @@ public class MockOAuthBroker {
     this.publicKey = (RSAPublicKey) keyPair.getPublic();
     this.algorithm = Algorithm.RSA512(publicKey, (RSAPrivateKey) keyPair.getPrivate());
     this.keyId = UUID.randomUUID().toString();
+    this.tokenPath = "/token/" + UUID.randomUUID();
 
     server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
     server.createContext("/.well-known/openid-configuration", this::handleDiscovery);
     server.createContext("/jwks", this::handleJwks);
-    server.createContext("/token", this::handleToken);
+    server.createContext(tokenPath, this::handleToken);
     // Multithreaded (daemon) executor is required: the /token handler blocks on UC's exchange
     // call, and UC calls back into this same server for discovery + JWKS. A single-threaded
     // executor would self-deadlock. Daemon threads let the forked test JVM exit cleanly.
@@ -136,7 +141,7 @@ public class MockOAuthBroker {
   }
 
   public String tokenEndpoint() {
-    return issuer() + "/token";
+    return issuer() + tokenPath;
   }
 
   public int issuedTokenCount() {
@@ -185,10 +190,10 @@ public class MockOAuthBroker {
   }
 
   /**
-   * Token endpoint ({@code POST /token}): handles the client-credentials grant. On valid client
-   * authentication it returns an OAuth 2.0 access-token response (RFC 6749 section 5.1) whose
-   * {@code access_token} is a UC-internal token; on invalid client credentials it returns a 401
-   * {@code invalid_client} error (RFC 6749 section 5.2).
+   * Token endpoint ({@code POST /token/<id>}): handles the client-credentials grant. On valid
+   * client authentication it returns an OAuth 2.0 access-token response (RFC 6749 section 5.1)
+   * whose {@code access_token} is a UC-internal token; on invalid client credentials it returns a
+   * 401 {@code invalid_client} error (RFC 6749 section 5.2).
    */
   private void handleToken(HttpExchange exchange) throws IOException {
     // OAuth client_secret_basic: the connector authenticates its client-credentials grant by

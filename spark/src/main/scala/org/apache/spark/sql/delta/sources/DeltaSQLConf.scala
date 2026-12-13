@@ -783,8 +783,8 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValues(AMTBinaryJsonCompressionPolicy.VALUES)
       .createWithDefault(AMTBinaryJsonCompressionPolicy.IF_BENEFICIAL)
 
-  val AMT_BINARY_JSON_FORMAT_VERSION =
-    buildConf("amt.binaryJson.formatVersion")
+  val AMT_BINARY_JSON_Z85_FORMAT_VERSION =
+    buildConf("amt.binaryJson.z85.formatVersion")
       .internal()
       .doc("Envelope format version used to write AMT binary payloads as Z85 JSON strings. " +
         "Readers use the stored version byte, independently of this writer setting.")
@@ -830,6 +830,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .intConf
       .checkValue(_ > 0, "maxEntriesPerSidecar must be positive.")
       .createWithDefault(50000)
+
+  val AMT_NON_CONTENT_SIDECAR_PARALLEL_WRITE_ENABLED =
+    buildConf("amt.nonContentSidecar.parallelWrite.enabled")
+      .internal()
+      .doc("When enabled, an AMT manifest commit writes its non-content sidecars on a " +
+        "background thread while it writes the content manifest tree, and waits for both " +
+        "before it builds the checkpoint. When disabled, the sidecars are written after the " +
+        "content manifest tree. The checkpoint is the same either way.")
+      .booleanConf
+      .createWithDefault(true)
 
   val UNSUPPORTED_TESTING_FEATURES_ENABLED =
     buildConf("tableFeatures.dev.unsupportedTableFeatures.enabled")
@@ -2271,6 +2281,29 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .internal()
       .doc("Whether to validate that trailing commits have not gone missing " +
         "when reading data for a streaming micro-batch.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val DELTA_STREAMING_INITIAL_SNAPSHOT_MAX_FILES =
+    buildConf("streaming.initialSnapshotMaxFiles")
+      .internal()
+      .doc("Maximum number of files in the initial snapshot of a V2 streaming source. The V2 " +
+        "source collects these files on the driver, so above this limit the stream fails with " +
+        "DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE.")
+      .intConf
+      .checkValue(_ > 0, "The value of initialSnapshotMaxFiles should be positive.")
+      .createWithDefault(100000)
+
+  val STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY =
+    buildConf("streaming.cdf.admitMixedCommitsAtomically.enabled")
+      .internal()
+      .doc("When true, a rate-limited streaming CDF read puts all files of a commit that has " +
+        "both AddFile and RemoveFile actions and no AddCDCFile actions (for example, " +
+        "INSERT OVERWRITE) into one micro-batch. When false, such a commit can be split " +
+        "across micro-batches, unless another rule already admits it as one unit (for " +
+        "example, when it has deletion vectors), so a sink that applies the batches in order " +
+        "can end with wrong data. A change applies only to micro-batches that are not " +
+        "planned yet.")
       .booleanConf
       .createWithDefault(true)
 

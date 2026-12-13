@@ -104,7 +104,7 @@ class IcebergConverter
   private var asyncConverterThreadActive: Boolean = false
   private val asyncThreadLock = new Object
 
-  private[icebergShaded]var targetSnapshot: SnapshotDescriptor = _
+  private[delta] var targetSnapshot: SnapshotDescriptor = _
   /**
    * Enqueue the specified snapshot to be converted to Iceberg. This will start an async
    * job to run the conversion, unless there already is an async conversion running for
@@ -855,7 +855,7 @@ class IcebergConverter
 
           if (dataChange != fileActionsDataChange) {
             throw new IllegalStateException(
-              s"Iceberg conversion dataChange mismatch at version ${targetSnapshot.version}: " +
+              s"Iceberg conversion dataChange mismatch at version $deltaVersion: " +
                 s"commitInfo says $dataChange but file actions say $fileActionsDataChange " +
                 s"(operation=${commitInfo.map(_.operation).getOrElse("")}, " +
                 s"hasAdd=${addFiles.nonEmpty}, hasRemove=${removeFiles.nonEmpty}, " +
@@ -914,6 +914,8 @@ class IcebergConverter
               "delta.iceberg.conversion.unsupportedActions",
               data = Map(
                 "version" -> targetSnapshot.version,
+                // The commit that failed. `version` is the version the conversion runs up to.
+                "failedConversionVersion" -> deltaVersion,
                 "commitInfo" -> commitInfo.map(_.operation).getOrElse(""),
                 "hasAdd" -> addFiles.nonEmpty.toString,
                 "hasRemove" -> removeFiles.nonEmpty.toString,
@@ -924,6 +926,7 @@ class IcebergConverter
             logError(
               s"""Unsupported combination of actions for incremental conversion. Context:
                  |version -> ${targetSnapshot.version},
+                 |failedConversionVersion -> $deltaVersion,
                  |commitInfo -> ${commitInfo.map(_.operation).getOrElse("")},
                  |hasAdd -> ${addFiles.nonEmpty.toString},
                  |hasRemove -> ${removeFiles.nonEmpty.toString},
@@ -939,6 +942,8 @@ class IcebergConverter
       "delta.iceberg.conversion.convertActions",
       data = Map(
         "version" -> targetSnapshot.version,
+        // The commit converted by this call. `version` is the version the conversion runs up to.
+        "actionVersion" -> deltaVersion,
         "commitInfo" -> commitInfo.map(_.operation).getOrElse(""),
         "txnHelper" -> txnHelper.getClass.getSimpleName
       )

@@ -273,7 +273,7 @@ private[tablemanager] class CachedSnapshotManager(
       if (current != null && version == current.snapshot.version) {
         return current.snapshot
       }
-      if (isFresh(current, latestSnapshotFreshnessThreshold(), Some(version))) {
+      if (current != null && current.snapshot.version > version) {
         current.snapshot
       } else {
         withSnapshotLoadOperation("snapshot.loadVersion") {
@@ -341,11 +341,9 @@ private[tablemanager] class CachedSnapshotManager(
 
   private def isFresh(
       snapshot: CachedSnapshot,
-      requiredFreshAfter: Long,
-      requiredVersion: Option[Long] = None): Boolean =
+      requiredFreshAfter: Long): Boolean =
     snapshot != null &&
-      snapshot.validatedAtMs >= requiredFreshAfter &&
-      requiredVersion.forall(snapshot.snapshot.version >= _)
+      snapshot.validatedAtMs >= requiredFreshAfter
 
   private def withSnapshotLockInterruptibly[T](body: => T): T = {
     snapshotLock.lockInterruptibly()

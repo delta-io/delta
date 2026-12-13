@@ -189,6 +189,131 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       useDeletionVectorObjectIdentity = useDeletionVectorObjectIdentity,
       minSetTransactionRetentionTimestamp = minSetTransactionRetentionTimestamp)
 
+    // The version the tree describes: an inline commit describes itself; a deferred OPTIMIZE
+    // CHECKPOINT (no user actions) describes the last committed version (attemptVersion - 1).
+    val contentTreeVersion =
+      if (actionsToCommit.isEmpty) attemptVersion - 1 else attemptVersion
+    val firstRowIdForNewLeaves = AMTWriteHelper.firstRowIdAfter(
+      processedActions.domainMetadatas.collectFirst {
+        case RowTrackingMetadataDomain(domain) => domain.rowIdHighWaterMark
+      })
+    val newLeafTracking = AMTWriteHelper.NewLeafTracking(
+      contentTreeVersion = contentTreeVersion,
+      snapshotId = snapshotId,
+      firstRowId = firstRowIdForNewLeaves)
+
+    // Split the post-commit non-content state into inline entries and sidecars, overlapping the
+    // tree steps 2 to 5 when the parallel sidecar write is on.
+    val (tree, nonContentWrite) = AMTWriteHelper.withNonContentSidecarWrite(
+      spark = spark,
+      deltaLog = deltaLog,
+      postCommitProtocol = processedActions.postCommitProtocol,
+      writeVersion = contentTreeVersion,
+      txns = processedActions.transactions,
+      domainMetadata = processedActions.domainMetadatas,
+      reusePlan = reusePlan) {
+      writeTree(oldAMT, oldAMTVersion, processedActions, snapshotId, newLeafTracking,
+        contentTreeVersion)
+    }
+    val carriedLeafPointers = tree.carriedLeafPointers
+    val leafPositions = tree.leafPositions
+    val rootLiveEntriesToEncode = tree.rootLiveEntriesToEncode
+    val rootRemoveEntries = tree.rootRemoveEntries
+    val spilledLeafPointers = tree.spilledLeafPointers
+    val numRootRowsCopied = tree.numRootRowsCopied
+    val allLeafPointers = tree.allLeafPointers
+    val nonContent = nonContentWrite.nonContent
+
+    // ---- Step 6: generate the Checkpoint action. ----
+    // An incremental rewrite carries forward the previous tree's last-full-rewrite marker.
+    val lastFullRewriteVersion =
+      oldAMT.lastManifestCommitWithFullRewrite.getOrElse(contentTreeVersion)
+    val contentRoot = ContentRoot(
+      path = tree.writtenRoot.contentRoot.path,
+      sizeInBytes = tree.writtenRoot.contentRoot.sizeInBytes,
+      version = contentTreeVersion,
+      isIncremental = true,
+      lastManifestCommitWithFullRewrite = lastFullRewriteVersion,
+      numLeaves = allLeafPointers.size.toLong,
+      numRootEntries = tree.numRootRows.toLong)
+    val checkpoint = Checkpoint(
+      version = contentTreeVersion,
+      contentRoot = contentRoot,
+      protocol = processedActions.postCommitProtocol,
+      metaData = processedActions.postCommitMetadata,
+      domainMetadata = nonContent.inlineDomainMetadata,
+      txns = nonContent.inlineTxns,
+      sidecars = nonContent.sidecars)
+    val numOldLeavesUpdated = carriedLeafPointers.count(p =>
+      leafPositions.newMDVPositionsByLeaf.getOrElse(p.location, Set.empty[Int]).nonEmpty)
+    // Per-status breakdown over every leaf pointer in the new tree (carried + newly spilled).
+    val leavesByStatus = allLeafPointers.groupBy(_.tracking.status).map {
+      case (status, ps) => status -> ps.size
+    }
+    val numStaleDeletedLeavesDropped =
+      oldAMT.allLeafs.count(_.tracking.status == Tracking.Status.Deleted)
+    def positionCount(byLeaf: Map[String, Set[Int]]): Int = byLeaf.valuesIterator.map(_.size).sum
+    // Per-status breakdown over the new tree's root-resident DATA entries.
+    val rootEntriesToEncodeByStatus = (rootLiveEntriesToEncode ++ rootRemoveEntries)
+      .groupBy(_.tracking.status).map { case (status, es) => status -> es.size }
+    val rootEntriesByStatus = rootEntriesToEncodeByStatus.updated(Tracking.Status.Existing,
+      rootEntriesToEncodeByStatus.getOrElse(Tracking.Status.Existing, 0) + numRootRowsCopied)
+    val incrementalWriteMetrics = IncrementalAMTWriteMetrics(
+      numIntermediateCommits = intermediateLogCommits.size,
+      numOldLeavesUpdated = numOldLeavesUpdated,
+      numOldLeavesUntouched = carriedLeafPointers.size - numOldLeavesUpdated,
+      numNewLeaves = spilledLeafPointers.size,
+      numRootEntriesAddedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Added, 0),
+      numRootEntriesExistingStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Existing, 0),
+      numRootEntriesModifiedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Modified, 0),
+      numRootEntriesReplacedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Replaced, 0),
+      numRootEntriesDeletedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Deleted, 0),
+      numLeafMdvBitsAdded = positionCount(leafPositions.newMDVPositionsByLeaf),
+      numLeafDeleteCDFBitsAdded = positionCount(leafPositions.deleteCDFPositionByLeaf),
+      numLeafReplaceCDFBitsAdded = positionCount(leafPositions.replaceCDFPositionByLeaf),
+      numLeavesAddedStatus = leavesByStatus.getOrElse(Tracking.Status.Added, 0),
+      numLeavesExistingStatus = leavesByStatus.getOrElse(Tracking.Status.Existing, 0),
+      numLeavesModifiedStatus = leavesByStatus.getOrElse(Tracking.Status.Modified, 0),
+      numLeavesDeletedStatus = leavesByStatus.getOrElse(Tracking.Status.Deleted, 0),
+      numStaleDeletedLeavesDropped = numStaleDeletedLeavesDropped,
+      numRootEntriesCopiedUndecoded = numRootRowsCopied)
+    val numRootLiveDataEntries = Tracking.Status.liveEntryStatuses.toSeq
+      .map(status => rootEntriesByStatus.getOrElse(status, 0)).sum.toLong
+    val numRootTombstoneDataEntries = Tracking.Status.tombstoneEntryStatuses.toSeq
+      .map(status => rootEntriesByStatus.getOrElse(status, 0)).sum.toLong
+    val metric = SingleAMTWriteMetrics(
+      trigger = trigger,
+      // This writer only ever produces an incremental tree.
+      incremental = true,
+      materializeDurationMs = NANOSECONDS.toMillis(System.nanoTime() - startNanos),
+      contentRoot = checkpoint.contentRoot,
+      numRootLiveDataEntries = numRootLiveDataEntries,
+      numRootTombstoneDataEntries = numRootTombstoneDataEntries,
+      leaves = allLeafPointers,
+      numSetTransactions = nonContent.numSetTransactions,
+      numDomainMetadata = nonContent.numDomainMetadata,
+      incrementalWriteMetrics = Some(incrementalWriteMetrics))
+      .withNonContentSidecarMetrics(nonContent, nonContentWrite.writeDurationMs)
+      .withOldSidecarsWithoutCountTag(oldAMT.nonContentSidecars)
+    AMTWriteResult(
+      contentRootVersion = contentTreeVersion,
+      checkpoint = checkpoint,
+      rootInfo = new AMTRootInfo(allLeafPointers, tree.writtenRoot.cachedRootRows),
+      includeActionsInCommitJson = true,
+      amtWriteMetrics = metric)
+  }
+
+  /**
+   * Steps 2 to 5 of [[writeIncremental]]: writes the content manifest tree of an incremental AMT
+   * write at `contentTreeVersion` on top of `oldAMT`, and returns what the later steps need.
+   */
+  private def writeTree(
+      oldAMT: BaseAMTActionsResult,
+      oldAMTVersion: Long,
+      processedActions: ProcessedActions,
+      snapshotId: Long,
+      newLeafTracking: AMTWriteHelper.NewLeafTracking,
+      contentTreeVersion: Long): IncrementalTreeWrite = {
     // ---- Step 2: carry the old leaf pointers forward, patching MDV + CDF positions. ----
     val (carriedLeafPointers, leafPositions) =
       carryForwardLeaves(
@@ -232,19 +357,6 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
     // 3.b: CDF removals retain the latest pre-commit metadata, including window stats refreshes.
     val removeEntries = buildRootRemoveEntries(processedActions, oldAMT)
 
-    // The version the tree describes: an inline commit describes itself; a deferred OPTIMIZE
-    // CHECKPOINT (no user actions) describes the last committed version (attemptVersion - 1).
-    val contentTreeVersion =
-      if (actionsToCommit.isEmpty) attemptVersion - 1 else attemptVersion
-    val firstRowIdForNewLeaves = AMTWriteHelper.firstRowIdAfter(
-      processedActions.domainMetadatas.collectFirst {
-        case RowTrackingMetadataDomain(domain) => domain.rowIdHighWaterMark
-      })
-    val newLeafTracking = AMTWriteHelper.NewLeafTracking(
-      contentTreeVersion = contentTreeVersion,
-      snapshotId = snapshotId,
-      firstRowId = firstRowIdForNewLeaves)
-
     // ---- Step 4: spill entries into new leaves if the root would exceed the per-leaf cap. ----
     val (rootLiveFiles, rootRemoveEntries, spilledLeafPointers) =
       spillIfNeeded(liveFiles, removeEntries, carriedLeafPointers.size,
@@ -280,93 +392,9 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
         None
       },
       numPersistedRows = rootRowsToCopy.size)
-
-    // ---- Step 6: generate the Checkpoint action. ----
-    // An incremental rewrite carries forward the previous tree's last-full-rewrite marker.
-    val lastFullRewriteVersion =
-      oldAMT.lastManifestCommitWithFullRewrite.getOrElse(contentTreeVersion)
-    val contentRoot = ContentRoot(
-      path = writtenRoot.contentRoot.path,
-      sizeInBytes = writtenRoot.contentRoot.sizeInBytes,
-      version = contentTreeVersion,
-      isIncremental = true,
-      lastManifestCommitWithFullRewrite = lastFullRewriteVersion,
-      numLeaves = allLeafPointers.size.toLong,
-      numRootEntries = rootActionsToEncode.size.toLong + rootRowsToCopy.size)
-    // Split the post-commit non-content state into inline entries and sidecars.
-    val nonContent = AMTWriteHelper.writeNonContentSidecarsIfNeeded(
-      spark = spark,
-      deltaLog = deltaLog,
-      postCommitProtocol = processedActions.postCommitProtocol,
-      contentRootVersion = contentTreeVersion,
-      contentRootVersionSetTxns = processedActions.transactions,
-      contentRootVersionDomainMetadata = processedActions.domainMetadatas,
-      reusePlan = reusePlan)
-    val checkpoint = Checkpoint(
-      version = contentTreeVersion,
-      contentRoot = contentRoot,
-      protocol = processedActions.postCommitProtocol,
-      metaData = processedActions.postCommitMetadata,
-      domainMetadata = nonContent.inlineDomainMetadata,
-      txns = nonContent.inlineTxns,
-      sidecars = nonContent.sidecars)
-    val numOldLeavesUpdated = carriedLeafPointers.count(p =>
-      leafPositions.newMDVPositionsByLeaf.getOrElse(p.location, Set.empty[Int]).nonEmpty)
-    // Per-status breakdown over every leaf pointer in the new tree (carried + newly spilled).
-    val leavesByStatus = allLeafPointers.groupBy(_.tracking.status).map {
-      case (status, ps) => status -> ps.size
-    }
-    val numStaleDeletedLeavesDropped =
-      oldAMT.allLeafs.count(_.tracking.status == Tracking.Status.Deleted)
-    def positionCount(byLeaf: Map[String, Set[Int]]): Int = byLeaf.valuesIterator.map(_.size).sum
-    // Per-status breakdown over the new tree's root-resident DATA entries.
-    val rootEntriesToEncodeByStatus = (rootLiveEntriesToEncode ++ rootRemoveEntries)
-      .groupBy(_.tracking.status).map { case (status, es) => status -> es.size }
-    val rootEntriesByStatus = rootEntriesToEncodeByStatus.updated(Tracking.Status.Existing,
-      rootEntriesToEncodeByStatus.getOrElse(Tracking.Status.Existing, 0) + rootRowsToCopy.size)
-    val incrementalWriteMetrics = IncrementalAMTWriteMetrics(
-      numIntermediateCommits = intermediateLogCommits.size,
-      numOldLeavesUpdated = numOldLeavesUpdated,
-      numOldLeavesUntouched = carriedLeafPointers.size - numOldLeavesUpdated,
-      numNewLeaves = spilledLeafPointers.size,
-      numRootEntriesAddedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Added, 0),
-      numRootEntriesExistingStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Existing, 0),
-      numRootEntriesModifiedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Modified, 0),
-      numRootEntriesReplacedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Replaced, 0),
-      numRootEntriesDeletedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Deleted, 0),
-      numLeafMdvBitsAdded = positionCount(leafPositions.newMDVPositionsByLeaf),
-      numLeafDeleteCDFBitsAdded = positionCount(leafPositions.deleteCDFPositionByLeaf),
-      numLeafReplaceCDFBitsAdded = positionCount(leafPositions.replaceCDFPositionByLeaf),
-      numLeavesAddedStatus = leavesByStatus.getOrElse(Tracking.Status.Added, 0),
-      numLeavesExistingStatus = leavesByStatus.getOrElse(Tracking.Status.Existing, 0),
-      numLeavesModifiedStatus = leavesByStatus.getOrElse(Tracking.Status.Modified, 0),
-      numLeavesDeletedStatus = leavesByStatus.getOrElse(Tracking.Status.Deleted, 0),
-      numStaleDeletedLeavesDropped = numStaleDeletedLeavesDropped,
-      numRootEntriesCopiedUndecoded = rootRowsToCopy.size)
-    val numRootLiveDataEntries = Tracking.Status.liveEntryStatuses.toSeq
-      .map(status => rootEntriesByStatus.getOrElse(status, 0)).sum.toLong
-    val numRootTombstoneDataEntries = Tracking.Status.tombstoneEntryStatuses.toSeq
-      .map(status => rootEntriesByStatus.getOrElse(status, 0)).sum.toLong
-    val metric = SingleAMTWriteMetrics(
-      trigger = trigger,
-      // This writer only ever produces an incremental tree.
-      incremental = true,
-      materializeDurationMs = NANOSECONDS.toMillis(System.nanoTime() - startNanos),
-      contentRoot = checkpoint.contentRoot,
-      numRootLiveDataEntries = numRootLiveDataEntries,
-      numRootTombstoneDataEntries = numRootTombstoneDataEntries,
-      leaves = allLeafPointers,
-      numSetTransactions = nonContent.numSetTransactions,
-      numDomainMetadata = nonContent.numDomainMetadata,
-      incrementalWriteMetrics = Some(incrementalWriteMetrics))
-      .withNonContentSidecarMetrics(nonContent)
-      .withOldSidecarsWithoutCountTag(oldAMT.nonContentSidecars)
-    AMTWriteResult(
-      contentRootVersion = contentTreeVersion,
-      checkpoint = checkpoint,
-      rootInfo = new AMTRootInfo(allLeafPointers, writtenRoot.cachedRootRows),
-      includeActionsInCommitJson = true,
-      amtWriteMetrics = metric)
+    IncrementalTreeWrite(carriedLeafPointers, leafPositions, rootLiveEntriesToEncode,
+      rootRemoveEntries, spilledLeafPointers, allLeafPointers, rootRowsToCopy.size,
+      rootActionsToEncode.size + rootRowsToCopy.size, writtenRoot)
   }
 
   private def decodeRootRows(
@@ -861,6 +889,31 @@ private[amt] object InternalRowBackedAddFile {
     rootRows.rows.iterator.map(row => new InternalRowBackedAddFile(row, deserialize(row)))
   }
 }
+
+/**
+ * The content manifest tree an incremental AMT write wrote (steps 2 to 5 of
+ * [[IncrementalAMTWriter.writeIncremental]]).
+ *
+ * @param carriedLeafPointers     the old tree's leaf pointers carried into the new tree.
+ * @param leafPositions           the MDV and CDF positions this write added to the carried leaves.
+ * @param rootLiveEntriesToEncode the live DATA entries the new root encodes (not copied rows).
+ * @param rootRemoveEntries       the tombstone DATA entries the new root holds.
+ * @param spilledLeafPointers     the pointers to the leaves this write spilled.
+ * @param allLeafPointers         the carried and the spilled leaf pointers, in root order.
+ * @param numRootRowsCopied       the number of old root rows the new root copied undecoded.
+ * @param numRootRows             the number of rows of the new root.
+ * @param writtenRoot             the new root.
+ */
+private case class IncrementalTreeWrite(
+    carriedLeafPointers: Seq[DataManifestEntry],
+    leafPositions: MDVAndCDFPositions,
+    rootLiveEntriesToEncode: Seq[DataEntry],
+    rootRemoveEntries: Seq[DataEntry],
+    spilledLeafPointers: Seq[DataManifestEntry],
+    allLeafPointers: Seq[DataManifestEntry],
+    numRootRowsCopied: Int,
+    numRootRows: Int,
+    writtenRoot: AMTWriteHelper.WrittenRoot)
 
 private case class MDVAndCDFPositions(
     newMDVPositionsByLeaf: Map[String, Set[Int]],

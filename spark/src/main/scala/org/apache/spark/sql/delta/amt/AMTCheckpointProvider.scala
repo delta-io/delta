@@ -150,13 +150,11 @@ final class AMTCheckpointProvider(
    */
   private[amt] def rootEntries(spark: SparkSession, deltaLog: DeltaLog): DataFrame =
     rootInfo.toDF(spark).map { root =>
-      val persistedSchema =
-        AMTSingleAction.persistedSchema(checkpointAction.metaData, checkpointAction.protocol)
-      val columns = persistedSchema.fieldNames.toIndexedSeq.map(col) :+
-        lit(SparkPath.fromPath(rootFile.getPath).urlEncoded).as("leafPath") :+
+      val manifestColumns = Seq(
+        lit(SparkPath.fromPath(rootFile.getPath).urlEncoded).as("leafPath"),
         // The shared back-reference expression requires a non-null pos, unused for root entries.
-        lit(0L).as("pos")
-      manifestReader.withRootEntryContext(manifestReader.dataEntries(root.select(columns: _*)))
+        lit(0L).as("pos"))
+      manifestReader.withRootEntryContext(manifestReader.dataEntries(root), manifestColumns)
     }.getOrElse(manifestReader.rootEntries(deltaLog, Seq(rootFile)))
 
   override protected def leafLiveAddSingleActions(

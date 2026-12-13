@@ -3046,7 +3046,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         new PathBasedSnapshotManager(testTablePath, createKernelContext(new Configuration()));
     DeltaV2MicroBatchStream dsv2Stream =
         createTestStreamWithDefaults(snapshotManager, new Configuration(), emptyDeltaOptions());
-    Optional<Long> dsv2Result = dsv2Stream.getStartingVersion();
+    scala.Option<Object> dsv2Result = dsv2Stream.getStartingVersion();
 
     compareStartingVersionResults(dsv1Result, dsv2Result, Optional.empty(), "No options provided");
   }
@@ -3179,7 +3179,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
             snapshotManager,
             new Configuration(),
             createDeltaOptions("startingVersion", startingVersion));
-    Optional<Long> dsv2Result = dsv2Stream.getStartingVersion();
+    scala.Option<Object> dsv2Result = dsv2Stream.getStartingVersion();
 
     compareStartingVersionResults(
         dsv1Result,
@@ -3270,7 +3270,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
               snapshotManager,
               new Configuration(),
               createDeltaOptions("startingTimestamp", timestamp));
-      Optional<Long> dsv2Result = dsv2Stream.getStartingVersion();
+      scala.Option<Object> dsv2Result = dsv2Stream.getStartingVersion();
 
       compareStartingVersionResults(dsv1Result, dsv2Result, Optional.of(expectedVersion), message);
     }
@@ -5115,7 +5115,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
             snapshotManager,
             new Configuration(),
             createDeltaOptions("startingVersion", startingVersion));
-    Optional<Long> dsv2Result = dsv2Stream.getStartingVersion();
+    scala.Option<Object> dsv2Result = dsv2Stream.getStartingVersion();
 
     compareStartingVersionResults(dsv1Result, dsv2Result, expectedVersion, testDescription);
   }
@@ -5123,25 +5123,17 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   /** Helper method to compare getStartingVersion results from DSv1 and DSv2. */
   private void compareStartingVersionResults(
       scala.Option<Object> dsv1Result,
-      Optional<Long> dsv2Result,
+      scala.Option<Object> dsv2Result,
       Optional<Long> expectedVersion,
       String testDescription) {
-
-    Optional<Long> dsv1Optional;
-    if (dsv1Result.isEmpty()) {
-      dsv1Optional = Optional.empty();
-    } else {
-      dsv1Optional = Optional.of((Long) dsv1Result.get());
-    }
-
     assertEquals(
-        dsv1Optional,
+        dsv1Result,
         dsv2Result,
         String.format("DSv1 and DSv2 getStartingVersion should match for %s", testDescription));
 
     assertEquals(
         expectedVersion,
-        dsv2Result,
+        ScalaUtils.toJavaOptional(dsv2Result).map(Long.class::cast),
         String.format("DSv2 getStartingVersion should match for %s", testDescription));
   }
 

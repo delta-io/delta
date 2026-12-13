@@ -111,9 +111,14 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
       limits: Option[DeltaSource.AdmissionLimits]
   ): ClosableIterator[IndexedFile]
 
-  /** An internal `latestOffsetInternal` to get the latest offset. */
-  protected def latestOffsetInternal(
-    startOffset: Option[DeltaSourceOffset], limit: ReadLimit): Option[DeltaSourceOffset]
+  /**
+   * The version that the `startingVersion` or `startingTimestamp` option resolves to, if one is
+   * set. Resolved once, so `startingVersion=latest` is the same version on each call.
+   */
+  protected def getStartingVersion: Option[Long]
+
+  /** Whether `latestOffsetInternal` validates the end offset against the start offset. */
+  protected def shouldValidateOffsets: Boolean
 
   /** The deprecated `ignoreFileDeletion` option. */
   protected def ignoreFileDeletion: Boolean
@@ -688,6 +693,46 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
         previousOffset.reservoirVersion,
         previousOffset.isInitialSnapshot))
     }
+  }
+
+  /** Returns the latest offset after `startOffset`, or the starting offset if it is None. */
+  protected def latestOffsetInternal(
+    startOffset: Option[DeltaSourceOffset], limit: ReadLimit): Option[DeltaSourceOffset] = {
+    val limits = DeltaSource.AdmissionLimits(options, limit)
+
+    val endOffset = startOffset.map(getNextOffsetFromPreviousOffset(_, limits))
+      .getOrElse(getStartingOffset(limits))
+
+    val startVersion = startOffset.map(_.reservoirVersion).getOrElse(-1L)
+    val endVersion = endOffset.map(_.reservoirVersion).getOrElse(-1L)
+    lazy val offsetRangeInfo = "(latestOffsetInternal)startOffset -> endOffset:" +
+      s" $startOffset -> $endOffset"
+    if (endVersion - startVersion > 1000L) {
+      // Improve the log level if the source is processing a large batch.
+      logInfo(offsetRangeInfo)
+    } else {
+      logDebug(offsetRangeInfo)
+    }
+    if (shouldValidateOffsets && startOffset.isDefined) {
+      endOffset.foreach { endOffset =>
+        DeltaSourceOffset.validateOffsets(startOffset.get, endOffset)
+      }
+    }
+    endOffset
+  }
+
+  private def getStartingOffset(
+      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
+
+    val (version, isInitialSnapshot) = getStartingVersion match {
+      case Some(v) => (v, false)
+      case None => (snapshotAtSourceInit.version, true)
+    }
+    if (version < 0) {
+      return None
+    }
+
+    getStartingOffsetFromSpecificDeltaVersion(version, isInitialSnapshot, limits)
   }
 
   // ---------------------------------------------------------------------------------------------
