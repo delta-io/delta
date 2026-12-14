@@ -131,48 +131,7 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
           case (from @ ArrayType(fromEt: StructType, fromNullable),
               to @ ArrayType(toEt: StructType, toNullable))
               if !(DataTypeUtils.sameType(fromEt, toEt) && fromNullable == toNullable) =>
-            fromExpression match {
-              // If fromExpression is an array function returning an array, cast the
-              // underlying array first and then perform the function on the transformed array.
-              case ArrayUnion(leftExpression, rightExpression) =>
-                val castedLeft =
-                  castIfNeeded(leftExpression, dataType, castingBehavior, columnName)
-                val castedRight =
-                  castIfNeeded(rightExpression, dataType, castingBehavior, columnName)
-                ArrayUnion(castedLeft, castedRight)
-
-              case ArrayIntersect(leftExpression, rightExpression) =>
-                val castedLeft =
-                  castIfNeeded(leftExpression, dataType, castingBehavior, columnName)
-                val castedRight =
-                  castIfNeeded(rightExpression, dataType, castingBehavior, columnName)
-                ArrayIntersect(castedLeft, castedRight)
-
-              case ArrayExcept(leftExpression, rightExpression) =>
-                val castedLeft =
-                  castIfNeeded(leftExpression, dataType, castingBehavior, columnName)
-                val castedRight =
-                  castIfNeeded(rightExpression, dataType, castingBehavior, columnName)
-                ArrayExcept(castedLeft, castedRight)
-
-              case ArrayRemove(leftExpression, rightExpression) =>
-                val castedLeft =
-                  castIfNeeded(leftExpression, dataType, castingBehavior, columnName)
-                // ArrayRemove removes all elements that equal to element from the given array.
-                // In this case, the element to be removed also needs to be casted into the target
-                // array's element type.
-                val castedRight =
-                  castIfNeeded(rightExpression, toEt, castingBehavior, columnName)
-                ArrayRemove(castedLeft, castedRight)
-
-              case ArrayDistinct(expression) =>
-                val castedExpr =
-                  castIfNeeded(expression, dataType, castingBehavior, columnName)
-                ArrayDistinct(castedExpr)
-
-              case _ =>
-                castArrayByName(fromExpression, from, to, castingBehavior, columnName)
-            }
+            castArrayByName(fromExpression, from, to, castingBehavior, columnName)
           case (from: ArrayType, to: ArrayType)
               if from != to &&
                 castingBehavior.isInstanceOf[MergeOrUpdateCastingBehavior] &&
@@ -314,7 +273,7 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
     def castArray(expression: Expression): Expression =
       castIfNeeded(expression, to, castingBehavior, columnName)
 
-    // As for direct arrays of structs, convert operands before applying set/removal operations.
+    // Convert operands before applying set/removal operations.
     fromExpression match {
       case ArrayUnion(left, right) => ArrayUnion(castArray(left), castArray(right))
       case ArrayIntersect(left, right) => ArrayIntersect(castArray(left), castArray(right))
