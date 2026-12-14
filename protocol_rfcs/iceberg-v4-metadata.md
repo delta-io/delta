@@ -97,13 +97,13 @@ This design enables:
 
 > ***Change to [existing section](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-files)***
 
-<ins>When the `adaptiveMetadata` table feature is enabled, a sidecar file may instead contain `txn` or `domainMetadata` actions and is referenced by a `sidecar` entry of a `checkpoint` action. Such a sidecar file need not reside in `_delta_log/_sidecars`. See [Checkpoint Action Contents](#checkpoint-action-contents).</ins>
+<ins>When the `adaptiveMetadata` table feature is enabled, a sidecar file may instead contain `txn` or `domainMetadata` actions and is referenced by a `sidecar` entry of a `checkpoint` action. See [Checkpoint Action Contents](#checkpoint-action-contents).</ins>
 
 ### Sidecar File Information
 
 > ***Change to [existing section](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-file-information)***
 
-<ins>When the `adaptiveMetadata` table feature is enabled, a `sidecar` action may also appear as an entry of a `checkpoint` action. There it carries an additional `type` field, and its `path` is a plain path relative to the table root rather than a URI-encoded path relative to `_delta_log/_sidecars`. See [Checkpoint Action Contents](#checkpoint-action-contents).</ins>
+<ins>When the `adaptiveMetadata` table feature is enabled, a `sidecar` action may also appear as an entry of a `checkpoint` action. There it carries an additional `type` field. All other fields, including `path`, have the same meaning as in a V2 checkpoint. See [Checkpoint Action Contents](#checkpoint-action-contents).</ins>
 
 ### Action Reconciliation
 
@@ -129,7 +129,7 @@ This design enables:
 
 > ***Change to [existing section](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#metadata-cleanup)***
 
-<ins>When the `adaptiveMetadata` table feature is enabled, cleanup (both metadata cleanup and VACUUM) is **reachability-based**: a file is retained if it is reachable from live table state, and only unreachable files past their retention period may be deleted. This applies uniformly to data files, deletion vectors, manifests, and sidecars. Cleanup must not use directory layout or filename patterns to decide what is deletable — these files are referenced by explicit paths and may reside in any location.</ins>
+<ins>When the `adaptiveMetadata` table feature is enabled, cleanup (both metadata cleanup and VACUUM) is **reachability-based**: a file is retained if it is reachable from live table state, and only unreachable files past their retention period may be deleted. This applies uniformly to data files, deletion vectors, manifests, and sidecars. Cleanup must not use directory layout or filename patterns to decide what is deletable — data files, deletion vectors, and manifests are referenced by explicit paths and may reside in any location.</ins>
 
 <ins>The reachable set is computed by walking references from retained versions:</ins>
 
@@ -139,7 +139,7 @@ This design enables:
 
 <ins>3. **Sidecars**: Any sidecar referenced by a retained `checkpoint` action is reachable.</ins>
 
-<ins>The V2 checkpoint sidecar cleanup steps, which delete files in `_delta_log/_sidecars` that no V2 checkpoint references, MUST NOT be applied as written: a file in `_delta_log/_sidecars` MUST be retained if it is referenced by a retained V2 checkpoint or a retained `checkpoint` action.</ins>
+<ins>In the V2 checkpoint sidecar cleanup (steps 4 and 5 of the existing section), implementations MUST also protect each sidecar file that a retained `checkpoint` action references.</ins>
 
 <ins>Files not in the reachable set may be deleted once past the retention period. Reachability is derived from the live tree, not from `remove` tombstones, so no tombstone tracking is required (see [Remove File](#remove-file)).</ins>
 
@@ -240,12 +240,12 @@ table/
 └── ... data files ...
 ```
 
-Filenames and directory layout shown above are illustrative. The protocol does not prescribe manifest naming conventions or file locations: manifests, sidecars, data files, and deletion vectors are referenced by explicit paths (relative to the table root, or absolute URIs) and may reside anywhere the writer places them, including outside the directories shown. Readers locate files via those path references, not by directory or filename pattern, and cleanup determines what to delete by reachability (see [Metadata Cleanup](#metadata-cleanup)), not by layout.
+Filenames and directory layout shown above are illustrative. The protocol does not prescribe manifest naming conventions or file locations: manifests, data files, and deletion vectors are referenced by explicit paths (relative to the table root, or absolute URIs) and may reside anywhere the writer places them, including outside the directories shown. Readers locate files via those path references, not by directory or filename pattern, and cleanup determines what to delete by reachability (see [Metadata Cleanup](#metadata-cleanup)), not by layout.
 
-The `metadata/` directory is the default and recommended location for manifests. Writers SHOULD place [sidecar files](#checkpoint-action-contents) in the `_delta_log/_sidecars/` directory.
+The `metadata/` directory is the default and recommended location for manifests. Unlike manifests, data files, and deletion vectors, [sidecar files](#checkpoint-action-contents) MUST reside in the `_delta_log/_sidecars/` directory, as in [V2 checkpoints](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-files).
 
-The paths this RFC introduces are `contentRoot.path`, `sidecar.path`, `backReference.manifest`, and the `location` fields of [content entries](#entry-fields) and [deletion vectors](#deletion-vector). They follow the [Iceberg V4 relative paths specification](https://iceberg.apache.org/spec/#paths-in-metadata):
-- A path is a plain string and is not URI-encoded. This differs from `add.path` and `remove.path`, which are URI-encoded.
+The paths this RFC introduces are `contentRoot.path`, `backReference.manifest`, and the `location` fields of [content entries](#entry-fields) and [deletion vectors](#deletion-vector). They follow the [Iceberg V4 relative paths specification](https://iceberg.apache.org/spec/#paths-in-metadata):
+- A path is a plain string and is not URI-encoded. This differs from `add.path`, `remove.path`, and `sidecar.path`, which are URI-encoded.
 - A path is relative if it does not contain a URI scheme. Relative paths are relative to the table root (e.g., `metadata/root-v42.parquet`) and are resolved by joining the table location and the relative path with a `/` separator (`table_location + "/" + relative_path`). Absolute paths (with a URI scheme) are used as-is.
 - Relative paths MUST NOT start with `/`, and table locations MUST NOT end with `/`, to avoid duplicate separators.
 
@@ -264,7 +264,7 @@ When a manifest commit occurs, the Delta log entry contains a self-contained `ch
     { "metaData": { "id": "af23c9d7-fff1-4a5a-a2c8-55c59bd782aa", "name": "my_table", "schemaString": "{...}", "partitionColumns": [], "configuration": {}, "createdTime": 1234567890000 } },
     { "domainMetadata": { "domain": "delta.rowTracking", "configuration": "{\"rowIdHighWaterMark\": 1000000}", "removed": false } },
     { "txn": { "appId": "streaming-app-1", "version": 100, "lastUpdated": 1234567890000 } },
-    { "sidecar": { "type": "txn", "path": "_delta_log/_sidecars/txn-5f3a9c1e-v42.parquet", "sizeInBytes": 2048, "modificationTime": 1234567890000, "tags": {} } }
+    { "sidecar": { "type": "txn", "path": "txn-5f3a9c1e-v42.parquet", "sizeInBytes": 2048, "modificationTime": 1234567890000, "tags": {} } }
   ]
 }
 ```
@@ -283,13 +283,13 @@ The `checkpoint` action is an array of action entries. Each entry is one of:
 | `metaData` | The Metadata action at this checkpoint version. |
 | `domainMetadata` | A DomainMetadata action. System domains (keys prefixed with `delta.`) must appear here; user domains may appear here or in a sidecar. |
 | `txn` | A SetTransaction action (`appId`, `version`, `lastUpdated`). May appear here or in a sidecar. |
-| `sidecar` | A sidecar reference for spilled user domain metadata or txns: `type` (`txn` or `domainMetadata`), `path` (relative to the table root, or an absolute URI; see [Storage Layout](#storage-layout); e.g., `_delta_log/_sidecars/txn-5f3a9c1e-v42.parquet`. Unlike the `path` of a [V2 checkpoint `sidecar` action](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-file-information), it is not URI-encoded and is not relative to `_delta_log/_sidecars`), `sizeInBytes`, `modificationTime`, `tags`. File-level metadata is stored in the content tree, not in sidecars. |
+| `sidecar` | A sidecar reference for spilled user domain metadata or txns: `type` (`txn` or `domainMetadata`), `path` (same as the `path` of a [V2 checkpoint `sidecar` action](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-file-information): a URI-encoded path to a file in `_delta_log/_sidecars`, usually only the file name, e.g., `txn-5f3a9c1e-v42.parquet`), `sizeInBytes`, `modificationTime`, `tags`. File-level metadata is stored in the content tree, not in sidecars. |
 
 System domain metadata (domains prefixed with `delta.`) must always appear as `domainMetadata` entries in the checkpoint action; it is small and required for correctness. User domain metadata and `txn`s may appear as entries, in sidecars, or split across both.
 
 For both user domain metadata and `txns`, inline and sidecar storage may coexist: a small inline set and one or more sidecars can be present together. The only constraint is per-key uniqueness — a given `appId` (or `domain`) must appear in exactly one place, whether inline or in a single sidecar, never in more than one. Each sidecar carries a `type` field (`txn` or `domainMetadata`) identifying which kind it holds, and a kind may be split across multiple sidecars of the same `type`. The complete set of transaction identifiers (or user domain metadata) at `checkpointMetadata.version` is the union of the inline entries and all sidecars of the corresponding type.
 
-A sidecar file contains the `txn` or `domainMetadata` actions named by its `type`. These files are in parquet format. Writers MUST give each sidecar file a unique path (e.g., by including a UUID in its name) and MUST NOT overwrite an existing sidecar file. As in [V2 checkpoint sidecar files](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-files), each row holds one action, stored as a struct in a top-level column named after the action. Writers MUST write exactly one such column, the one named by the sidecar's `type`, and readers MUST read only that column. The struct's fields, types and nullability are those of the [`txn`](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#transaction-identifiers) or [`domainMetadata`](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata) action; for example, `lastUpdated` is optional. A `domainMetadata` sidecar MUST NOT contain tombstones (actions with `removed=true`), as checkpoints exclude them. For example, the `txn` sidecar `_delta_log/_sidecars/txn-5f3a9c1e-v42.parquet` has the following schema:
+A sidecar file contains the `txn` or `domainMetadata` actions named by its `type`. These files are in parquet format. Writers MUST give each sidecar file a unique name (e.g., by including a UUID) and MUST NOT overwrite an existing sidecar file. As in [V2 checkpoint sidecar files](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-files), each row holds one action, stored as a struct in a top-level column named after the action. Writers MUST write exactly one such column, the one named by the sidecar's `type`, and readers MUST read only that column. The struct's fields, types and nullability are those of the [`txn`](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#transaction-identifiers) or [`domainMetadata`](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata) action; for example, `lastUpdated` is optional. A `domainMetadata` sidecar MUST NOT contain tombstones (actions with `removed=true`), as checkpoints exclude them. For example, the `txn` sidecar `_delta_log/_sidecars/txn-5f3a9c1e-v42.parquet` has the following schema:
 
 ```
 |-- txn: struct
