@@ -1737,24 +1737,27 @@ trait MergeIntoNestedDataTests extends MergeIntoSuiteBaseMixin {
   }
 
   test("nested data support - an assigned array of struct is evaluated once") {
-    withJsonData(
-      """{ "key": "A" }""",
-      """{ "key": "A", "value": [ { "a": "1", "b": "2" } ] }""",
-      new StructType()
-        .add("key", StringType)
-        .add("value", ArrayType(new StructType().add("a", StringType).add("b", StringType))),
-      new StructType().add("key", StringType)) { case (sourceName, targetName) =>
-      executeMerge(
-        target = s"$targetName t",
-        source = s"$sourceName s",
-        condition = "s.key = t.key",
-        // The struct's fields are in another order than the target's, so the array is converted.
-        update = "value = array_repeat(named_struct('b', 'B', 'a', uuid()), 3)",
-        insert = "(key) VALUES (s.key)")
-      // Another evaluation of the assigned array would give its elements another uuid.
-      checkAnswer(
-        spark.table(targetName).selectExpr("size(array_distinct(value))", "value[0].b"),
-        Row(1, "B"))
+    withConf(
+      DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key -> "true") {
+      withJsonData(
+        """{ "key": "A" }""",
+        """{ "key": "A", "value": [ { "a": "1", "b": "2" } ] }""",
+        new StructType()
+          .add("key", StringType)
+          .add("value", ArrayType(new StructType().add("a", StringType).add("b", StringType))),
+        new StructType().add("key", StringType)) { case (sourceName, targetName) =>
+        executeMerge(
+          target = s"$targetName t",
+          source = s"$sourceName s",
+          condition = "s.key = t.key",
+          // The struct's fields are in another order than the target's, to force a conversion.
+          update = "value = array_repeat(named_struct('b', 'B', 'a', uuid()), 3)",
+          insert = "(key) VALUES (s.key)")
+        // Another evaluation of the assigned array would give its elements another uuid.
+        checkAnswer(
+          spark.table(targetName).selectExpr("size(array_distinct(value))", "value[0].b"),
+          Row(1, "B"))
+      }
     }
   }
 

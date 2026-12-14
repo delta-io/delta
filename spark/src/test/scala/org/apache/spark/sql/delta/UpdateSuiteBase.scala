@@ -821,6 +821,21 @@ trait UpdateBaseMiscTests extends UpdateBaseMixin {
     }
   }
 
+  test("nested data resolution order - array of struct") {
+    withConf(DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key -> "true") {
+      checkUpdateJson(
+        target = """
+          {"a": [{"c": 'C0', "d": 'D0'}], "z": 10}
+          {"a": [{"c": 'C9', "d": 'D9'}], "z": 20}""",
+        updateWhere = "z = 10",
+        set =
+          "a = array(named_struct('d', '1', 'c', '2'), named_struct('d', '3', 'c', '4'))" :: Nil,
+        expected = """
+          {"a": [{"c": '2', "d": '1'}, {"c": '4', "d": '3'}], "z": 10}
+          {"a": [{"c": 'C9', "d": 'D9'}], "z": 20}""")
+    }
+  }
+
   testQuietly("nested data - negative case") {
     val targetDF = spark.read.json("""
         {"a": {"c": {"d": 'random', "e": 'str'}, "g": 1}, "z": 10}
