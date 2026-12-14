@@ -821,7 +821,7 @@ trait UpdateBaseMiscTests extends UpdateBaseMixin {
     }
   }
 
-  test("nested data resolution order - array of struct") {
+  test("nested data resolution order - array of struct with reordered fields resolves by name") {
     withConf(DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key -> "true") {
       checkUpdateJson(
         target = """
