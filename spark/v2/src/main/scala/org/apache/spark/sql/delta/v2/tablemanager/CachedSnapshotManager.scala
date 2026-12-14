@@ -66,7 +66,7 @@ private[tablemanager] class CachedSnapshotManager(
 
   override def loadLatestSnapshot(): Snapshot = {
     recordFrameProfile("cachedSnapshotManager.loadLatestSnapshot") {
-      loadLatestSnapshotInternal(Option(latestCatalogTable.get()), stalenessAcceptable = true)
+      loadLatestSnapshotInternal(Option(latestCatalogTable.get()), stalenessAcceptable = false)
     }
   }
 
