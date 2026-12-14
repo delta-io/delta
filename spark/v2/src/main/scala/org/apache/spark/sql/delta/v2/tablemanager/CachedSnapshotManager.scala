@@ -70,6 +70,7 @@ private[tablemanager] class CachedSnapshotManager(
     }
   }
 
+  // Pass the flag explicitly: without it, the call resolves to this overload and recurses.
   override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =
     loadLatestSnapshot(queryContext, stalenessAcceptable = false)
 
@@ -82,7 +83,7 @@ private[tablemanager] class CachedSnapshotManager(
    */
   def loadLatestSnapshot(
       queryContext: DeltaV2QueryContext,
-      stalenessAcceptable: Boolean): Snapshot = {
+      stalenessAcceptable: Boolean = false): Snapshot = {
     Objects.requireNonNull(queryContext, "queryContext is null")
     recordFrameProfile("cachedSnapshotManager.loadLatestSnapshot") {
       loadLatestSnapshotInternal(queryContext.catalogTableOpt, stalenessAcceptable)
