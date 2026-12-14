@@ -458,6 +458,7 @@ trait CDCReaderBase extends DeltaLogging {
           //    is nullable=false.
           // d) read schema should not contain a field that is nullable=false and that the
           //    metadata schema lacks: data written with the metadata schema has no value for it.
+          //    A metadata schema without columns is exempt: no data was written with it.
           isEarlierVersionSchemaReadCompatible(
             versionSchema = metadata.schema,
             readSchema = readSchemaSnapshot.schema)
