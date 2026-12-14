@@ -346,7 +346,8 @@ case class IncrementalAMTWriteMetrics(
     numLeavesModifiedStatus: Int = 0,
     numLeavesDeletedStatus: Int = 0,
     numStaleDeletedLeavesDropped: Int = 0,
-    numRootEntriesCopiedUndecoded: Int = 0)
+    numRootEntriesCopiedUndecoded: Int = 0,
+    numRootEntriesSpilledUndecoded: Int = 0)
 
 /**
  * The outcome of an AMT write for a single commit attempt.

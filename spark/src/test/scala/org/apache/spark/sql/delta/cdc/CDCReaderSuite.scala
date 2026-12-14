@@ -1308,6 +1308,22 @@ trait CDCSchemaChangeTests {
         }
       }
     }
+
+    test("CDF read across an added NOT NULL column is allowed if the earlier version has " +
+        "no columns") {
+      val tableName = "cdf_added_not_null_column_to_no_columns"
+      withTable(tableName) {
+        // A table without columns has no data, so no row lacks the column that is added later.
+        sql(s"CREATE TABLE $tableName USING $tableProvider")
+        sql(s"CREATE OR REPLACE TABLE $tableName (id INT NOT NULL) USING $tableProvider")
+        sql(s"INSERT INTO $tableName VALUES (1)")
+
+        def readChanges(): Seq[Row] =
+          sql(s"SELECT id, _change_type FROM table_changes('$tableName', 0)").collect().toSeq
+
+        assert(readChanges() == Seq(Row(1, "insert")))
+      }
+    }
   }
 
   if (columnMappingMode != "none") {

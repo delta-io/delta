@@ -263,6 +263,13 @@ object CatalogManagedTableUtils extends DeltaLogging {
   val ICT_TABLE_PROPERTY_KEYS: Seq[String] = ICT_TABLE_PROPERTY_CONFS.map(_.key)
 
   /**
+   * Extracts the ICT configurations from the provided properties.
+   */
+  def getExplicitICTConfigurations(properties: Map[String, String]): Map[String, String] = {
+    properties.filter { case (k, _) => ICT_TABLE_PROPERTY_KEYS.contains(k) }
+  }
+
+  /**
    * Verifies that the property keys do not contain any ICT dependencies for Catalog-Managed.
    */
   private[delta] def verifyNotContainsICTConfigurations(propKeys: Seq[String]): Unit = {
@@ -738,13 +745,6 @@ object CoordinatedCommitsUtils extends DeltaLogging {
     }
   }
 
-  def getCoordinatedCommitsConfs(metadata: Metadata): (Option[String], Map[String, String]) = {
-    metadata.coordinatedCommitsCoordinatorName match {
-      case Some(name) => (Some(name), metadata.coordinatedCommitsCoordinatorConf)
-      case None => (None, Map.empty)
-    }
-  }
-
   val TABLE_PROPERTY_CONFS = Seq(
     DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME,
     DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF,
@@ -846,13 +846,6 @@ object CoordinatedCommitsUtils extends DeltaLogging {
   def getExplicitCCConfigurations(
       properties: Map[String, String]): Map[String, String] = {
     properties.filter { case (k, _) => TABLE_PROPERTY_KEYS.contains(k) }
-  }
-
-  /**
-   * Extracts the ICT configurations from the provided properties.
-   */
-  def getExplicitICTConfigurations(properties: Map[String, String]): Map[String, String] = {
-    properties.filter { case (k, _) => ICT_TABLE_PROPERTY_KEYS.contains(k) }
   }
 
   /**

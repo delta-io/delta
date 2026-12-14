@@ -26,10 +26,12 @@ import org.apache.hadoop.fs.Path
 import org.apache.parquet.bytes.{BytesInput, BytesUtils}
 import org.apache.parquet.column.Encoding
 import org.apache.parquet.column.statistics.Statistics
+import org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.parquet.format.Util
 import org.apache.parquet.hadoop.ParquetFileWriter
+import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.hadoop.metadata.CompressionCodecName
-import org.apache.parquet.schema.{MessageType, Types}
+import org.apache.parquet.schema.{MessageType, MessageTypeParser, Types}
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
 import org.apache.spark.SparkException
@@ -272,6 +274,105 @@ trait ConvertToDeltaSuiteBase extends ConvertToDeltaSuiteBaseCommons
         }
       }
 
+    }
+  }
+
+  // Writes one Parquet file per element of `files` with unsigned INTEGER(n, false) columns, as
+  // pyarrow/pandas write uint8/16/32/64. A row is (id, c: uint8, w: uint16, d: uint32, e: uint64,
+  // n: int8, s: struct<d2: uint32, e2: uint64>), where unsigned values carry the raw
+  // two's-complement bits, n is a signed control and s = None writes a NULL struct. Every row
+  // becomes its own row group.
+  protected def writeUnsignedIntParquet(
+      dir: String, files: Seq[Seq[(Int, Int, Int, Int, Long, Int, Option[(Int, Long)])]]): Unit = {
+    val schema = MessageTypeParser.parseMessageType(
+      """message spark_schema {
+        |  required int32 id;
+        |  required int32 c (INTEGER(8, false));
+        |  required int32 w (INTEGER(16, false));
+        |  required int32 d (INTEGER(32, false));
+        |  required int64 e (INTEGER(64, false));
+        |  required int32 n (INTEGER(8, true));
+        |  optional group s {
+        |    optional int32 d2 (INTEGER(32, false));
+        |    optional int64 e2 (INTEGER(64, false));
+        |  }
+        |}""".stripMargin)
+    // scalastyle:off deltahadoopconfiguration
+    val conf = spark.sessionState.newHadoopConf()
+    // scalastyle:on deltahadoopconfiguration
+    val groups = new SimpleGroupFactory(schema)
+    files.zipWithIndex.foreach { case (rows, i) =>
+      val writer = ExampleParquetWriter.builder(new Path(dir, s"part-$i.parquet"))
+        .withType(schema)
+        .withConf(conf)
+        .withRowGroupRowCountLimit(1)
+        .build()
+      try {
+        rows.foreach { case (id, c, w, d, e, n, s) =>
+          val group = groups.newGroup()
+            .append("id", id).append("c", c).append("w", w).append("d", d).append("e", e)
+            .append("n", n)
+          s.foreach { case (d2, e2) => group.addGroup("s").append("d2", d2).append("e2", e2) }
+          writer.write(group)
+        }
+      } finally {
+        writer.close()
+      }
+    }
+  }
+
+  // Writes the unsigned-int fixture: two files, each row in its own row group. File 0 holds small
+  // values and a NULL struct; file 1 holds values at or above 2^(n-1), which a signed reading of
+  // the footer turns negative, and 2^32-1 / 2^64-1 / 2^31 / 2^63 in the struct.
+  protected def writeUnsignedIntFixture(path: String): Unit = {
+    val maxU32 = 3000000000L.toInt // -1294967296 as a signed int
+    val maxU64 = Long.MinValue + 5 // 9223372036854775813 as an unsigned long
+    writeUnsignedIntParquet(path, Seq(
+      Seq((1, 1, 1, 1, 1L, -5, Some((0, 0L))), (4, 1, 1, 1, 1L, -5, None)),
+      Seq(
+        (2, 200, 40000, maxU32, maxU64, -100, Some((-1, -1L))),
+        (3, 5, 5, 5, 5L, 100, Some((Int.MinValue, Long.MinValue))))))
+  }
+
+  test("CONVERT TO DELTA reads footer stats of unsigned Parquet integers as unsigned") {
+    // Auto compact would recompute stats by scanning rows, so pin it off to test the footer path.
+    withSQLConf(
+        "spark.databricks.delta.autoCompact.enabled" -> "false",
+        DeltaSQLConf.DELTA_COLLECT_STATS_UNSIGNED_INT_FOOTER_FIX_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        writeUnsignedIntFixture(path)
+        convertToDelta(s"parquet.`$path`", collectStats = true)
+        // A signed reading logs uint8 200 as -56, which skips file 1 for `c = 200`.
+        val table = spark.read.format("delta").load(path)
+        Seq(
+          "c = 200" -> Seq(Row(2)),
+          "w = 40000" -> Seq(Row(2)),
+          "d > 2147483647" -> Seq(Row(2)),
+          "e > 9223372036854775807" -> Seq(Row(2)),
+          "d = 5" -> Seq(Row(3)),
+          "c < 2" -> Seq(Row(1), Row(4)),
+          "n = -100" -> Seq(Row(2)),
+          "s.d2 = 4294967295" -> Seq(Row(2)),
+          "s.e2 = 18446744073709551615" -> Seq(Row(2)),
+          "s.e2 = 9223372036854775808" -> Seq(Row(3))).foreach { case (predicate, expected) =>
+          checkAnswer(table.where(predicate).select("id"), expected)
+        }
+        // Per-file stats are unsigned, and the signed column n stays signed.
+        val snapshot = DeltaLog.forTable(spark, path).update()
+        checkAnswer(
+          snapshot.allFiles.select(from_json($"stats", snapshot.statsSchema).as("s")).select(
+            $"s.minValues.c", $"s.maxValues.c", $"s.minValues.w", $"s.maxValues.w",
+            $"s.minValues.d", $"s.maxValues.d",
+            $"s.minValues.e".cast("string"), $"s.maxValues.e".cast("string"),
+            $"s.minValues.n", $"s.maxValues.n", $"s.minValues.s.d2", $"s.maxValues.s.d2",
+            $"s.minValues.s.e2".cast("string"), $"s.maxValues.s.e2".cast("string")),
+          Row(1.toShort, 1.toShort, 1, 1, 1L, 1L, "1", "1", -5.toByte, -5.toByte, 0L, 0L,
+            "0", "0") ::
+            Row(5.toShort, 200.toShort, 5, 40000, 5L, 3000000000L, "5", "9223372036854775813",
+              -100.toByte, 100.toByte, 2147483648L, 4294967295L, "9223372036854775808",
+              "18446744073709551615") :: Nil)
+      }
     }
   }
 
