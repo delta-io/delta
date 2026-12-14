@@ -1008,7 +1008,7 @@ public class DeltaV2StreamingBackendTest extends DeltaV2TestBase {
     DeltaV2TableManager manager =
         DeltaV2TableManagerCache$.MODULE$.forTable(
             spark, tablePath, Collections.emptyMap(), Option.empty());
-    Snapshot snapshot = manager.loadLatestSnapshot(queryContext);
+    Snapshot snapshot = manager.loadLatestSnapshot(queryContext, false);
     Protocol protocol;
     if (scenario.equals("unsupportedVersion")) {
       protocol = Protocol$.MODULE$.apply(99, 7);

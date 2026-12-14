@@ -58,14 +58,17 @@ private[v2] trait DeltaV2TableManager {
       failOnDataLoss: Boolean = false)
       : ClosableIterator[DeltaSingleCommit]
 
-  /** Loads the latest snapshot using inputs scoped to the current query. */
-  def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot
-
   /**
-   * Loads the latest snapshot validated against the log before it returns, even when the table's
-   * staleness limit allows a stale latest. Callers that compare against the latest version need it.
+   * Loads the latest snapshot using inputs scoped to the current query.
+   *
+   * @param queryContext provides catalog metadata used to load the latest snapshot.
+   * @param stalenessAcceptable whether a cached latest within the table's staleness limit may be
+   *   returned. By default the latest is validated against the log before it returns, like V1
+   *   `DeltaLog.update()`.
    */
-  def loadFreshLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot
+  def loadLatestSnapshot(
+      queryContext: DeltaV2QueryContext,
+      stalenessAcceptable: Boolean = false): Snapshot
 
   /** Loads a versioned snapshot using inputs scoped to the current query. */
   def loadSnapshotAt(version: Long, queryContext: DeltaV2QueryContext): Snapshot

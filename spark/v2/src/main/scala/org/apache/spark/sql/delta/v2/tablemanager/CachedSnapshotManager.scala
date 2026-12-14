@@ -70,22 +70,22 @@ private[tablemanager] class CachedSnapshotManager(
     }
   }
 
-  override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot = {
-    Objects.requireNonNull(queryContext, "queryContext is null")
-    recordFrameProfile("cachedSnapshotManager.loadLatestSnapshot") {
-      loadLatestSnapshotInternal(queryContext.catalogTableOpt, stalenessAcceptable = true)
-    }
-  }
+  override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =
+    loadLatestSnapshot(queryContext, stalenessAcceptable = true)
 
   /**
-   * Loads the latest snapshot, validated against the log before it returns, even when the table's
-   * staleness limit allows a stale latest. Like V1 `DeltaLog.update()` without
-   * `stalenessAcceptable`, so callers that compare against the latest version see it.
+   * Loads the latest snapshot using inputs scoped to the current query.
+   *
+   * @param stalenessAcceptable whether a cached latest within the table's staleness limit may be
+   *   returned. When false, the latest is validated against the log before it returns, like V1
+   *   `DeltaLog.update()`.
    */
-  def loadFreshLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot = {
+  def loadLatestSnapshot(
+      queryContext: DeltaV2QueryContext,
+      stalenessAcceptable: Boolean): Snapshot = {
     Objects.requireNonNull(queryContext, "queryContext is null")
-    recordFrameProfile("cachedSnapshotManager.loadFreshLatestSnapshot") {
-      loadLatestSnapshotInternal(queryContext.catalogTableOpt, stalenessAcceptable = false)
+    recordFrameProfile("cachedSnapshotManager.loadLatestSnapshot") {
+      loadLatestSnapshotInternal(queryContext.catalogTableOpt, stalenessAcceptable)
     }
   }
 

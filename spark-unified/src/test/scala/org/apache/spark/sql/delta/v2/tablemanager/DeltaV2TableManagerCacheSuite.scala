@@ -577,9 +577,9 @@ private[tablemanager] class StubTableManager(val id: String) extends DeltaV2Tabl
       failOnDataLoss: Boolean)
       : ClosableIterator[DeltaSingleCommit] =
     throw new UnsupportedOperationException("stub")
-  override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =
-    throw new UnsupportedOperationException("stub")
-  override def loadFreshLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =
+  override def loadLatestSnapshot(
+      queryContext: DeltaV2QueryContext,
+      stalenessAcceptable: Boolean): Snapshot =
     throw new UnsupportedOperationException("stub")
   override def loadSnapshotAt(version: Long, queryContext: DeltaV2QueryContext): Snapshot =
     throw new UnsupportedOperationException("stub")
