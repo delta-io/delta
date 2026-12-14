@@ -503,6 +503,7 @@ public class V2StreamingReadTest extends V2TestBase {
       @TempDir File deltaTablePath, @TempDir File checkpointDir, @TempDir File outputDir)
       throws Exception {
     String tablePath = deltaTablePath.getAbsolutePath();
+    String expectedDescription = str("DeltaV2MicroBatchStream[file:%s]", tablePath);
     List<Row> initialRows = List.of(RowFactory.create(1, "Alice", 100.0));
     spark.createDataFrame(initialRows, TEST_SCHEMA).write().format("delta").save(tablePath);
 
@@ -522,8 +523,7 @@ public class V2StreamingReadTest extends V2TestBase {
             .start(outputDir.getAbsolutePath());
     try {
       query.processAllAvailable();
-      assertTrue(
-          query.lastProgress().sources()[0].description().contains("DeltaV2MicroBatchStream"));
+      assertEquals(expectedDescription, query.lastProgress().sources()[0].description());
       assertDataEquals(
           spark.read().format("delta").load(outputDir.getAbsolutePath()).collectAsList(),
           initialRows);
@@ -596,12 +596,7 @@ public class V2StreamingReadTest extends V2TestBase {
             .start(outputDir.getAbsolutePath());
     try {
       refreshedQuery.processAllAvailable();
-      assertTrue(
-          refreshedQuery
-              .lastProgress()
-              .sources()[0]
-              .description()
-              .contains("DeltaV2MicroBatchStream"));
+      assertEquals(expectedDescription, refreshedQuery.lastProgress().sources()[0].description());
       assertDataEquals(
           spark.read().format("delta").load(outputDir.getAbsolutePath()).collectAsList(),
           List.of(RowFactory.create(1, "Alice", 100.0), RowFactory.create(2, "Bob", 200.0)));

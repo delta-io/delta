@@ -174,6 +174,8 @@ private[read] class DeltaV2MicroBatchStream(
 
   override protected val tableId: String = this.snapshotAtSourceInit.metadata.id
 
+  override def toString(): String = s"DeltaV2MicroBatchStream[${snapshotAtSourceInit.dataPath}]"
+
   // The effective descriptor for reading, mirroring v1's readSnapshotDescriptor. When schema
   // tracking has a persisted entry, layer it onto the source-init descriptor so
   // the read schema/protocol/config reflect the evolved state. The merged entry has already
