@@ -2909,6 +2909,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val DELTA_COLLECT_STATS_UNSIGNED_INT_FOOTER_FIX_ENABLED =
+    buildConf("collectStats.unsignedIntFooterStatsFix.enabled")
+      .internal()
+      .doc("When true, Parquet footer stats collection reads the min/max of unsigned Parquet " +
+        "integers as unsigned. When false, they are read as signed, which can write wrong " +
+        "min/max stats.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_ALTER_TABLE_CHANGE_COLUMN_CHECK_EXPRESSIONS =
     buildConf("alterTable.changeColumn.checkExpressions")
       .internal()
