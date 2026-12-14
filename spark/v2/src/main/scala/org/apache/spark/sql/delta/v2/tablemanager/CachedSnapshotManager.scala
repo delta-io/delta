@@ -71,7 +71,7 @@ private[tablemanager] class CachedSnapshotManager(
   }
 
   override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =
-    loadLatestSnapshot(queryContext, stalenessAcceptable = true)
+    loadLatestSnapshot(queryContext, stalenessAcceptable = false)
 
   /**
    * Loads the latest snapshot using inputs scoped to the current query.
