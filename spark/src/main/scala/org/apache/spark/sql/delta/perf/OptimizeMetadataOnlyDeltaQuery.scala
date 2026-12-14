@@ -60,8 +60,8 @@ trait OptimizeMetadataOnlyDeltaQuery extends Logging {
     plan.transformUpWithSubqueries {
       case agg@MetadataOptimizableAggregate(tahoeLogFileIndex) =>
         createLocalRelationPlan(agg, tahoeLogFileIndex)
-      case agg@MetadataOptimizableDistinctPartitionAggregate(tahoeLogFileIndex) =>
-        createDistinctPartitionValuesPlan(agg, tahoeLogFileIndex)
+      case agg@MetadataOptimizableDistinctPartitionAggregate(tahoeLogFileIndex, columnNames) =>
+        createDistinctPartitionValuesPlan(agg, tahoeLogFileIndex, columnNames)
     }
   }
 
@@ -138,7 +138,8 @@ trait OptimizeMetadataOnlyDeltaQuery extends Logging {
    */
   private def createDistinctPartitionValuesPlan(
       plan: Aggregate,
-      tahoeLogFileIndex: TahoeLogFileIndex): LogicalPlan = {
+      tahoeLogFileIndex: TahoeLogFileIndex,
+      columnNames: Seq[String]): LogicalPlan = {
     val maxValues = SQLConf.get.getConf(
       DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_DISTINCT_PARTITIONS_MAX_VALUES)
     if (maxValues == 0) {
@@ -146,8 +147,12 @@ trait OptimizeMetadataOnlyDeltaQuery extends Logging {
     }
     val snapshot = getDeltaScanGenerator(tahoeLogFileIndex).snapshotToScan
     val groupingAttributes = plan.groupingExpressions.map(_.asInstanceOf[AttributeReference])
-    val partitionColumns = groupingAttributes.map { attr =>
-      snapshot.metadata.partitionSchema.find(_.name.equalsIgnoreCase(attr.name))
+    // Match the table column names exactly: a case-insensitive comparison can match a different
+    // column, e.g. String.equalsIgnoreCase treats "i" and the dotless i (U+0131) as equal.
+    val partitionColumns = groupingAttributes.zip(columnNames).map { case (attr, name) =>
+      snapshot.metadata.partitionSchema.find { field =>
+        field.name == name && field.dataType == attr.dataType
+      }
     }
     if (partitionColumns.exists(_.isEmpty)) {
       return plan
@@ -481,7 +486,12 @@ trait OptimizeMetadataOnlyDeltaQuery extends Logging {
    */
   object MetadataOptimizableDistinctPartitionAggregate {
 
-    def unapply(plan: Aggregate): Option[TahoeLogFileIndex] = {
+    /**
+     * Returns the file index and, for each grouping column, the name of the table column it
+     * reads. The names come from the relation output rather than the query, which can spell a
+     * column with different case.
+     */
+    def unapply(plan: Aggregate): Option[(TahoeLogFileIndex, Seq[String])] = {
       val groupingAttributes = plan.groupingExpressions.collect {
         case attr: AttributeReference => attr
       }
@@ -490,19 +500,27 @@ trait OptimizeMetadataOnlyDeltaQuery extends Logging {
         !plan.aggregateExpressions.forall(isGroupingOnlyExpression(_, groupingAttributes))) {
         return None
       }
-      val fileIndexOpt = plan.child match {
-        case PhysicalOperation(fields, Nil, DeltaTable(fileIndex: TahoeLogFileIndex))
-          if fields.forall(_.isInstanceOf[AttributeReference]) => Some(fileIndex)
-        case DeltaTable(fileIndex: TahoeLogFileIndex) => Some(fileIndex)
+      val relationOpt = plan.child match {
+        case PhysicalOperation(fields, Nil, relation @ DeltaTable(fileIndex: TahoeLogFileIndex))
+          if fields.forall(_.isInstanceOf[AttributeReference]) => Some((relation, fileIndex))
+        case relation @ DeltaTable(fileIndex: TahoeLogFileIndex) => Some((relation, fileIndex))
         case _ => None
       }
-      fileIndexOpt.filter { fileIndex =>
-        fileIndex.partitionFilters.isEmpty &&
-          groupingAttributes.forall { attr =>
+      relationOpt.flatMap { case (relation, fileIndex) =>
+        val columnNames = groupingAttributes.flatMap { attr =>
+          relation.output.find(_.exprId == attr.exprId).map(_.name)
+        }
+        val allPartitionColumns = columnNames.size == groupingAttributes.size &&
+          groupingAttributes.zip(columnNames).forall { case (attr, name) =>
             fileIndex.partitionSchema.exists { field =>
-              field.name.equalsIgnoreCase(attr.name) && field.dataType == attr.dataType
+              field.name == name && field.dataType == attr.dataType
             }
           }
+        if (fileIndex.partitionFilters.isEmpty && allPartitionColumns) {
+          Some((fileIndex, columnNames))
+        } else {
+          None
+        }
       }
     }
 

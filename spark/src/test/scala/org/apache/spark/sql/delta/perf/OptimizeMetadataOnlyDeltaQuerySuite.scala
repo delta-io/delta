@@ -1218,6 +1218,57 @@ class OptimizeMetadataOnlyDeltaQuerySuite
     }
   }
 
+  test("optimization not supported - distinct partition values missing stats next to a " +
+    "fully hidden file") {
+    withTempDir { dir =>
+      val tempPath = dir.getCanonicalPath
+      spark.range(0, 4, 1, 1).withColumn("p", (col("id") % 2).cast("int"))
+        .write.format("delta").partitionBy("p").save(tempPath)
+      enableDeletionVectorsInTable(new Path(tempPath), true)
+      val log = DeltaLog.forTable(spark, tempPath)
+      val physicalName = DeltaColumnMapping.getPhysicalName(
+        log.update().metadata.partitionSchema("p"))
+      def filesOfPartition(value: String): Array[AddFile] =
+        log.update().allFiles.collect().filter(_.partitionValues(physicalName) == value)
+
+      // Partition p = 1 gets a file whose rows are all hidden by a DV, and a file with rows but
+      // no stats. Its value must be returned, so the optimization must not apply.
+      removeRowsFromFile(log, filesOfPartition("1").head, Seq(0L, 1L))
+      withSQLConf(DeltaSQLConf.DELTA_COLLECT_STATS.key -> "false") {
+        spark.range(5, 6).withColumn("p", lit(1))
+          .write.format("delta").mode("append").save(tempPath)
+      }
+      val files = filesOfPartition("1")
+      assert(files.map(_.numLogicalRecords).toSet === Set(Some(0L), None))
+
+      val query = s"SELECT DISTINCT p FROM delta.`$tempPath`"
+      checkOptimizationIsNotTriggered(query)
+      withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "true") {
+        checkAnswer(spark.sql(query), Seq(Row(0), Row(1)))
+      }
+    }
+  }
+
+  test("distinct partition values - column names that are equal ignoring case") {
+    withSQLConf("spark.sql.caseSensitive" -> "true") {
+      val tableName = "TestDistinctPartitionsUnicodeNames"
+      // String.equalsIgnoreCase treats "i" and the dotless i (U+0131) as equal
+      val dotlessI = 0x0131.toChar.toString
+      withTable(tableName) {
+        spark.sql(s"CREATE TABLE $tableName (id INT, i INT, `$dotlessI` INT) USING DELTA" +
+          s" PARTITIONED BY (i, `$dotlessI`)")
+        spark.sql(s"INSERT INTO $tableName VALUES (1, 1, 100), (2, 2, 200)")
+
+        checkDistinctPartitionsOptimized(s"SELECT DISTINCT `$dotlessI` FROM $tableName")
+        checkDistinctPartitionsOptimized(s"SELECT DISTINCT i FROM $tableName")
+        withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key -> "true") {
+          checkAnswer(spark.sql(s"SELECT DISTINCT `$dotlessI` FROM $tableName"),
+            Seq(Row(100), Row(200)))
+        }
+      }
+    }
+  }
+
   /**
    * Validate the results of the query are the same with the flag
    * DELTA_OPTIMIZE_METADATA_QUERY_ENABLED enabled and disabled, and that with the flag enabled
