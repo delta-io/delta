@@ -30,12 +30,12 @@ import org.apache.spark.sql.delta.util.{DeltaEncoder, FileNames}
 import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.paths.SparkPath
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.encoders.encoderFor
-import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+import org.apache.spark.sql.catalyst.expressions.{Alias, Literal, UnsafeProjection, UpdateFields, WithField}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.{BinaryType, StructType}
 
 /**
@@ -52,7 +52,7 @@ import org.apache.spark.sql.types.{BinaryType, StructType}
  *   [[DataEntry]]s for the new AMT root.
  * - The previous tree's leaves ([[DataManifestEntry]]s) are carried forward by pointer.
  * - Replay retains old root DATA rows in their persisted shape. Only log adds are [[AddFile]]s.
- *   Surviving root rows are decoded only for a spill or a change to the persisted schema.
+ *   Surviving root rows are decoded only for a change to the persisted schema.
  * - The [[AddFile]] / [[RemoveFile]] actions from part-2 / part-3 that have backreferences
  *   contribute towards MDVs for existing leafs.
  * - Tombstones:
@@ -276,7 +276,8 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       numLeavesModifiedStatus = leavesByStatus.getOrElse(Tracking.Status.Modified, 0),
       numLeavesDeletedStatus = leavesByStatus.getOrElse(Tracking.Status.Deleted, 0),
       numStaleDeletedLeavesDropped = numStaleDeletedLeavesDropped,
-      numRootEntriesCopiedUndecoded = numRootRowsCopied)
+      numRootEntriesCopiedUndecoded = numRootRowsCopied,
+      numRootEntriesSpilledUndecoded = tree.numRootRowsSpilled)
     val numRootLiveDataEntries = Tracking.Status.liveEntryStatuses.toSeq
       .map(status => rootEntriesByStatus.getOrElse(status, 0)).sum.toLong
     val numRootTombstoneDataEntries = Tracking.Status.tombstoneEntryStatuses.toSeq
@@ -357,44 +358,49 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
     // 3.b: CDF removals retain the latest pre-commit metadata, including window stats refreshes.
     val removeEntries = buildRootRemoveEntries(processedActions, oldAMT)
 
-    // ---- Step 4: spill entries into new leaves if the root would exceed the per-leaf cap. ----
-    val (rootLiveFiles, rootRemoveEntries, spilledLeafPointers) =
-      spillIfNeeded(liveFiles, removeEntries, carriedLeafPointers.size,
-        processedActions.postCommitMetadata, processedActions.postCommitProtocol,
-        newLeafTracking, buildLiveEntries)
-    val allLeafPointers = carriedLeafPointers ++ spilledLeafPointers
-
-    // ---- Step 5: write the new root. The post-commit metadata and protocol shape the persisted
-    // manifest schema (the Iceberg partition struct and the typed per-column content stats), so
-    // every manifest write needs them.
     val newRootSchema = AMTSingleAction.persistedSchema(
       processedActions.postCommitMetadata, processedActions.postCommitProtocol)
     // A new persisted schema requires partition and stats re-encoding.
     val canCopyRootRows = oldAMT.liveRootDataRows.schema == newRootSchema
-    val rootRowsToCopy = ArrayBuffer.empty[InternalRow]
-    val rootFilesToEncode = ArrayBuffer.empty[AddFileLike]
-    rootLiveFiles.foreach {
-      case file: InternalRowBackedAddFile if canCopyRootRows => rootRowsToCopy += file.row
-      case file => rootFilesToEncode += file
-    }
-    val rootLiveEntriesToEncode = buildLiveEntries(rootFilesToEncode.toSeq)
+
+    // ---- Step 4: spill entries into new leaves if the root would exceed the per-leaf cap. ----
+    val spillResult =
+      spillIfNeeded(liveFiles, removeEntries, carriedLeafPointers.size,
+        processedActions.postCommitMetadata, processedActions.postCommitProtocol,
+        newLeafTracking, buildLiveEntries, canCopyRootRows, newRootSchema)
+    val allLeafPointers = carriedLeafPointers ++ spillResult.spilledLeafPointers
+
+    // ---- Step 5: write the new root. The post-commit metadata and protocol shape the persisted
+    // manifest schema (the Iceberg partition struct and the typed per-column content stats), so
+    // every manifest write needs them.
+    val (rootRowsToCopy, rootRowsToEncode) =
+      splitEncodedRows(spillResult.rootLiveFiles, canCopyRootRows)
+    val rootLiveEntriesToEncode = buildLiveEntries(rootRowsToEncode)
     val rootActionsToEncode =
       allLeafPointers.map(_.wrap) ++
         rootLiveEntriesToEncode.map(_.wrap) ++
-        rootRemoveEntries.map(_.wrap)
+        spillResult.rootRemoveEntries.map(_.wrap)
     val writtenRoot = AMTWriteHelper.writeRoot(
       spark, fs, hadoopConf, tableRoot, processedActions.postCommitMetadata,
       processedActions.postCommitProtocol, rootActionsToEncode,
       version = contentTreeVersion,
-      persistedRows = if (rootRowsToCopy.nonEmpty) {
-        Some(existingRootRowsToDF(rootRowsToCopy.toSeq, newRootSchema))
+      encodedRows = if (rootRowsToCopy.nonEmpty) {
+        Some(DataFrameUtils.ofRows(spark, existingRootRowsPlan(rootRowsToCopy, newRootSchema)))
       } else {
         None
       },
-      numPersistedRows = rootRowsToCopy.size)
-    IncrementalTreeWrite(carriedLeafPointers, leafPositions, rootLiveEntriesToEncode,
-      rootRemoveEntries, spilledLeafPointers, allLeafPointers, rootRowsToCopy.size,
-      rootActionsToEncode.size + rootRowsToCopy.size, writtenRoot)
+      numEncodedRows = rootRowsToCopy.size)
+    IncrementalTreeWrite(
+      carriedLeafPointers = carriedLeafPointers,
+      leafPositions = leafPositions,
+      rootLiveEntriesToEncode = rootLiveEntriesToEncode,
+      rootRemoveEntries = spillResult.rootRemoveEntries,
+      spilledLeafPointers = spillResult.spilledLeafPointers,
+      allLeafPointers = allLeafPointers,
+      numRootRowsCopied = rootRowsToCopy.size,
+      numRootRowsSpilled = spillResult.numRootEntriesSpilledUndecoded,
+      numRootRows = rootActionsToEncode.size + rootRowsToCopy.size,
+      writtenRoot = writtenRoot)
   }
 
   private def decodeRootRows(
@@ -410,14 +416,41 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       deleted_positions = None,
       replaced_positions = None))
 
+  // `InternalRowBackedAddFile` already has encoded partition values and content stats.
+  // The writer can reuse its rows while the schema matches; all other files need encoding.
+  private def splitEncodedRows(
+      files: Seq[AddFileLike],
+      copyEncodedRows: Boolean): (Seq[InternalRow], Seq[AddFileLike]) = {
+    val rowsToCopy = ArrayBuffer.empty[InternalRow]
+    val rowsToEncode = ArrayBuffer.empty[AddFileLike]
+    files.foreach {
+      case file: InternalRowBackedAddFile if copyEncodedRows =>
+        rowsToCopy += file.row
+      case file => rowsToEncode += file
+    }
+    (rowsToCopy.toSeq, rowsToEncode.toSeq)
+  }
+
   // Match existingDataEntry's tracking normalization in the persisted schema.
-  private def existingRootRowsToDF(rows: Seq[InternalRow], schema: StructType): DataFrame = {
-    val tracking = col("tracking")
-    DataFrameUtils.ofRows(spark, LocalRelation(toAttributes(schema), rows))
-      .withColumn("tracking", tracking
-        .withField("status", lit(Tracking.Status.Existing))
-        .withField("deleted_positions", lit(null).cast(BinaryType))
-        .withField("replaced_positions", lit(null).cast(BinaryType)))
+  private def existingRootRowsPlan(rows: Seq[InternalRow], schema: StructType): Project = {
+    val attributes = toAttributes(schema)
+    val expressions = attributes.map {
+      case tracking if tracking.name == "tracking" =>
+        // UpdateFields is unevaluable; evalExpr lets this Project fold into a LocalRelation.
+        val existingTracking = UpdateFields(tracking, Seq(
+          WithField("status", Literal(Tracking.Status.Existing)),
+          WithField("deleted_positions", Literal.create(null, BinaryType)),
+          WithField("replaced_positions", Literal.create(null, BinaryType)))).evalExpr
+        Alias(existingTracking, tracking.name)()
+      case attribute => attribute
+    }
+    Project(expressions, LocalRelation(attributes, rows))
+  }
+
+  private def existingRootRows(rows: Seq[InternalRow], schema: StructType): AMTRows = {
+    val plan = existingRootRowsPlan(rows, schema)
+    val projection = UnsafeProjection.create(plan.projectList, plan.child.output)
+    AMTRows(rows.map(row => projection(row).copy()), schema)
   }
 
   /**
@@ -618,12 +651,19 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
     }
   }
 
+  private case class SpillResult(
+      rootLiveFiles: Seq[AddFileLike],
+      rootRemoveEntries: Seq[DataEntry],
+      spilledLeafPointers: Seq[DataManifestEntry],
+      numRootEntriesSpilledUndecoded: Int)
+
   /**
    * If the root would exceed `entriesPerLeaf` (carried pointers + live entries + remove entries),
    * moves whole `entriesPerLeaf`-sized batches into new leaves until the root's row count fits --
    * live entries first, then remove (DELETED / REPLACED) entries. Each spill adds one leaf pointer
-   * to the fixed root count. Returns the live entries and remove entries that remain root-resident,
-   * plus the pointers for any new leaves.
+   * to the fixed root count. With matching schemas, copies native root rows without decoding
+   * partition values or stats. Returns the root-resident entries, new leaf pointers, and the
+   * number of root rows spilled without decoding.
    */
   private def spillIfNeeded(
       liveFiles: Seq[AddFileLike],
@@ -632,28 +672,41 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
       metadata: Metadata,
       protocol: Protocol,
       newLeafTracking: AMTWriteHelper.NewLeafTracking,
-      buildLiveEntries: Seq[AddFileLike] => Seq[DataEntry])
-      : (Seq[AddFileLike], Seq[DataEntry], Seq[DataManifestEntry]) = {
+      buildLiveEntries: Seq[AddFileLike] => Seq[DataEntry],
+      canCopyRootRows: Boolean,
+      newRootSchema: StructType): SpillResult = {
     val spilled = ArrayBuffer.empty[DataManifestEntry]
+    var numRootEntriesSpilledUndecoded = 0
     var remainingLive = liveFiles
     var remainingRemoves = removeEntries
     def rootRowCount: Int =
       fixedRootCount + spilled.size + remainingLive.size + remainingRemoves.size
     while (rootRowCount > entriesPerLeaf && remainingLive.nonEmpty) {
       val (batch, rest) = remainingLive.splitAt(entriesPerLeaf)
+      val (rowsToCopy, rowsToEncode) =
+        splitEncodedRows(batch, canCopyRootRows)
+      numRootEntriesSpilledUndecoded += rowsToCopy.size
       spilled += AMTWriteHelper.writeLeaf(
-        spark, fs, hadoopConf, tableRoot, metadataDir, metadata, protocol, buildLiveEntries(batch),
-        newLeafTracking)
+        spark, fs, hadoopConf, tableRoot, metadataDir, metadata, protocol,
+        newLeafTracking, buildLiveEntries(rowsToEncode),
+        encodedEntries = if (rowsToCopy.nonEmpty) {
+          Some(existingRootRows(rowsToCopy, newRootSchema))
+        } else {
+          None
+        })
       remainingLive = rest
     }
     while (rootRowCount > entriesPerLeaf && remainingRemoves.nonEmpty) {
       val (batch, rest) = remainingRemoves.splitAt(entriesPerLeaf)
       spilled += AMTWriteHelper.writeLeaf(
-        spark, fs, hadoopConf, tableRoot, metadataDir, metadata, protocol, batch,
-        newLeafTracking)
+        spark, fs, hadoopConf, tableRoot, metadataDir, metadata, protocol, newLeafTracking, batch)
       remainingRemoves = rest
     }
-    (remainingLive, remainingRemoves, spilled.toSeq)
+    SpillResult(
+      rootLiveFiles = remainingLive,
+      rootRemoveEntries = remainingRemoves,
+      spilledLeafPointers = spilled.toSeq,
+      numRootEntriesSpilledUndecoded = numRootEntriesSpilledUndecoded)
   }
 
   // Asserts the intermediate commit files cover EXACTLY [oldAMTVersion+1, attemptVersion) -- no
@@ -901,6 +954,7 @@ private[amt] object InternalRowBackedAddFile {
  * @param spilledLeafPointers     the pointers to the leaves this write spilled.
  * @param allLeafPointers         the carried and the spilled leaf pointers, in root order.
  * @param numRootRowsCopied       the number of old root rows the new root copied undecoded.
+ * @param numRootRowsSpilled      the number of old root rows spilled undecoded.
  * @param numRootRows             the number of rows of the new root.
  * @param writtenRoot             the new root.
  */
@@ -912,6 +966,7 @@ private case class IncrementalTreeWrite(
     spilledLeafPointers: Seq[DataManifestEntry],
     allLeafPointers: Seq[DataManifestEntry],
     numRootRowsCopied: Int,
+    numRootRowsSpilled: Int,
     numRootRows: Int,
     writtenRoot: AMTWriteHelper.WrittenRoot)
 
