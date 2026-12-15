@@ -544,6 +544,7 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
     }
   }
 
+
   test("the root row reader returns only live root files") {
     withSyntheticTree("amt_add_file_root_read") { tree =>
       val leaf = tree.writeLeaf(Seq(dataEntry("data/leaf.parquet", recordCount = 10L)))
