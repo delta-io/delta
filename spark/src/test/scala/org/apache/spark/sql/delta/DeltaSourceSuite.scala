@@ -1707,7 +1707,8 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           Execute { _ => committedBeforeMismatch = committedBatches(checkpointPath) },
           Execute { _ => commitAppendOnlyMismatchWithData(tablePath) },
           ExpectFailure[DeltaTableFeatureException](e =>
-            assert(e.getCondition == "DELTA_FEATURES_PROTOCOL_METADATA_MISMATCH")),
+            assert(e.asInstanceOf[SparkThrowable].getCondition ==
+              "DELTA_FEATURES_PROTOCOL_METADATA_MISMATCH")),
           Execute { q =>
             assert(!q.isActive)
             assert(committedBatches(checkpointPath) == committedBeforeMismatch)
