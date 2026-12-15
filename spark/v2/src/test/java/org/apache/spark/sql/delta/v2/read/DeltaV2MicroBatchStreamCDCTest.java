@@ -274,6 +274,7 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     long malformedVersion = alterVersion + 1;
     // On a legacy protocol the feature-match check returns early, so the snapshot loads and the
     // start version check reaches CDCReader.isCDCEnabledOnTable.
+    assertDoesNotThrow(() -> snapshotManager.loadSnapshotAt(malformedVersion));
     IllegalArgumentException startVersionException =
         assertThrows(
             IllegalArgumentException.class,
