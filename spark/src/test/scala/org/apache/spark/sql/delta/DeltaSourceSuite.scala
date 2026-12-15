@@ -1612,6 +1612,111 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
     }
   }
 
+  /**
+   * Writes a raw JSON commit at `version`, failing if the commit already exists. Delta Spark's
+   * writer rejects the table-feature mismatch that these tests need, so the commit is written
+   * directly.
+   */
+  private def writeRawCommit(tablePath: String, version: Long, actions: Seq[String]): Unit = {
+    val commit = new File(tablePath, f"_delta_log/$version%020d.json")
+    java.nio.file.Files.write(
+      commit.toPath,
+      java.util.Arrays.asList(actions: _*),
+      java.nio.file.StandardOpenOption.CREATE_NEW)
+  }
+
+  /**
+   * The metadata and protocol actions of a commit that the table-feature check rejects. The
+   * metadata sets delta.appendOnly, and the protocol (3,7) does not enable the appendOnly feature.
+   */
+  private def appendOnlyMismatchActions(tablePath: String): Seq[String] = {
+    val metadata = DeltaLog.forTable(spark, tablePath).update().metadata
+    Seq(
+      metadata.copy(configuration = Map("delta.appendOnly" -> "true")).json,
+      """{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],""" +
+        """"writerFeatures":[]}}""")
+  }
+
+  /** Commits the appendOnly mismatch with no data. */
+  private def commitAppendOnlyMismatch(tablePath: String): Unit = {
+    val version = DeltaLog.forTable(spark, tablePath).update().version
+    writeRawCommit(tablePath, version + 1, appendOnlyMismatchActions(tablePath))
+  }
+
+  /** Commits the appendOnly mismatch together with one new data file. */
+  private def commitAppendOnlyMismatchWithData(tablePath: String): Unit = {
+    val version = DeltaLog.forTable(spark, tablePath).update().version
+    val scratch = Utils.createTempDir()
+    spark.range(3, 6).coalesce(1).write.mode("overwrite").parquet(scratch.getCanonicalPath)
+    val dataFile = scratch.listFiles().filter(_.getName.endsWith(".parquet")).head
+    FileUtils.copyFile(dataFile, new File(tablePath, dataFile.getName))
+    val add = s"""{"add":{"path":"${dataFile.getName}","partitionValues":{},""" +
+      s""""size":${dataFile.length()},"modificationTime":${System.currentTimeMillis()},""" +
+      s""""dataChange":true}}"""
+    writeRawCommit(tablePath, version + 1, appendOnlyMismatchActions(tablePath) :+ add)
+  }
+
+  /** Batch ids that the query with this checkpoint has committed. */
+  private def committedBatches(checkpointPath: String): Set[String] = {
+    Option(new File(checkpointPath, "commits").list()).map(_.toSet).getOrElse(Set.empty)
+  }
+
+  /** Checks that a failure was caused by the table-feature protocol and metadata mismatch. */
+  private def assertProtocolMetadataMismatch(e: Throwable): Unit = {
+    val mismatch = ExceptionUtils.getThrowableList(e).toArray.collectFirst {
+      case d: DeltaTableFeatureException => d
+    }
+    assert(mismatch.exists(_.getCondition == "DELTA_FEATURES_PROTOCOL_METADATA_MISMATCH"), e)
+  }
+
+  test("protocol-metadata mismatch fails a stream that starts on the table") {
+    assume(!catalogOwnedDefaultCreationEnabledInTests,
+      "Raw commit files bypass the catalog-owned commit coordinator")
+    withTempDir { dir =>
+      withTempDir { ckpt =>
+        val tablePath = dir.getCanonicalPath
+        spark.range(0, 3).write.format("delta").save(tablePath)
+        commitAppendOnlyMismatch(tablePath)
+        val e = intercept[Throwable] {
+          loadStreamWithOptions(tablePath, Map.empty)
+            .writeStream
+            .option("checkpointLocation", ckpt.getCanonicalPath)
+            .format("noop")
+            .start()
+            .awaitTermination(60000L)
+        }
+        assertProtocolMetadataMismatch(e)
+      }
+    }
+  }
+
+  test("protocol-metadata mismatch committed after a batch fails the running stream") {
+    assume(!catalogOwnedDefaultCreationEnabledInTests,
+      "Raw commit files bypass the catalog-owned commit coordinator")
+    withTempDir { dir =>
+      withTempDir { ckpt =>
+        val tablePath = dir.getCanonicalPath
+        val checkpointPath = ckpt.getCanonicalPath
+        spark.range(0, 3).write.format("delta").save(tablePath)
+        val df = loadStreamWithOptions(tablePath, Map.empty)
+        var committedBeforeMismatch = Set.empty[String]
+        testStream(df)(
+          StartStream(checkpointLocation = checkpointPath),
+          ProcessAllAvailable(),
+          CheckAnswer(0L, 1L, 2L),
+          Execute { _ => committedBeforeMismatch = committedBatches(checkpointPath) },
+          Execute { _ => commitAppendOnlyMismatchWithData(tablePath) },
+          ExpectFailure[DeltaTableFeatureException](e =>
+            assert(e.getCondition == "DELTA_FEATURES_PROTOCOL_METADATA_MISMATCH")),
+          Execute { q =>
+            assert(!q.isActive)
+            assert(committedBatches(checkpointPath) == committedBeforeMismatch)
+          }
+        )
+      }
+    }
+  }
+
   /** Generate commits with the given timestamp in millis. */
   private def generateCommits(location: String, commits: Long*): Unit = {
     val deltaLog = DeltaLog.forTable(spark, location)

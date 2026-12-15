@@ -253,6 +253,35 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     assertTrue(commitException.getMessage().contains("yes"), commitException.getMessage());
   }
 
+  @Test
+  public void testValidateCDFEnabled_throwsOnMalformedPropertyOnLegacyProtocol(
+      @TempDir File tempDir) throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "test_cdf_malformed_legacy_protocol_" + System.nanoTime();
+    sql(
+        "CREATE TABLE %s (id INT, name STRING) USING delta LOCATION '%s'"
+            + " TBLPROPERTIES ('delta.minWriterVersion' = '4')",
+        tableName, tablePath);
+    sql("ALTER TABLE %s SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')", tableName);
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(tablePath, createKernelContext(hadoopConf));
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    long alterVersion = snapshotManager.loadLatestSnapshot().version();
+    writeCommitWithCDFProperty(tablePath, alterVersion, "yes");
+    long malformedVersion = alterVersion + 1;
+    // On a legacy protocol the feature-match check returns early, so the snapshot loads and the
+    // start version check reaches CDCReader.isCDCEnabledOnTable.
+    IllegalArgumentException startVersionException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> stream.validateCDFEnabledOnTable(malformedVersion));
+    assertTrue(
+        startVersionException.getMessage().contains("yes"), startVersionException.getMessage());
+  }
+
   /**
    * Copies the commit at {@code version} to {@code version + 1}, with {@code
    * delta.enableChangeDataFeed} set to {@code value}. The copied commit must contain the metadata
