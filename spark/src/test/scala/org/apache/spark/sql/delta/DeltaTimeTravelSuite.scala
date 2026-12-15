@@ -28,7 +28,8 @@ import scala.language.implicitConversions
 import org.apache.spark.sql.delta.DeltaHistoryManager.BufferingLogDeletionIterator
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, SingleAction}
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
@@ -45,7 +46,7 @@ class DeltaTimeTravelSuite extends QueryTest
   with SharedSparkSession
   with DeltaSQLTestUtils
   with DeltaSQLCommandTest
-  with CatalogOwnedTestBaseSuite {
+  with CatalogManagedTestBaseSuite {
 
   import deltaImplicits._
 
@@ -104,7 +105,7 @@ class DeltaTimeTravelSuite extends QueryTest
       val filePath = DeltaCommitFileProvider
         .apply(snapshot = deltaLog.unsafeVolatileSnapshot)
         .deltaFile(version = startVersion)
-      if (isICTEnabledForNewTablesCatalogOwned) {
+      if (isICTEnabledForNewTablesCatalogManaged) {
         InCommitTimestampTestUtils.overwriteICTInDeltaFile(deltaLog, filePath, Some(ts))
         InCommitTimestampTestUtils.overwriteICTInCrc(deltaLog, startVersion, Some(ts))
       } else {
@@ -148,7 +149,7 @@ class DeltaTimeTravelSuite extends QueryTest
   }
 
   historyTest("getCommits should monotonize timestamps") { (deltaLog, clock) =>
-    if (catalogOwnedDefaultCreationEnabledInTests) {
+    if (catalogManagedDefaultCreationEnabledInTests) {
       // This is fine for CC tables since ICT should've been enabled from the beginning.
       // Hence, we should *never* call [[DeltaHistoryManager.getCommitsWithNonIctTimestamps]].
       cancel("This test is not compatible with CC since ICT should've been enabled from the " +
@@ -180,7 +181,7 @@ class DeltaTimeTravelSuite extends QueryTest
 
   historyTest("describe history timestamps are adjusted according to file timestamp") {
       (deltaLog, clock) =>
-    if (isICTEnabledForNewTablesCatalogOwned) {
+    if (isICTEnabledForNewTablesCatalogManaged) {
       // File timestamp adjustment is not needed when ICT is enabled.
       cancel("This test is not compatible with InCommitTimestamps.")
     }
@@ -216,11 +217,11 @@ class DeltaTimeTravelSuite extends QueryTest
     val e = intercept[AnalysisException] {
       history.getActiveCommitAtTime(start + 15.seconds, false).version
     }
-    if (catalogOwnedDefaultCreationEnabledInTests &&
+    if (catalogManagedDefaultCreationEnabledInTests &&
         // Since we are creating a table w/ three initial commits, the table would have
         // unbackfilled commits if the backfill batch size is greater or equal to three.
         // See [[generateCommitsCheap]] for details.
-        catalogOwnedCoordinatorBackfillBatchSize.exists(_ >= 3)) {
+        catalogManagedCoordinatorBackfillBatchSize.exists(_ >= 3)) {
       // We throw an "incorrect" exception for CC tables if there exist any unbackfilled commits
       // and the backfilled commits have been manually deleted. E.g., the 0.json we are deleting
       // in this UT.
@@ -634,11 +635,11 @@ class DeltaTimeTravelSuite extends QueryTest
       val e2 = intercept[AnalysisException] {
         spark.read.format("delta").option("versionAsOf", 0).load(tblLoc).collect()
       }
-      if (catalogOwnedDefaultCreationEnabledInTests &&
+      if (catalogManagedDefaultCreationEnabledInTests &&
           // Since we are creating a table w/ three initial commits, the table would have
           // unbackfilled commits if the backfill batch size is greater or equal to three.
           // See [[generateCommits]] for details.
-          catalogOwnedCoordinatorBackfillBatchSize.exists(_ >= 3)) {
+          catalogManagedCoordinatorBackfillBatchSize.exists(_ >= 3)) {
         // We throw an "incorrect" exception for CC tables if there exist any unbackfilled commits
         // and the backfilled commits have been manually deleted. E.g., the 0.json we are deleting
         // in this UT.
@@ -653,7 +654,7 @@ class DeltaTimeTravelSuite extends QueryTest
   }
 
   test("time travelling with adjusted timestamps") {
-    if (isICTEnabledForNewTablesCatalogOwned) {
+    if (isICTEnabledForNewTablesCatalogManaged) {
       // ICT Timestamps are always monotonically increasing. Therefore,
       // this test is not needed when ICT is enabled.
       cancel("This test is not compatible with InCommitTimestamps.")
@@ -934,8 +935,8 @@ class DeltaTimeTravelSuite extends QueryTest
         val t4 = new Timestamp(start + 2.5.days.toMillis).toString
         val t6 = new Timestamp(start + 5.days.toMillis).toString
 
-        spark.sql(s"CREATE TABLE $tableName(id LONG) USING delta LOCATION '$tblLoc'")
-        spark.sql(s"ALTER TABLE $tableName" +
+        setupSql(s"CREATE TABLE $tableName(id LONG) USING delta LOCATION '$tblLoc'")
+        setupSql(s"ALTER TABLE $tableName" +
           s" SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
 
         testBody(tableName, t4, t6)
@@ -964,7 +965,26 @@ class DeltaTimeTravelSuite extends QueryTest
         s"SELECT * FROM $tbl TIMESTAMP AS OF '$t6'" -> false
       ).foreach { case (sql, fail) => assertBlocked(sql, fail) }
 
-      spark.sql(s"ALTER TABLE $tbl " +
+      // V1 and V2 raise the same error class, and the conf turns the check off.
+      withSQLConf(DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION.key ->
+        "true") {
+        Seq(
+          s"SELECT * FROM $tbl VERSION AS OF 0",
+          s"SELECT * FROM $tbl TIMESTAMP AS OF '$t4'"
+        ).foreach { query =>
+          checkError(
+            intercept[AnalysisException](sql(query).collect()),
+            "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION",
+            sqlState = "0AKDC",
+            parameters = Map("deletedFileRetention" -> "168"))
+        }
+      }
+      withSQLConf(DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION.key ->
+        "false") {
+        checkAnswer(sql(s"SELECT * FROM $tbl VERSION AS OF 0"), spark.range(0, 10).toDF())
+      }
+
+      setupSql(s"ALTER TABLE $tbl " +
         s"SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 0 HOURS')")
       // Even after lowering retention to zero, a simple select * should still work
       // which references the latest version

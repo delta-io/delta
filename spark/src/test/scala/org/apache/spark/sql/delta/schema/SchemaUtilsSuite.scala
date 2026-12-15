@@ -361,6 +361,11 @@ class SchemaUtilsSuite extends QueryTest
     test(s"adding a non-nullable field should not fail read compatibility - $scenario") {
       assert(isReadCompatible(withoutExtra, withExtraNonNullable))
     }
+    test(s"adding a non-nullable field should fail read compatibility if forbidden - $scenario") {
+      assert(!isReadCompatible(
+        withoutExtra, withExtraNonNullable, forbidAddedNotNullFields = true))
+      assert(isReadCompatible(withoutExtra, withExtraNullable, forbidAddedNotNullFields = true))
+    }
     test(s"case variation of field name should fail read compatibility - $scenario") {
       assert(!isReadCompatible(withExtraNullable, withExtraMixedCase))
     }
@@ -395,6 +400,15 @@ class SchemaUtilsSuite extends QueryTest
       .add("map", MapType(
         StringType,
         f(new StructType().add("b", IntegerType)))))
+
+  test("forbidding added non-nullable fields allows them nested in an added nullable field") {
+    val existing = new StructType().add("a", IntegerType)
+    val nested = new StructType().add("b", IntegerType, nullable = false)
+    assert(isReadCompatible(
+      existing, existing.add("extra", nested), forbidAddedNotNullFields = true))
+    assert(!isReadCompatible(
+      existing, existing.add("extra", nested, nullable = false), forbidAddedNotNullFields = true))
+  }
 
   // --------------------------------------------------------------------
   // tests for data type change in places other than struct

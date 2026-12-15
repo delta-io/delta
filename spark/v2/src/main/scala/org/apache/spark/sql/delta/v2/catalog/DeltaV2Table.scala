@@ -35,14 +35,18 @@ import java.util.function.Supplier
 import scala.collection.JavaConverters._
 
 import org.apache.spark.sql.delta.{
+  DeltaIllegalStateException,
   DeltaTableUtils,
   RowCommitVersion,
   RowId,
   RowTracking,
-  Snapshot
+  Snapshot,
+  TransactionExecutionObserver
 }
+import org.apache.spark.sql.delta.SnapshotManagement
 import org.apache.spark.sql.delta.catalog.DeltaV2TableMarker
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.sources.PersistedMetadata
 import org.apache.spark.sql.delta.util.DeltaFileSystemOptions
 import org.apache.spark.sql.delta.v2.exception.{
@@ -53,7 +57,9 @@ import org.apache.spark.sql.delta.v2.exception.{
 import org.apache.spark.sql.delta.v2.interop.{
   AbstractMetadata,
   AbstractProtocol,
+  DeltaV2OptimisticTransaction,
   DeltaV2QueryContext,
+  DeltaV2Snapshot,
   DeltaV2SnapshotManager
 }
 import org.apache.spark.sql.delta.v2.read.{DeltaV2ScanUtils, MetadataEvolutionHandler}
@@ -62,12 +68,14 @@ import org.apache.spark.sql.delta.v2.tablemanager.{
   DeltaV2TableManager,
   DeltaV2TableManagerCache
 }
+import org.apache.spark.sql.delta.v2.transaction.{DeltaV2TableTransaction, DeltaV2TableTransactionSupport}
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils.{
   toJavaOptional,
   toScalaMap,
   toScalaOption
 }
 import org.apache.spark.sql.delta.v2.utils.StatsUtils.toV2Statistics
+import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import org.apache.spark.sql.delta.v2.write.{
   DeltaRowLevelOperationBuilder,
   DeltaV2WriteBuilder
@@ -82,7 +90,7 @@ import io.delta.kernel.exceptions.{
 }
 import io.delta.kernel.internal.{DeltaHistoryManager => KernelDeltaHistoryManager}
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStatistics, CatalogTable}
 import org.apache.spark.sql.catalyst.util.QuotingUtils
 import org.apache.spark.sql.connector.catalog.{
@@ -107,6 +115,7 @@ import org.apache.spark.sql.connector.write.{
 import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.types.{DataType, DataTypes, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.util.SystemClock
 
 /** DataSource V2 Table implementation for Delta Lake using the Delta Kernel API. */
 /**
@@ -134,7 +143,8 @@ class DeltaV2Table private (
     with SupportsMetadataColumns
     with SupportsRowLevelOperations
     with DeltaV2TableMarker
-    with DeltaV2TableVersion {
+    with DeltaV2TableVersion
+    with DeltaV2TableTransactionSupport {
 
   import DeltaV2Table._
 
@@ -160,14 +170,18 @@ class DeltaV2Table private (
   }
 
   /** Snapshot created during connector setup */
-  private val initialSnapshotValue = loadInitialSnapshot(timeTravelVersion)
+  private val initialSnapshotValue: DeltaV2Snapshot =
+    loadInitialSnapshot(timeTravelVersion).asInstanceOf[DeltaV2Snapshot]
 
   private def loadInitialSnapshot(timeTravelVersion: Option[Long]): Snapshot = try {
     if (timeTravelVersion.isDefined) {
       loadSnapshotAtCheckedVersion(tableManager, timeTravelVersion.get)
     } else {
+      // As in V1 DeltaTableV2.initialSnapshot, which calls
+      // deltaLog.update(stalenessAcceptable = true) for a latest read, table resolution may use a
+      // cached latest snapshot within the staleness limit. Time travel never accepts staleness.
       val loadLatestSnapshot: Supplier[Snapshot] =
-        () => tableManager.loadLatestSnapshot(queryContext)
+        () => tableManager.loadLatestSnapshot(queryContext, stalenessAcceptable = true)
       recordFrameProfileValue("snapshot.loadLatest", loadLatestSnapshot)
     }
   } catch {
@@ -175,6 +189,12 @@ class DeltaV2Table private (
       // Rethrow as the Delta-module wrapper so catalog/interop layer never names a Kernel type.
       throw new TableNotFoundException(tablePath)
     case kernelError: KernelException =>
+      // A protocol version that Kernel does not support fails with V1's error, so a stream or a
+      // batch read on such a table fails like V1 already when the table is loaded.
+      val protocolError = StreamingHelper.toInvalidProtocolVersionError(kernelError)
+      if (protocolError.isPresent) {
+        throw protocolError.get()
+      }
       // Missing earliest commit file surfaces as a base KernelException, so match on its message.
       val reason = kernelError.getMessage
       if (reason != null && reason.contains("Missing delta file")) {
@@ -187,14 +207,26 @@ class DeltaV2Table private (
   // True when this table is pinned to a time travel version.
   private val isTimeTravel = timeTravelVersion.isDefined
 
+  // Joins this table to a DSv2 Spark transaction. It ensures there is a single table instance per
+  // identifier for that transaction, records its scans/predicates and stages its actions.
+  //
+  // It is always initialized. It maintains transactional state for write targets and read-only
+  // source tables. The underlying optimistic transaction is opened only when committing a write.
+  override protected val tableTransaction: DeltaV2TableTransaction =
+    new DeltaV2TableTransaction(
+      initialSnapshotValue.version,
+      () => TransactionExecutionObserver.getObserver.startingTransaction {
+        new DeltaV2OptimisticTransaction(
+          toScalaOption(catalogTableValue), initialSnapshotValue, tableManager)
+      })
+
   private val schemaProvider = {
     val persistedMetadata: Optional[PersistedMetadata] =
       MetadataEvolutionHandler.getPersistedMetadataForMicroBatchStream(
         SparkSession.active,
         initialSnapshotValue,
         options,
-        tableManager.snapshotManager(queryContext.catalogTableOpt),
-        kernelEngine(),
+        tableManager,
         queryContext)
 
     val (rawSchema, partitionColumnNames) = if (persistedMetadata.isPresent) {
@@ -295,6 +327,14 @@ class DeltaV2Table private (
    */
   override def getTablePath(): Path = new Path(tablePath)
 
+  // The path is qualified from `tablePath` with Hadoop, as `DeltaLog.dataPath` is, and not taken
+  // from the Kernel snapshot: the FFI Kernel engine resolves symbolic links in it, which Hadoop
+  // does not, so the two would differ for a local table reached through a link.
+  override def compositeId: (String, Path) = {
+    val path = getTablePath()
+    initialSnapshotValue.metadata.getId -> path.getFileSystem(hadoopConf).makeQualified(path)
+  }
+
   /**
    * Returns the V2 identifier this table was constructed with.
    *
@@ -389,6 +429,8 @@ class DeltaV2Table private (
     if (isTimeTravel) READ_ONLY_CAPABILITIES else CAPABILITIES
   }
 
+  override def canRenameConflictingMetadataColumns(): Boolean = true
+
   /**
    * Returns the version of the snapshot loaded when this table was constructed, as a String.
    *
@@ -455,11 +497,14 @@ class DeltaV2Table private (
       partitionSchema = schemaProvider.getPartitionSchema(),
       tableSchema = schemaProvider.getRawSchema(),
       catalogStats = toScalaOption(catalogStats),
-      options = merged)
+      options = merged,
+      recordReadFilters = tableTransaction.recordReadFilters,
+      recordReadFiles = tableTransaction.recordReadFiles)
   }
 
   /**
    * Validates that {@code version} exists in the Delta log, then loads the snapshot pinned to it.
+   * Like V1, rejects a version beyond the deleted-file retention of the table.
    */
   private def loadSnapshotAtCheckedVersion(
       manager: DeltaV2TableManager,
@@ -468,12 +513,47 @@ class DeltaV2Table private (
     val allowOutOfRange = false
     manager.checkVersionExists(version, mustBeRecreatable, allowOutOfRange, queryContext)
     val loadSnapshot: Supplier[Snapshot] = () => manager.loadSnapshotAt(version, queryContext)
-    recordFrameProfileValue("snapshot.loadAtVersion", loadSnapshot)
+    val snapshot = recordFrameProfileValue("snapshot.loadAtVersion", loadSnapshot)
+    enforceTimeTravelWithinDeletedFileRetention(manager, snapshot)
+    snapshot
+  }
+
+  /**
+   * Applies the V1 deleted-file retention check to a time travel snapshot.
+   *
+   * <p>V1 skips the check only for internal time travel specs with `enforceRetention = false`.
+   * No such spec reaches this table, so every V2 time travel enforces it, like V1 SQL reads.
+   */
+  private def enforceTimeTravelWithinDeletedFileRetention(
+      manager: DeltaV2TableManager,
+      targetSnapshot: Snapshot): Unit = {
+    // When the conf is off, do not load the latest snapshot below.
+    if (!spark.sessionState.conf.getConf(
+        DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION)) {
+      return
+    }
+    // Like V1's DeltaLog.update in checkVersionExists, load a fresh latest snapshot (the default,
+    // so the stalenessLimit conf does not apply). A stale latest could equal the target and skip
+    // the check as "time travel to latest", or carry an outdated retention duration.
+    val latestSnapshot = manager.loadLatestSnapshot(queryContext)
+    SnapshotManagement.enforceTimeTravelWithinDeletedFileRetentionDuration(
+      spark,
+      targetSnapshot.logPath,
+      // V2 has no DeltaLog clock to inject. Tests set commit timestamps instead of the clock.
+      new SystemClock,
+      loggingProvider = latestSnapshot,
+      targetSnapshot = targetSnapshot,
+      latestSnapshot = latestSnapshot)
   }
 
 
   override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
     requireNonNull(info, "write info is null")
+    if (isPinnedByTransaction) {
+      throw new DeltaIllegalStateException(
+        "INTERNAL_ERROR",
+        Array("DSv2 transactions require the FileWrite API."))
+    }
     new DeltaV2WriteBuilder(
       kernelEngine(),
       tablePath,
@@ -486,6 +566,16 @@ class DeltaV2Table private (
       info)
   }
 
+  protected def requireSupportedDelete(): Unit = {
+    if (isPinnedByTransaction) {
+      throw new AnalysisException(
+        errorClass = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        messageParameters = Map(
+          "tableName" -> QuotingUtils.quoteIdentifier(name()),
+          "operation" -> "DELETE in a Spark transaction"))
+    }
+  }
+
   /**
    * Returns a builder for Delta row-level operations. The builder currently wires Spark planning to
    * Delta's copy-on-write operation shell; the concrete ReplaceData write path is introduced in a
@@ -494,6 +584,13 @@ class DeltaV2Table private (
   override def newRowLevelOperationBuilder(
       info: RowLevelOperationInfo): RowLevelOperationBuilder = {
     requireNonNull(info, "row-level operation info is null")
+    if (isPinnedByTransaction) {
+      throw new AnalysisException(
+        errorClass = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        messageParameters = Map(
+          "tableName" -> QuotingUtils.quoteIdentifier(name()),
+          "operation" -> "row-level writes in a Spark transaction"))
+    }
     new DeltaRowLevelOperationBuilder(
       this, kernelEngine(), hadoopConf, initialSnapshotValue, info)
   }

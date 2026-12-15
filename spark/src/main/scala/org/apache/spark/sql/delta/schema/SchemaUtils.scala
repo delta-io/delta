@@ -550,6 +550,10 @@ def normalizeColumnNamesInDataType(
    *        Delta scan, the latest schema during execution (readSchema) has nullable=true but during
    *        analysis phase the schema (existingSchema) was nullable=false, so we should not project
    *        nulls from the later data onto a non-nullable schema analyzed in the past.
+   *   - If `forbidAddedNotNullFields` = true:
+   *      - Forbids fields that only the read schema has and that are nullable=false in it.
+   *      - Used when the existing schema is the schema of written data: that data has no value
+   *        for such a field, so reading it would project nulls into the non-nullable field.
    */
   def isReadCompatible(
       existingSchema: StructType,
@@ -559,7 +563,8 @@ def normalizeColumnNamesInDataType(
       typeWideningMode: TypeWideningMode = TypeWideningMode.NoTypeWidening,
       newPartitionColumns: Seq[String] = Seq.empty,
       oldPartitionColumns: Seq[String] = Seq.empty,
-      caseSensitive: Boolean = true): Boolean = {
+      caseSensitive: Boolean = true,
+      forbidAddedNotNullFields: Boolean = false): Boolean = {
 
     def isNullabilityCompatible(existingNullable: Boolean, readNullable: Boolean): Boolean = {
       if (forbidTightenNullability) {
@@ -576,7 +581,8 @@ def normalizeColumnNamesInDataType(
             forbidTightenNullability,
             typeWideningMode = typeWideningMode,
             allowMissingColumns = allowMissingColumns,
-            caseSensitive = caseSensitive
+            caseSensitive = caseSensitive,
+            forbidAddedNotNullFields = forbidAddedNotNullFields
           )
         case (e: ArrayType, n: ArrayType) =>
           // if existing elements are non-nullable, so should be the new element
@@ -623,8 +629,9 @@ def normalizeColumnNamesInDataType(
         return false
       }
       newtype.forall { newField =>
-        // new fields are fine, they just won't be returned
-        existingFields.get(newField.name).forall { existingField =>
+        // new fields are fine, they just won't be returned, unless NOT NULL ones are forbidden
+        val newFieldAllowed = !forbidAddedNotNullFields || newField.nullable
+        existingFields.get(newField.name).fold(newFieldAllowed) { existingField =>
           // when case-sensitive, verify exact name match (modulo case already matched)
           ((!caseSensitive || existingField.name == newField.name)
             // if existing value is non-nullable, so should be the new value

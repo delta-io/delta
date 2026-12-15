@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
@@ -735,7 +736,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
         mockConstruction(
             CachedSnapshotManager.class,
             (mock, context) -> {
-              when(mock.loadLatestSnapshot(any(DeltaV2QueryContext.class)))
+              when(mock.loadLatestSnapshot(any(DeltaV2QueryContext.class), anyBoolean()))
                   .thenReturn(realSnapshot);
               when(mock.loadLatestSnapshot()).thenThrow(legacyApiError);
             })) {
@@ -757,7 +758,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
       CachedSnapshotManager manager = mockedManagers.constructed().get(0);
       ArgumentCaptor<DeltaV2QueryContext> queryContextCaptor =
           ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-      verify(manager, atLeastOnce()).loadLatestSnapshot(queryContextCaptor.capture());
+      verify(manager, atLeastOnce()).loadLatestSnapshot(queryContextCaptor.capture(), anyBoolean());
       verify(manager, never()).loadLatestSnapshot();
       DeltaV2QueryContext queryContext = queryContextCaptor.getValue();
       assertTrue(queryContext.catalogTableOpt().isDefined());
@@ -793,7 +794,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
   private static void assertLatestSnapshot(
       DeltaV2Table table, SparkSession activeSession, long expectedVersion, long expectedFiles) {
     DeltaV2QueryContext queryContext = DeltaV2QueryContext$.MODULE$.apply(table.getCatalogTable());
-    Snapshot snapshot = table.getTableManager().loadLatestSnapshot(queryContext);
+    Snapshot snapshot = table.getTableManager().loadLatestSnapshot(queryContext, false);
     Dataset<?> allFiles = snapshot.allFiles();
     assertEquals(expectedVersion, snapshot.version());
     assertSame(activeSession, allFiles.sparkSession());
@@ -1198,6 +1199,26 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
           assertEquals(
               "Schema tracking location is not supported for Delta streaming source",
               ex.getMessage());
+        });
+  }
+
+  /**
+   * A table whose reader version Kernel does not support fails at construction with V1's error, so
+   * a new query on it fails like V1 before a stream starts.
+   */
+  @Test
+  public void testConstructorFailsLikeV1OnUnsupportedProtocol(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String tableName = "unsupported_protocol_table";
+    withTable(
+        new String[] {tableName},
+        () -> {
+          spark.sql(
+              String.format("CREATE TABLE %s (id INT) USING delta LOCATION '%s'", tableName, path));
+          spark.sql(String.format("INSERT INTO %s VALUES (1)", tableName));
+          Identifier identifier = Identifier.of(new String[] {"default"}, tableName);
+          assertFailsLikeV1OnUnsupportedProtocol(tempDir, () -> new DeltaV2Table(identifier, path));
         });
   }
 

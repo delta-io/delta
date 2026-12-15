@@ -575,6 +575,11 @@ class Snapshot(
       // When that undiscoverable manifest commit is the first manifest commit, lastManifestCommit
       // does not exist, so this is not a violation.
       case (Some(amtCp), None) => ()
+      // A downgrade writes classic or V2 checkpoints after the pre-downgrade commit, while each
+      // commit still carries lastManifestCommit until the drop commit.
+      case (None, Some(lmc))
+          if AMTUtils.amtState(metadata, protocol) == AMTUtils.Downgrading &&
+            logSegment.checkpointProvider.version > lmc.contentRootVersion => ()
       // But when the lastManifestCommit is present but the AMT checkpoint provider is missing,
       // that's a mismatch.
       case (None, Some(lmc)) =>
@@ -822,7 +827,7 @@ class Snapshot(
    * and dropped from the snapshot.
    */
   private[delta] def minSetTransactionRetentionTimestamp: Option[Long] = {
-    DeltaLog.minSetTransactionRetentionInterval(metadata).map(deltaLog.clock.getTimeMillis() - _)
+    DeltaLog.minSetTransactionRetentionTimestamp(metadata, deltaLog.clock)
   }
 
   private[delta] def getNumPartitions: Int = {
@@ -881,6 +886,8 @@ class Snapshot(
   def outputTableStatsSchema: StructType = metadata.dataSchema
 
   def outputAttributeSchema: StructType = metadata.dataSchema
+
+  def outputUsesPhysicalNames: Boolean = false
 
   /** Returns the schema of the columns written out to file (overridden in write path) */
   def dataSchema: StructType = metadata.dataSchema
@@ -973,6 +980,54 @@ object Snapshot extends DeltaLogging {
    * delta-side reads so the two DataFrames can be unioned.
    */
   val pAndMQuerySchema: StructType = Action.logSchema(Set("protocol", "metaData", "commitInfo"))
+
+  /**
+   * Fails with an internal error if a key appears more than once in `keys`. `keys` are the appIds
+   * of the setTransactions or the domains of the domainMetadata (`kind`) at `version` of
+   * `deltaLog`, taken from the result of [[Snapshot.setTransactions]] or
+   * [[Snapshot.domainMetadata]] or from a checksum about to be written for that version. Such a
+   * result is ambiguous: a caller could read either entry of a duplicated key. The check runs on
+   * the driver over the result only, so it reads nothing, and it is skipped, without building
+   * `keys`, when [[DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS]] is off.
+   *
+   * The error and its assertion event carry only the number of duplicated keys, never the keys:
+   * txn appIds and user domain names are set by the customer.
+   *
+   * @return true when the check ran and passed, false when it was skipped because the conf is
+   *         off (the caller then must not remember the result as checked).
+   */
+  private[delta] def assertNoDuplicateKeys(
+      spark: SparkSession,
+      deltaLog: DeltaLog,
+      version: Long,
+      kind: String,
+      keys: => Seq[String]): Boolean = {
+    if (!spark.sessionState.conf.getConf(
+        DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS)) {
+      return false
+    }
+    // Build the key list only when the check is on.
+    val keyList = keys
+    if (keyList.toSet.size != keyList.size) {
+      val numDuplicates =
+        keyList.groupBy(identity).count { case (_, entries) => entries.size > 1 }
+      val message = s"The snapshot at version $version has $numDuplicates duplicated keys in " +
+        s"its $kind."
+      deltaAssertAndThrow(
+        check = false,
+        name = "snapshot.duplicateTxnOrDomainKeys",
+        msg = message,
+        throwable = new DeltaIllegalStateException(
+          errorClass = "INTERNAL_ERROR",
+          messageParameters = Array(message)),
+        deltaLog = deltaLog,
+        data = Map(
+          "version" -> version,
+          "kind" -> kind,
+          "numDuplicates" -> numDuplicates))
+    }
+    true
+  }
 
   private val defaultNumSnapshotPartitions: Int = 50
 

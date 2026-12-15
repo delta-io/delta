@@ -321,7 +321,7 @@ class LastCheckpointInfoSuite extends SharedSparkSession
     AMTWriteResult(
       contentRootVersion = contentRootVersion,
       checkpoint = sampleCheckpointAction(contentRootVersion),
-      rootInfo = new AMTRootInfo(leaves, cachedRows = None),
+      rootInfo = new AMTRootInfo(leaves, cachedRootRows = None),
       includeActionsInCommitJson = true,
       amtWriteMetrics = sampleAMTWriteMetrics)
 
@@ -410,7 +410,7 @@ class LastCheckpointInfoSuite extends SharedSparkSession
         checkpoint = sampleCheckpointAction(version = 5, rootPath = "metadata/root-def.parquet"),
         rootInfo = new AMTRootInfo(
           leaves = Seq(sampleLeaf("metadata/leaf-9.parquet")),
-          cachedRows = None),
+          cachedRootRows = None),
         includeActionsInCommitJson = true,
         amtWriteMetrics = sampleAMTWriteMetrics)
       log.writeLastCheckpointFileForAMT(manifestCommitVersion = 6, newer)

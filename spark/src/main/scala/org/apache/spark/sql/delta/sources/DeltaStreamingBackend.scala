@@ -18,7 +18,8 @@ package org.apache.spark.sql.delta.sources
 
 import java.sql.Timestamp
 
-import org.apache.spark.sql.delta.{DeltaHistoryManager, DeltaSingleCommit, Snapshot}
+import org.apache.spark.sql.delta.{DeltaHistoryManager, DeltaSingleCommit, Snapshot, SnapshotDescriptor}
+import org.apache.spark.sql.delta.actions.{Action, Protocol}
 import org.apache.spark.sql.delta.storage.ClosableIterator
 
 
@@ -31,8 +32,8 @@ import org.apache.spark.sql.delta.storage.ClosableIterator
 trait DeltaStreamingBackend {
 
   /**
-   * Refreshes the table state and returns the latest snapshot. The Kernel backend can return a
-   * cached snapshot when `spark.databricks.delta.stalenessLimit` is set.
+   * Refreshes the table state and returns the latest snapshot. Both backends validate it against
+   * the log, even when `spark.databricks.delta.stalenessLimit` is set.
    */
   def update(): Snapshot
 
@@ -62,8 +63,7 @@ trait DeltaStreamingBackend {
 
   /**
    * Returns the commit that was active at `timestamp`. Also refreshes the table state, so
-   * [[unsafeVolatileSnapshot]] is at least as new as the returned commit. The Kernel backend does
-   * not keep this when [[update]] returns a cached snapshot.
+   * [[unsafeVolatileSnapshot]] is at least as new as the returned commit.
    */
   def getActiveCommitAtTime(
       timestamp: Timestamp,
@@ -77,6 +77,12 @@ trait DeltaStreamingBackend {
    * cannot read a table feature at `version`.
    */
   def getSnapshotToValidateProtocol(version: Long): Snapshot
+
+  /**
+   * Throws if this client cannot read a table with `protocol`, from a Protocol action in a commit
+   * that the source reads. `readSnapshot` is the snapshot that the source reads with.
+   */
+  def protocolRead(protocol: Protocol, readSnapshot: SnapshotDescriptor): Unit
 
   // TODO: Remove endOffset once Kernel checks missing versions during iteration.
   // Without an end bound, Kernel may validate through the latest version and fail on
@@ -92,4 +98,19 @@ trait DeltaStreamingBackend {
       startVersion: Long,
       failOnDataLoss: Boolean,
       endOffset: Option[DeltaSourceOffset] = None): ClosableIterator[DeltaSingleCommit]
+
+  /**
+   * Collect all actions between start and end version, both inclusive
+   */
+  def collectActions(
+      startVersion: Long,
+      endVersionOpt: Option[Long]): ClosableIterator[(Long, Action)]
+
+  /**
+   * Returns `files`, the files read from `commits`, made to also close `commits` when it is
+   * closed if this backend's commits hold resources. Called once per scan.
+   */
+  def closeCommitsWithFiles(
+      files: ClosableIterator[IndexedFile],
+      commits: ClosableIterator[DeltaSingleCommit]): ClosableIterator[IndexedFile]
 }

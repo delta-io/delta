@@ -28,8 +28,8 @@ import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, ReplaceExpressions, ReplaceUpdateFieldsExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Union}
 
 /**
  * Path helpers for AMT (Adaptive Metadata Tree) manifest files.
@@ -78,15 +78,22 @@ object AMTUtils extends DeltaLogging {
     configuration.get(DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key).map(_.toBoolean)
 
   /** The AMT state of a table. `Downgrading` lasts from the pre-downgrade commit to the drop. */
-  private sealed trait AMTState
-  private case object NotAMT extends AMTState
-  private case object AMTEnabled extends AMTState
-  private case object Downgrading extends AMTState
+  sealed trait AMTState
+  case object NotAMT extends AMTState
+  case object AMTEnabled extends AMTState
+  case object Downgrading extends AMTState
 
-  private def amtState(metadata: Metadata, protocol: Protocol): AMTState =
+  def amtState(metadata: Metadata, protocol: Protocol): AMTState =
     if (!amtSupported(protocol, isPreviewCompatible = true)) NotAMT
     else if (amtEnabled(metadata, protocol, isPreviewCompatible = true)) AMTEnabled
     else Downgrading
+
+  /** The lastManifestCommit that a commit carries: none once the commit removes AMT. */
+  def carriedLastManifestCommit(
+      snapshot: Snapshot,
+      protocol: Protocol): Option[LastManifestCommit] =
+    if (amtSupported(protocol, isPreviewCompatible = true)) snapshot.lastManifestCommitOpt
+    else None
 
   /**
    * Only CREATE, the upgrade (ALTER TABLE SET TBLPROPERTIES) and DROP FEATURE may change the AMT
@@ -124,6 +131,13 @@ object AMTUtils extends DeltaLogging {
    */
   def amtEnabled(snapshot: SnapshotDescriptor, isPreviewCompatible: Boolean): Boolean =
     amtEnabled(snapshot.metadata, snapshot.protocol, isPreviewCompatible)
+
+  /**
+   * Whether `snapshot` starts from an AMT tree. A snapshot loaded from storage holds a
+   * [[LazyCompleteAMTCheckpointProvider]], so this matches the trait of every tree provider.
+   */
+  def startsFromTree(snapshot: Snapshot): Boolean =
+    snapshot.checkpointProvider.isInstanceOf[AMTCheckpointProviderBase]
 
   /**
    * Whether `amtCheckpointOpt` holds a ROOT-ONLY tree (no leaf manifests). A root-only tree keeps
@@ -388,20 +402,27 @@ object AMTUtils extends DeltaLogging {
   private[amt] def shouldCacheRootRows(
       spark: SparkSession,
       numEntries: => Long): Boolean = {
-    val columnarEnabled = spark.sessionState.conf
-      .getConf(DeltaSQLConf.AMT_COLUMNAR_STATE_RECONSTRUCTION_ENABLED)
     val maxNumEntries = spark.sessionState.conf
       .getConf(DeltaSQLConf.AMT_ROOT_CACHE_MAX_NUM_ENTRIES)
-    columnarEnabled && maxNumEntries > 0 && numEntries < maxNumEntries
+    maxNumEntries > 0 && numEntries < maxNumEntries
   }
 
   /**
    * Applies [[ConvertToLocalRelation]] until the plan stops changing. When the rule visits the plan
    * top-down, one application folds only the `Project` directly above the `LocalRelation`.
    */
+  private[amt] def convertToLocalRelationFully(plan: LogicalPlan): LogicalPlan =
+    // Only the optimizer evaluates `RuntimeReplaceable` expressions such as `to_json`.
+    foldLocally(ReplaceExpressions(ReplaceUpdateFieldsExpression(plan)))
+
   @tailrec
-  private[amt] def convertToLocalRelationFully(plan: LogicalPlan): LogicalPlan = {
-    val converted = ConvertToLocalRelation(plan)
-    if (converted.fastEquals(plan)) plan else convertToLocalRelationFully(converted)
+  private def foldLocally(plan: LogicalPlan): LogicalPlan = {
+    val converted = ConvertToLocalRelation(plan).transformUp {
+      // `ConvertToLocalRelation` does not fold a positional `Union` of `LocalRelation`s.
+      case u: Union if !u.byName && !u.allowMissingCol &&
+          u.children.forall(_.isInstanceOf[LocalRelation]) =>
+        LocalRelation(u.output, u.children.flatMap(_.asInstanceOf[LocalRelation].data))
+    }
+    if (converted.fastEquals(plan)) plan else foldLocally(converted)
   }
 }

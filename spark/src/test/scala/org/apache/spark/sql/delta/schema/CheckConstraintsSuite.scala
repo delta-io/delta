@@ -21,7 +21,9 @@ import java.util.regex.Pattern
 import scala.collection.JavaConverters._
 
 import org.apache.spark.sql.delta.{AllowedUserProvidedExpressions, DeltaConfigs, DeltaLog, DeltaTableProvider, DeltaTestUtils}
+import org.apache.spark.sql.delta.constraints.{CheckDeltaInvariant, Constraints}
 import org.apache.spark.sql.delta.constraints.CharVarcharConstraint
+import org.apache.spark.sql.delta.constraints.DeltaInvariantCheckerExec
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.sources.DeltaSQLConf.ValidateCheckConstraintsMode
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
@@ -30,9 +32,13 @@ import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Literal}
+import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
+import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.util.quoteIdentifier
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BooleanType, CharType, IntegerType, MapType, MetadataBuilder, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, CharType, DateType, IntegerType, MapType, MetadataBuilder, StringType, StructField, StructType}
 
 class CheckConstraintsSuite extends QueryTest
     with DeltaSQLCommandTest
@@ -61,6 +67,62 @@ class CheckConstraintsSuite extends QueryTest
     }
   }
 
+  for {
+    (label, columnName, escapedName) <- Seq(
+      ("normal", "normal", "normal"),
+      ("quote", "c\"q", "c\\\"q"),
+      ("backslash", "c\\q", "c\\\\q"),
+      ("backslash and quote", "c\\\"q", "c\\\\\\\"q"),
+      ("literal unicode escape", "c\\" + "u0022", "c\\\\" + "u0022"),
+      ("tab", "c\tq", "c\\tq"),
+      ("newline", "c\nq", "c\\nq"),
+      // scalastyle:off nonascii
+      ("non-ASCII", "caf\u00e9", "caf\\u00E9"))
+      // scalastyle:on nonascii
+  } {
+    test(s"CHECK-constraint column name escaping: $label") {
+      val conf = new SQLConf
+      SQLConf.withExistingConf(conf) {
+        val invariant = CheckDeltaInvariant(
+          Literal.create(false, BooleanType),
+          Seq((columnName, Literal.create(1, IntegerType))),
+          Constraints.Check("chk", Literal.create(false, BooleanType)))
+        val generated = invariant.genCode(new CodegenContext).code.toString
+
+        // Inspect emitted literals because interpreted fallback can hide codegen errors.
+        assert(generated.contains(s""".add("$escapedName");"""),
+          s"Unexpected column name literal in generated code:\n$generated")
+      }
+    }
+
+    test(s"CHECK-constraint column name round trip: $label") {
+      withConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+        withTable("escape_e2e") {
+          val column = quoteIdentifier(columnName)
+          val predicate = s"$column > 0"
+          sql(
+            s"""
+               |CREATE TABLE escape_e2e (id INT, $column INT) USING $tableProvider
+               |TBLPROPERTIES('delta.columnMapping.mode' = 'name')
+               |""".stripMargin)
+          sql(s"ALTER TABLE escape_e2e ADD CONSTRAINT chk CHECK ($predicate)")
+          sql("INSERT INTO escape_e2e VALUES (1, 1)")
+
+          checkError(
+            exception = intercept[SparkThrowable] {
+              sql("INSERT INTO escape_e2e VALUES (2, -1)")
+            },
+            condition = "DELTA_VIOLATE_CONSTRAINT_WITH_VALUES",
+            parameters = Map(
+              "constraintName" -> "chk",
+              "expression" -> CatalystSqlParser.parseExpression(predicate).sql,
+              "values" -> s" - $columnName : -1"))
+          checkAnswer(sql(s"SELECT id, $column FROM escape_e2e"), Seq(Row(1, 1)))
+        }
+      }
+    }
+  }
+
   test("can't add unparseable constraint") {
     withTestTable { table =>
       val e = intercept[SparkThrowable] {
@@ -79,24 +141,34 @@ class CheckConstraintsSuite extends QueryTest
 
   test("Checking incorrect constraints added through table property in CREATE TABLE errors out") {
     val tableName = "test_tbl"
-    withTable(tableName) {
-      sql(createTableSQL(
-        tableName,
-        "id INT, event_date DATE",
-        props = Map("delta.constraints.ch" -> "event_date < 2025-06-12")))
+    def createTable(): Unit = sql(createTableSQL(
+      tableName,
+      "id INT, event_date DATE",
+      props = Map("delta.constraints.ch" -> "event_date < 2025-06-12")))
+    def checkDataTypeMismatch(e: SparkThrowable): Unit = checkError(
+      exception = e,
+      condition = "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+      sqlState = Some("42K09"),
+      parameters = Map(
+        "sqlExpr" -> "\"(event_date < ((2025 - 6) - 12))\"",
+        "left" -> "\"DATE\"",
+        "right" -> "\"INT\""),
+      queryContext = Array(ExpectedContext("event_date < 2025-06-12", 0, 22)))
 
-      val e = intercept[SparkThrowable] {
-        sql(s"INSERT INTO $tableName VALUES(1, '2025-06-11')")
+    // By default, the constraint is validated when the table is created.
+    withTable(tableName) {
+      checkDataTypeMismatch(intercept[SparkThrowable] { createTable() })
+    }
+
+    // Without validation at create time, the constraint fails when data is written.
+    withSQLConf(DeltaSQLConf.VALIDATE_CHECK_CONSTRAINTS.key ->
+        ValidateCheckConstraintsMode.OFF.toString) {
+      withTable(tableName) {
+        createTable()
+        checkDataTypeMismatch(intercept[SparkThrowable] {
+          sql(s"INSERT INTO $tableName VALUES(1, '2025-06-11')")
+        })
       }
-      checkError(
-        exception = e,
-        condition = "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
-        sqlState = Some("42K09"),
-        parameters = Map(
-          "sqlExpr" -> "\"(event_date < ((2025 - 6) - 12))\"",
-          "left" -> "\"DATE\"",
-          "right" -> "\"INT\""),
-        queryContext = Array(ExpectedContext("event_date < 2025-06-12", 0, 22)))
     }
   }
 
@@ -893,6 +965,217 @@ class CheckConstraintsSuite extends QueryTest
             }
           }
         }
+      }
+    }
+  }
+
+  private val resolveParenless = DeltaSQLConf.CHECK_CONSTRAINTS_RESOLVE_PARENLESS_FUNCTIONS
+  private val validDate = "2024-01-05"
+  private val validOrder = s"DATE'$validDate', TIMESTAMP'$validDate 00:00:00'"
+  private val futureDateOrder = s"DATE'2999-01-01', TIMESTAMP'$validDate 00:00:00'"
+
+  /**
+   * Runs `thunk` with `resolveParenlessFunctions` set to `resolve`. It also pins
+   * `spark.sql.ansi.enforceReservedKeywords` to false, so that the parser returns a parenless
+   * `current_date` as a name and not as the function.
+   */
+  private def withResolveParenless(resolve: Boolean)(thunk: => Unit): Unit = {
+    withConf(
+        resolveParenless.key -> resolve.toString,
+        SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "false")(thunk)
+  }
+
+  /**
+   * A regex for the reported value of the DATE literal `date`. The JVM checker reports the
+   * number of days since 1970-01-01, and another engine can report the value cast to STRING.
+   */
+  private def reportedDate(date: String): String = {
+    val Row(days: Int, text: String) =
+      sql(s"SELECT unix_date(DATE'$date'), CAST(DATE'$date' AS STRING)").head()
+    s"(${Pattern.quote(days.toString)}|${Pattern.quote(text)})"
+  }
+
+  /**
+   * A regex for the reported value of the TIMESTAMP literal `ts`. The JVM checker reports the
+   * number of microseconds since the epoch, and another engine can report the value cast to
+   * STRING.
+   */
+  private def reportedTimestamp(ts: String): String = {
+    val Row(micros: Long, text: String) =
+      sql(s"SELECT unix_micros(TIMESTAMP'$ts'), CAST(TIMESTAMP'$ts' AS STRING)").head()
+    s"(${Pattern.quote(micros.toString)}|${Pattern.quote(text)})"
+  }
+
+  /**
+   * Runs `thunk` on table `orders` (id INT, d DATE, ts TIMESTAMP), which has one valid row and
+   * the CHECK constraints in `checks`, keyed by constraint name and added with CHECK
+   * validation in mode `validation`.
+   */
+  private def withOrdersTable(
+      checks: (String, String)*)(
+      thunk: => Unit,
+      validation: String = ValidateCheckConstraintsMode.ASSERT.toString): Unit = {
+    withConf(
+        DeltaSQLConf.VALIDATE_CHECK_CONSTRAINTS.key -> validation,
+        SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "false") {
+      withTable("orders") {
+        sql(s"CREATE TABLE orders (id INT, d DATE, ts TIMESTAMP) USING $tableProvider")
+        sql(s"INSERT INTO orders VALUES (1, $validOrder)")
+        checks.foreach { case (name, check) =>
+          sql(s"ALTER TABLE orders ADD CONSTRAINT $name CHECK ($check)")
+        }
+        thunk
+      }
+    }
+  }
+
+  /**
+   * Asserts that `write` fails because it violates the CHECK constraint `constraintName`, whose
+   * expression is `check`. `values` is a regex for the reported column values, which both
+   * engines sort by column name.
+   */
+  private def assertViolates(
+      constraintName: String,
+      check: String,
+      values: String)(write: => Unit): Unit = {
+    checkError(
+      exception = intercept[SparkThrowable](write),
+      condition = "DELTA_VIOLATE_CONSTRAINT_WITH_VALUES",
+      sqlState = Some("23001"),
+      parameters = Map(
+        "constraintName" -> constraintName,
+        "expression" -> Pattern.quote(CatalystSqlParser.parseExpression(check).sql),
+        "values" -> values),
+      matchPVals = true)
+  }
+
+  test("parenless current_date and current_timestamp in CHECK constraints take their value " +
+      "at write time") {
+    val dateCheck = "d <= current_date"
+    val tsCheck = "ts <= CURRENT_TIMESTAMP"
+    val futureDate = s" - d : ${reportedDate("2999-01-01")}"
+    withResolveParenless(resolve = true) {
+      withOrdersTable("no_future_date" -> dateCheck, "no_future_ts" -> tsCheck) {
+        sql(s"INSERT INTO orders VALUES (2, $validOrder)")
+        sql("UPDATE orders SET d = DATE'2024-02-01' WHERE id = 2")
+        sql(
+          """MERGE INTO orders t
+             |USING (SELECT 3 AS id, DATE'2024-01-06' AS d,
+             |  TIMESTAMP'2024-01-06 00:00:00' AS ts) s
+             |ON t.id = s.id
+             |WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+        // The reported values name only the column, not the function.
+        assertViolates("no_future_date", dateCheck, futureDate) {
+          sql(s"INSERT INTO orders VALUES (4, $futureDateOrder)")
+        }
+        val futureTs = s" - ts : ${reportedTimestamp("2999-01-01 00:00:00")}"
+        assertViolates("no_future_ts", tsCheck, futureTs) {
+          sql(s"INSERT INTO orders VALUES (4, DATE'$validDate', TIMESTAMP'2999-01-01 00:00:00')")
+        }
+        assertViolates("no_future_date", dateCheck, futureDate) {
+          sql("UPDATE orders SET d = DATE'2999-01-01' WHERE id = 1")
+        }
+        checkAnswer(
+          sql("SELECT id, CAST(d AS STRING) FROM orders"),
+          Seq(Row(1, validDate), Row(2, "2024-02-01"), Row(3, "2024-01-06")))
+      }
+    }
+  }
+
+  test("with resolveParenlessFunctions disabled, parenless current_date in a CHECK constraint " +
+      "is NULL and the constraint rejects every row") {
+    val check = "d <= current_date"
+    withResolveParenless(resolve = false) {
+      withOrdersTable("no_future_date" -> check) {
+        // current_date is reported as a NULL column.
+        val values = s" - current_date : null\n - d : ${reportedDate(validDate)}"
+        assertViolates("no_future_date", check, values) {
+          sql(s"INSERT INTO orders VALUES (2, $validOrder)")
+        }
+        checkAnswer(sql("SELECT id FROM orders"), Row(1))
+      }
+    }
+  }
+
+  test("resolving parenless current_date makes a NULL-tolerant CHECK constraint reject the " +
+      "rows that violate it") {
+    // When current_date is NULL, `current_date IS NULL` is always true, so the constraint admits
+    // every row. When current_date takes its value, the constraint rejects rows that violate
+    // `d <= current_date`.
+    val check = "d <= current_date OR current_date IS NULL"
+    withOrdersTable("no_future_date" -> check) {
+      withResolveParenless(resolve = false) {
+        sql(s"INSERT INTO orders VALUES (2, $futureDateOrder)")
+      }
+      withResolveParenless(resolve = true) {
+        assertViolates("no_future_date", check, s" - d : ${reportedDate("2999-01-01")}") {
+          sql(s"INSERT INTO orders VALUES (3, $futureDateOrder)")
+        }
+        sql(s"INSERT INTO orders VALUES (4, $validOrder)")
+      }
+      // Rows written before stay in the table: reads do not validate constraints.
+      checkAnswer(sql("SELECT id FROM orders"), Seq(Row(1), Row(2), Row(4)))
+    }
+  }
+
+  test("a column named current_date takes precedence over the function in CHECK constraints") {
+    val check = "d <= current_date"
+    withConf(
+        resolveParenless.key -> "true",
+        SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "false",
+        DeltaSQLConf.VALIDATE_CHECK_CONSTRAINTS.key ->
+          ValidateCheckConstraintsMode.ASSERT.toString) {
+      withTable("orders") {
+        sql(s"CREATE TABLE orders (d DATE, current_date DATE) USING $tableProvider")
+        sql(s"ALTER TABLE orders ADD CONSTRAINT c CHECK ($check)")
+        sql("INSERT INTO orders VALUES (DATE'2999-01-01', DATE'2999-01-02')")
+        // Both columns are reported with their values.
+        val values = s" - current_date : ${reportedDate("2024-01-01")}\n" +
+          s" - d : ${reportedDate("2024-01-02")}"
+        assertViolates("c", check, values) {
+          sql("INSERT INTO orders VALUES (DATE'2024-01-02', DATE'2024-01-01')")
+        }
+      }
+    }
+  }
+
+  test("a session variable does not change what a CHECK constraint means at write time") {
+    // A name that matches a session variable of the writer and no column stays NULL.
+    // CHECK validation does not allow variables, so ADD CONSTRAINT
+    // accepts the constraint only in LOG_ONLY or OFF mode. This test uses LOG_ONLY.
+    val check = "d > min_d OR min_d IS NULL"
+    withResolveParenless(resolve = true) {
+      sql("DECLARE VARIABLE min_d DATE DEFAULT DATE'2000-01-01'")
+      try {
+        withOrdersTable("c" -> check)(
+          thunk = {
+            sql("SET VAR min_d = DATE'2030-01-01'")
+            sql(s"INSERT INTO orders VALUES (2, $validOrder)")
+            checkAnswer(sql("SELECT id FROM orders"), Seq(Row(1), Row(2)))
+          },
+          validation = ValidateCheckConstraintsMode.LOG_ONLY.toString)
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS min_d")
+      }
+    }
+  }
+
+  test("a name in a CHECK constraint is NULL at write time when it matches no column and no " +
+      "function that CHECK constraints allow") {
+    // `missing` matches no function. The other names are parenless functions that CHECK
+    // constraints do not allow, for example `grouping__id`, which cannot be evaluated outside
+    // an aggregation.
+    for {
+      name <- Seq("missing", "grouping__id", "current_user", "user", "session_user",
+        "current_time", "localtime")
+      resolve <- Seq(true, false)
+    } {
+      withResolveParenless(resolve) {
+        val expr = CatalystSqlParser.parseExpression(s"d IS NULL OR $name IS NULL")
+        val Seq(check) = DeltaInvariantCheckerExec.buildInvariantChecks(
+          Seq(AttributeReference("d", DateType)()), Seq(Constraints.Check("c", expr)), spark)
+        assert(check.columnExtractors.toMap.get(name) === Some(Literal(null)), s"$name $resolve")
+        assert(check.child.resolved, s"$name $resolve")
       }
     }
   }

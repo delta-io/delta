@@ -341,6 +341,13 @@ trait DataSkippingReaderBase
 
     require(pathToStatType.nonEmpty, "No path to stats type provided.")
 
+    // A file with `tightStats` may omit `tightBounds`, so every tightness check must read the
+    // effective flag.
+    if (pathToStatType == Seq(TIGHT_BOUNDS)) {
+      StatsTightness.checkFileLevel(pathToColumn)
+      return effectiveTightBoundsColumnOpt
+    }
+
     // First validate that pathToStatType is a valid path in the statsSchema. We start at the root
     // of the stats schema and then follow the path. Note that the path is stored in reverse order.
     // If one of the path components does not exist, the foldRight operation returns None.
@@ -425,6 +432,21 @@ trait DataSkippingReaderBase
   /** Overload for convenience working with StatsColumn helpers */
   final protected[delta] def getStatsColumnOrNullLiteral(stat: StatsColumn): Column =
     getStatsColumnOpt(stat.pathToStatType, stat.pathToColumn).getOrElse(lit(null))
+
+  /**
+   * The file's effective tight-bounds flag (see [[StatsTightness]]), or None if the stats schema
+   * has neither flag.
+   */
+  protected def effectiveTightBoundsColumnOpt: Option[Column] = {
+    val tightBoundsOpt = Option.when(statsSchema.fieldNames.contains(TIGHT_BOUNDS))(
+      getBaseStatsColumn.getField(TIGHT_BOUNDS))
+    val tightStatsOpt =
+      Option.when(statsSchemaHasTightStats)(getBaseStatsColumn.getField(TIGHT_STATS))
+    StatsTightness.effectiveTightBoundsOpt(tightBoundsOpt, tightStatsOpt)
+  }
+
+  /** Whether the stats schema has a [[DeltaStatistics.TIGHT_STATS]] field. */
+  protected def statsSchemaHasTightStats: Boolean = statsSchema.fieldNames.contains(TIGHT_STATS)
 
   /** Overload for delta table property override */
   override protected def getDataSkippingStringPrefixLength: Int =
