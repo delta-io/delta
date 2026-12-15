@@ -26,6 +26,7 @@ import org.apache.spark.sql.delta.actions.{Action, Checkpoint, DomainMetadata, S
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.Row
 
 /**
@@ -49,7 +50,8 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
 
 
   // Only `adaptiveMetadata-dev` tables write non-content sidecars (see
-  // AMTWriteHelper.writeNonContentSidecarsIfNeeded), so the tables of this suite have that feature.
+  // AMTNonContentSidecarWriter.writeSidecarsIfNeeded), so the tables of this suite have that
+  // feature.
   override protected def amtTableFeature: TableFeature = AdaptiveMetadataTableFeature
 
   /** Runs `body` on a fresh AMT table (one data file, no checkpoint yet). */
@@ -1120,6 +1122,51 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     }
   }
 
+  test("the writer keeps everything inline for the preview AMT feature, writes no sidecar " +
+      "and rejects reuse") {
+    withConf(smallSidecarConfs: _*) {
+      val name = "amt_sidecar_writer_preview_feature"
+      withTable(name) {
+        createAMTTable(name, checkpointInterval = Int.MaxValue,
+          amtFeature = AdaptiveMetadataPreviewTableFeature)
+        sql(s"INSERT INTO $name VALUES (1)")
+        val deltaLog = deltaLogForName(name)
+        val protocol = deltaLog.update().protocol
+        assert(protocol.isFeatureSupported(AdaptiveMetadataPreviewTableFeature))
+        assert(spark.sessionState.conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED))
+        // Both kinds are above their thresholds of 3, so an adaptiveMetadata-dev table would spill
+        // them.
+        val txns = (1 to 5).map(txn(_))
+        val domains = (1 to 4).map(userDomain(_))
+        def write(reusePlan: AMTNonContentSidecarReusePlan): AMTNonContentWriteResult =
+          AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
+            spark = spark,
+            deltaLog = deltaLog,
+            protocol = protocol,
+            writeVersion = 1L,
+            txns = txns,
+            domainMetadata = domains,
+            reusePlan = reusePlan)
+        assert(write(AMTNonContentSidecarReusePlan.none) ==
+          AMTNonContentWriteResult.allInline(txns, domains))
+        // writesAnySidecar applies the same protocol gate as writeSidecarsIfNeeded.
+        assert(!AMTNonContentSidecarWriter.writesAnySidecar(
+          spark, protocol, txns, domains, AMTNonContentSidecarReusePlan.none))
+        // A reused kind is not read, so keeping everything inline would drop its entries.
+        val error = intercept[SparkException] {
+          write(AMTNonContentSidecarReusePlan(
+            reusedTxnSidecars = Some(Seq.empty), reusedDomainMetadataSidecars = None))
+        }
+        checkError(
+          exception = error,
+          condition = "INTERNAL_ERROR",
+          sqlState = "XX000",
+          parameters = Map("message" -> ("Non-content sidecars can be reused only on tables " +
+            "with the adaptiveMetadata-dev feature.")))
+      }
+    }
+  }
+
   test("at the default cap 50000 entries fit one sidecar and 50001 need two") {
     val defaultCap = 50000
     withTestTable("amt_sidecar_default_cap") {
@@ -1128,6 +1175,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
         AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
           spark = spark,
           deltaLog = deltaLog,
+          protocol = deltaLog.update().protocol,
           writeVersion = 1L,
           txns = (1 to numTxns).map(i => SetTransaction(f"app-$i%06d", 1L, None)),
           domainMetadata = Nil)
@@ -1157,6 +1205,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
         AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
           spark = spark,
           deltaLog = deltaLog,
+          protocol = deltaLog.update().protocol,
           writeVersion = 1L,
           txns = Nil,
           domainMetadata = (1 to numAlwaysInline).map(alwaysInlineDomain) ++
