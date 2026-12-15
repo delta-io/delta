@@ -16,21 +16,25 @@
 
 package org.apache.spark.sql.delta.rowid
 
-import org.apache.spark.sql.delta.{RowCommitVersion, RowId}
+import org.apache.spark.sql.delta.{GenerateRowIDs, RowCommitVersion, RowId}
 import org.apache.spark.sql.delta.DeltaTestUtils.BOOLEAN_DOMAIN
 
-import org.apache.spark.sql.{DataFrame, QueryTest}
+import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Coalesce, EqualTo, Expression, FileSourceMetadataAttribute, GetStructField, MetadataAttributeWithLogicalName}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, LogicalPlanIntegrity, Project}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.storage.StorageLevel
 
 /**
  * This test suite checks the optimized logical plans produced after applying the [[GenerateRowIDs]]
  * rule. It ensures that the rule is correctly applied to all Delta scans in different scenarios and
  * that the optimizer is able to remove redundant expressions or nodes when possible.
  */
-class GenerateRowIDsSuite extends QueryTest with RowIdTestUtils {
+class GenerateRowIDsSuite extends QueryTest with RowIdTestUtils with AdaptiveSparkPlanHelper {
   protected val testTable: String = "generateRowIDsTestTable"
 
   override def beforeAll(): Unit = {
@@ -224,5 +228,151 @@ class GenerateRowIDsSuite extends QueryTest with RowIdTestUtils {
     case Project(projectList, lr: LogicalRelation) =>
       assert(projectList.map(_.name) === Seq("renamed_metadata"), "Project list didn't match")
       assert(lr.output.map(_.name) === Seq("id", "_metadata"))
+  }
+
+  test("GenerateRowIDs is idempotent and preserves output ExprId") {
+    val analyzed = sql(s"SELECT id, _metadata.row_id FROM $testTable").queryExecution.analyzed
+    val scan = analyzed.collectFirst { case lr: LogicalRelation => lr }.get
+    val wrappedScan = GenerateRowIDs.apply(scan)
+    assert(wrappedScan.output.map(_.exprId) === scan.output.map(_.exprId))
+    assert(GenerateRowIDs.apply(wrappedScan) === wrappedScan)
+
+    val once = GenerateRowIDs.apply(analyzed)
+    val twice = GenerateRowIDs.apply(once)
+    assert(once.output.map(_.exprId) === analyzed.output.map(_.exprId))
+    assert(LogicalPlanIntegrity.validateOptimizedPlan(analyzed, once, lightweight = false).isEmpty)
+    assert(twice === once)
+  }
+
+  for (nestedSchemaPruning <- BOOLEAN_DOMAIN) {
+    test(s"Correlated subqueries on row tracking metadata, " +
+        s"nestedSchemaPruning=$nestedSchemaPruning") {
+      withSQLConf(
+          SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> nestedSchemaPruning.toString) {
+        val expectedEven = (0L until 20L by 2L).map(Row(_))
+        val expectedOdd = (1L until 20L by 2L).map(Row(_))
+        val expectedAll = (0L until 20L).map(Row(_))
+
+        checkAnswer(
+          sql(
+            s"""SELECT a.id FROM $testTable a
+               |WHERE EXISTS (
+               |  SELECT 1 FROM $testTable b
+               |  WHERE b._metadata.row_id = a._metadata.row_id AND b.id % 2 = 0
+               |)""".stripMargin),
+          expectedEven)
+
+        checkAnswer(
+          sql(
+            s"""SELECT a.id FROM $testTable a
+               |WHERE NOT EXISTS (
+               |  SELECT 1 FROM $testTable b
+               |  WHERE b._metadata.row_id = a._metadata.row_id AND b.id % 2 = 0
+               |)""".stripMargin),
+          expectedOdd)
+
+        checkAnswer(
+          sql(
+            s"""SELECT a.id FROM $testTable a
+               |WHERE EXISTS (
+               |  SELECT 1 FROM $testTable b
+               |  WHERE b._metadata.row_commit_version = a._metadata.row_commit_version
+               |    AND b.id = 0
+               |)""".stripMargin),
+          expectedAll)
+
+        checkAnswer(
+          sql(
+            s"""SELECT a.id FROM $testTable a
+               |WHERE a.id IN (
+               |  SELECT b.id FROM $testTable b
+               |  WHERE b._metadata.row_id = a._metadata.row_id AND b.id % 2 = 0
+               |)""".stripMargin),
+          expectedEven)
+
+        checkAnswer(
+          sql(
+            s"""SELECT a.id FROM $testTable a
+               |WHERE a.id NOT IN (
+               |  SELECT b.id FROM $testTable b
+               |  WHERE b._metadata.row_id = a._metadata.row_id AND b.id % 2 = 0
+               |)""".stripMargin),
+          expectedOdd)
+
+        checkAnswer(
+          sql(
+            s"""SELECT a.id FROM $testTable a
+               |WHERE EXISTS (
+               |  SELECT 1 FROM $testTable b
+               |  WHERE b._metadata.row_id = a._metadata.row_id
+               |    AND EXISTS (
+               |      SELECT 1 FROM $testTable c
+               |      WHERE c._metadata.row_commit_version = b._metadata.row_commit_version
+               |        AND c._metadata.row_id = b._metadata.row_id
+               |        AND c.id % 2 = 0
+               |    )
+               |)""".stripMargin),
+          expectedEven)
+
+        for (decorrelate <- BOOLEAN_DOMAIN) {
+          withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> decorrelate.toString) {
+            checkAnswer(
+              sql(
+                s"""SELECT a.id FROM $testTable a
+                   |JOIN LATERAL (
+                   |  SELECT b.id FROM $testTable b
+                   |  WHERE b._metadata.row_id = a._metadata.row_id AND b.id % 2 = 0
+                   |) lat""".stripMargin),
+              expectedEven)
+          }
+        }
+      }
+    }
+  }
+
+  test("Chained DataFrame caches, SQL CACHE TABLE, and unpersist with row tracking") {
+    spark.catalog.clearCache()
+    val cm = spark.sharedState.cacheManager
+    try {
+      // 1. Chained DataFrame caches + unpersist cleanup
+      val df1 = spark.table(testTable).where("id >= 5").persist(StorageLevel.MEMORY_AND_DISK)
+      assert(df1.count() === 15L)
+      val df2 = df1.where("id >= 10").persist(StorageLevel.MEMORY_AND_DISK)
+      assert(df2.count() === 10L)
+
+      val df2CachedOpt = cm.lookupCachedData(df2)
+      assert(df2CachedOpt.isDefined)
+      val df2CachedPlan = df2CachedOpt.get.cachedRepresentation.cacheBuilder.cachedPlan
+      assert(collect(df2CachedPlan) { case s: InMemoryTableScanExec => s }.nonEmpty)
+
+      df2.unpersist(blocking = true)
+      df1.unpersist(blocking = true)
+      assert(cm.isEmpty)
+
+      // 2. SQL CACHE TABLE over query (including row_id projection)
+      val expectedRows = sql(s"SELECT id, _metadata.row_id AS rid FROM $testTable").collect()
+      sql(s"CACHE TABLE q_rt_cache AS SELECT id, _metadata.row_id AS rid FROM $testTable")
+      val qRead = sql("SELECT id, rid FROM q_rt_cache")
+      checkAnswer(qRead, expectedRows)
+      assert(collect(qRead.queryExecution.executedPlan) {
+        case s: InMemoryTableScanExec => s
+      }.nonEmpty)
+      sql("UNCACHE TABLE q_rt_cache")
+      assert(cm.isEmpty)
+
+      // 3. SQL CACHE TABLE over temp view
+      sql(s"CREATE OR REPLACE TEMP VIEW v_rt_cache AS SELECT id FROM $testTable WHERE id < 10")
+      sql("CACHE TABLE v_rt_cache")
+      val vRead = sql("SELECT id FROM v_rt_cache")
+      checkAnswer(vRead, (0L until 10L).map(Row(_)))
+      assert(collect(vRead.queryExecution.executedPlan) {
+        case s: InMemoryTableScanExec => s
+      }.nonEmpty)
+      sql("UNCACHE TABLE v_rt_cache")
+      spark.catalog.dropTempView("v_rt_cache")
+      assert(cm.isEmpty)
+    } finally {
+      spark.catalog.clearCache()
+    }
   }
 }

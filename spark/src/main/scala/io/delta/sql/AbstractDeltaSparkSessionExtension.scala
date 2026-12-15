@@ -91,6 +91,7 @@ class AbstractDeltaSparkSessionExtension extends (SparkSessionExtensions => Unit
     }
     // Optimize ConditionalIncrementMetric with constant condition.
     extensions.injectOptimizerRule { _ => OptimizeConditionalIncrementMetric }
+    extensions.injectOptimizerRule { _ => GenerateRowIDs }
 
     extensions.injectPostHocResolutionRule { session =>
       PreprocessTableUpdate(session.sessionState.conf)
@@ -106,8 +107,6 @@ class AbstractDeltaSparkSessionExtension extends (SparkSessionExtensions => Unit
     extensions.injectPostHocResolutionRule { session =>
       PostHocResolveUpCast(session)
     }
-
-    extensions.injectPlanNormalizationRule { _ => GenerateRowIDs }
 
     extensions.injectPreCBORule { session =>
       new PrepareDeltaScan(session)
