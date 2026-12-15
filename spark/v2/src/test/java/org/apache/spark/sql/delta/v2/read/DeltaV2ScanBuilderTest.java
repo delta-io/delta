@@ -27,13 +27,10 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.engine.Engine;
 import java.io.File;
 import java.lang.reflect.Field;
-import java.nio.file.Files;
-import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -52,10 +49,7 @@ import org.apache.spark.sql.catalyst.expressions.Expression;
 import org.apache.spark.sql.catalyst.expressions.MetadataAttribute$;
 import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream;
-import org.apache.spark.sql.delta.DeltaLog;
-import org.apache.spark.sql.delta.DeltaTableFeatureException;
 import org.apache.spark.sql.delta.Snapshot;
-import org.apache.spark.sql.delta.util.JsonUtils;
 import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
 import org.apache.spark.sql.delta.v2.snapshot.PathBasedSnapshotManager;
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
@@ -226,38 +220,24 @@ public class DeltaV2ScanBuilderTest extends DeltaV2TestBase {
   }
 
   @Test
-  public void testBuild_failsWhenProtocolLacksFeatureActiveInMetadata(@TempDir File tempDir)
-      throws Exception {
+  public void testBatchScanFailsLikeV1OnFeatureMismatch(@TempDir File tempDir) throws Exception {
     String path = tempDir.getAbsolutePath();
     String tableName = "scan_builder_feature_mismatch_test";
     withTable(
         new String[] {tableName},
         () -> {
           createEmptyTestTable(path, tableName);
-          // Commit metadata with `delta.appendOnly=true` and protocol(3,7) without the appendOnly
-          // feature. A compliant writer adds the feature, so write the commit directly. Replace the
-          // configuration so that appendOnly is the only feature that the metadata makes active.
-          Snapshot snapshot = DeltaLog.forTable(spark, path).snapshot();
-          ObjectNode metadata =
-              (ObjectNode) JsonUtils.mapper().readTree(snapshot.metadata().json());
-          ((ObjectNode) metadata.get("metaData"))
-              .putObject("configuration")
-              .put("delta.appendOnly", "true");
-          Files.write(
-              Paths.get(path, "_delta_log", "00000000000000000001.json"),
-              List.of(
-                  metadata.toString(),
-                  "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,"
-                      + "\"readerFeatures\":[],\"writerFeatures\":[]}}"));
-          StructType schema = snapshot.metadata().schema();
-          DeltaV2ScanBuilder builder =
-              newScanBuilder(tableName, path, schema, new StructType(), schema);
+          StructType schema =
+              DataTypes.createStructType(
+                  new StructField[] {
+                    DataTypes.createStructField("id", DataTypes.IntegerType, true),
+                    DataTypes.createStructField("name", DataTypes.StringType, true)
+                  });
 
-          // V1 raises the same error when it loads the snapshot.
-          DeltaTableFeatureException error =
-              assertThrows(DeltaTableFeatureException.class, builder::build);
-          assertEquals("DELTA_FEATURES_PROTOCOL_METADATA_MISMATCH", error.getCondition());
-          assertEquals(Map.of("features", "appendOnly"), error.getMessageParameters());
+          // Loading the V2 snapshot for the scan runs V1's feature-match check.
+          assertFailsLikeV1OnFeatureMismatch(
+              tempDir,
+              () -> newScanBuilder(tableName, path, schema, new StructType(), schema).build());
         });
   }
 

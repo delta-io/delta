@@ -24,7 +24,7 @@ import scala.util.control.NonFatal
 import io.delta.kernel.engine.Engine
 import org.apache.spark.sql.delta.v2.read.cdc.CDCSchemaContext
 
-import org.apache.spark.sql.delta.{DeltaErrors, DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.{DeltaErrors, Snapshot}
 import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -37,7 +37,6 @@ import org.apache.spark.sql.delta.v2.utils.ScalaUtils
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.MDC
-import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, ExprId}
 import org.apache.spark.sql.catalyst.expressions.MetadataAttribute
@@ -241,12 +240,6 @@ private[read] class DeltaV2ScanBuilder(
       // DeltaScan.scanned.rows there.
       val sqlConf = SQLConf.get
       val keepNumRecords = sqlConf.cboEnabled || sqlConf.planStatsEnabled
-
-      // V1 runs this check when it loads the snapshot. Kernel checks that it supports the
-      // protocol's features, but not that the protocol lists every feature that the metadata makes
-      // active, for example protocol(3,7) without appendOnly and `delta.appendOnly=true`.
-      DeltaLog.assertTableFeaturesMatchMetadata(
-        SparkSession.active, initialSnapshot.protocol, initialSnapshot.metadata)
 
       // Spark's V2ScanRelationPushDown only pushes a limit when no post-scan residual remains (it
       // matches PhysicalOperation(_, Nil, sHolder)), so an effective limit implies only exact
