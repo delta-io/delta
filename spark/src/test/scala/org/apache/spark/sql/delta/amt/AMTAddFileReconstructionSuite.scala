@@ -703,9 +703,13 @@ class AMTAddFileReconstructionSuite extends AMTSyntheticTreeTestBase {
           val rootFile = tree.corruptLeaf(
             tree.writeLeaf(Seq(dataEntry("data/root.parquet", recordCount = 10L))),
             "content_type")(_ => contentType.map(lit).getOrElse(lit(null)))
+          // Leave the leaf count unknown so discovery must inspect the malformed root.
           val checkpoint = updateCheckpointActions(tree.base) {
             case root: ContentRoot =>
-              root.copy(path = rootFile.location, sizeInBytes = rootFile.sizeInBytes)
+              root.copy(
+                path = rootFile.location,
+                sizeInBytes = rootFile.sizeInBytes,
+                tags = Map(ContentRoot.Tags.NUM_ROOT_ENTRIES.name -> "1"))
           }
           val error = intercept[Exception] {
             AMTCheckpointProvider.fromCheckpoint(
