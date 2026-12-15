@@ -981,6 +981,54 @@ object Snapshot extends DeltaLogging {
    */
   val pAndMQuerySchema: StructType = Action.logSchema(Set("protocol", "metaData", "commitInfo"))
 
+  /**
+   * Fails with an internal error if a key appears more than once in `keys`. `keys` are the appIds
+   * of the setTransactions or the domains of the domainMetadata (`kind`) at `version` of
+   * `deltaLog`, taken from the result of [[Snapshot.setTransactions]] or
+   * [[Snapshot.domainMetadata]] or from a checksum about to be written for that version. Such a
+   * result is ambiguous: a caller could read either entry of a duplicated key. The check runs on
+   * the driver over the result only, so it reads nothing, and it is skipped, without building
+   * `keys`, when [[DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS]] is off.
+   *
+   * The error and its assertion event carry only the number of duplicated keys, never the keys:
+   * txn appIds and user domain names are set by the customer.
+   *
+   * @return true when the check ran and passed, false when it was skipped because the conf is
+   *         off (the caller then must not remember the result as checked).
+   */
+  private[delta] def assertNoDuplicateKeys(
+      spark: SparkSession,
+      deltaLog: DeltaLog,
+      version: Long,
+      kind: String,
+      keys: => Seq[String]): Boolean = {
+    if (!spark.sessionState.conf.getConf(
+        DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS)) {
+      return false
+    }
+    // Build the key list only when the check is on.
+    val keyList = keys
+    if (keyList.toSet.size != keyList.size) {
+      val numDuplicates =
+        keyList.groupBy(identity).count { case (_, entries) => entries.size > 1 }
+      val message = s"The snapshot at version $version has $numDuplicates duplicated keys in " +
+        s"its $kind."
+      deltaAssertAndThrow(
+        check = false,
+        name = "snapshot.duplicateTxnOrDomainKeys",
+        msg = message,
+        throwable = new DeltaIllegalStateException(
+          errorClass = "INTERNAL_ERROR",
+          messageParameters = Array(message)),
+        deltaLog = deltaLog,
+        data = Map(
+          "version" -> version,
+          "kind" -> kind,
+          "numDuplicates" -> numDuplicates))
+    }
+    true
+  }
+
   private val defaultNumSnapshotPartitions: Int = 50
 
   /** Verifies that a set of delta or checkpoint files to be read actually belongs to this table. */
