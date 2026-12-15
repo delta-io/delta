@@ -37,7 +37,7 @@ import org.apache.hadoop.util.Progressable
 
 import org.apache.spark.{SparkEnv, SparkException}
 import org.apache.spark.delta.sharing.CachedTableManager
-import org.apache.spark.internal.Logging
+import org.apache.spark.internal.{Logging, LogKeys, MDC}
 import org.apache.spark.storage.BlockId
 
 /** Read-only file system for delta sharing log.
@@ -484,6 +484,10 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
     protocol.get + "\n" + metadata.get + "\n"
   }
 
+  /**
+   * Publishes the listing that cleanup leaves behind, and with preserveProtocolAndMetadata also
+   * the compacted boundary JSON. Returns false, changing nothing, if cleanup must keep its blocks.
+   */
   private def updateListingDeltaLog(
       deltaLogPath: String,
       maxVersion: Long,
@@ -590,12 +594,16 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
     val blockManager = SparkEnv.get.blockManager
     // Publish the retained metadata and listing before removing their source blocks.
     try {
-      if (!updateListingDeltaLog(deltaLogPath, maxVersion, preserveProtocolAndMetadata)) return
+      if (!updateListingDeltaLog(deltaLogPath, maxVersion, preserveProtocolAndMetadata)) {
+        logInfo(log"Skipping clean up previous blocks for ${MDC(LogKeys.PATH, deltaLogPath)} " +
+          log"because it has no commit at version ${MDC(LogKeys.VERSION_NUM, maxVersion)}.")
+        return
+      }
     } catch {
       case NonFatal(e) =>
         logWarning(
-          s"Stopped cleaning up the delta log for [$deltaLogPath], because updating the " +
-            s"listStatus of deltaLog() failed due to [${e.toString}].",
+          log"Stopped cleaning up the delta log for [${MDC(LogKeys.PATH, deltaLogPath)}], " +
+            log"because updating the listStatus of deltaLog() failed.",
           e
         )
         return

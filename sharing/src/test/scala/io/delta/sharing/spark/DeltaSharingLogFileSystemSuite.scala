@@ -170,11 +170,6 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
       val addFile = AddFile("file", Map.empty, 1L, 0L, dataChange = true).json + "\n"
       val contents = Seq(s"$protocol\n$metadata\n$addFile", addFile, addFile)
 
-      def readJson(path: Path): String = {
-        val source = scala.io.Source.fromInputStream(fs.open(path), UTF_8.name())
-        try source.mkString finally source.close()
-      }
-
       try {
         (ids.zip(contents) :+ (otherId -> addFile)).foreach { case (id, content) =>
           assert(blockManager.putSingle(id, content, StorageLevel.MEMORY_ONLY))
@@ -201,12 +196,12 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
             (retained.map(_.getName) ++ checkpointNames).sorted)
           assert(blockManager.getStatus(lastCheckpointId).isDefined == (version > 0))
           val boundary = listing.find(_.getPath == jsonPaths(version)).get
-          val content = readJson(boundary.getPath)
+          val content = readLogFile(boundary.getPath)
           assert(content.split("\n").toSeq.sorted == Seq(protocol, metadata).sorted)
           assert(boundary.getLen == content.getBytes(UTF_8).length)
           assert(boundary.getLen > content.length)
           assert(boundary.getModificationTime == 7L)
-          retained.tail.foreach(path => assert(readJson(path) == addFile))
+          retained.tail.foreach(path => assert(readLogFile(path) == addFile))
           assert(blockManager.getStatus(otherId).isDefined)
         }
         tryToCleanUpDeltaLog(logPath.toString)
@@ -257,7 +252,7 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
         Seq(2L, 4L).foreach { version =>
           tryToCleanUpPreviousBlocks(logPath.toString, version, preserveProtocolAndMetadata = true)
           assert(listedNames(logPath) == listing)
-          assert(ids.forall(blockManager.getStatus(_).isDefined))
+          assert(ids.filter(blockManager.getStatus(_).isEmpty).isEmpty, s"version=$version")
         }
         // A later boundary still carries the protocol and metadata across the gap.
         tryToCleanUpPreviousBlocks(logPath.toString, 3L, preserveProtocolAndMetadata = true)
@@ -278,7 +273,7 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
         val listing = listedNames(logPath)
         tryToCleanUpPreviousBlocks(logPath.toString, 1L, preserveProtocolAndMetadata = true)
         assert(listedNames(logPath) == listing)
-        assert(ids.forall(SparkEnv.get.blockManager.getStatus(_).isDefined))
+        assert(ids.filter(SparkEnv.get.blockManager.getStatus(_).isEmpty).isEmpty)
         assert(readLogFile(new Path(logPath, f"${1}%020d.json")) == addFile)
       } finally {
         tryToCleanUpDeltaLog(logPath.toString)

@@ -384,7 +384,7 @@ class DeltaFormatSharingSourceSuite
 
           withTempDir { tempDir =>
             val profileFile = prepareProfileFile(tempDir)
-            withSQLConf((getDeltaSharingClassesSQLConf ++ Map(
+            withConf((getDeltaSharingClassesSQLConf ++ Map(
               DeltaSQLConf.DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP.key ->
                 preserveOn.toString)).toSeq: _*) {
               val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
@@ -463,7 +463,7 @@ class DeltaFormatSharingSourceSuite
         withTempDir { tempDir =>
           val profileFile = prepareProfileFile(tempDir)
           val preserveKey = DeltaSQLConf.DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP.key
-          withSQLConf((getDeltaSharingClassesSQLConf ++ Map(preserveKey -> "true")).toSeq: _*) {
+          withConf((getDeltaSharingClassesSQLConf ++ Map(preserveKey -> "true")).toSeq: _*) {
             val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
             val q = spark.readStream
               .format("deltaSharing")
