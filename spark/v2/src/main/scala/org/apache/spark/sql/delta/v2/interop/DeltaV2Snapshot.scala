@@ -23,7 +23,7 @@ import io.delta.kernel.engine.Engine
 import io.delta.kernel.internal.{SnapshotImpl => KernelSnapshot}
 import org.apache.spark.sql.delta.v2.kernel.KernelContext
 
-import org.apache.spark.sql.delta.{CheckpointProvider, DeltaColumnMappingMode, DeltaErrors, DeltaLogFileIndex, Snapshot, VersionChecksum}
+import org.apache.spark.sql.delta.{CheckpointProvider, DeltaColumnMappingMode, DeltaErrors, DeltaLog, DeltaLogFileIndex, Snapshot, VersionChecksum}
 import org.apache.spark.sql.delta.actions.{AddFile, DomainMetadata, Metadata, Protocol, RemoveFile, SingleAction}
 import org.apache.spark.sql.delta.coordinatedcommits.TableCommitCoordinatorClient
 import org.apache.spark.sql.delta.stats.{DeltaStatsColumnSpec, FileSizeHistogram, StatisticsCollection}
@@ -64,6 +64,11 @@ class DeltaV2Snapshot(
       deltaLog = null,
       checksumOpt = None) {
   require(kernelContext != null, "kernelContext must not be null")
+  // V1 runs this check in Snapshot.init() when it loads each snapshot. Kernel checks only that it
+  // supports the protocol's features, not that the protocol lists every feature that the metadata
+  // makes active. It runs here rather than in init(), because init() runs inside the super
+  // constructor, before `kernelSnapshot` is assigned.
+  DeltaLog.assertTableFeaturesMatchMetadata(spark, protocol, metadata)
 
 
   private[this] var resolvedCatalogTableOpt: Option[CatalogTable] = None
@@ -88,8 +93,8 @@ class DeltaV2Snapshot(
   // DeltaV2Snapshot has neither (see class doc).
   override protected def allowNullLogSegmentAndDeltaLog: Boolean = true
 
-  // Kernel already validated protocol + feature support when it loaded the snapshot, so the V1
-  // init() re-validation (which derefs the null deltaLog) is redundant and skipped.
+  // Kernel validated protocol + feature support when it loaded the snapshot, and the constructor
+  // runs the feature-match check, so the V1 init() (which derefs the null deltaLog) is skipped.
   override protected def init(): Unit = ()
 
   // A DeltaV2Snapshot has no V1 commit coordinator. Override the compute hook (not the `val`, whose

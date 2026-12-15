@@ -220,8 +220,11 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     // Delta Spark rejects a malformed value at write time, so write the commit directly.
     writeCommitWithCDFProperty(tablePath, alterVersion, "yes");
     long malformedVersion = alterVersion + 1;
-    // Loading the snapshot does not parse the property, so the CDF check is what fails below.
-    assertDoesNotThrow(() -> snapshotManager.loadSnapshotAt(malformedVersion));
+    // Like V1, loading the snapshot parses the property for the table-feature check.
+    IllegalArgumentException loadException =
+        assertThrows(
+            IllegalArgumentException.class, () -> snapshotManager.loadSnapshotAt(malformedVersion));
+    assertTrue(loadException.getMessage().contains("yes"), loadException.getMessage());
 
     // Like V1, a value that is not a boolean fails instead of reading as "CDF disabled", both in
     // the start version check and in the check of each commit's metadata action.
