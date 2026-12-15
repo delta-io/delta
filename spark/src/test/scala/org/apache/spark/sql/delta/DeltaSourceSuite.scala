@@ -1649,7 +1649,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
     val scratch = Utils.createTempDir()
     spark.range(3, 6).coalesce(1).write.mode("overwrite").parquet(scratch.getCanonicalPath)
     val dataFile = scratch.listFiles().filter(_.getName.endsWith(".parquet")).head
-    FileUtils.copyFile(dataFile, new File(tablePath, dataFile.getName))
+    java.nio.file.Files.copy(dataFile.toPath, new File(tablePath, dataFile.getName).toPath)
     val add = s"""{"add":{"path":"${dataFile.getName}","partitionValues":{},""" +
       s""""size":${dataFile.length()},"modificationTime":${System.currentTimeMillis()},""" +
       s""""dataChange":true}}"""
