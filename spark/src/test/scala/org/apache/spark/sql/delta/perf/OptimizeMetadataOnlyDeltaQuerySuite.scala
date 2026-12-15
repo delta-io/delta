@@ -817,23 +817,32 @@ class OptimizeMetadataOnlyDeltaQuerySuite
         override def onFailure(funcName: String, qe: QueryExecution, e: Exception): Unit = {}
       }
 
-      Seq(
-        s"SELECT MIN(p), MAX(p) FROM $tableName" -> 1, // partitionValues path
-        s"SELECT MIN(d), MAX(d) FROM $tableName" -> 1, // stats path
-        s"SELECT MIN(p), MAX(d) FROM $tableName" -> 2 // both paths
-      ).foreach { case (query, expectedMetadataQueries) =>
+      for {
+        (query, expectedMetadataQueries) <- Seq(
+          s"SELECT MIN(p), MAX(p) FROM $tableName" -> 1, // partitionValues path
+          s"SELECT MIN(d), MAX(d) FROM $tableName" -> 1, // stats path
+          s"SELECT MIN(p), MAX(d) FROM $tableName" -> 2) // both paths
+        // When false, the query is optimized during collect(), so the metadata queries run
+        // nested inside the outer "collect" execution.
+        optimizeBeforeCollect <- Seq(true, false)
+      } {
         spark.sparkContext.listenerBus.waitUntilEmpty(15000)
         metadataQueries.clear()
         spark.listenerManager.register(listener)
+        val df = spark.sql(query)
         try {
-          val df = spark.sql(query)
-          assert(df.queryExecution.optimizedPlan.isInstanceOf[LocalRelation])
+          if (optimizeBeforeCollect) {
+            assert(df.queryExecution.optimizedPlan.isInstanceOf[LocalRelation])
+          }
           df.collect()
           spark.sparkContext.listenerBus.waitUntilEmpty(15000)
         } finally {
           spark.listenerManager.unregister(listener)
         }
-        assert(metadataQueries.size === expectedMetadataQueries, s"query: $query")
+        // Already optimized at this point, so this doesn't run the metadata queries again.
+        assert(df.queryExecution.optimizedPlan.isInstanceOf[LocalRelation])
+        assert(metadataQueries.size === expectedMetadataQueries,
+          s"query: $query, optimizeBeforeCollect: $optimizeBeforeCollect")
       }
     }
   }
