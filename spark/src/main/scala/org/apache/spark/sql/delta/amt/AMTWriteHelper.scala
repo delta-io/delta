@@ -98,14 +98,14 @@ object AMTWriteHelper extends DeltaLogging {
     // A full rewrite recomputes both non-content kinds from the snapshot, whose state already
     // includes the entries of any old sidecars, and writes fresh sidecars for a spilled kind. The
     // sidecar write may overlap the tree write.
-    val ((clusteredWrite, materializeDurationMs), nonContentWrite) = withNonContentSidecarWrite(
+    val (clusteredWrite, nonContentWrite) = withNonContentSidecarWrite(
       spark = spark,
       deltaLog = deltaLog,
       postCommitProtocol = postCommitProtocol,
       writeVersion = contentTreeVersion,
       txns = readSnapshot.setTransactions,
       domainMetadata = readSnapshot.domainMetadata) {
-      val written = writeClusteredManifestTree(
+      writeClusteredManifestTree(
         spark = spark,
         deltaLog = deltaLog,
         readSnapshot = readSnapshot,
@@ -116,8 +116,10 @@ object AMTWriteHelper extends DeltaLogging {
         contentTreeVersion = contentTreeVersion,
         snapshotId = snapshotId,
         firstRowIdForNewLeaves = firstRowIdForNewLeaves)
-      (written, NANOSECONDS.toMillis(System.nanoTime() - startNanos))
     }
+    // Taken after the sidecar write returned, as the incremental writer does, so that it covers
+    // the tree write and the sidecar write (or the wait for it) for both write kinds.
+    val materializeDurationMs = NANOSECONDS.toMillis(System.nanoTime() - startNanos)
     buildResult(
       contentTreeVersion = contentTreeVersion,
       clusteredWrite = clusteredWrite,
