@@ -339,7 +339,7 @@ class CachedSnapshotManagerSuite
         val mgr = createManager(dir)
         try {
           val first = mgr.loadLatestSnapshot()
-          val second = mgr.loadLatestSnapshot()
+          val second = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
           assert(first eq second, "Expected same snapshot instance on warm hit")
           val firstFileCount = first.allFiles.count()
           assert(firstFileCount > 0L)
@@ -506,7 +506,8 @@ class CachedSnapshotManagerSuite
           appendToDeltaTable(dir)
 
           val versioned = mgr.loadSnapshotAt(1L)
-          val latestAgain = mgr.loadLatestSnapshot()
+          val latestAgain =
+            mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
           assert(versioned.version == 1L)
           assert(versioned eq latestAgain)
           assert(latestAgain ne cachedLatest)
@@ -528,7 +529,8 @@ class CachedSnapshotManagerSuite
           appendToDeltaTable(dir)
 
           val versioned = mgr.loadSnapshotAt(1L)
-          val latestAgain = mgr.loadLatestSnapshot()
+          val latestAgain =
+            mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
           assert(versioned.version == 1L)
           assert(latestAgain.version == 2L)
           assert(latestAgain ne versioned)
@@ -551,7 +553,8 @@ class CachedSnapshotManagerSuite
           appendToDeltaTable(dir)
 
           val versioned = mgr.loadSnapshotAt(0L)
-          val latestAgain = mgr.loadLatestSnapshot()
+          val latestAgain =
+            mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
           assert(versioned.version == 0L)
           assert(latestAgain eq cachedLatest)
           assert(latestAgain.version == 1L)
@@ -603,7 +606,8 @@ class CachedSnapshotManagerSuite
             assert(beforeRetire.version == 0L)
             assert(afterRetire.version == 1L)
             assert(afterRetire ne beforeRetire)
-            assert(mgr.loadLatestSnapshot() eq afterRetire)
+            assert(mgr.loadLatestSnapshot(
+              DeltaV2QueryContext.empty, stalenessAcceptable = true) eq afterRetire)
           } finally {
             mgr.retire()
           }
@@ -871,7 +875,8 @@ class CachedSnapshotManagerSuite
             SparkSession.setActiveSession(operationSession)
             try {
               startBarrier.await(30L, TimeUnit.SECONDS)
-              val snapshot = manager.loadLatestSnapshot()
+              val snapshot =
+                manager.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
               snapshots.add(snapshot)
               loadsCompleted.countDown()
               assert(materializeAllFiles.await(30L, TimeUnit.SECONDS))
@@ -952,7 +957,7 @@ class CachedSnapshotManagerSuite
             try {
               startBarrier.await(30L, TimeUnit.SECONDS)
               val result = if (index == 0) {
-                manager.loadLatestSnapshot()
+                manager.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
               } else {
                 manager.loadSnapshotAt(0L)
               }
@@ -1408,14 +1413,16 @@ class CachedSnapshotManagerSuite
           assert(currentResults.size() == 4)
           assert(intermediateResults.size() == 4)
           assert(historicalResults.size() == 4)
-          val cachedLatest = mgr.loadLatestSnapshot()
+          val cachedLatest =
+            mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
           assert(cachedLatest.version == 2L)
           assert(cachedLatest ne initial)
           assert(cachedLatest.allFiles.count() > 0L)
           while (!currentResults.isEmpty) assert(currentResults.poll() eq cachedLatest)
           while (!intermediateResults.isEmpty) assert(intermediateResults.poll().version == 1L)
           while (!historicalResults.isEmpty) assert(historicalResults.poll().version == 0L)
-          assert(mgr.loadLatestSnapshot() eq cachedLatest)
+          assert(mgr.loadLatestSnapshot(
+            DeltaV2QueryContext.empty, stalenessAcceptable = true) eq cachedLatest)
         } finally {
           mgr.retire()
         }
