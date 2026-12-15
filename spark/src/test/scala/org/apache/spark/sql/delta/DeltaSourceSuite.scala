@@ -582,8 +582,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
 
   /** Fails unless `q` read its one source with the connector that this suite runs. */
   private def assertReadsWithExpectedSource(q: StreamingQuery, clue: String): Unit = {
-    // A source description is its toString: "DeltaSource[<path>]" on V1, and the class name of
-    // DeltaV2MicroBatchStream on V2.
+    // Progress describes V1 as DeltaSource[<path>] and V2 as DeltaV2MicroBatchStream[<path>].
     val expected = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource["
     val sources = q.lastProgress.sources.map(_.description)
     assert(sources.length == 1 && sources.head.contains(expected),
