@@ -24,7 +24,7 @@ import scala.util.matching.Regex
 import org.apache.spark.sql.delta.{DeltaSingleCommit, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.{ClosableIterator, LogStore}
-import org.apache.spark.sql.delta.v2.interop.{DeltaV2QueryContext, DeltaV2SnapshotManager}
+import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext
 import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager.GetTableChangesParam
 import org.apache.spark.sql.delta.v2.kernel.KernelContext
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManagerCache.CacheKey
@@ -85,7 +85,7 @@ class DeltaV2TableManagerCacheSuite
     val stub = new StubTableManager("redaction")
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1000, ttlMinutes = 60,
-      managerFactory = (_, _) => stub)
+      managerFactory = _ => stub)
     withTempDir { dir =>
       val key = makeKey(dir.getCanonicalPath)
       assert(cache.getOrCreate(key, sqlConf = sqlConf) eq stub)
@@ -110,10 +110,9 @@ class DeltaV2TableManagerCacheSuite
     }
   }
 
-  test("per-instance: cache hit preserves initialCatalogTableOpt from first load") {
+  test("per-instance: catalog tables with the same storage options share a manager") {
     val cache = new DeltaV2TableManagerCache(maxSize = 1000, ttlMinutes = 60)
     withTempDir { dir =>
-      val key = makeKey(dir.getCanonicalPath)
       val catalogA = CatalogTable(
         identifier = TableIdentifier("tableA"),
         tableType = CatalogTableType.EXTERNAL,
@@ -125,12 +124,14 @@ class DeltaV2TableManagerCacheSuite
         storage = CatalogStorageFormat.empty,
         schema = new StructType())
 
-      val first = cache.getOrCreate(key, Some(catalogA))
-      val second = cache.getOrCreate(key, Some(catalogB))
-      assert(first eq second)
-      val impl = first.asInstanceOf[DeltaV2TableManagerImpl]
-      assert(impl.initialCatalogTableOpt === Some(catalogA),
-        "initial catalog should be from first load")
+      // The catalog table contributes only its storage options to the key, so a later caller
+      // with another catalog table reuses the first caller's manager.
+      val keyA = CacheKey.from(spark, dir.getCanonicalPath, Collections.emptyMap(), Some(catalogA))
+      val keyB = CacheKey.from(spark, dir.getCanonicalPath, Collections.emptyMap(), Some(catalogB))
+      assert(keyA == keyB)
+      val first = cache.getOrCreate(keyA)
+      assert(cache.getOrCreate(keyB) eq first)
+      assert(cache.size() == 1)
     }
   }
 
@@ -138,7 +139,7 @@ class DeltaV2TableManagerCacheSuite
     val stub = new StubTableManager("a")
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1000, ttlMinutes = 60,
-      managerFactory = (_, _) => stub)
+      managerFactory = _ => stub)
     withTempDir { dir =>
       val key = makeKey(dir.getCanonicalPath)
       cache.getOrCreate(key)
@@ -154,7 +155,7 @@ class DeltaV2TableManagerCacheSuite
     val stubs = Iterator(stubA, stubB)
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1, ttlMinutes = 60,
-      managerFactory = (_, _) => stubs.next())
+      managerFactory = _ => stubs.next())
     withTempDir { dirA =>
       withTempDir { dirB =>
         val keyA = makeKey(dirA.getCanonicalPath)
@@ -177,7 +178,7 @@ class DeltaV2TableManagerCacheSuite
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1000, ttlMinutes = ttlMinutes,
       ticker = ticker,
-      managerFactory = (_, _) => stub)
+      managerFactory = _ => stub)
     withTempDir { dir =>
       val key = makeKey(dir.getCanonicalPath)
       cache.getOrCreate(key)
@@ -195,7 +196,7 @@ class DeltaV2TableManagerCacheSuite
     val stub = new StubTableManager("redaction")
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1000, ttlMinutes = 60,
-      managerFactory = (_, _) => stub)
+      managerFactory = _ => stub)
     val loadingSession = spark.newSession()
     loadingSession.conf.set("spark.sql.redaction.string.regex", "loading-secret")
     val appender = new LogAppender("table manager path redaction", maxEvents = 100)
@@ -232,7 +233,7 @@ class DeltaV2TableManagerCacheSuite
     }
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1000, ttlMinutes = 60, ticker = ticker,
-      managerFactory = (_, _) => {
+      managerFactory = _ => {
         ticker.advance(1L)
         stub
       })
@@ -269,7 +270,7 @@ class DeltaV2TableManagerCacheSuite
     val stubs = Iterator(failing, healthy)
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1000, ttlMinutes = 60,
-      managerFactory = (_, _) => stubs.next())
+      managerFactory = _ => stubs.next())
     val appender = new LogAppender("table manager retirement failure", maxEvents = 100)
     appender.setThreshold(Level.INFO)
     withTempDir { dirA =>
@@ -304,7 +305,7 @@ class DeltaV2TableManagerCacheSuite
     val cause = new java.io.IOException("checked-cause")
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1000, ttlMinutes = 60,
-      managerFactory = (_, _) => throw cause)
+      managerFactory = _ => throw cause)
     withTempDir { dir =>
       val key = makeKey(dir.getCanonicalPath)
       val caught = intercept[java.io.IOException] {
@@ -318,7 +319,7 @@ class DeltaV2TableManagerCacheSuite
     val cause = new IllegalStateException("runtime-cause")
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1000, ttlMinutes = 60,
-      managerFactory = (_, _) => throw cause)
+      managerFactory = _ => throw cause)
     withTempDir { dir =>
       val key = makeKey(dir.getCanonicalPath)
       val caught = intercept[IllegalStateException] {
@@ -332,7 +333,7 @@ class DeltaV2TableManagerCacheSuite
     val cause = new StackOverflowError("error-cause")
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1000, ttlMinutes = 60,
-      managerFactory = (_, _) => throw cause)
+      managerFactory = _ => throw cause)
     withTempDir { dir =>
       val key = makeKey(dir.getCanonicalPath)
       val caught = intercept[StackOverflowError] {
@@ -379,7 +380,7 @@ class DeltaV2TableManagerCacheSuite
       val keyB = CacheKey(sharedLogPath, Map("fs.s3a.access.key" -> "BBB"))
       val cache = new DeltaV2TableManagerCache(
         maxSize = 1000, ttlMinutes = 60,
-        managerFactory = (_, _) => stubs.next())
+        managerFactory = _ => stubs.next())
       cache.getOrCreate(keyA)
       cache.getOrCreate(keyB)
       assert(cache.size() == 2)
@@ -471,7 +472,7 @@ class DeltaV2TableManagerCacheSuite
 
     val cache = new DeltaV2TableManagerCache(
       maxSize = 1000, ttlMinutes = 60,
-      managerFactory = (_, _) => {
+      managerFactory = _ => {
         invocations.incrementAndGet()
         loaderEntered.countDown()
         loaderRelease.await()
@@ -539,7 +540,6 @@ class DeltaV2TableManagerCacheSuite
       assert(impl.qualifiedTableDataPath.isAbsolute)
       assert(impl.qualifiedTableDataPath.toUri.getPath.contains(dir.getName))
       assert(impl.sessionInvariantFsOptions.isEmpty)
-      assert(impl.initialCatalogTableOpt.isEmpty)
       val tableStore = impl.logStore
       val tableKernelContext = impl.kernelContext
       assert(tableKernelContext.logStore eq tableStore)
@@ -566,9 +566,6 @@ private[tablemanager] class StubTableManager(val id: String) extends DeltaV2Tabl
   override private[v2] def kernelContext: KernelContext =
     throw new UnsupportedOperationException("stub")
   override private[v2] def logStore: LogStore =
-    throw new UnsupportedOperationException("stub")
-  override private[v2] def snapshotManager(
-      catalogTableOpt: Option[CatalogTable]): DeltaV2SnapshotManager =
     throw new UnsupportedOperationException("stub")
   override private[v2] def getSingleCommitIterator(
       startVersion: Long,

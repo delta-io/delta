@@ -103,10 +103,7 @@ class CachedSnapshotManagerSuite
   private def createManager(
       dir: File,
       kernelContext: KernelContext): CachedSnapshotManager = {
-    new CachedSnapshotManager(
-      new Path(dir.getCanonicalPath),
-      kernelContext,
-      new AtomicReference[CatalogTable]())
+    new CachedSnapshotManager(new Path(dir.getCanonicalPath), kernelContext)
   }
 
   private def setRecordingMarkers(session: SparkSession, sessionMarker: String): Unit = {
@@ -145,13 +142,8 @@ class CachedSnapshotManagerSuite
       s"Wall clock did not advance beyond $timestampMs")
   }
 
-  test("contextual APIs use query catalog metadata while legacy APIs use the latest metadata") {
+  test("contextual APIs use the query's catalog metadata") {
     withTempDir { dir =>
-      val legacyCatalogTable = CatalogTable(
-        identifier = TableIdentifier("legacy_table"),
-        tableType = CatalogTableType.EXTERNAL,
-        storage = CatalogStorageFormat.empty,
-        schema = new StructType())
       val queryCatalogTable = CatalogTable(
         identifier = TableIdentifier("query_table"),
         tableType = CatalogTableType.EXTERNAL,
@@ -168,9 +160,7 @@ class CachedSnapshotManagerSuite
         }) {
         val tableManager = new DeltaV2TableManagerImpl(
           new Path(dir.getCanonicalPath),
-          Map.empty,
-          Some(legacyCatalogTable))
-        val manager = tableManager.snapshotManager(Some(legacyCatalogTable))
+          Map.empty)
         val queryContext = DeltaV2QueryContext(Some(queryCatalogTable))
         val kernelEngine = tableManager.kernelContext.getDefaultEngine()
 
@@ -181,15 +171,6 @@ class CachedSnapshotManagerSuite
           assert(error.getMessage === "recorded catalog metadata")
           assert(observedCatalogTables.poll() === expectedCatalogTableOpt)
         }
-
-        val legacyOperations = Seq[() => Any](
-          () => manager.loadLatestSnapshot(),
-          () => manager.loadSnapshotAt(0L),
-          () => manager.getActiveCommitAtTime(0L, false, false, false),
-          () => manager.checkVersionExists(0L, false, false),
-          () => manager.getTableChanges(kernelEngine, GetTableChangesParam(0L, None)))
-        legacyOperations.foreach(operation =>
-          assertRoutesWith(Some(legacyCatalogTable))(operation()))
 
         def contextualOperations(context: DeltaV2QueryContext): Seq[() => Any] = Seq(
           () => tableManager.getSingleCommitIterator(0L, None, context),
@@ -204,14 +185,12 @@ class CachedSnapshotManagerSuite
           assertRoutesWith(Some(queryCatalogTable))(operation()))
         contextualOperations(DeltaV2QueryContext.empty).foreach(operation =>
           assertRoutesWith(None)(operation()))
-        legacyOperations.foreach(operation =>
-          assertRoutesWith(Some(legacyCatalogTable))(operation()))
         assert(observedCatalogTables.isEmpty)
       }
     }
   }
 
-  test("DeltaV2Table operations do not use another query's published catalog metadata") {
+  test("DeltaV2Table operations use their own catalog metadata on a shared table manager") {
     withSQLConf(
       DeltaSQLConf.DELTA_LOG_CACHE_SIZE.key -> "1000",
       DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "0") {
@@ -250,8 +229,7 @@ class CachedSnapshotManagerSuite
               Identifier.of(Array("default"), laterTableName),
               laterCatalogTable,
               Collections.emptyMap[String, String]())
-            assert(originalTable.getSnapshotManager eq laterTable.getSnapshotManager)
-
+            assert(originalTable.getTableManager eq laterTable.getTableManager)
             val laterPublicationAtMs = System.currentTimeMillis()
             awaitClockAfter(laterPublicationAtMs)
             observedCatalogTables.clear()
@@ -306,7 +284,7 @@ class CachedSnapshotManagerSuite
       createDeltaTable(dir)
       val mgr = createManager(dir)
       try {
-        val snapshot = mgr.loadLatestSnapshot()
+        val snapshot = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
         assert(snapshot != null)
         assert(snapshot.version == 0L)
       } finally {
@@ -322,7 +300,7 @@ class CachedSnapshotManagerSuite
       appendToDeltaTable(dir)
       val mgr = createManager(dir)
       try {
-        val snapshot = mgr.loadLatestSnapshot()
+        val snapshot = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
         assert(snapshot.version == 2L)
       } finally {
         mgr.retire()
@@ -338,8 +316,8 @@ class CachedSnapshotManagerSuite
         createDeltaTable(dir)
         val mgr = createManager(dir)
         try {
-          val first = mgr.loadLatestSnapshot()
-          val second = mgr.loadLatestSnapshot()
+          val first = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
+          val second = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(first eq second, "Expected same snapshot instance on warm hit")
           val firstFileCount = first.allFiles.count()
           assert(firstFileCount > 0L)
@@ -359,12 +337,12 @@ class CachedSnapshotManagerSuite
         createDeltaTable(dir)
         val mgr = createManager(dir)
         try {
-          val snap1 = mgr.loadLatestSnapshot()
+          val snap1 = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(snap1.version == 0L)
 
           appendToDeltaTable(dir)
 
-          val snap2 = mgr.loadLatestSnapshot()
+          val snap2 = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(snap2.version == 1L)
           assert(snap2 ne snap1, "A newly loaded snapshot must replace the cached facade")
         } finally {
@@ -399,14 +377,14 @@ class CachedSnapshotManagerSuite
         SparkSession.setActiveSession(firstOperationSession)
         setRecordingMarkers(firstOperationSession, "first-operation")
         CachedSnapshotManagerRecordingFileSystem.clear()
-        assert(manager.loadLatestSnapshot().version == 0L)
+        assert(manager.loadLatestSnapshot(DeltaV2QueryContext.empty).version == 0L)
         assertRecordingFileSystemObserved("first-operation")
 
         appendToDeltaTable(dir)
         SparkSession.setActiveSession(secondOperationSession)
         setRecordingMarkers(secondOperationSession, "second-operation")
         CachedSnapshotManagerRecordingFileSystem.clear()
-        assert(manager.loadSnapshotAt(1L).version == 1L)
+        assert(manager.loadSnapshotAt(1L, DeltaV2QueryContext.empty).version == 1L)
         val expectedSessionMarker =
           "second-operation"
         assertRecordingFileSystemObserved(expectedSessionMarker)
@@ -424,7 +402,7 @@ class CachedSnapshotManagerSuite
         val mgr = createManager(dir)
         try {
           val beforePreviousStatsRddIds = spark.sparkContext.getPersistentRDDs.keySet
-          val previous = mgr.loadLatestSnapshot()
+          val previous = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           val previousFileCount = previous.allFiles.count()
           val previousStatsCount = previous.withStats.count()
           val previousRddIds =
@@ -432,7 +410,7 @@ class CachedSnapshotManagerSuite
           assert(previousRddIds.nonEmpty)
 
           appendToDeltaTable(dir)
-          val current = mgr.loadLatestSnapshot()
+          val current = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(previousRddIds.intersect(spark.sparkContext.getPersistentRDDs.keySet).isEmpty)
           val beforeCurrentStatsRddIds = spark.sparkContext.getPersistentRDDs.keySet
           val currentStatsCount = current.withStats.count()
@@ -464,11 +442,11 @@ class CachedSnapshotManagerSuite
       appendToDeltaTable(dir)
       val mgr = createManager(dir)
       try {
-        val snapV0 = mgr.loadSnapshotAt(0L)
-        val snapV1 = mgr.loadSnapshotAt(1L)
+        val snapV0 = mgr.loadSnapshotAt(0L, DeltaV2QueryContext.empty)
+        val snapV1 = mgr.loadSnapshotAt(1L, DeltaV2QueryContext.empty)
         assert(snapV0.version == 0L)
         assert(snapV1.version == 1L)
-        assert(mgr.loadLatestSnapshot() eq snapV1)
+        assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty) eq snapV1)
       } finally {
         mgr.retire()
       }
@@ -482,13 +460,13 @@ class CachedSnapshotManagerSuite
         appendToDeltaTable(dir)
         val mgr = createManager(dir)
         try {
-          val cached = mgr.loadLatestSnapshot()
+          val cached = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(cached.version == 1L)
           appendToDeltaTable(dir)
 
-          val loaded = mgr.loadSnapshotAt(1L)
+          val loaded = mgr.loadSnapshotAt(1L, DeltaV2QueryContext.empty)
           assert(loaded eq cached, "Matching version should reuse the cached snapshot")
-          assert(mgr.loadLatestSnapshot().version == 2L)
+          assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty).version == 2L)
         } finally {
           mgr.retire()
         }
@@ -502,11 +480,11 @@ class CachedSnapshotManagerSuite
         createDeltaTable(dir)
         val mgr = createManager(dir)
         try {
-          val cachedLatest = mgr.loadLatestSnapshot()
+          val cachedLatest = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           appendToDeltaTable(dir)
 
-          val versioned = mgr.loadSnapshotAt(1L)
-          val latestAgain = mgr.loadLatestSnapshot()
+          val versioned = mgr.loadSnapshotAt(1L, DeltaV2QueryContext.empty)
+          val latestAgain = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(versioned.version == 1L)
           assert(versioned eq latestAgain)
           assert(latestAgain ne cachedLatest)
@@ -523,12 +501,12 @@ class CachedSnapshotManagerSuite
         createDeltaTable(dir)
         val mgr = createManager(dir)
         try {
-          val cachedLatest = mgr.loadLatestSnapshot()
+          val cachedLatest = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           appendToDeltaTable(dir)
           appendToDeltaTable(dir)
 
-          val versioned = mgr.loadSnapshotAt(1L)
-          val latestAgain = mgr.loadLatestSnapshot()
+          val versioned = mgr.loadSnapshotAt(1L, DeltaV2QueryContext.empty)
+          val latestAgain = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(versioned.version == 1L)
           assert(latestAgain.version == 2L)
           assert(latestAgain ne versioned)
@@ -547,11 +525,11 @@ class CachedSnapshotManagerSuite
         appendToDeltaTable(dir)
         val mgr = createManager(dir)
         try {
-          val cachedLatest = mgr.loadLatestSnapshot()
+          val cachedLatest = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           appendToDeltaTable(dir)
 
-          val versioned = mgr.loadSnapshotAt(0L)
-          val latestAgain = mgr.loadLatestSnapshot()
+          val versioned = mgr.loadSnapshotAt(0L, DeltaV2QueryContext.empty)
+          val latestAgain = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(versioned.version == 0L)
           assert(latestAgain eq cachedLatest)
           assert(latestAgain.version == 1L)
@@ -568,16 +546,16 @@ class CachedSnapshotManagerSuite
       appendToDeltaTable(dir)
       val mgr = createManager(dir)
       try {
-        val cachedLatest = mgr.loadLatestSnapshot()
+        val cachedLatest = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
         appendToDeltaTable(dir)
 
         // With no staleness allowed, cached version 1 is stale, but it is an upper bound for 0.
         withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "0") {
-          assert(mgr.loadSnapshotAt(0L).version == 0L)
+          assert(mgr.loadSnapshotAt(0L, DeltaV2QueryContext.empty).version == 0L)
         }
         // A refresh would have cached version 2. With staleness allowed, the cache is returned.
         withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "1h") {
-          assert(mgr.loadLatestSnapshot() eq cachedLatest)
+          assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty) eq cachedLatest)
         }
       } finally {
         mgr.retire()
@@ -594,16 +572,16 @@ class CachedSnapshotManagerSuite
           createDeltaTable(dir)
           val mgr = createManager(dir)
           try {
-            val beforeRetire = mgr.loadLatestSnapshot()
+            val beforeRetire = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
 
             mgr.retire()
             appendToDeltaTable(dir)
 
-            val afterRetire = mgr.loadSnapshotAt(1L)
+            val afterRetire = mgr.loadSnapshotAt(1L, DeltaV2QueryContext.empty)
             assert(beforeRetire.version == 0L)
             assert(afterRetire.version == 1L)
             assert(afterRetire ne beforeRetire)
-            assert(mgr.loadLatestSnapshot() eq afterRetire)
+            assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty) eq afterRetire)
           } finally {
             mgr.retire()
           }
@@ -617,14 +595,14 @@ class CachedSnapshotManagerSuite
           createDeltaTable(dir)
           val mgr = createManager(dir)
           try {
-            val beforeRetire = mgr.loadLatestSnapshot()
+            val beforeRetire = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
 
             mgr.retire()
             appendToDeltaTable(dir)
             appendToDeltaTable(dir)
 
-            val historical = mgr.loadSnapshotAt(1L)
-            val latest = mgr.loadLatestSnapshot()
+            val historical = mgr.loadSnapshotAt(1L, DeltaV2QueryContext.empty)
+            val latest = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
             assert(beforeRetire.version == 0L)
             assert(historical.version == 1L)
             assert(latest.version == 2L)
@@ -643,15 +621,15 @@ class CachedSnapshotManagerSuite
           createDeltaTable(dir)
           val mgr = createManager(dir)
           try {
-            val beforeRetire = mgr.loadLatestSnapshot()
+            val beforeRetire = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
 
             mgr.retire()
             appendToDeltaTable(dir)
 
             intercept[KernelException] {
-              mgr.loadSnapshotAt(2L)
+              mgr.loadSnapshotAt(2L, DeltaV2QueryContext.empty)
             }
-            val latest = mgr.loadLatestSnapshot()
+            val latest = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
             assert(latest.version == 1L)
             assert(latest ne beforeRetire)
           } finally {
@@ -670,15 +648,15 @@ class CachedSnapshotManagerSuite
         createDeltaTable(dir)
         val mgr = createManager(dir)
         try {
-          val previous = mgr.loadLatestSnapshot()
+          val previous = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           JavaUtils.deleteRecursively(dir)
           createDeltaTable(dir)
 
-          val replacement = mgr.loadLatestSnapshot()
+          val replacement = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(replacement.version == 0L)
           assert(replacement.metadata.id != previous.metadata.id)
           assert(replacement ne previous)
-          assert(mgr.loadLatestSnapshot() eq replacement)
+          assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty) eq replacement)
         } finally {
           mgr.retire()
         }
@@ -699,7 +677,7 @@ class CachedSnapshotManagerSuite
           appendToDeltaTable(dir)
           val manager = createManager(dir)
           try {
-            val cached = manager.loadLatestSnapshot()
+            val cached = manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
             assert(cached.version == 1L)
             assert(cached.allFiles.collect().map(_.path).toSet.size > originalFiles.size)
             val hadoopConf = deltaLog.newDeltaHadoopConf()
@@ -710,15 +688,15 @@ class CachedSnapshotManagerSuite
             assert(expected.version == 0L)
             assert(expected.allFiles.collect().map(_.path).toSet == originalFiles)
 
-            val refreshed = manager.loadLatestSnapshot()
+            val refreshed = manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
             assert(refreshed.version == expected.version)
             assert(refreshed.metadata.id == expected.metadata.id)
             assert(refreshed.allFiles.collect().map(_.path).toSet == originalFiles)
             assert(refreshed ne cached)
-            assert(manager.loadSnapshotAt(0L) eq refreshed)
+            assert(manager.loadSnapshotAt(0L, DeltaV2QueryContext.empty) eq refreshed)
 
             awaitClockAfter(System.currentTimeMillis())
-            assert(manager.loadLatestSnapshot() eq refreshed)
+            assert(manager.loadLatestSnapshot(DeltaV2QueryContext.empty) eq refreshed)
           } finally {
             manager.retire()
           }
@@ -735,10 +713,10 @@ class CachedSnapshotManagerSuite
         createDeltaTable(dir)
         val mgr = createManager(dir)
         try {
-          val firstSnap = mgr.loadLatestSnapshot()
+          val firstSnap = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(firstSnap.version == 0L)
 
-          val secondSnap = mgr.loadLatestSnapshot()
+          val secondSnap = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(firstSnap eq secondSnap, "Same version should keep existing instance")
         } finally {
           mgr.retire()
@@ -756,16 +734,18 @@ class CachedSnapshotManagerSuite
           Long.MaxValue,
           /* canReturnLastCommit= */ true,
           /* mustBeRecreatable= */ true,
-          /* canReturnEarliestCommit= */ false)
+          /* canReturnEarliestCommit= */ false, DeltaV2QueryContext.empty)
         assert(activeCommit.getVersion == 0L)
 
-        mgr.checkVersionExists(0L, mustBeRecreatable = true, allowOutOfRange = false)
+        mgr.checkVersionExists(0L, mustBeRecreatable = true, allowOutOfRange = false,
+          queryContext = DeltaV2QueryContext.empty)
 
         // scalastyle:off deltahadoopconfiguration
         val kernelEngine =
           KernelEngineFactory.createDefaultEngine(spark.sessionState.newHadoopConf())
         // scalastyle:on deltahadoopconfiguration
-        val changes = mgr.getTableChanges(kernelEngine, GetTableChangesParam(0L, None))
+        val changes = mgr.getTableChanges(kernelEngine, GetTableChangesParam(0L, None),
+          DeltaV2QueryContext.empty)
         assert(changes != null)
       } finally {
         mgr.retire()
@@ -791,7 +771,7 @@ class CachedSnapshotManagerSuite
         val secondaryPhase = new CyclicBarrier(2)
         val staleThread = new Thread(() => {
           try {
-            staleResult.set(manager.loadLatestSnapshot())
+            staleResult.set(manager.loadLatestSnapshot(DeltaV2QueryContext.empty))
           } catch {
             case NonFatal(failure) => failures.add(failure)
           }
@@ -799,7 +779,7 @@ class CachedSnapshotManagerSuite
         val newerThread = new Thread(() => {
           try {
             secondaryPhase.await(30L, TimeUnit.SECONDS)
-            newerResult.set(manager.loadLatestSnapshot())
+            newerResult.set(manager.loadLatestSnapshot(DeltaV2QueryContext.empty))
           } catch {
             case NonFatal(failure) => failures.add(failure)
           }
@@ -808,7 +788,7 @@ class CachedSnapshotManagerSuite
         newerThread.setDaemon(true)
 
         try {
-          assert(manager.loadLatestSnapshot().version == 0L)
+          assert(manager.loadLatestSnapshot(DeltaV2QueryContext.empty).version == 0L)
           appendToDeltaTable(dir)
           CachedSnapshotManagerBlockingFileSystem.arm(staleThread.getName)
           staleThread.start()
@@ -832,7 +812,7 @@ class CachedSnapshotManagerSuite
           assert(failures.isEmpty, s"Concurrent refresh failed: ${failures.toArray.mkString(", ")}")
           assert(staleResult.get().version == 1L)
           assert(newerResult.get().version == 2L)
-          assert(manager.loadSnapshotAt(2L) eq newerResult.get())
+          assert(manager.loadSnapshotAt(2L, DeltaV2QueryContext.empty) eq newerResult.get())
           assert(
             CachedSnapshotManagerBlockingFileSystem.listingThreadNames.distinct.sorted ==
               Seq("newer-refresh", "stale-refresh"),
@@ -871,7 +851,7 @@ class CachedSnapshotManagerSuite
             SparkSession.setActiveSession(operationSession)
             try {
               startBarrier.await(30L, TimeUnit.SECONDS)
-              val snapshot = manager.loadLatestSnapshot()
+              val snapshot = manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
               snapshots.add(snapshot)
               loadsCompleted.countDown()
               assert(materializeAllFiles.await(30L, TimeUnit.SECONDS))
@@ -952,9 +932,9 @@ class CachedSnapshotManagerSuite
             try {
               startBarrier.await(30L, TimeUnit.SECONDS)
               val result = if (index == 0) {
-                manager.loadLatestSnapshot()
+                manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
               } else {
-                manager.loadSnapshotAt(0L)
+                manager.loadSnapshotAt(0L, DeltaV2QueryContext.empty)
               }
               if (index == 0) latestResult.set(result) else timeTravelResult.set(result)
             } catch {
@@ -984,7 +964,7 @@ class CachedSnapshotManagerSuite
           assert(latestResult.get().version == 0L)
           assert(timeTravelResult.get().version == 0L)
           assert(latestResult.get() eq timeTravelResult.get())
-          assert(manager.loadSnapshotAt(0L) eq latestResult.get())
+          assert(manager.loadSnapshotAt(0L, DeltaV2QueryContext.empty) eq latestResult.get())
           assert(
             CachedSnapshotManagerBlockingFileSystem.listingThreadNames.distinct.size == 1,
             "the waiter should reuse the upper bound installed by the lock winner")
@@ -1011,7 +991,7 @@ class CachedSnapshotManagerSuite
         val failure = new AtomicReference[Throwable]()
         val loadThread = new Thread(() => {
           try {
-            result.set(manager.loadSnapshotAt(2L))
+            result.set(manager.loadSnapshotAt(2L, DeltaV2QueryContext.empty))
           } catch {
             case NonFatal(error) => failure.set(error)
           }
@@ -1019,7 +999,7 @@ class CachedSnapshotManagerSuite
         loadThread.setDaemon(true)
 
         try {
-          assert(manager.loadLatestSnapshot().version == 0L)
+          assert(manager.loadLatestSnapshot(DeltaV2QueryContext.empty).version == 0L)
           appendToDeltaTable(dir)
           CachedSnapshotManagerBlockingFileSystem.arm(loadThread.getName)
           loadThread.start()
@@ -1033,11 +1013,11 @@ class CachedSnapshotManagerSuite
           assert(!loadThread.isAlive, "exact fallback load did not terminate")
           assert(failure.get() == null, s"Exact fallback load failed: ${failure.get()}")
           assert(result.get().version == 2L)
-          assert(manager.loadSnapshotAt(2L) eq result.get())
+          assert(manager.loadSnapshotAt(2L, DeltaV2QueryContext.empty) eq result.get())
 
           val listingsBeforeLatestValidation =
             CachedSnapshotManagerBlockingFileSystem.listingThreadNames.size
-          assert(manager.loadLatestSnapshot() eq result.get())
+          assert(manager.loadLatestSnapshot(DeltaV2QueryContext.empty) eq result.get())
           assert(
             CachedSnapshotManagerBlockingFileSystem.listingThreadNames.size >
               listingsBeforeLatestValidation,
@@ -1061,7 +1041,7 @@ class CachedSnapshotManagerSuite
             "fs.file.impl.disable.cache" -> "true"),
           LogStore.createLogStore(spark))
         val manager = createManager(dir, kernelContext)
-        val initial = manager.loadLatestSnapshot()
+        val initial = manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
         appendToDeltaTable(dir)
         appendToDeltaTable(dir)
         val latestSession = spark.newSession()
@@ -1076,7 +1056,7 @@ class CachedSnapshotManagerSuite
           SparkSession.setActiveSession(latestSession)
           try {
             startBarrier.await(30L, TimeUnit.SECONDS)
-            val snapshot = manager.loadLatestSnapshot()
+            val snapshot = manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
             latestResult.set(snapshot)
             latestAllFilesSession.set(snapshot.allFiles.sparkSession)
           } catch {
@@ -1089,7 +1069,7 @@ class CachedSnapshotManagerSuite
           SparkSession.setActiveSession(historicalSession)
           try {
             startBarrier.await(30L, TimeUnit.SECONDS)
-            val snapshot = manager.loadSnapshotAt(1L)
+            val snapshot = manager.loadSnapshotAt(1L, DeltaV2QueryContext.empty)
             historicalResult.set(snapshot)
             historicalAllFilesSession.set(snapshot.allFiles.sparkSession)
           } catch {
@@ -1120,7 +1100,7 @@ class CachedSnapshotManagerSuite
           assert(historicalResult.get().version == 1L)
           assert(latestResult.get() ne initial)
           assert(historicalResult.get() ne latestResult.get())
-          assert(manager.loadSnapshotAt(2L) eq latestResult.get())
+          assert(manager.loadSnapshotAt(2L, DeltaV2QueryContext.empty) eq latestResult.get())
           assert(latestResult.get().allFiles.count() > historicalResult.get().allFiles.count())
           assert(latestAllFilesSession.get() eq latestSession)
           assert(historicalAllFilesSession.get() eq historicalSession)
@@ -1143,14 +1123,14 @@ class CachedSnapshotManagerSuite
             "fs.file.impl.disable.cache" -> "true"),
           LogStore.createLogStore(spark))
         val manager = createManager(dir, kernelContext)
-        manager.loadLatestSnapshot()
+        manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
         appendToDeltaTable(dir)
         val refreshed = new AtomicReference[Snapshot]()
         val failures = new ConcurrentLinkedQueue[Throwable]()
         val refreshThread = new Thread(() => {
           SparkSession.setActiveSession(spark)
           try {
-            refreshed.set(manager.loadLatestSnapshot())
+            refreshed.set(manager.loadLatestSnapshot(DeltaV2QueryContext.empty))
           } catch {
             case failure: Throwable => failures.add(failure)
           } finally {
@@ -1185,11 +1165,11 @@ class CachedSnapshotManagerSuite
             failures.isEmpty,
             s"Concurrent lifecycle failed: ${failures.toArray.mkString(", ")}")
           assert(refreshed.get().version == 1L)
-          assert(manager.loadSnapshotAt(1L) eq refreshed.get())
+          assert(manager.loadSnapshotAt(1L, DeltaV2QueryContext.empty) eq refreshed.get())
           assert(refreshed.get().allFiles.count() > 0L)
 
           appendToDeltaTable(dir)
-          val next = manager.loadSnapshotAt(2L)
+          val next = manager.loadSnapshotAt(2L, DeltaV2QueryContext.empty)
           assert(next.version == 2L)
           assert(next ne refreshed.get())
         } finally {
@@ -1211,7 +1191,7 @@ class CachedSnapshotManagerSuite
             "fs.file.impl.disable.cache" -> "true"),
           LogStore.createLogStore(spark))
         val manager = createManager(dir, kernelContext)
-        manager.loadLatestSnapshot()
+        manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
         appendToDeltaTable(dir)
         val refreshed = new AtomicReference[Snapshot]()
         val refreshFailure = new AtomicReference[Throwable]()
@@ -1219,7 +1199,7 @@ class CachedSnapshotManagerSuite
         val refreshThread = new Thread(() => {
           SparkSession.setActiveSession(spark)
           try {
-            refreshed.set(manager.loadLatestSnapshot())
+            refreshed.set(manager.loadLatestSnapshot(DeltaV2QueryContext.empty))
           } catch {
             case failure: Throwable => refreshFailure.set(failure)
           } finally {
@@ -1229,7 +1209,7 @@ class CachedSnapshotManagerSuite
         val waiterThread = new Thread(() => {
           SparkSession.setActiveSession(spark)
           try {
-            manager.loadLatestSnapshot()
+            manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
           } catch {
             case failure: Throwable => waiterFailure.set(failure)
           } finally {
@@ -1259,7 +1239,7 @@ class CachedSnapshotManagerSuite
           assert(refreshed.get().version == 1L)
 
           appendToDeltaTable(dir)
-          val next = manager.loadSnapshotAt(2L)
+          val next = manager.loadSnapshotAt(2L, DeltaV2QueryContext.empty)
           assert(next.version == 2L)
           assert(next ne refreshed.get())
         } finally {
@@ -1280,7 +1260,8 @@ class CachedSnapshotManagerSuite
           val versions = 1L to 3L
           val numReaders = 4
           val failures = new ConcurrentLinkedQueue[Throwable]()
-          val maxVersionSeen = new AtomicLong(mgr.loadLatestSnapshot().version)
+          val maxVersionSeen = new AtomicLong(mgr.loadLatestSnapshot(
+            DeltaV2QueryContext.empty).version)
           val roundStarted = new CyclicBarrier(numReaders + 1)
           val roundFinished = new CyclicBarrier(numReaders + 1)
           val readers = (1 to numReaders).map { _ =>
@@ -1291,7 +1272,7 @@ class CachedSnapshotManagerSuite
                   roundStarted.await(30L, TimeUnit.SECONDS)
                   val minimumVersion = maxVersionSeen.get()
                   try {
-                    val observedVersion = mgr.loadLatestSnapshot().version
+                    val observedVersion = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty).version
                     assert(observedVersion >= lastSeenVersion)
                     assert(observedVersion >= minimumVersion)
                     lastSeenVersion = observedVersion
@@ -1323,7 +1304,7 @@ class CachedSnapshotManagerSuite
           startAndJoinThreads(threads)
 
           assert(failures.isEmpty, s"Concurrent loads failed: ${failures.toArray.mkString(", ")}")
-          val latest = mgr.loadLatestSnapshot()
+          val latest = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(latest.version == 3L)
           assert(latest.allFiles.count() > 0L)
           assert(latest.version >= maxVersionSeen.get())
@@ -1347,7 +1328,7 @@ class CachedSnapshotManagerSuite
             new Thread(() => {
               try {
                 startBarrier.await(30L, TimeUnit.SECONDS)
-                snapshots.add(mgr.loadLatestSnapshot())
+                snapshots.add(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty))
               } catch {
                 case failure: Throwable => failures.add(failure)
               }
@@ -1375,7 +1356,7 @@ class CachedSnapshotManagerSuite
         createDeltaTable(dir)
         val mgr = createManager(dir)
         try {
-          val initial = mgr.loadLatestSnapshot()
+          val initial = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           appendToDeltaTable(dir)
           appendToDeltaTable(dir)
           val currentResults = new ConcurrentLinkedQueue[Snapshot]()
@@ -1390,7 +1371,7 @@ class CachedSnapshotManagerSuite
               try {
                 startBarrier.await(30L, TimeUnit.SECONDS)
                 val requestedVersion = index % 3
-                val result = mgr.loadSnapshotAt(requestedVersion)
+                val result = mgr.loadSnapshotAt(requestedVersion, DeltaV2QueryContext.empty)
                 assert(result.version == requestedVersion)
                 requestedVersion match {
                   case 0 => historicalResults.add(result)
@@ -1408,14 +1389,14 @@ class CachedSnapshotManagerSuite
           assert(currentResults.size() == 4)
           assert(intermediateResults.size() == 4)
           assert(historicalResults.size() == 4)
-          val cachedLatest = mgr.loadLatestSnapshot()
+          val cachedLatest = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
           assert(cachedLatest.version == 2L)
           assert(cachedLatest ne initial)
           assert(cachedLatest.allFiles.count() > 0L)
           while (!currentResults.isEmpty) assert(currentResults.poll() eq cachedLatest)
           while (!intermediateResults.isEmpty) assert(intermediateResults.poll().version == 1L)
           while (!historicalResults.isEmpty) assert(historicalResults.poll().version == 0L)
-          assert(mgr.loadLatestSnapshot() eq cachedLatest)
+          assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty) eq cachedLatest)
         } finally {
           mgr.retire()
         }
