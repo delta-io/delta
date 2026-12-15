@@ -16,12 +16,15 @@
 
 package io.delta.sharing.spark
 
+import java.nio.charset.StandardCharsets.UTF_8
+
+import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 
 import org.apache.spark.{SharedSparkContext, SparkEnv, SparkFunSuite}
 import org.apache.spark.sql.delta.sharing.DeltaSharingTestSparkUtils
-import org.apache.spark.storage.StorageLevel
+import org.apache.spark.storage.{BlockId, StorageLevel}
 
 class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkContext {
   import DeltaSharingLogFileSystem._
@@ -133,7 +136,8 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
           jsonPaths.map(path => DeltaSharingLogFileStatus(path.toString, 3, 0)).iterator,
           StorageLevel.MEMORY_ONLY))
 
-        tryToCleanUpPreviousBlocks(logPath.toString, maxVersion = 0)
+        tryToCleanUpPreviousBlocks(
+          logPath.toString, maxVersion = 0, preserveProtocolAndMetadata = false)
         assert(blockManager.getStatus(ids.head).isEmpty)
         assert(blockManager.getStatus(ids.last).isDefined)
         assert(blockManager.getStatus(otherId).isDefined)
@@ -147,6 +151,137 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
         assert(blockManager.getStatus(otherId).isDefined)
       } finally {
         (ids ++ Seq(listingId, lastCheckpointId, otherId)).foreach(blockManager.removeBlock(_))
+      }
+  }
+
+  test("delta log cleanup preserves protocol and metadata at the boundary") {
+      val logPath = readerLogPath("cleanup_preserves_metadata")
+      val jsonPaths = (0 to 2).map(version => new Path(logPath, f"$version%020d.json"))
+      val ids = jsonPaths.map(path => getDeltaSharingLogBlockId(path.toString))
+      val listingId = getDeltaSharingLogBlockId(logPath.toString)
+      val lastCheckpointId = getDeltaSharingLogBlockId(
+        new Path(logPath, "_last_checkpoint").toString)
+      val otherId = getDeltaSharingLogBlockId(
+        new Path(readerLogPath("other_reader"), "00000000000000000000.json").toString)
+      val blockManager = SparkEnv.get.blockManager
+      val protocol = Protocol(1, 2).json
+      val metadata = Metadata(schemaString = """{"type":"struct","fields":[]}""").json
+        .dropRight(2) + ",\"future\":\"caf\u00e9\"}}"
+      val addFile = AddFile("file", Map.empty, 1L, 0L, dataChange = true).json + "\n"
+      val contents = Seq(s"$protocol\n$metadata\n$addFile", addFile, addFile)
+
+      def readJson(path: Path): String = {
+        val source = scala.io.Source.fromInputStream(fs.open(path), UTF_8.name())
+        try source.mkString finally source.close()
+      }
+
+      try {
+        (ids.zip(contents) :+ (otherId -> addFile)).foreach { case (id, content) =>
+          assert(blockManager.putSingle(id, content, StorageLevel.MEMORY_ONLY))
+        }
+        assert(blockManager.putSingle(lastCheckpointId, "stale", StorageLevel.MEMORY_ONLY))
+        assert(blockManager.putIterator(listingId,
+          jsonPaths.zip(contents).map { case (path, content) =>
+            DeltaSharingLogFileStatus(path.toString, content.getBytes(UTF_8).length, 7L)
+          }.iterator, StorageLevel.MEMORY_ONLY))
+
+        Seq(0, 1, 2).foreach { version =>
+          tryToCleanUpPreviousBlocks(
+            logPath.toString, version, preserveProtocolAndMetadata = true)
+          val retained = jsonPaths.drop(version)
+          val checkpointNames = if (version == 0) {
+            Seq.empty
+          } else {
+            Seq(f"${version - 1}%020d.checkpoint.parquet", "_last_checkpoint")
+          }
+          assert(ids.filter(blockManager.getStatus(_).isDefined) ==
+            retained.map(path => getDeltaSharingLogBlockId(path.toString)))
+          val listing = fs.listStatus(logPath)
+          assert(listing.map(_.getPath.getName).toSeq.sorted ==
+            (retained.map(_.getName) ++ checkpointNames).sorted)
+          assert(blockManager.getStatus(lastCheckpointId).isDefined == (version > 0))
+          val boundary = listing.find(_.getPath == jsonPaths(version)).get
+          val content = readJson(boundary.getPath)
+          assert(content.split("\n").toSeq.sorted == Seq(protocol, metadata).sorted)
+          assert(boundary.getLen == content.getBytes(UTF_8).length)
+          assert(boundary.getLen > content.length)
+          assert(boundary.getModificationTime == 7L)
+          retained.tail.foreach(path => assert(readJson(path) == addFile))
+          assert(blockManager.getStatus(otherId).isDefined)
+        }
+        tryToCleanUpDeltaLog(logPath.toString)
+        (ids ++ Seq(listingId, lastCheckpointId)).foreach { id =>
+          assert(blockManager.getStatus(id).isEmpty)
+        }
+        assert(blockManager.getStatus(otherId).isDefined)
+      } finally {
+        (ids ++ Seq(listingId, lastCheckpointId, otherId)).foreach(blockManager.removeBlock(_))
+      }
+  }
+
+  private def listedNames(logPath: Path): Seq[String] =
+    fs.listStatus(logPath).map(_.getPath.getName).toSeq.sorted
+
+  private def readLogFile(path: Path): String = {
+    val source = scala.io.Source.fromInputStream(fs.open(path), UTF_8.name())
+    try source.mkString finally source.close()
+  }
+
+  /** Builds a synthetic log with the given JSON contents by version and returns its block ids. */
+  private def putSyntheticLog(logPath: Path, contents: Map[Long, String]): Seq[BlockId] = {
+    val blockManager = SparkEnv.get.blockManager
+    val jsonIds = contents.toSeq.sortBy(_._1).map { case (version, content) =>
+      val id = getDeltaSharingLogBlockId(new Path(logPath, f"$version%020d.json").toString)
+      assert(blockManager.putSingle(id, content, StorageLevel.MEMORY_ONLY))
+      id
+    }
+    val listingId = getDeltaSharingLogBlockId(logPath.toString)
+    assert(blockManager.putIterator(listingId, contents.toSeq.sortBy(_._1).map {
+      case (version, content) => DeltaSharingLogFileStatus(
+        new Path(logPath, f"$version%020d.json").toString, content.getBytes(UTF_8).length, 7L)
+    }.iterator, StorageLevel.MEMORY_ONLY))
+    jsonIds :+ listingId
+  }
+
+  test("delta log cleanup without a boundary commit keeps the log") {
+      val logPath = readerLogPath("cleanup_without_boundary")
+      val protocol = Protocol(1, 2).json
+      val metadata = Metadata(schemaString = """{"type":"struct","fields":[]}""").json
+      val addFile = AddFile("file", Map.empty, 1L, 0L, dataChange = true).json + "\n"
+      val ids = putSyntheticLog(logPath, Map(
+        0L -> s"$protocol\n$metadata\n$addFile", 1L -> addFile, 3L -> addFile))
+      val blockManager = SparkEnv.get.blockManager
+      try {
+        val listing = listedNames(logPath)
+        // Version 2 has no JSON, and version 4 is beyond the log.
+        Seq(2L, 4L).foreach { version =>
+          tryToCleanUpPreviousBlocks(logPath.toString, version, preserveProtocolAndMetadata = true)
+          assert(listedNames(logPath) == listing)
+          assert(ids.forall(blockManager.getStatus(_).isDefined))
+        }
+        // A later boundary still carries the protocol and metadata across the gap.
+        tryToCleanUpPreviousBlocks(logPath.toString, 3L, preserveProtocolAndMetadata = true)
+        assert(listedNames(logPath) == Seq(
+          f"${2}%020d.checkpoint.parquet", f"${3}%020d.json", "_last_checkpoint"))
+        assert(readLogFile(new Path(logPath, f"${3}%020d.json")).split("\n").toSeq ==
+          Seq(protocol, metadata))
+      } finally {
+        tryToCleanUpDeltaLog(logPath.toString)
+      }
+  }
+
+  test("delta log cleanup keeps a log without protocol and metadata") {
+      val logPath = readerLogPath("cleanup_without_state")
+      val addFile = AddFile("file", Map.empty, 1L, 0L, dataChange = true).json + "\n"
+      val ids = putSyntheticLog(logPath, Map(0L -> addFile, 1L -> addFile))
+      try {
+        val listing = listedNames(logPath)
+        tryToCleanUpPreviousBlocks(logPath.toString, 1L, preserveProtocolAndMetadata = true)
+        assert(listedNames(logPath) == listing)
+        assert(ids.forall(SparkEnv.get.blockManager.getStatus(_).isDefined))
+        assert(readLogFile(new Path(logPath, f"${1}%020d.json")) == addFile)
+      } finally {
+        tryToCleanUpDeltaLog(logPath.toString)
       }
   }
 

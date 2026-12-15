@@ -25,6 +25,7 @@ import scala.collection.mutable.{ArrayBuffer, Builder}
 import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
+import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, DeletionVectorDescriptor, RemoveFile, SingleAction}
 import org.apache.spark.sql.delta.util.FileNames
 import com.google.common.hash.Hashing
@@ -34,7 +35,7 @@ import org.apache.hadoop.fs._
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.util.Progressable
 
-import org.apache.spark.SparkEnv
+import org.apache.spark.{SparkEnv, SparkException}
 import org.apache.spark.delta.sharing.CachedTableManager
 import org.apache.spark.internal.Logging
 import org.apache.spark.storage.BlockId
@@ -444,40 +445,118 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
     )
   }
 
-  private def updateListingDeltaLog(deltaLogPath: String, checkpointVersion: Long): Unit = {
+  private def compactProtocolAndMetadata(files: Seq[DeltaSharingLogFileStatus]): String = {
+    var protocol: Option[String] = None
+    var metadata: Option[String] = None
+    // Synthetic log construction writes state actions before file actions in each version.
+    // Search backward and stop parsing each file when its file actions begin.
+    files.reverseIterator.takeWhile(_ => protocol.isEmpty || metadata.isEmpty).foreach { file =>
+      val blockId = getDeltaSharingLogBlockId(file.path)
+      val iterator = SparkEnv.get.blockManager.get[String](blockId).getOrElse {
+        throw new FileNotFoundException(s"Failed to compact delta log file: ${file.path}.")
+      }.data.asInstanceOf[Iterator[String]]
+      var inspectingStatePrefix = true
+      var fileProtocol: Option[String] = None
+      var fileMetadata: Option[String] = None
+      try {
+        while (iterator.hasNext && inspectingStatePrefix) {
+          val lines = iterator.next().split("\n").iterator.filter(_.nonEmpty)
+          while (lines.hasNext && inspectingStatePrefix) {
+            val line = lines.next()
+            Action.fromJson(line) match {
+              case _: Protocol => fileProtocol = Some(line)
+              case _: Metadata => fileMetadata = Some(line)
+              case _ => inspectingStatePrefix = false
+            }
+          }
+        }
+      } finally {
+        // Exhaust the block before replacing it, including when an action cannot be parsed.
+        iterator.foreach(_ => ())
+      }
+      if (protocol.isEmpty) protocol = fileProtocol
+      if (metadata.isEmpty) metadata = fileMetadata
+    }
+    if (protocol.isEmpty || metadata.isEmpty) {
+      throw SparkException.internalError(
+        "Cannot compact a synthetic log without its protocol and metadata.")
+    }
+    protocol.get + "\n" + metadata.get + "\n"
+  }
+
+  private def updateListingDeltaLog(
+      deltaLogPath: String,
+      maxVersion: Long,
+      preserveProtocolAndMetadata: Boolean): Boolean = {
     val fileSizeTsSeq = Seq.newBuilder[DeltaSharingLogFileStatus]
-    prepareCheckpointFile(deltaLogPath, checkpointVersion, fileSizeTsSeq)
+    // The placeholder checkpoint has no actions. Preserving cleanup keeps protocol and metadata
+    // in the boundary JSON instead, so replay of retained versions still finds them.
+    if (!preserveProtocolAndMetadata) {
+      prepareCheckpointFile(deltaLogPath, maxVersion, fileSizeTsSeq)
+    }
 
     val iterator = SparkEnv.get.blockManager
       .get[DeltaSharingLogFileStatus](getDeltaSharingLogBlockId(deltaLogPath)) match {
       case Some(block) => block.data.asInstanceOf[Iterator[DeltaSharingLogFileStatus]]
       case _ => throw new FileNotFoundException(s"Failed to list files for path: $deltaLogPath.")
     }
-    // Explicitly materialize iterator to allow the reader lock on the block to be released.
-    val files = iterator.flatMap { deltaSharingLogFileStatus =>
-      val filePath = new Path(deltaSharingLogFileStatus.path)
-      filePath match {
-        case FileNames.CheckpointFile(_, version) if version > checkpointVersion =>
-          Some(deltaSharingLogFileStatus)
-        case FileNames.DeltaFile(_, version) if version > checkpointVersion =>
-          Some(deltaSharingLogFileStatus)
-        case _ => None
+    val files = if (preserveProtocolAndMetadata) {
+      val jsonFiles = iterator.filter(file => FileNames.isDeltaFile(new Path(file.path)))
+        .toIndexedSeq.sortBy(file => FileNames.deltaVersion(new Path(file.path)))
+      val retained = jsonFiles.filter(file =>
+        FileNames.deltaVersion(new Path(file.path)) >= maxVersion)
+      // Without JSON at the boundary, cleanup has nowhere to keep protocol and metadata, so it
+      // keeps the source blocks. An older pipelined batch can find its boundary already removed.
+      if (retained.headOption.forall(file =>
+          FileNames.deltaVersion(new Path(file.path)) != maxVersion)) {
+        return false
       }
-    }.toIndexedSeq
+
+      val content = compactProtocolAndMetadata(jsonFiles.takeWhile(file =>
+        FileNames.deltaVersion(new Path(file.path)) <= maxVersion))
+      DeltaSharingUtils.overrideIteratorBlock[String](
+        getDeltaSharingLogBlockId(retained.head.path), Iterator(content))
+      // Place an empty checkpoint before the boundary so Delta can skip old JSON files while
+      // still replaying the boundary's protocol and metadata.
+      if (maxVersion > 0) {
+        prepareCheckpointFile(deltaLogPath, maxVersion - 1, fileSizeTsSeq)
+      } else {
+        SparkEnv.get.blockManager.removeBlock(getDeltaSharingLogBlockId(
+          new Path(deltaLogPath, "_last_checkpoint").toString))
+      }
+      retained.updated(0, retained.head.copy(
+        size = content.getBytes(StandardCharsets.UTF_8).length))
+    } else {
+      // Materialize the iterator to release the listing's reader lock before replacing it.
+      iterator.flatMap { file =>
+        new Path(file.path) match {
+          case FileNames.CheckpointFile(_, version) if version > maxVersion => Some(file)
+          case FileNames.DeltaFile(_, version) if version > maxVersion => Some(file)
+          case _ => None
+        }
+      }.toIndexedSeq
+    }
 
     DeltaSharingUtils.overrideIteratorBlock[DeltaSharingLogFileStatus](
       getDeltaSharingLogBlockId(deltaLogPath),
       (fileSizeTsSeq.result() ++ files).toIterator
     )
+    true
   }
 
   /**
    * @param deltaLogPath The delta log directory to clean up. It is constructed per query with
    *                     credential scope id as prefix and a uuid as suffix, which is very unique
    *                     to the query and won't interfere with other queries.
-   * @param maxVersion maxVersion of any checkpoint or delta file that needs clean up, inclusive.
+   * @param maxVersion maxVersion to clean up, inclusive, except for the boundary JSON when
+   *                   preserveProtocolAndMetadata is true.
+   * @param preserveProtocolAndMetadata Whether to preserve protocol and metadata in the first
+   *                                    retained JSON, after an empty checkpoint.
    */
-  def tryToCleanUpPreviousBlocks(deltaLogPath: String, maxVersion: Long): Unit = {
+  def tryToCleanUpPreviousBlocks(
+      deltaLogPath: String,
+      maxVersion: Long,
+      preserveProtocolAndMetadata: Boolean): Unit = {
     if (maxVersion < 0) {
       logInfo(
         s"Skipping clean up previous blocks for $deltaLogPath because maxVersion(" +
@@ -486,32 +565,38 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
       return
     }
 
+    // Keep the boundary JSON, which now holds only state actions; its file actions are consumed.
+    def shouldCleanUpFile(path: Path): Boolean = {
+      if (preserveProtocolAndMetadata && FileNames.isDeltaFile(path) &&
+        FileNames.deltaVersion(path) == maxVersion) {
+        false
+      } else {
+        FileNames.getFileVersionOpt(path).exists(_ <= maxVersion)
+      }
+    }
     val legacyPrefix = LEGACY_BLOCK_ID_PREFIX + deltaLogPath
     val flatPrefix = blockIdPrefix(deltaLogPath)
     def shouldCleanUp(blockId: BlockId): Boolean = {
       if (blockId.name.startsWith(legacyPrefix)) {
-        FileNames.getFileVersionOpt(new Path(blockId.name.stripPrefix(LEGACY_BLOCK_ID_PREFIX)))
-          .exists(_ <= maxVersion)
+        shouldCleanUpFile(new Path(blockId.name.stripPrefix(LEGACY_BLOCK_ID_PREFIX)))
       } else if (blockId.name.startsWith(flatPrefix)) {
         val relativePath = blockId.name.stripPrefix(flatPrefix)
-        FileNames.getFileVersionOpt(new Path(deltaLogPath, relativePath)).exists(_ <= maxVersion)
+        shouldCleanUpFile(new Path(deltaLogPath, relativePath))
       } else {
         false
       }
     }
 
     val blockManager = SparkEnv.get.blockManager
-    // 1) try to update the listing of the delta log files:
-    //   - add a new checkpoint at maxVersion.
-    //   - update the _last_checkpoint file.
-    //   - update the result of listStatus for deltaLogPath.
+    // Publish the retained metadata and listing before removing their source blocks.
     try {
-      updateListingDeltaLog(deltaLogPath, maxVersion)
+      if (!updateListingDeltaLog(deltaLogPath, maxVersion, preserveProtocolAndMetadata)) return
     } catch {
       case NonFatal(e) =>
         logWarning(
           s"Stopped cleaning up the delta log for [$deltaLogPath], because updating the " +
-            s"listStatus of deltaLog() failed due to [${e.toString}]."
+            s"listStatus of deltaLog() failed due to [${e.toString}].",
+          e
         )
         return
     }

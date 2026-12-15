@@ -3953,6 +3953,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
+  val DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP =
+    buildConf("spark.sql.delta.sharing.streamingPreserveLogStateOnCleanup")
+      .doc("When true, a Delta Sharing streaming query that cleans up processed versions of its " +
+        "local delta log keeps the latest protocol and metadata in the first retained commit. " +
+        "When false, cleanup replaces processed commits with an empty checkpoint, so a later " +
+        "batch can rebuild a snapshot without metadata and fail, for example with " +
+        "DELTA_MISSING_CHANGE_DATA. Read once when the streaming source is created.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   val DELTA_SHARING_SNAPSHOT_DELTA_LOG_REUSE_ENABLED =
     buildConf("spark.sql.delta.sharing.snapshotDeltaLogReuse.enabled")
       .doc("If true, a Delta Sharing V1 snapshot query reuses the delta log and pre-signed urls " +
