@@ -16,6 +16,8 @@
 
 package org.apache.spark.sql.delta
 
+import scala.collection.JavaConverters._
+
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
@@ -24,6 +26,7 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 /**
  * Fall back to V1 nodes, unless the DataSource V2 read path is enabled for Storage-Partitioned
@@ -53,7 +56,9 @@ object FallbackToV1DeltaRelation {
     val conf = d.spark.sessionState.conf
     val enabled = conf.getConf(DeltaSQLConf.DELTA_STORAGE_PARTITIONED_JOIN_ENABLED) &&
       conf.getConf(SQLConf.V2_BUCKETING_ENABLED) &&
-      !CDCReader.isCDCRead(dsv2.options)
+      !d.hasPartitionFilters &&
+      !CDCReader.isCDCRead(dsv2.options) &&
+      !CDCReader.isCDCRead(new CaseInsensitiveStringMap(d.options.asJava))
     enabled && {
       val snapshot = d.initialSnapshot
       snapshot.metadata.partitionColumns.nonEmpty &&

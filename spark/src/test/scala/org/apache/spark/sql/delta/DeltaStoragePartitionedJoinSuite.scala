@@ -956,4 +956,71 @@ class DeltaStoragePartitionedJoinSuite extends QueryTest
       }
     }
   }
+
+  test("derived DataFrame from analyzed table sees commits made after analysis") {
+    withTable("t_refresh") {
+      Seq((1, "p1")).toDF("id", "part")
+        .write.format("delta").partitionBy("part").saveAsTable("t_refresh")
+
+      withSPJConf(enabled = true) {
+        val base = spark.table("t_refresh")
+        checkAnswer(base.filter("id > 0"), Seq(Row(1, "p1")))
+
+        Seq((2, "p2")).toDF("id", "part")
+          .write.format("delta").mode("append").saveAsTable("t_refresh")
+        checkAnswer(base.filter("id >= 0"), Seq(Row(1, "p1"), Row(2, "p2")))
+      }
+    }
+  }
+
+  test("SPJ scan populates input_file_name()") {
+    withTable("t_input_file") {
+      Seq((1, "p1"), (2, "p2")).toDF("id", "part")
+        .write.format("delta").partitionBy("part").saveAsTable("t_input_file")
+
+      withSPJConf(enabled = true) {
+        val files = spark.sql("SELECT input_file_name() FROM t_input_file")
+          .collect().map(_.getString(0))
+        assert(files.length == 2)
+        assert(files.forall(_.nonEmpty))
+      }
+    }
+  }
+
+  test("SPJ with dotted partition column name under column mapping") {
+    withTable("t_dot1", "t_dot2") {
+      spark.sql(
+        """CREATE TABLE t_dot1 (id INT, `p.col` STRING)
+          |USING delta
+          |PARTITIONED BY (`p.col`)
+          |TBLPROPERTIES ('delta.columnMapping.mode' = 'name')""".stripMargin)
+      spark.sql("INSERT INTO t_dot1 VALUES (1, 'a'), (2, 'b')")
+      spark.sql(
+        """CREATE TABLE t_dot2 (id INT, `p.col` STRING)
+          |USING delta
+          |PARTITIONED BY (`p.col`)
+          |TBLPROPERTIES ('delta.columnMapping.mode' = 'name')""".stripMargin)
+      spark.sql("INSERT INTO t_dot2 VALUES (10, 'a'), (20, 'b')")
+
+      withSPJConf(enabled = true) {
+        val query = spark.sql(
+          """SELECT t1.id, t2.id, t1.`p.col`
+            |FROM t_dot1 t1 JOIN t_dot2 t2 ON t1.`p.col` = t2.`p.col`""".stripMargin)
+        checkAnswer(query, Seq(Row(1, 10, "a"), Row(2, 20, "b")))
+        assertSPJPlan(query, expectSPJ = true)
+      }
+    }
+  }
+
+  test("path-embedded partition filter falls back to V1 and filters rows") {
+    withTempDir { dir =>
+      Seq((1, "a"), (2, "b")).toDF("id", "part")
+        .write.format("delta").partitionBy("part").save(dir.getAbsolutePath)
+
+      withSPJConf(enabled = true) {
+        val query = spark.sql(s"SELECT id, part FROM delta.`${dir.getAbsolutePath}/part=a`")
+        checkAnswer(query, Seq(Row(1, "a")))
+      }
+    }
+  }
 }

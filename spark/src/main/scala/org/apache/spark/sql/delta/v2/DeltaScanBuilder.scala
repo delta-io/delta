@@ -24,6 +24,7 @@ import scala.util.Try
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
+import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.SchemaUtils
@@ -32,12 +33,13 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.MDC
 import org.apache.spark.paths.SparkPath
+import org.apache.spark.rdd.InputFileBlockHolder
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, Cast, Expression, GenericInternalRow, Literal, UnsafeProjection}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Expressions}
+import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, FieldReference, IdentityTransform}
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning, Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.execution.datasources.{FileFormat, PartitionedFile}
@@ -128,12 +130,25 @@ class DeltaBatchScan(
       OptimisticTransaction.getActive().filter(_.deltaLog.isSameLogAs(deltaTable.deltaLog))
     }
 
-  private val snapshot: Snapshot = activeTxn match {
-    case Some(txn) =>
-      checkSchemaOnRead(
-        analysisSnapshot = deltaTable.initialSnapshot, snapshotToScan = txn.snapshot)
-      txn.snapshot
-    case None => deltaTable.initialSnapshot
+  private val snapshot: Snapshot = {
+    val resolved = activeTxn match {
+      case Some(txn) =>
+        checkSchemaOnRead(
+          analysisSnapshot = deltaTable.initialSnapshot, snapshotToScan = txn.snapshot)
+        txn.snapshot
+      case None if deltaTable.timeTravelSpec.isDefined =>
+        deltaTable.initialSnapshot
+      case None =>
+        val current = deltaTable.deltaLog.update(catalogTableOpt = deltaTable.catalogTable)
+        checkSchemaOnRead(
+          analysisSnapshot = deltaTable.initialSnapshot, snapshotToScan = current)
+        current
+    }
+    if (DeletionVectorUtils.deletionVectorsReadable(resolved)) {
+      throw DeltaErrors.schemaChangedSinceAnalysis(
+        deltaTable.initialSnapshot.schema, resolved.metadata.schema)
+    }
+    resolved
   }
   private val protocol: Protocol = snapshot.protocol
   private val metadata: Metadata = snapshot.metadata
@@ -177,7 +192,7 @@ class DeltaBatchScan(
    */
   private lazy val groupingKeyTransforms: Array[V2Expression] = {
     projectedPartitionColumns.map { col =>
-      Expressions.identity(col): V2Expression
+      IdentityTransform(FieldReference(Seq(col))): V2Expression
     }.toArray
   }
 
@@ -205,8 +220,8 @@ class DeltaBatchScan(
       Try(DeltaSourceUtils.translateFilters(Array(f))).toOption
     }.map { expr =>
       expr.transform {
-        case u: UnresolvedAttribute =>
-          tableAttrs.find(a => resolver(a.name, u.name)).getOrElse(u)
+        case u: UnresolvedAttribute if u.nameParts.length == 1 =>
+          tableAttrs.find(a => resolver(a.name, u.nameParts.head)).getOrElse(u)
       }
     }.filter(_.resolved)
 
@@ -217,13 +232,12 @@ class DeltaBatchScan(
   }
 
   private lazy val plannedPartitions: Array[InputPartition] = {
-    val groups: Seq[Seq[AddFile]] = if (isSPJEligible) {
-      val projectedPhysicalCols = projectedPartitionFields.map(DeltaColumnMapping.getPhysicalName)
+    val groups: Seq[(InternalRow, Seq[AddFile])] = if (isSPJEligible) {
       selectedFiles.groupBy { f =>
-        projectedPhysicalCols.map(col => col -> f.partitionValues.getOrElse(col, null)).toMap
-      }.values.toSeq
+        extractPartitionRow(f.partitionValues, projectedPartitionFields): InternalRow
+      }.toSeq
     } else {
-      selectedFiles.map(Seq(_))
+      selectedFiles.map(f => (InternalRow.empty: InternalRow, Seq(f)))
     }
     planPartitions(groups)
   }
@@ -259,15 +273,11 @@ class DeltaBatchScan(
     new GenericInternalRow(partitionRowValues)
   }
 
-  private def planPartitions(groups: Seq[Seq[AddFile]]): Array[InputPartition] = {
+  private def planPartitions(
+      groups: Seq[(InternalRow, Seq[AddFile])]): Array[InputPartition] = {
     val allPartitionColsProjected =
       isSPJEligible && projectedPartitionFields.length == metadata.partitionSchema.length
-    groups.zipWithIndex.map { case (files, idx) =>
-      val groupingKeyRow: InternalRow = if (isSPJEligible) {
-        extractPartitionRow(files.head.partitionValues, projectedPartitionFields)
-      } else {
-        InternalRow.empty
-      }
+    groups.zipWithIndex.map { case ((groupingKeyRow, files), idx) =>
       val fileInfos = files.map { f =>
         val fullFilePartitionRow = if (allPartitionColsProjected) {
           groupingKeyRow
@@ -421,7 +431,11 @@ class DeltaPartitionReaderFactory(
       require(idx >= 0, s"Column $name not found in the file reader output")
       idx
     }
-    val dataFilters = pushedFilters.toSeq.filterNot(_.references.exists(isPartitionCol))
+    def isPartitionColRef(ref: String): Boolean = {
+      val parts = UnresolvedAttribute.parseAttributeName(ref)
+      parts.length == 1 && isPartitionCol(parts.head)
+    }
+    val dataFilters = pushedFilters.toSeq.filterNot(_.references.exists(isPartitionColRef))
     val parquetFormat = new DeltaParquetFileFormat(protocol, metadata)
     val readerBuilder = parquetFormat.buildReaderWithPartitionValues(
       sparkSession = spark,
@@ -466,6 +480,7 @@ class DeltaBatchPartitionReader(
       case _ =>
     }
     currentFileReader = None
+    InputFileBlockHolder.unset()
   }
 
   private def advanceToNextFile(): Boolean = {
@@ -480,6 +495,7 @@ class DeltaBatchPartitionReader(
         modificationTime = fileInfo.modificationTime,
         fileSize = fileInfo.size
       )
+      InputFileBlockHolder.set(fileInfo.path, 0, fileInfo.size)
       currentFileReader = Some(readerBuilder(partitionedFile))
     }
     currentFileReader.exists(_.hasNext)
