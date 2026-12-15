@@ -37,7 +37,7 @@ import org.apache.spark.sql.delta.DeltaGeoSpatial
 import org.apache.spark.sql.delta.DeltaOperations.{ChangeColumn, ChangeColumns, CreateTable, Operation, ReplaceColumns, ReplaceTable, UpdateSchema}
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions._
-import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCommitStats, AMTDowngrade, AMTSnapshotId, AMTUsageLogs, AMTUtils, AMTWriteResult, AMTWriterManager, LazyCompleteAMTCheckpointProvider}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCommitStats, AMTDowngrade, AMTFileMetadata, AMTSnapshotId, AMTUsageLogs, AMTUtils, AMTWriteResult, AMTWriterManager, LazyCompleteAMTCheckpointProvider}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
@@ -782,6 +782,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
       newMetadataTmp,
       isCreatingNewTable,
       isOverwritingSchema)
+
+    if (AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)) {
+      // Hidden IDs share the column-ID space. Check them after column mapping assigns schema IDs.
+      newMetadataTmp =
+        AMTFileMetadata.verifyAndUpdateMetadata(snapshot.domainMetadata, newMetadataTmp)
+    }
 
     if (newMetadataTmp.schemaString != null) {
       // Replace CHAR and VARCHAR with StringType

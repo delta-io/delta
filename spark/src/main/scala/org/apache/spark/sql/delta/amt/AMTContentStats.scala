@@ -68,8 +68,11 @@ private[amt] object AMTContentStats extends DeltaLogging {
    * and each statistic within it sits at a fixed offset from that base. See
    * https://iceberg.apache.org/spec/#content-stats.
    */
-  private val STATS_ID_START: Long = 10000L
-  private val STATS_IDS_PER_FIELD: Long = 200L
+  private[amt] val STATS_ID_START: Long = 10000L
+  private[amt] val STATS_IDS_PER_FIELD: Long = 200L
+
+  // Exclusive end of the reserved stats ID range: https://iceberg.apache.org/spec/#content-stats.
+  private[amt] val STATS_ID_END_EXCLUSIVE: Long = 200000000L
 
   /**
    * Per-statistic offsets from a sub-struct's base id, as defined by the Iceberg V4 spec
