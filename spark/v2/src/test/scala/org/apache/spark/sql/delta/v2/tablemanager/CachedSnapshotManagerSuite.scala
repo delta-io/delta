@@ -597,7 +597,8 @@ class CachedSnapshotManagerSuite
         }
         // A refresh would have cached version 2. With staleness allowed, the cache is returned.
         withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "1h") {
-          assert(mgr.loadLatestSnapshot() eq cachedLatest)
+          assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
+            eq cachedLatest)
         }
       } finally {
         mgr.retire()
