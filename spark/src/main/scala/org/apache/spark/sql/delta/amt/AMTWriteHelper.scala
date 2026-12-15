@@ -173,13 +173,9 @@ object AMTWriteHelper extends DeltaLogging {
 
   /**
    * Splits the non-content state of a manifest commit at `contentRootVersion` into the entries that
-   * stay inline and the non-content sidecars that carry the rest (see
-   * [[AMTNonContentSidecarWriter]]), for both the full and the incremental AMT writer.
-   *
-   * Only tables with [[AdaptiveMetadataTableFeature]] write non-content sidecars. Tables with
-   * [[AdaptiveMetadataPreviewTableFeature]] keep every set transaction and domain inline, also
-   * with [[DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED]] on, so their checkpoints keep the layout
-   * they had before the non-content sidecars.
+   * stay inline and the non-content sidecars that carry the rest, for both the full and the
+   * incremental AMT writer. [[AMTNonContentSidecarWriter]] owns the whole write policy, including
+   * that only tables with [[AdaptiveMetadataTableFeature]] write non-content sidecars.
    *
    * @param postCommitProtocol               the protocol of the table at `contentRootVersion`.
    * @param contentRootVersionSetTxns        every live set transaction at `contentRootVersion`.
@@ -194,34 +190,15 @@ object AMTWriteHelper extends DeltaLogging {
       contentRootVersionDomainMetadata: Seq[DomainMetadata],
       reusePlan: AMTNonContentSidecarReusePlan = AMTNonContentSidecarReusePlan.none)
       : AMTNonContentWriteResult = {
-    // Non-content sidecars are not written for PrPr tables (adaptiveMetadata-preview), as older
-    // releases have no read support for them.
-    if (writesNonContentSidecars(postCommitProtocol)) {
-      AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
-        spark = spark,
-        deltaLog = deltaLog,
-        writeVersion = contentRootVersion,
-        txns = contentRootVersionSetTxns,
-        domainMetadata = contentRootVersionDomainMetadata,
-        reusePlan = reusePlan)
-    } else {
-      // A reused kind is not read, so its entries are not in txns or domainMetadata: keeping
-      // them inline here would drop them.
-      if (reusePlan != AMTNonContentSidecarReusePlan.none) {
-        throw SparkException.internalError("Non-content sidecars can be reused only on tables " +
-          "with the adaptiveMetadata-dev feature.")
-      }
-      AMTNonContentWriteResult(
-        inlineTxns = contentRootVersionSetTxns,
-        inlineDomainMetadata = contentRootVersionDomainMetadata,
-        sidecars = Seq.empty,
-        metrics = AMTNonContentSidecarMetrics.none)
-    }
+    AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
+      spark = spark,
+      deltaLog = deltaLog,
+      protocol = postCommitProtocol,
+      writeVersion = contentRootVersion,
+      txns = contentRootVersionSetTxns,
+      domainMetadata = contentRootVersionDomainMetadata,
+      reusePlan = reusePlan)
   }
-
-  /** Whether a table with `protocol` may write non-content sidecars (adaptiveMetadata-dev). */
-  private def writesNonContentSidecars(protocol: Protocol): Boolean =
-    AMTUtils.amtSupported(protocol, isPreviewCompatible = false)
 
   private[amt] case class TimedNonContentWrite(
       nonContent: AMTNonContentWriteResult, writeDurationMs: Long)
@@ -273,8 +250,8 @@ object AMTWriteHelper extends DeltaLogging {
     // need a pool thread.
     val writeNonContentMetadataInParallel =
       conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_PARALLEL_WRITE_ENABLED) &&
-      writesNonContentSidecars(postCommitProtocol) &&
-      AMTNonContentSidecarWriter.writesAnySidecar(spark, txns, domainMetadata, reusePlan) &&
+      AMTNonContentSidecarWriter.writesAnySidecar(
+        spark, postCommitProtocol, txns, domainMetadata, reusePlan) &&
       hasFreeNonContentSidecarWriteThread(deltaLog, writeVersion)
     if (writeNonContentMetadataInParallel) {
       // The future returns a non-fatal failure instead of throwing it: a failed
