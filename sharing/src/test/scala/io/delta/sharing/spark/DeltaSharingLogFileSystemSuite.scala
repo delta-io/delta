@@ -181,28 +181,30 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
           }.iterator, StorageLevel.MEMORY_ONLY))
 
         Seq(0, 1, 2).foreach { version =>
-          tryToCleanUpPreviousBlocks(
-            logPath.toString, version, preserveProtocolAndMetadata = true)
-          val retained = jsonPaths.drop(version)
-          val checkpointNames = if (version == 0) {
-            Seq.empty
-          } else {
-            Seq(f"${version - 1}%020d.checkpoint.parquet", "_last_checkpoint")
+          withClue(s"version=$version: ") {
+            tryToCleanUpPreviousBlocks(
+              logPath.toString, version, preserveProtocolAndMetadata = true)
+            val retained = jsonPaths.drop(version)
+            val checkpointNames = if (version == 0) {
+              Seq.empty
+            } else {
+              Seq(f"${version - 1}%020d.checkpoint.parquet", "_last_checkpoint")
+            }
+            assert(ids.filter(blockManager.getStatus(_).isDefined) ==
+              retained.map(path => getDeltaSharingLogBlockId(path.toString)))
+            val listing = fs.listStatus(logPath)
+            assert(listing.map(_.getPath.getName).toSeq.sorted ==
+              (retained.map(_.getName) ++ checkpointNames).sorted)
+            assert(blockManager.getStatus(lastCheckpointId).isDefined == (version > 0))
+            val boundary = listing.find(_.getPath == jsonPaths(version)).get
+            val content = readLogFile(boundary.getPath)
+            assert(content.split("\n").toSeq.sorted == Seq(protocol, metadata).sorted)
+            assert(boundary.getLen == content.getBytes(UTF_8).length)
+            assert(boundary.getLen > content.length)
+            assert(boundary.getModificationTime == 7L)
+            retained.tail.foreach(path => assert(readLogFile(path) == addFile))
+            assert(blockManager.getStatus(otherId).isDefined)
           }
-          assert(ids.filter(blockManager.getStatus(_).isDefined) ==
-            retained.map(path => getDeltaSharingLogBlockId(path.toString)))
-          val listing = fs.listStatus(logPath)
-          assert(listing.map(_.getPath.getName).toSeq.sorted ==
-            (retained.map(_.getName) ++ checkpointNames).sorted)
-          assert(blockManager.getStatus(lastCheckpointId).isDefined == (version > 0))
-          val boundary = listing.find(_.getPath == jsonPaths(version)).get
-          val content = readLogFile(boundary.getPath)
-          assert(content.split("\n").toSeq.sorted == Seq(protocol, metadata).sorted)
-          assert(boundary.getLen == content.getBytes(UTF_8).length)
-          assert(boundary.getLen > content.length)
-          assert(boundary.getModificationTime == 7L)
-          retained.tail.foreach(path => assert(readLogFile(path) == addFile))
-          assert(blockManager.getStatus(otherId).isDefined)
         }
         tryToCleanUpDeltaLog(logPath.toString)
         (ids ++ Seq(listingId, lastCheckpointId)).foreach { id =>

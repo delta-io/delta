@@ -35,7 +35,7 @@ import org.apache.hadoop.fs._
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.util.Progressable
 
-import org.apache.spark.{SparkEnv, SparkException}
+import org.apache.spark.SparkEnv
 import org.apache.spark.delta.sharing.CachedTableManager
 import org.apache.spark.internal.{Logging, LogKeys, MDC}
 import org.apache.spark.storage.BlockId
@@ -445,7 +445,9 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
     )
   }
 
-  private def compactProtocolAndMetadata(files: Seq[DeltaSharingLogFileStatus]): String = {
+  /** Returns the latest protocol and metadata lines in files, or None if either is missing. */
+  private def compactProtocolAndMetadata(
+      files: Seq[DeltaSharingLogFileStatus]): Option[String] = {
     var protocol: Option[String] = None
     var metadata: Option[String] = None
     // Synthetic log construction writes state actions before file actions in each version.
@@ -477,16 +479,13 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
       if (protocol.isEmpty) protocol = fileProtocol
       if (metadata.isEmpty) metadata = fileMetadata
     }
-    if (protocol.isEmpty || metadata.isEmpty) {
-      throw SparkException.internalError(
-        "Cannot compact a synthetic log without its protocol and metadata.")
-    }
-    protocol.get + "\n" + metadata.get + "\n"
+    for (p <- protocol; m <- metadata) yield p + "\n" + m + "\n"
   }
 
   /**
    * Publishes the listing that cleanup leaves behind, and with preserveProtocolAndMetadata also
-   * the compacted boundary JSON. Returns false, changing nothing, if cleanup must keep its blocks.
+   * the compacted boundary JSON. Returns false, changing nothing and logging why, if cleanup must
+   * keep its blocks.
    */
   private def updateListingDeltaLog(
       deltaLogPath: String,
@@ -513,11 +512,20 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
       // keeps the source blocks. An older pipelined batch can find its boundary already removed.
       if (retained.headOption.forall(file =>
           FileNames.deltaVersion(new Path(file.path)) != maxVersion)) {
+        logInfo(log"Skipping clean up previous blocks for ${MDC(LogKeys.PATH, deltaLogPath)} " +
+          log"because it has no commit at version ${MDC(LogKeys.VERSION_NUM, maxVersion)}.")
         return false
       }
 
       val content = compactProtocolAndMetadata(jsonFiles.takeWhile(file =>
-        FileNames.deltaVersion(new Path(file.path)) <= maxVersion))
+        FileNames.deltaVersion(new Path(file.path)) <= maxVersion)) match {
+        case Some(state) => state
+        case None =>
+          logWarning(log"Skipping clean up previous blocks for " +
+            log"${MDC(LogKeys.PATH, deltaLogPath)} because it has no protocol and metadata at " +
+            log"or before version ${MDC(LogKeys.VERSION_NUM, maxVersion)}.")
+          return false
+      }
       DeltaSharingUtils.overrideIteratorBlock[String](
         getDeltaSharingLogBlockId(retained.head.path), Iterator(content))
       // Place an empty checkpoint before the boundary so Delta can skip old JSON files while
@@ -594,11 +602,7 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
     val blockManager = SparkEnv.get.blockManager
     // Publish the retained metadata and listing before removing their source blocks.
     try {
-      if (!updateListingDeltaLog(deltaLogPath, maxVersion, preserveProtocolAndMetadata)) {
-        logInfo(log"Skipping clean up previous blocks for ${MDC(LogKeys.PATH, deltaLogPath)} " +
-          log"because it has no commit at version ${MDC(LogKeys.VERSION_NUM, maxVersion)}.")
-        return
-      }
+      if (!updateListingDeltaLog(deltaLogPath, maxVersion, preserveProtocolAndMetadata)) return
     } catch {
       case NonFatal(e) =>
         logWarning(

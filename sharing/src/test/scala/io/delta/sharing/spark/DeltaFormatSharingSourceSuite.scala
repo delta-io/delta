@@ -407,8 +407,12 @@ class DeltaFormatSharingSourceSuite
                   val e = intercept[StreamingQueryException] {
                     q.processAllAvailable()
                   }
+                  val cause = e.getCause match {
+                    case cdfError: DeltaAnalysisException => cdfError
+                    case other => fail(s"Expected a DeltaAnalysisException, got $other", e)
+                  }
                   checkError(
-                    exception = e.getCause.asInstanceOf[DeltaAnalysisException],
+                    exception = cause,
                     condition = "DELTA_MISSING_CHANGE_DATA",
                     sqlState = Some("KD002"),
                     parameters = Map(
