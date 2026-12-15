@@ -351,6 +351,23 @@ class CachedSnapshotManagerSuite
     }
   }
 
+  test("deprecated loadLatestSnapshot ignores the staleness limit") {
+    withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "60000") {
+      withTempDir { dir =>
+        createDeltaTable(dir)
+        val mgr = createManager(dir)
+        try {
+          val first = mgr.loadLatestSnapshot()
+          appendToDeltaTable(dir)
+          // Without an opt-in, the latest load validates the cache within the staleness limit.
+          assert(mgr.loadLatestSnapshot().version == first.version + 1L)
+        } finally {
+          mgr.retire()
+        }
+      }
+    }
+  }
+
   // === Staleness triggers full reload ==========================
 
   test("stale rebuild after append advances version via full reload") {
