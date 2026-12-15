@@ -25,10 +25,9 @@ import org.apache.spark.sql.connector.catalog.ChangelogRange.{TimestampRange, Un
 /**
  * Resolves the [[ChangelogRange]] of a changelog read to inclusive commit versions.
  *
- * <p>Versions and timestamps are resolved through the table's table manager with the table's own
- * query context, so catalog integration does not reach the table manager itself. The plain
- * context is current for the read: a changelog read is a one-shot batch read of a table that
- * `TableCatalog.loadChangelog` has just loaded.
+ * <p>Versions and timestamps are resolved through the table's table manager with the query context
+ * of the changelog read (see `DeltaV2Changelog.queryContext`), so catalog integration does not
+ * reach the table manager itself.
  */
 private[delta] object DeltaV2ChangelogRange {
 
@@ -42,7 +41,7 @@ private[delta] object DeltaV2ChangelogRange {
    */
   def resolve(table: DeltaV2Table, range: ChangelogRange): (Long, Long) = {
     val tableManager = table.getTableManager
-    val queryContext = table.getQueryContext
+    val queryContext = DeltaV2Changelog.queryContext(table)
     val latestVersion = tableManager.loadLatestSnapshot(queryContext).version
     range match {
       case vr: VersionRange =>
