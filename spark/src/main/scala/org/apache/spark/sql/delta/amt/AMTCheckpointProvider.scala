@@ -53,6 +53,23 @@ private[delta] class AMTRootInfo(
     private val cachedRootRows: Option[AMTRows]) {
   def hasCachedRootRows: Boolean = cachedRootRows.isDefined
 
+  def liveDataRows: Option[AMTRows] = cachedRootRows.map { cached =>
+    val contentTypeOrdinal = cached.schema.fieldIndex("content_type")
+    val trackingOrdinal = cached.schema.fieldIndex("tracking")
+    val trackingSchema = cached.schema("tracking").dataType.asInstanceOf[StructType]
+    val statusOrdinal = trackingSchema.fieldIndex("status")
+    val liveRows = cached.rows.filter { row =>
+      !row.isNullAt(contentTypeOrdinal) &&
+        row.getInt(contentTypeOrdinal) == AMTSingleAction.ContentType.Type.Data &&
+        !row.isNullAt(trackingOrdinal) && {
+          val tracking = row.getStruct(trackingOrdinal, trackingSchema.length)
+          !tracking.isNullAt(statusOrdinal) &&
+            Tracking.Status.liveEntryStatuses.contains(tracking.getInt(statusOrdinal))
+        }
+    }
+    cached.copy(rows = liveRows)
+  }
+
   // Build a fresh plan for the caller's session over the collected rows.
   def toDF(spark: SparkSession): Option[DataFrame] = cachedRootRows.map { rootRows =>
     DataFrameUtils.ofRows(spark, LocalRelation(toAttributes(rootRows.schema), rootRows.rows))
@@ -175,20 +192,16 @@ final class AMTCheckpointProvider(
   /** Reads live root DATA rows without decoding their partition values or content stats. */
   private[amt] def readLiveRootDataRows(
       spark: SparkSession, deltaLog: DeltaLog): AMTRows = {
+    rootInfo.liveDataRows.getOrElse {
     val persistedSchema =
       AMTSingleAction.persistedSchema(checkpointAction.metaData, checkpointAction.protocol)
     val liveDataRows = manifestReader
       .withStatuses(rootEntries(spark, deltaLog), Tracking.Status.liveEntryStatuses)
       .select(persistedSchema.fieldNames.toIndexedSeq.map(col): _*)
-    val rowsToCollect = if (rootInfo.hasCachedRootRows) {
-      DataFrameUtils.ofRows(
-        spark, AMTUtils.convertToLocalRelationFully(liveDataRows.queryExecution.analyzed))
-    } else {
-      liveDataRows
-    }
     val rows =
-        rowsToCollect.queryExecution.executedPlan.executeCollect().toSeq
+        liveDataRows.queryExecution.executedPlan.executeCollect().toSeq
     AMTRows(rows, persistedSchema)
+    }
   }
 }
 
@@ -735,6 +748,7 @@ object AMTCheckpointProvider extends DeltaLogging {
       val index =
         DeltaLogFileIndex(DeltaLogFileIndex.CHECKPOINT_FILE_FORMAT_PARQUET, Array(rootFile))
       val persisted = deltaLog.loadIndex(index, readSchema)
+        .select(persistedSchema.fieldNames.toIndexedSeq.map(col): _*)
       val collectedRows = if (shouldCacheRoot) {
         Some(persisted.queryExecution.executedPlan.executeCollect().toSeq)
       } else {

@@ -29,6 +29,9 @@ import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.delta.util.JsonUtils
 import org.apache.hadoop.fs.Path
 
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.types.{IntegerType, StructType}
+
 /**
  * The incremental-write engine: leafless/promoted-root basics, intermediate/window-commit
  * assembly and replay correctness, and version bookkeeping.
@@ -766,6 +769,26 @@ class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
         }
       }
     }
+  }
+
+  test("cached root selection keeps only live DATA rows") {
+    val trackingSchema = new StructType().add("status", IntegerType)
+    val schema = new StructType()
+      .add("tracking", trackingSchema).add("content_type", IntegerType)
+    val data = AMTSingleAction.ContentType.Type.Data
+    val live = Seq(Tracking.Status.Added, Tracking.Status.Existing, Tracking.Status.Modified)
+      .map(status => InternalRow(InternalRow(status), data))
+    val other = Seq(
+      InternalRow(InternalRow(Tracking.Status.Deleted), data),
+      InternalRow(InternalRow(Tracking.Status.Replaced), data),
+      InternalRow(InternalRow(Tracking.Status.Existing),
+        AMTSingleAction.ContentType.Type.DataManifest),
+      InternalRow(null, data),
+      InternalRow(InternalRow(null), data),
+      InternalRow(InternalRow(Tracking.Status.Existing), null))
+    val rootInfo = new AMTRootInfo(Seq.empty, Some(AMTRows(live ++ other, schema)))
+    assert(rootInfo.liveDataRows === Some(AMTRows(live, schema)))
+    assert(new AMTRootInfo(Seq.empty, None).liveDataRows.isEmpty)
   }
 
   test("native root rows remain cached across consecutive incremental writes") {
