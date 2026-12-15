@@ -187,12 +187,14 @@ public class DeltaV2StreamingBackendTest extends DeltaV2TestBase {
                 /* startVersion= */ 1L, /* failOnDataLoss= */ true, Option.apply(endOffset))));
   }
 
-  @Test
-  public void getSingleCommitIteratorReadsNewCommitsWithEndOffset(@TempDir File tempDir)
-      throws Exception {
+  // A positive staleness limit must not hide new commits from the streaming backend.
+  @ParameterizedTest
+  @ValueSource(strings = {"0", "1h"})
+  public void getSingleCommitIteratorReadsNewCommitsWithEndOffset(
+      String stalenessLimit, @TempDir File tempDir) throws Exception {
     withSQLConf(
         DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT().key(),
-        "0",
+        stalenessLimit,
         () -> {
           String path = createTable(tempDir, /* commits= */ 1);
           DeltaV2StreamingBackend backend =
@@ -217,12 +219,14 @@ public class DeltaV2StreamingBackendTest extends DeltaV2TestBase {
         });
   }
 
-  @Test
-  public void getSingleCommitIteratorFindsNewCommitsWithoutEndOffset(@TempDir File tempDir)
-      throws Exception {
+  // A positive staleness limit must not hide new commits from the streaming backend.
+  @ParameterizedTest
+  @ValueSource(strings = {"0", "1h"})
+  public void getSingleCommitIteratorFindsNewCommitsWithoutEndOffset(
+      String stalenessLimit, @TempDir File tempDir) throws Exception {
     withSQLConf(
         DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT().key(),
-        "0",
+        stalenessLimit,
         () -> {
           String path = createTable(tempDir, /* commits= */ 1);
           DeltaV2StreamingBackend backend =
