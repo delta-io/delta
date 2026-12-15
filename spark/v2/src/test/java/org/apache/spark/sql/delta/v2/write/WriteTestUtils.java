@@ -62,7 +62,7 @@ final class WriteTestUtils {
   }
 
   static Snapshot latestSnapshot(DeltaV2TableManager tableManager) {
-    return tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty());
+    return tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
   }
 
   static PhysicalWriteInfo physicalWriteInfo(int numPartitions) {

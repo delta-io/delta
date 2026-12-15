@@ -1115,7 +1115,7 @@ public class DeltaV2ScanTest extends DeltaV2PartitionedTableTestBase {
       stream.latestOffset(initialOffset, ReadLimit.allAvailable());
       ArgumentCaptor<DeltaV2QueryContext> contextCaptor =
           ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-      verify(tableManager, atLeastOnce()).loadLatestSnapshot(contextCaptor.capture());
+      verify(tableManager, atLeastOnce()).loadLatestSnapshot(contextCaptor.capture(), anyBoolean());
       for (DeltaV2QueryContext actualContext : contextCaptor.getAllValues()) {
         assertSame(expectedContext, actualContext);
       }
