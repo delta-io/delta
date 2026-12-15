@@ -270,7 +270,8 @@ trait SnapshotStateManager extends DeltaLogging { self: Snapshot =>
       recordComputedStateAccess("setTransactions") { computedState.setTransactions }
     }
     if (!(setTransactionsFreeOfDuplicateKeys eq txns) &&
-        assertNoDuplicateKeys("setTransactions", txns.map(_.appId))) {
+        Snapshot.assertNoDuplicateKeys(
+          spark, deltaLog, version, "setTransactions", txns.map(_.appId))) {
       setTransactionsFreeOfDuplicateKeys = txns
     }
     txns
@@ -286,7 +287,8 @@ trait SnapshotStateManager extends DeltaLogging { self: Snapshot =>
       recordComputedStateAccess("domainMetadata") { computedState.domainMetadata }
     }
     if (!(domainMetadataFreeOfDuplicateKeys eq domainMetadatas) &&
-        assertNoDuplicateKeys("domainMetadata", domainMetadatas.map(_.domain))) {
+        Snapshot.assertNoDuplicateKeys(
+          spark, deltaLog, version, "domainMetadata", domainMetadatas.map(_.domain))) {
       domainMetadataFreeOfDuplicateKeys = domainMetadatas
     }
     domainMetadatas
@@ -301,48 +303,6 @@ trait SnapshotStateManager extends DeltaLogging { self: Snapshot =>
    */
   @volatile private var setTransactionsFreeOfDuplicateKeys: Seq[SetTransaction] = null
   @volatile private var domainMetadataFreeOfDuplicateKeys: Seq[DomainMetadata] = null
-
-  /**
-   * Fails with an internal error if a key appears more than once in `keys`, the appIds of the
-   * result of [[setTransactions]] or the domains of the result of [[domainMetadata]] (`kind`).
-   * Such a result is ambiguous: a caller could read either entry of a duplicated key. The check
-   * runs on the driver over the result only, so it reads nothing, and it is skipped, without
-   * building `keys`, when [[DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS]] is
-   * off.
-   *
-   * The error and its assertion event carry only the number of duplicated keys, never the keys:
-   * txn appIds and user domain names are set by the customer.
-   *
-   * @return true when the check ran and passed, false when it was skipped because the conf is
-   *         off (the caller then must not remember the result as checked).
-   */
-  private def assertNoDuplicateKeys(kind: String, keys: => Seq[String]): Boolean = {
-    if (!spark.sessionState.conf.getConf(
-        DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS)) {
-      return false
-    }
-    // Build the key list only when the check is on.
-    val keyList = keys
-    if (keyList.toSet.size != keyList.size) {
-      val numDuplicates =
-        keyList.groupBy(identity).count { case (_, entries) => entries.size > 1 }
-      val message = s"The snapshot at version $version has $numDuplicates duplicated keys in " +
-        s"its $kind."
-      deltaAssertAndThrow(
-        check = false,
-        name = "snapshot.duplicateTxnOrDomainKeys",
-        msg = message,
-        throwable = new DeltaIllegalStateException(
-          errorClass = "INTERNAL_ERROR",
-          messageParameters = Array(message)),
-        deltaLog = deltaLog,
-        data = Map(
-          "version" -> version,
-          "kind" -> kind,
-          "numDuplicates" -> numDuplicates))
-    }
-    true
-  }
 
   /**
    * Returns the table size in bytes if it is cheaply available from the checksum or from

@@ -23,6 +23,7 @@ import com.databricks.spark.util.{Log4jUsageLogger, UsageRecord}
 import org.apache.spark.sql.delta.DeltaTestUtils._
 import org.apache.spark.sql.delta.actions.{DeletionVectorDescriptor, DomainMetadata, LastManifestCommit, Metadata, Protocol, SetTransaction}
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
+import org.apache.spark.sql.delta.hooks.ChecksumHook
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
@@ -814,6 +815,78 @@ class ChecksumSuite
       // A result that passed is checked once per snapshot: later reads return the same object.
       assert(unique.setTransactions eq unique.setTransactions)
       assert(unique.domainMetadata eq unique.domainMetadata)
+    }
+  }
+
+  test("a checksum with duplicated txn or domain keys is not written") {
+    val rejectDuplicateKeys = DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS.key
+    // The rejection checks below depend on the check being on, so pin it.
+    withSQLConf(rejectDuplicateKeys -> "true") {
+      withCrcTable { tableName =>
+        spark.range(1).write.format("delta").saveAsTable(tableName)
+        val snapshot = freshSnapshot(tableName)
+        val log = snapshot.deltaLog
+        val checksum = snapshot.checksumOpt.getOrElse(snapshot.computeChecksum)
+        val crcPath = FileNames.checksumFile(log.logPath, snapshot.version)
+        val fs = crcPath.getFileSystem(log.newDeltaHadoopConf())
+        val txns = Seq(
+          SetTransaction("app1", 1L, Some(1L)),
+          SetTransaction("app2", 1L, Some(1L)),
+          SetTransaction("app1", 2L, Some(2L)))
+        val domains = Seq(
+          DomainMetadata("domain1", "{}", removed = false),
+          DomainMetadata("domain2", "{}", removed = false),
+          DomainMetadata("domain1", """{"a":1}""", removed = false))
+
+        // Writes the post-commit checksum of `snapshot` served from a checksum with `txnsToWrite`
+        // and `domainsToWrite`, as the ChecksumHook does, in place of the table's own checksum.
+        def writeChecksum(
+            txnsToWrite: Seq[SetTransaction],
+            domainsToWrite: Seq[DomainMetadata]): Seq[UsageRecord] = {
+          fs.delete(crcPath, false)
+          val served = withChecksum(snapshot, checksum.copy(
+            setTransactions = Some(txnsToWrite), domainMetadata = Some(domainsToWrite)))
+          Log4jUsageLogger.track {
+            ChecksumHook.WriteChecksum(spark, log, "txn-id", served)
+          }
+        }
+
+        // Each duplicated kind fails the check before the write, so no checksum is written, and
+        // neither the failed write event nor the assertion event carries the key.
+        Seq(
+          ("setTransactions", "app1", txns, domains.take(2)),
+          ("domainMetadata", "domain1", txns.take(2), domains)
+        ).foreach { case (kind, key, txnsToWrite, domainsToWrite) =>
+          val logs = writeChecksum(txnsToWrite, domainsToWrite)
+          assert(!fs.exists(crcPath), kind)
+          val records =
+            filterUsageRecords(logs, "delta.assertions.snapshot.duplicateTxnOrDomainKeys")
+          assert(records.size == 1, kind)
+          val blob = JsonUtils.fromJson[Map[String, Any]](records.head.blob)
+          assert(blob("kind") == kind)
+          assert(blob("numDuplicates").toString.toInt == 1)
+          assert(!records.head.blob.contains(key), records.head.blob)
+          val writes = filterUsageRecords(logs, "delta.checksum.write")
+          assert(writes.size == 1, kind)
+          val writeBlob = JsonUtils.fromJson[Map[String, Any]](writes.head.blob)
+          assert(writeBlob("operationSucceeded") == false)
+          assert(!writes.head.blob.contains(key), writes.head.blob)
+        }
+
+        // With the check off, the duplicated keys are written as they are.
+        withSQLConf(rejectDuplicateKeys -> "false") {
+          writeChecksum(txns, domains)
+        }
+        val written = log.readChecksum(snapshot.version)
+        assert(written.flatMap(_.setTransactions).contains(txns))
+        assert(written.flatMap(_.domainMetadata).contains(domains))
+
+        // A checksum without duplicated keys is written.
+        writeChecksum(txns.take(2), domains.take(2))
+        val unique = log.readChecksum(snapshot.version)
+        assert(unique.flatMap(_.setTransactions).contains(txns.take(2)))
+        assert(unique.flatMap(_.domainMetadata).contains(domains.take(2)))
+      }
     }
   }
 }
