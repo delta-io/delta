@@ -177,8 +177,11 @@ class DeltaV2Table private (
     if (timeTravelVersion.isDefined) {
       loadSnapshotAtCheckedVersion(tableManager, timeTravelVersion.get)
     } else {
+      // As in V1 DeltaTableV2.initialSnapshot, which calls
+      // deltaLog.update(stalenessAcceptable = true) for a latest read, table resolution may use a
+      // cached latest snapshot within the staleness limit. Time travel never accepts staleness.
       val loadLatestSnapshot: Supplier[Snapshot] =
-        () => tableManager.loadLatestSnapshot(queryContext)
+        () => tableManager.loadLatestSnapshot(queryContext, stalenessAcceptable = true)
       recordFrameProfileValue("snapshot.loadLatest", loadLatestSnapshot)
     }
   } catch {
