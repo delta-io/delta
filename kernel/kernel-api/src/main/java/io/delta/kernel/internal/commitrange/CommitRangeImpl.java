@@ -17,7 +17,6 @@
 package io.delta.kernel.internal.commitrange;
 
 import static io.delta.kernel.internal.DeltaErrors.commitActionIterationNotSupported;
-import static io.delta.kernel.internal.DeltaErrors.missingCommitVersion;
 import static io.delta.kernel.internal.DeltaErrors.startVersionNotFound;
 import static io.delta.kernel.internal.util.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
@@ -29,6 +28,7 @@ import io.delta.kernel.CommitRangeBuilder;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.CommitVersionGapException;
 import io.delta.kernel.internal.DeltaLogActionUtils;
 import io.delta.kernel.internal.TableChangesUtils;
 import io.delta.kernel.internal.annotation.VisibleForTesting;
@@ -137,7 +137,8 @@ public class CommitRangeImpl implements CommitRange {
           if (index == 0) {
             throw startVersionNotFound(dataPath.toString(), startVersion, observedVersion);
           }
-          throw missingCommitVersion(dataPath.toString(), expectedVersion);
+          throw new CommitVersionGapException(
+              dataPath.toString(), expectedVersion, observedVersion.get());
         }
         if (!inRange) {
           done = true;
