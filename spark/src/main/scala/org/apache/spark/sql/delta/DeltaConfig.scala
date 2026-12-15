@@ -789,7 +789,7 @@ trait DeltaConfigsBase extends DeltaLogging {
     "")
 
   /**
-   * Maximum columnId used in the schema so far for column mapping. Internal property that cannot
+   * Maximum columnId allocated or reserved so far for column mapping. Internal property that cannot
    * be set by users.
    */
   val COLUMN_MAPPING_MAX_ID = buildConfig[Long](

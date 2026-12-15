@@ -172,12 +172,28 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
             case remove: RemoveFile => remove.deletionVector != null
             case _ => false
           }
-          if (hasDeletionVectors || isInlineManifestCommit) {
+          val hasAddsAndRemoves =
+            filteredFiles.exists(_.add != null) && filteredFiles.exists(_.remove != null)
+          val admitMixedCommitAtomically = hasAddsAndRemoves && spark.sessionState.conf.getConf(
+            DeltaSQLConf.STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY)
+          if (hasDeletionVectors || isInlineManifestCommit || admitMixedCommitAtomically) {
             // We cannot split up add/remove pairs with Deletion Vectors, because we will get the
             // wrong result. Same goes for an inline AMT manifest commit, as CDF actions may not
             // in the same order before and after single commit read enablement.
+            // We also cannot split a commit with both adds and removes (for example, INSERT
+            // OVERWRITE): a sink that applies the batches in order would see the inserts and the
+            // deletes in separate batches and could end with wrong data.
             // So in this case we behave as above with CDC files and either admit all or none.
             if (admissionControl.admit(filteredFiles)) {
+              if (admitMixedCommitAtomically && !hasDeletionVectors && !isInlineManifestCommit &&
+                  (admissionControl.filesToTake < 0 || admissionControl.bytesToTake < 0)) {
+                val dataFiles = filteredFiles.filter(_.hasFileAction)
+                logInfo(log"Admitted the CDF commit at " +
+                  log"version=${MDC(DeltaLogKeys.VERSION, dataFiles.head.version)}, which has " +
+                  log"both adds and removes, as one unit past the rate limit: " +
+                  log"numFiles=${MDC(DeltaLogKeys.NUM_FILES, dataFiles.size.toLong)}, " +
+                  log"numBytes=${MDC(DeltaLogKeys.NUM_BYTES, dataFiles.map(_.getFileSize).sum)}")
+              }
               filteredFiles.toIterator
             } else {
               Iterator()

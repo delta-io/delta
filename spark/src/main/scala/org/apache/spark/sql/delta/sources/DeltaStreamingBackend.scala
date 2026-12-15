@@ -32,8 +32,8 @@ import org.apache.spark.sql.delta.storage.ClosableIterator
 trait DeltaStreamingBackend {
 
   /**
-   * Refreshes the table state and returns the latest snapshot. The Kernel backend can return a
-   * cached snapshot when `spark.databricks.delta.stalenessLimit` is set.
+   * Refreshes the table state and returns the latest snapshot. Both backends validate it against
+   * the log, even when `spark.databricks.delta.stalenessLimit` is set.
    */
   def update(): Snapshot
 
@@ -63,8 +63,7 @@ trait DeltaStreamingBackend {
 
   /**
    * Returns the commit that was active at `timestamp`. Also refreshes the table state, so
-   * [[unsafeVolatileSnapshot]] is at least as new as the returned commit. The Kernel backend does
-   * not keep this when [[update]] returns a cached snapshot.
+   * [[unsafeVolatileSnapshot]] is at least as new as the returned commit.
    */
   def getActiveCommitAtTime(
       timestamp: Timestamp,

@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.never;
@@ -45,6 +46,7 @@ import org.apache.spark.sql.connector.write.streaming.StreamingDataWriterFactory
 import org.apache.spark.sql.delta.DeltaConfigs;
 import org.apache.spark.sql.delta.Snapshot;
 import org.apache.spark.sql.delta.shims.VariantShreddingShims;
+import org.apache.spark.sql.delta.sources.DeltaSQLConf;
 import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
 import org.apache.spark.sql.delta.v2.InternalRowTestUtils;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext;
@@ -167,7 +169,7 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
 
     ArgumentCaptor<DeltaV2QueryContext> contexts =
         ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-    verify(tableManager, atLeastOnce()).loadLatestSnapshot(contexts.capture());
+    verify(tableManager, atLeastOnce()).loadLatestSnapshot(contexts.capture(), eq(false));
     verify(tableManager, never()).snapshotManager(any());
     for (DeltaV2QueryContext context : contexts.getAllValues()) {
       assertSame(catalogTable, context.catalogTableOpt().get());
@@ -197,24 +199,33 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
 
   /**
    * A schema change after the stream started must fail the epoch loudly (the guard), not silently
-   * append files written against the stale schema.
+   * append files written against the stale schema. The per-epoch reload goes through the cached
+   * snapshot manager, so with a positive staleness limit it must still see the change.
    */
-  @Test
-  public void testCommit_failsOnConcurrentSchemaChange(@TempDir File tempDir) throws Exception {
-    String path = createTable(tempDir, "streaming_schema_change");
-    DeltaV2StreamingWrite write = newWrite(path);
-    WriterCommitMessage[] messages = {writeEpoch(write, 0L, 1, "Alice", 2, "Bob")};
+  @ParameterizedTest
+  @ValueSource(strings = {"0", "1h"})
+  public void testCommit_failsOnConcurrentSchemaChange(String stalenessLimit, @TempDir File tempDir)
+      throws Exception {
+    withSQLConf(
+        DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT().key(),
+        stalenessLimit,
+        () -> {
+          // Unique name per limit: the session catalog persists across invocations.
+          String path = createTable(tempDir, "streaming_schema_change_" + stalenessLimit);
+          DeltaV2StreamingWrite write = newWrite(path);
+          WriterCommitMessage[] messages = {writeEpoch(write, 0L, 1, "Alice", 2, "Bob")};
 
-    // Concurrent column add, after the write's schema was frozen at construction.
-    spark.sql("ALTER TABLE delta.`" + path + "` ADD COLUMN (extra STRING)");
+          // Concurrent column add, after the write's schema was frozen at construction.
+          spark.sql("ALTER TABLE delta.`" + path + "` ADD COLUMN (extra STRING)");
 
-    IllegalStateException e =
-        assertThrows(IllegalStateException.class, () -> write.commit(0L, messages));
-    assertTrue(
-        e.getMessage().contains("schema changed"),
-        "guard should report the schema change: " + e.getMessage());
-    // Nothing was appended: the guard fired before the commit.
-    assertEquals(0L, spark.read().format("delta").load(path).count());
+          IllegalStateException e =
+              assertThrows(IllegalStateException.class, () -> write.commit(0L, messages));
+          assertTrue(
+              e.getMessage().contains("schema changed"),
+              "guard should report the schema change: " + e.getMessage());
+          // Nothing was appended: the guard fired before the commit.
+          assertEquals(0L, spark.read().format("delta").load(path).count());
+        });
   }
 
   /**

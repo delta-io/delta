@@ -2284,6 +2284,29 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val DELTA_STREAMING_INITIAL_SNAPSHOT_MAX_FILES =
+    buildConf("streaming.initialSnapshotMaxFiles")
+      .internal()
+      .doc("Maximum number of files in the initial snapshot of a V2 streaming source. The V2 " +
+        "source collects these files on the driver, so above this limit the stream fails with " +
+        "DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE.")
+      .intConf
+      .checkValue(_ > 0, "The value of initialSnapshotMaxFiles should be positive.")
+      .createWithDefault(100000)
+
+  val STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY =
+    buildConf("streaming.cdf.admitMixedCommitsAtomically.enabled")
+      .internal()
+      .doc("When true, a rate-limited streaming CDF read puts all files of a commit that has " +
+        "both AddFile and RemoveFile actions and no AddCDCFile actions (for example, " +
+        "INSERT OVERWRITE) into one micro-batch. When false, such a commit can be split " +
+        "across micro-batches, unless another rule already admits it as one unit (for " +
+        "example, when it has deletion vectors), so a sink that applies the batches in order " +
+        "can end with wrong data. A change applies only to micro-batches that are not " +
+        "planned yet.")
+      .booleanConf
+      .createWithDefault(true)
+
   val LOAD_FILE_SYSTEM_CONFIGS_FROM_DATAFRAME_OPTIONS =
     buildConf("loadFileSystemConfigsFromDataFrameOptions")
       .internal()
@@ -2728,6 +2751,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
     .intConf
     .createWithDefault(1000000)
 
+  val DELTA_UNIFORM_V1_SAVE_AS_TABLE_OVERWRITE_SKIP_WRITER_CONFIG_CHECK_ENABLED =
+    buildConf("uniform.v1SaveAsTableOverwrite.skipWriterConfigCheck.enabled")
+      .internal()
+      .doc("When true, a DataFrameWriter V1 saveAsTable overwrite of an existing table does " +
+        "not check the writer's table properties for UniForm and IcebergCompat before the " +
+        "write, because the overwrite does not commit them. The commit still checks the " +
+        "metadata it writes. When false, the check runs before the write on the snapshot's " +
+        "properties merged with the writer's.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_OPTIMIZE_MIN_FILE_SIZE =
     buildConf("optimize.minFileSize")
         .internal()
@@ -2883,6 +2917,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "finite max could otherwise hide a NaN value and make data skipping wrongly skip files " +
         "that contain one. Stats from parquet-mr (Spark) are kept, since parquet-mr records NaN " +
         "as the max when present.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val DELTA_COLLECT_STATS_UNSIGNED_INT_FOOTER_FIX_ENABLED =
+    buildConf("collectStats.unsignedIntFooterStatsFix.enabled")
+      .internal()
+      .doc("When true, Parquet footer stats collection reads the min/max of unsigned Parquet " +
+        "integers as unsigned. When false, they are read as signed, which can write wrong " +
+        "min/max stats.")
       .booleanConf
       .createWithDefault(true)
 

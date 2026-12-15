@@ -92,8 +92,7 @@ private[read] class DeltaV2StreamingBackend(
       mustBeRecreatable,
       canReturnEarliestCommit,
       queryContext)
-    // Refresh after the lookup, so the latest snapshot is at least as new as the commit, unless
-    // `update` returns a cached snapshot.
+    // Refresh after the lookup, so the latest snapshot is at least as new as the commit.
     // TODO(#5999): optimize duplicate loadLatestSnapshot calls
     update()
     DeltaHistoryManager.Commit(commit.getVersion, commit.getTimestamp)

@@ -803,8 +803,7 @@ public class DefaultExpressionEvaluator implements ExpressionEvaluator {
 
     @Override
     ColumnVector visitIn(In in) {
-      return InExpressionEvaluator.eval(
-          in.getChildren().stream().map(this::visit).collect(toList()));
+      return InExpressionEvaluator.eval(in, visit(in.getValueExpression()));
     }
 
     @Override

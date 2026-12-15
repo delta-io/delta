@@ -36,7 +36,7 @@ import org.apache.hadoop.util.Progressable
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.{MemoryManager, ParquetFileReader, ParquetOutputFormat}
 
-import org.apache.spark.SparkNumberFormatException
+import org.apache.spark.{SparkException, SparkNumberFormatException}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.functions.col
@@ -1171,6 +1171,107 @@ class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
           assert(driverRows == jobRows)
         }
       }
+    }
+  }
+
+  test("encoded leaf entries match decoded fields, footer IDs and counts for every status") {
+    val name = "amt_carried_leaf_entries"
+    withAllTypesTable(name) { deltaLog =>
+      appendRowsAsSeparateFiles(name, numFiles = 1, columnExprs = allTypesTableColumnExprs)
+      val snapshot = deltaLog.update()
+      val add = liveAddFiles(snapshot).head
+      val variants = Seq(
+        add,
+        add.copy(path = "no-column-stats.parquet", stats = """{"numRecords":1}"""),
+        add.copy(path = "null-partitions.parquet",
+          partitionValues = add.partitionValues.map { case (column, _) => column -> null }),
+        add.copy(path = "dv.parquet", tags = Map("tag" -> "value"), deletionVector =
+          DeletionVectorDescriptor.onDiskWithAbsolutePath(
+            path = "file:/tmp/dvs/dv.bin", sizeInBytes = 40, cardinality = 2L, offset = Some(1))))
+      val statuses = Seq(Tracking.Status.Added, Tracking.Status.Existing,
+        Tracking.Status.Deleted, Tracking.Status.Modified)
+      val carriedEntries = variants.zipWithIndex.map { case (file, index) =>
+        DataEntry.fromAddFile(file, AMTWriteHelper.existingTrackingForDataEntry(),
+          deltaLog.dataPath).copy(
+          tracking = Tracking(statuses(index), Some(7L), Some(8L),
+            if (index == 0) None else if (index == 2) Some(1L) else Some(index + 2L),
+            if (index == 0) None else Some(index + 12L), Some(index * 100L), None, None),
+          spec_id = Some(3), sort_order_id = Some(5), key_metadata = Some(Array[Byte](1, 2)),
+          split_offsets = Some(Seq(0L, 10L))
+        )
+      }
+      val newEntries = Seq(carriedEntries.head.copy(
+        location = "new-file.parquet",
+        tracking = Tracking(Tracking.Status.Replaced, Some(19L), Some(20L), None, None,
+          Some(1000L), Some(Array[Byte](5)), Some(Array[Byte](6)))))
+      val (_, encodedEntries) = writeManifest(deltaLog, snapshot, carriedEntries.map(_.wrap),
+        onDriver = true)
+      val referenceEntries = AMTCheckpointProvider.decodeRootDataRows(
+        spark, encodedEntries.get, snapshot.metadata, snapshot.protocol)
+      val leafTracking = AMTWriteHelper.NewLeafTracking(23L, 29L, 2000L)
+      val hadoopConf = deltaLog.newDeltaHadoopConf()
+      val metadataDir = FileNames.amtMetadataDirPath(deltaLog.dataPath)
+      val fs = metadataDir.getFileSystem(hadoopConf)
+      def writeLeaf(entries: Seq[DataEntry], encoded: Option[AMTRows]): DataManifestEntry =
+        AMTWriteHelper.writeLeaf(spark, fs, hadoopConf, deltaLog.dataPath, metadataDir,
+          snapshot.metadata, snapshot.protocol, leafTracking, entries, encoded)
+      def path(leaf: DataManifestEntry): Path = new Path(deltaLog.dataPath, leaf.location)
+      def footer(leaf: DataManifestEntry): String = ParquetFileReader
+        .readFooter(hadoopConf, path(leaf), ParquetMetadataConverter.NO_FILTER)
+        .getFileMetaData.getSchema.toString
+      for (onDriver <- Seq(true, false)) {
+        withSQLConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER.key -> onDriver.toString) {
+          val reference = writeLeaf(referenceEntries ++ newEntries, None)
+          val carried = writeLeaf(newEntries, encodedEntries)
+          val actualRows = manifestFileRows(path(carried))
+          assert(actualRows.sortBy(_.getAs[String]("location")) ===
+            manifestFileRows(path(reference)).sortBy(_.getAs[String]("location")))
+          assert(footer(carried) === footer(reference))
+          assert(carried.tracking === reference.tracking)
+          assert(carried.record_count === reference.record_count)
+          assert(carried.manifest_info === reference.manifest_info)
+          assert(carried.manifest_info.added_files_count === 1)
+          assert(carried.manifest_info.existing_files_count === 1)
+          assert(carried.manifest_info.deleted_files_count === 1)
+          assert(carried.manifest_info.modified_files_count === 1)
+          assert(carried.manifest_info.replaced_files_count === 1)
+          assert(carried.manifest_info.min_sequence_number === 3L)
+        }
+      }
+    }
+  }
+
+  test("an encoded leaf entry without first_row_id fails before creating a leaf file") {
+    val name = "amt_leaf_missing_row_id"
+    withTable(name) {
+      createAMTTable(name)
+      val deltaLog = deltaLogForName(name)
+      val snapshot = deltaLog.update()
+      val missingIdEntry = DataEntry(
+        location = "missing-row-id.parquet",
+        file_format = AMTSingleAction.FileFormatParquet,
+        tracking = AMTWriteHelper.existingTrackingForDataEntry(),
+        record_count = 1L,
+        file_size_in_bytes = 100L)
+      val (_, encodedEntries) = writeManifest(deltaLog, snapshot, Seq(missingIdEntry.wrap),
+        onDriver = true)
+      val hadoopConf = deltaLog.newDeltaHadoopConf()
+      val metadataDir = FileNames.amtMetadataDirPath(deltaLog.dataPath)
+      val fs = metadataDir.getFileSystem(hadoopConf)
+      val leafTracking = AMTWriteHelper.NewLeafTracking(snapshot.version, snapshot.version, 0L)
+      val filesBefore = fs.listStatus(metadataDir).map(_.getPath).toSet
+      val error = intercept[SparkException] {
+        AMTWriteHelper.writeLeaf(spark, fs, hadoopConf, deltaLog.dataPath, metadataDir,
+          snapshot.metadata, snapshot.protocol, leafTracking, Seq.empty, encodedEntries)
+      }
+      checkError(
+        exception = error,
+        condition = "INTERNAL_ERROR",
+        sqlState = "XX000",
+        parameters = Map("message" ->
+          ("Cannot write AMT leaf entry without a materialized first_row_id: " +
+            s"${missingIdEntry.location}.")))
+      assert(fs.listStatus(metadataDir).map(_.getPath).toSet === filesBefore)
     }
   }
 
