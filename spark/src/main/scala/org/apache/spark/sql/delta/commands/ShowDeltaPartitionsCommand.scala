@@ -47,7 +47,9 @@ case class ShowDeltaPartitionsCommand(
 
   private lazy val deltaTable: DeltaTableV2 = getDeltaTable(child, "SHOW PARTITIONS")
 
-  private lazy val snapshot = deltaTable.update()
+  // Use the snapshot the table was resolved to, which honors time travel (e.g. `path@v1`),
+  // rather than deltaTable.update(), which always returns the latest version.
+  private lazy val snapshot = deltaTable.initialSnapshot
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     recordDeltaOperation(deltaTable.deltaLog, "delta.ddl.showPartitions") {
@@ -74,7 +76,9 @@ case class ShowDeltaPartitionsCommand(
       val baseRelation = deltaTable.deltaLog.createRelation(
         partitionFilters = partitionFilters,
         snapshotToUseOpt = Some(snapshot),
-        catalogTableOpt = deltaTable.catalogTable)
+        catalogTableOpt = deltaTable.catalogTable,
+        // Without this, the file index scans the latest snapshot instead of `snapshot`.
+        isTimeTravelQuery = deltaTable.timeTravelSpec.isDefined)
       val filteredDf = DataFrameUtils.ofRows(sparkSession, LogicalRelation(baseRelation))
 
       val typedColumns = partitionSchemaFields.map { field =>

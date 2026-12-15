@@ -18,6 +18,8 @@ package org.apache.spark.sql.delta
 
 import java.math.{BigDecimal => JBigDecimal}
 import java.sql.{Date, Timestamp}
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DummyCatalog, DummySessionCatalogInner, DummyV1TableCatalog}
 import org.apache.spark.sql.{QueryTest, Row}
@@ -592,6 +594,61 @@ class ShowDeltaPartitionsSuite extends QueryTest with SharedSparkSession with De
           )
         )
       }
+    }
+  }
+
+  test("SHOW PARTITIONS honors time travel by version in the path") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      sql(s"CREATE TABLE delta.`$path` (id INT, p STRING) USING delta PARTITIONED BY (p)") // v0
+      sql(s"INSERT INTO delta.`$path` VALUES (1, 'a')") // v1
+      sql(s"INSERT INTO delta.`$path` VALUES (2, 'b')") // v2
+      sql(s"DELETE FROM delta.`$path` WHERE p = 'a'") // v3
+
+      checkAnswer(sql(s"SHOW PARTITIONS delta.`$path@v0`"), Seq.empty)
+      checkAnswer(sql(s"SHOW PARTITIONS delta.`$path@v1`"), Seq(Row("a")))
+      checkAnswer(sql(s"SHOW PARTITIONS delta.`$path@v2`"), Seq(Row("a"), Row("b")))
+      checkAnswer(sql(s"SHOW PARTITIONS delta.`$path@v3`"), Seq(Row("b")))
+      checkAnswer(sql(s"SHOW PARTITIONS delta.`$path`"), Seq(Row("b")))
+      checkAnswer(sql(s"SHOW PARTITIONS delta.`$path@v2` PARTITION (p = 'a')"), Seq(Row("a")))
+    }
+  }
+
+  test("SHOW PARTITIONS honors time travel by timestamp in the path") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      sql(s"CREATE TABLE delta.`$path` (id INT, p STRING) USING delta PARTITIONED BY (p)") // v0
+      sql(s"INSERT INTO delta.`$path` VALUES (1, 'a')") // v1
+      sql(s"INSERT INTO delta.`$path` VALUES (2, 'b')") // v2
+
+      val v1Timestamp = sql(s"DESCRIBE HISTORY delta.`$path`")
+        .where("version = 1")
+        .select("timestamp")
+        .head()
+        .getTimestamp(0)
+      val formatter = DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS")
+        .withZone(ZoneId.of(spark.sessionState.conf.sessionLocalTimeZone))
+      val v1TimestampString = formatter.format(v1Timestamp.toInstant)
+
+      checkAnswer(sql(s"SHOW PARTITIONS delta.`$path@$v1TimestampString`"), Seq(Row("a")))
+    }
+  }
+
+  test("SHOW PARTITIONS with time travel returns the partition columns of that version") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      sql(s"CREATE TABLE delta.`$path` (id INT, p STRING) USING delta PARTITIONED BY (p)") // v0
+      sql(s"INSERT INTO delta.`$path` VALUES (1, 'a')") // v1
+      sql(s"REPLACE TABLE delta.`$path` (id INT, q INT) USING delta PARTITIONED BY (q)") // v2
+      sql(s"INSERT INTO delta.`$path` VALUES (1, 10)") // v3
+
+      val latest = sql(s"SHOW PARTITIONS delta.`$path`")
+      assert(latest.schema.fieldNames.toSeq == Seq("q"))
+      checkAnswer(latest, Seq(Row(10)))
+
+      val atV1 = sql(s"SHOW PARTITIONS delta.`$path@v1`")
+      assert(atV1.schema.fieldNames.toSeq == Seq("p"))
+      checkAnswer(atV1, Seq(Row("a")))
     }
   }
 }
