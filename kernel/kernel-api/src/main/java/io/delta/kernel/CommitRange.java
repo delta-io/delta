@@ -48,8 +48,8 @@ public interface CommitRange {
    * CommitRangeBuilder#withFailOnDataLoss(boolean)} enabled, the iterator throws when a later
    * commit proves a version is missing, and ends after that error. A missing start raises {@link
    * StartVersionNotFoundException}. After the iterator has returned a commit, a gap raises {@link
-   * CommitVersionGapException} with the expected and observed versions. With the option
-   * disabled, the iterator yields available files across gaps.
+   * CommitVersionGapException} with the expected and observed versions. With the option disabled,
+   * the iterator yields available files across gaps.
    *
    * @return a closeable iterator over the commit files in this range
    */
