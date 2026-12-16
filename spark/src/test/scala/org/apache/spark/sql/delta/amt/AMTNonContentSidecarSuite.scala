@@ -236,7 +236,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     val provider = amtProvider(snapshot).getOrElse(fail("expected an AMT checkpoint provider"))
     val real = new BaseAMTCheckpointActionsProvider(spark, deltaLog, provider)
     val edited = new BaseAMTActionsProvider {
-      override def load(): BaseAMTActionsResult = edit(real.load())
+      override def loadWithoutLiveRootDataRows(): BaseAMTActionsResult =
+        edit(real.loadWithoutLiveRootDataRows())
+      override def readLiveRootDataRows(): AMTRows = real.readLiveRootDataRows()
     }
     val oldVersion = provider.checkpointAction.contentRoot.version
     new IncrementalAMTWriter(spark, deltaLog).writeIncremental(
@@ -1322,6 +1324,48 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
         }
       }
     }
+  }
+
+  // ---- Parallel read of the old non-content sidecars by incremental writes. ----
+
+  private def parallelRead(enabled: Boolean): (String, String) =
+    DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_PARALLEL_READ_ENABLED.key -> enabled.toString
+
+  test("the parallel and the sequential old sidecar read give the same checkpoints") {
+    // The same commits and checkpoints on one table per mode; returns the layout of each
+    // incremental checkpoint and the state a fresh snapshot reads after it.
+    def run(
+        parallel: Boolean): Seq[(CheckpointLayout, (Set[SetTransaction], Set[DomainMetadata]))] = {
+      val name = s"amt_sidecar_parallel_read_same_$parallel"
+      var checkpoints = Seq.empty[(CheckpointLayout, (Set[SetTransaction], Set[DomainMetadata]))]
+      withConf(parallelRead(parallel)) {
+        withSmallSidecarTable(name) {
+          def checkpointAndState() = {
+            val cp = checkpoint(name, incremental = true)
+            (layoutOf(cp), reconstructed(freshSnapshot(name)))
+          }
+          commit(name, (1 to 5).map(txn(_)), (1 to 4).map(userDomain(_)))
+          checkpoint(name, incremental = false)
+          commit(name, Seq(txn(6)))
+          // Reads and rewrites the txn kind and reuses the domain metadata kind.
+          val txnRead = checkpointAndState()
+          commit(name, Nil, Seq(userDomain(5)))
+          // Reuses the txn kind and reads and rewrites the domain metadata kind.
+          val domainMetadataRead = checkpointAndState()
+          commit(name, Seq(txn(7)), Seq(userDomain(6)))
+          // Reads and rewrites both kinds.
+          val bothRead = checkpointAndState()
+          checkpoints = Seq(txnRead, domainMetadataRead, bothRead)
+        }
+      }
+      checkpoints
+    }
+    val parallel = run(parallel = true)
+    val sequential = run(parallel = false)
+    assert(parallel == sequential)
+    assert(parallel.map(_._2._1) == Seq(1 to 6, 1 to 6, 1 to 7).map(_.map(txn(_)).toSet))
+    assert(parallel.map { case (_, (_, dms)) => userDomains(dms) } ==
+      Seq(1 to 4, 1 to 5, 1 to 6).map(_.map(userDomain(_)).toSet))
   }
 
 

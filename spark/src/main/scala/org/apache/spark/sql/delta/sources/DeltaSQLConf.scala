@@ -841,6 +841,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val AMT_NON_CONTENT_SIDECAR_PARALLEL_READ_ENABLED =
+    buildConf("amt.nonContentSidecar.parallelRead.enabled")
+      .internal()
+      .doc("When enabled, an incremental AMT manifest commit reads the non-content sidecars of " +
+        "the previous AMT checkpoint that it does not reuse on a background thread while it " +
+        "reads the root manifest of the previous AMT, and waits for both before it replays " +
+        "them. When disabled, the sidecars are read after the root manifest. The checkpoint is " +
+        "the same either way.")
+      .booleanConf
+      .createWithDefault(true)
+
   val UNSUPPORTED_TESTING_FEATURES_ENABLED =
     buildConf("tableFeatures.dev.unsupportedTableFeatures.enabled")
       .internal()

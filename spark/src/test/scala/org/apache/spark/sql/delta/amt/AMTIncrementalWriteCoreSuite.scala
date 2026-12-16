@@ -707,8 +707,9 @@ class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
         val base = new BaseSnapshotActionsProvider(snapshot).load()
         // Seed the root directly because AddFile cannot represent different SN and FSN values.
         val baseProvider = new BaseAMTActionsProvider {
-          override def load(): BaseAMTActionsResult =
-            base.copy(liveRootDataRows = rootRows, version = 11L)
+          override def loadWithoutLiveRootDataRows(): BaseAMTActionsResult =
+            base.copy(version = 11L)
+          override def readLiveRootDataRows(): AMTRows = rootRows
         }
         val rootWriteCases = Seq(
           "copy" -> entries.size, "spill" -> 1, "schema change" -> 0, "schema change spill" -> 0)
