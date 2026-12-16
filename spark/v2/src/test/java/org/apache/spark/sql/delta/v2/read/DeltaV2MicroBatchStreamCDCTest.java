@@ -257,12 +257,20 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
   public void testValidateCDFEnabled_throwsOnMalformedPropertyOnLegacyProtocol(
       @TempDir File tempDir) throws Exception {
     String tablePath = tempDir.getAbsolutePath();
-    String tableName = "test_cdf_malformed_legacy_protocol_" + System.nanoTime();
-    sql(
-        "CREATE TABLE %s (id INT, name STRING) USING delta LOCATION '%s'"
-            + " TBLPROPERTIES ('delta.minWriterVersion' = '4')",
-        tableName, tablePath);
-    sql("ALTER TABLE %s SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')", tableName);
+    // Write version 0 directly: CREATE TABLE can add default table features, which would give
+    // the table a table-features protocol instead of the legacy (1,4) protocol this test needs.
+    java.nio.file.Path logDir = tempDir.toPath().resolve("_delta_log");
+    java.nio.file.Files.createDirectories(logDir);
+    java.nio.file.Files.writeString(
+        logDir.resolve(String.format("%020d.json", 0L)),
+        "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":4}}\n"
+            + "{\"metaData\":{\"id\":\"" + java.util.UUID.randomUUID() + "\","
+            + "\"format\":{\"provider\":\"parquet\",\"options\":{}},"
+            + "\"schemaString\":\"{\\\"type\\\":\\\"struct\\\",\\\"fields\\\":[{\\\"name\\\":"
+            + "\\\"id\\\",\\\"type\\\":\\\"integer\\\",\\\"nullable\\\":true,"
+            + "\\\"metadata\\\":{}}]}\",\"partitionColumns\":[],"
+            + "\"configuration\":{\"delta.enableChangeDataFeed\":\"true\"},"
+            + "\"createdTime\":1}}\n");
 
     Configuration hadoopConf = new Configuration();
     PathBasedSnapshotManager snapshotManager =
