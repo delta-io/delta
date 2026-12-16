@@ -45,10 +45,11 @@ class SingleCommit private (
   }
 
   /**
-   * Open a fresh iterator over all of this commit's logical actions. For an inline AMT commit,
-   * inline AddFile and RemoveFile actions are replaced by actions reconstructed from the tree.
-   * Every other inline action is preserved. The AMT does not record a metadata-only re-add of
-   * an already-live file (e.g. a stats backfill), so such AddFiles are omitted.
+   * Open a fresh iterator over all of this commit's logical actions. For an inline AMT commit
+   * whose log file has no AddFile or RemoveFile actions, they are reconstructed from the tree;
+   * with [[DeltaSQLConf.AMT_SINGLE_COMMIT_READ_LOG_FILE_ACTIONS_ENABLED]] disabled, they always
+   * are. Every inline action is preserved. The AMT does not record a metadata-only re-add of an
+   * already-live file (e.g. a stats backfill), so the reconstructed actions omit such AddFiles.
    *
    * @param maxInMemoryFileSizeBytes commits whose log file is smaller than this are read into
    *        memory once and replayed on every `rewind()`.
@@ -130,6 +131,20 @@ class SingleCommit private (
       }
 
   /**
+   * Like `toAMTManifestCommit()`, but from this commit's already-read leading `commitInfoOpt`
+   * and first `checkpointOpt`, without I/O.
+   */
+  private[delta] def toAMTManifestCommit(
+      commitInfoOpt: Option[CommitInfo],
+      checkpointOpt: Option[Checkpoint]): Option[AMTInlineManifestCommit] =
+    commitInfoOpt.filter(_.isAMTInlineManifestCommit(version)).map { commitInfo =>
+      AMTInlineManifestCommit(
+        amtProviderFromCheckpointOpt(checkpointOpt),
+        commitInfo.getDataChangeOrThrow,
+        commitInfo.getCommitTimestamp)
+    }
+
+  /**
    * The modification time of this commit's log file.
    */
   private[delta] def fileModificationTimestamp: Long = fileStatus.getModificationTime
@@ -148,13 +163,15 @@ class SingleCommit private (
    *
    * @param maxInMemoryFileSizeBytes see [[getActionsIterator]].
    */
-  private def getJsonActionsIterator(
+  private[delta] def getJsonActionsIterator(
       maxInMemoryFileSizeBytes: Long): ClosableIterator[Action] with SupportsRewinding[Action] =
     SingleCommit.createRewindableActionIterator(deltaLog, fileStatus, maxInMemoryFileSizeBytes)
 
   /**
    * The actions in this commit's log file, with an inline AMT commit's AddFile and RemoveFile
-   * actions read from its tree instead (see [[toLogicalActions]]).
+   * actions read from its tree instead when its log file has none, or always so with
+   * [[DeltaSQLConf.AMT_SINGLE_COMMIT_READ_LOG_FILE_ACTIONS_ENABLED]] disabled (see
+   * [[toLogicalActions]]).
    *
    * @param maxInMemoryFileSizeBytes see [[getActionsIterator]].
    */
@@ -193,8 +210,10 @@ class SingleCommit private (
    * Wrap the Json commit iterator with AMT specific handling. This includes:
    * 1. Skip all Add and Removes if skipNoDataChangeFileActions is set and dataChange is false.
    * 2. Returns iterator immediately for non inline manifest commits.
-   * 3. Reconstruct file actions from the tree if the commit is an inline manifest commit.
-   * Reconstruction happens after log commit is exhausted.
+   * 3. Reconstruct file actions from the tree if the commit is an inline manifest commit whose
+   * log file has no AddFile or RemoveFile actions, or, with
+   * [[DeltaSQLConf.AMT_SINGLE_COMMIT_READ_LOG_FILE_ACTIONS_ENABLED]] disabled, for every inline
+   * manifest commit. Reconstruction happens after log commit is exhausted.
    *
    * @param commitJsonIter the actions in this commit's log file, as written.
    * @param skipNoDataChangeFileActions whether to omit the AddFile and RemoveFile actions with
@@ -224,21 +243,40 @@ class SingleCommit private (
           bufferedIter
         }
       case Some(commitInfo) =>
-        // Always take tree actions when present.
+        val preferLogFileActions = SparkSession.active.sessionState.conf.getConf(
+          DeltaSQLConf.AMT_SINGLE_COMMIT_READ_LOG_FILE_ACTIONS_ENABLED)
         var checkpointOpt: Option[Checkpoint] = None
-        val logFileActionsIter = bufferedIter.filter(!FileAction.isAddOrRemove(_)).map {
+        var logFileHasFileActions = false
+        val logFileActionsIter = bufferedIter.filter {
+          // For add and removes, keep when both below are met:
+          // 1. Log file actions are preferred
+          // 2. We don't skip no data change file actions, or the action is actually data-changing
+          case fileAction: FileAction if FileAction.isAddOrRemove(fileAction) =>
+            if (preferLogFileActions) {
+              logFileHasFileActions = true
+              !skipNoDataChangeFileActions || fileAction.dataChange
+            } else {
+              false
+            }
+          // Keep all other actions
+          case _ => true
+        }.map {
           case checkpoint: Checkpoint if checkpointOpt.isEmpty =>
             checkpointOpt = Some(checkpoint)
             checkpoint
           case action => action
         }
         // `++` takes the tree's actions by name and opens them only once the log file's actions
-        // run out, so the Checkpoint has been read by then.
+        // run out, so every action of the log file has been read by then.
         logFileActionsIter ++ {
-          if (skipNoDataChangeFileActions && !commitInfo.getDataChangeOrThrow) {
+          if (logFileHasFileActions) {
+            // Preference for log files is implied.
+            Iterator.empty
+          } else if (skipNoDataChangeFileActions && !commitInfo.getDataChangeOrThrow) {
             // A commit that changed no data has no data-changing file actions, so skip its tree.
             Iterator.empty
           } else {
+            // Tree reconstruction.
             computeTreeFileActions(commitInfo, checkpointOpt)
           }
         }
