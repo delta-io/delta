@@ -95,6 +95,33 @@ import org.apache.spark.sql.types.StructType
  */
 trait DeltaSourceMetadataEvolutionSupport { base: DeltaSourceOffsetLogic =>
 
+  /** The metadata tracking log (schema tracking log) of the stream, if it has one. */
+  protected def metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog]
+
+  /** The metadata directory of this source in the checkpoint, which schema log entries name. */
+  protected def metadataPath: String
+
+  /**
+   * The persisted schema from the schema log that must be used to read data files in this Delta
+   * streaming source. Analysis may already have written a merged entry for consecutive schema
+   * changes.
+   */
+  protected val persistedMetadataAtSourceInit: Option[PersistedMetadata] =
+    metadataTrackingLog.flatMap(_.getCurrentTrackedMetadata)
+
+  /** Whether the source reads with a schema from the metadata tracking log. */
+  protected def trackingMetadataChange: Boolean =
+    DeltaSourceMetadataEvolutionSupport.shouldTrackMetadataChange(
+      schemaReadOptions, metadataTrackingLog)
+
+  /**
+   * Whether the tracking log is provided but still empty, so the source initializes it now.
+   * Only consult it before the first write to the log.
+   */
+  protected def readyToInitializeMetadataTrackingEagerly: Boolean =
+    DeltaSourceMetadataEvolutionSupport.shouldInitializeMetadataTrackingEagerly(
+      schemaReadOptions, metadataTrackingLog)
+
 
   /**
    * This is called from getFileChangesWithRateLimit() during latestOffset().
