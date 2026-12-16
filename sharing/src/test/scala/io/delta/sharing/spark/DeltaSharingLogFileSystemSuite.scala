@@ -167,8 +167,10 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
         new Path(readerLogPath("other_reader"), "00000000000000000000.json").toString)
       val blockManager = SparkEnv.get.blockManager
       val protocol = Protocol(1, 2).json
+      // scalastyle:off nonascii
       val metadata = Metadata(schemaString = """{"type":"struct","fields":[]}""").json
         .dropRight(2) + ",\"future\":\"caf\u00e9\"}}"
+      // scalastyle:on nonascii
       val addFile = AddFile("file", Map.empty, 1L, 0L, dataChange = true).json + "\n"
       val contents = Seq(s"$protocol\n$metadata\n$addFile", addFile, addFile)
 
