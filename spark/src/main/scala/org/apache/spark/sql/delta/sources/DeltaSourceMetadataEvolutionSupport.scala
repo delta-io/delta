@@ -456,9 +456,7 @@ object DeltaSourceMetadataEvolutionSupport extends Logging {
       val version: Long = customMetadata.deltaCommitVersion
       val numOfFilesIfKnown = snapshotAtSourceInit.numOfFilesIfKnown
       val sizeInBytesIfKnown = snapshotAtSourceInit.sizeInBytesIfKnown
-      // V2 has no DeltaLog; keep the inherited tag lookup for V1.
-      override def getCommonTags =
-        if (deltaLog == null) snapshotAtSourceInit.getCommonTags else super.getCommonTags
+      override def getCommonTags = snapshotAtSourceInit.getCommonTags
     }
   }
 
