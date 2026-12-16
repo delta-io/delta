@@ -512,9 +512,10 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
   }
 
   /**
-   * The preserving counterpart of updateListingDeltaLog. It rewrites the JSON at maxVersion to
-   * hold only the latest protocol and metadata and lists it after an empty checkpoint at
-   * maxVersion - 1. Returns the blocks cleanup must keep, or None to skip this round.
+   * The preserving counterpart of updateListingDeltaLog. It rewrites the newest listed JSON at or
+   * before maxVersion to hold only the latest protocol and metadata, and lists it after an empty
+   * checkpoint one version earlier. Returns the blocks cleanup must keep, or None to skip this
+   * round.
    */
   private def updateListingPreservingProtocolAndMetadata(
       deltaLogPath: String,
@@ -532,27 +533,21 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
       }
     }.toIndexedSeq.sortBy(_._1)
 
-    if (jsonFiles.headOption.exists(_._1 > maxVersion)) {
-      // A refetch rebuilt the log after maxVersion, seeding its first JSON with protocol and
-      // metadata. The blocks at or before maxVersion are no longer listed, so remove them.
-      return Some(Set.empty)
-    }
-    val boundary = jsonFiles.collectFirst { case (`maxVersion`, file) => file } match {
-      case Some(file) => file
+    val (boundaryVersion, boundary) = jsonFiles.filter(_._1 <= maxVersion).lastOption match {
+      case Some(versionAndFile) => versionAndFile
       case None =>
-        // Removing the earlier JSON here would drop the only protocol and metadata.
-        logInfo(log"Skipping clean up previous blocks for ${MDC(LogKeys.PATH, deltaLogPath)} " +
-          log"because it has no commit at version ${MDC(LogKeys.VERSION_NUM, maxVersion)}.")
-        return None
+        // A refetch rebuilt the log after maxVersion, seeding its first JSON with protocol and
+        // metadata. The blocks at or before maxVersion are no longer listed, so remove them.
+        return Some(Set.empty)
     }
     val content = compactProtocolAndMetadata(jsonFiles.collect {
-      case (version, file) if version <= maxVersion => file
+      case (version, file) if version <= boundaryVersion => file
     }) match {
       case Some(state) => state
       case None =>
         logWarning(log"Skipping clean up previous blocks for " +
           log"${MDC(LogKeys.PATH, deltaLogPath)} because it has no protocol and metadata at " +
-          log"or before version ${MDC(LogKeys.VERSION_NUM, maxVersion)}.")
+          log"or before version ${MDC(LogKeys.VERSION_NUM, boundaryVersion)}.")
         return None
     }
 
@@ -561,15 +556,15 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
     val fileSizeTsSeq = Seq.newBuilder[DeltaSharingLogFileStatus]
     // Place an empty checkpoint before the boundary so Delta can skip old JSON files while
     // still replaying the boundary's protocol and metadata.
-    if (maxVersion > 0) {
-      prepareCheckpointFile(deltaLogPath, maxVersion - 1, fileSizeTsSeq)
+    if (boundaryVersion > 0) {
+      prepareCheckpointFile(deltaLogPath, boundaryVersion - 1, fileSizeTsSeq)
     } else {
       SparkEnv.get.blockManager.removeBlock(getDeltaSharingLogBlockId(
         new Path(deltaLogPath, Checkpoints.LAST_CHECKPOINT_FILE_NAME).toString))
     }
     val compactedBoundary =
       boundary.copy(size = content.getBytes(StandardCharsets.UTF_8).length)
-    val laterFiles = jsonFiles.collect { case (version, file) if version > maxVersion => file }
+    val laterFiles = jsonFiles.collect { case (version, file) if version > boundaryVersion => file }
     DeltaSharingUtils.overrideIteratorBlock[DeltaSharingLogFileStatus](
       getDeltaSharingLogBlockId(deltaLogPath),
       (fileSizeTsSeq.result() ++ (compactedBoundary +: laterFiles)).toIterator

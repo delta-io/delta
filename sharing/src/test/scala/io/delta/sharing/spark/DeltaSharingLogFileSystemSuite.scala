@@ -242,28 +242,35 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
     jsonIds :+ listingId
   }
 
-  test("delta log cleanup without a boundary commit keeps the log") {
+  test("delta log cleanup without a commit at maxVersion keeps an earlier commit") {
       val logPath = readerLogPath("cleanup_without_boundary")
       val protocol = Protocol(1, 2).json
       val metadata = Metadata(schemaString = """{"type":"struct","fields":[]}""").json
       val addFile = AddFile("file", Map.empty, 1L, 0L, dataChange = true).json + "\n"
       val ids = putSyntheticLog(logPath, Map(
         0L -> s"$protocol\n$metadata\n$addFile", 1L -> addFile, 3L -> addFile))
+      val Seq(id0, id1, id3, listingId) = ids
       val blockManager = SparkEnv.get.blockManager
+      def jsonName(version: Long): String = f"$version%020d.json"
       try {
-        val listing = listedNames(logPath)
-        // Version 2 has no JSON, and version 4 is beyond the log.
-        Seq(2L, 4L).foreach { version =>
-          tryToCleanUpPreviousBlocks(logPath.toString, version, preserveProtocolAndMetadata = true)
-          assert(listedNames(logPath) == listing)
-          assert(ids.filter(blockManager.getStatus(_).isEmpty).isEmpty, s"version=$version")
-        }
-        // A later boundary still carries the protocol and metadata across the gap.
-        tryToCleanUpPreviousBlocks(logPath.toString, 3L, preserveProtocolAndMetadata = true)
+        // Version 2 has no JSON, so the boundary is version 1.
+        tryToCleanUpPreviousBlocks(logPath.toString, 2L, preserveProtocolAndMetadata = true)
         assert(listedNames(logPath) == Seq(
-          f"${2}%020d.checkpoint.parquet", f"${3}%020d.json", "_last_checkpoint"))
-        assert(readLogFile(new Path(logPath, f"${3}%020d.json")).split("\n").toSeq ==
+          f"${0}%020d.checkpoint.parquet", jsonName(1), jsonName(3), "_last_checkpoint"))
+        assert(readLogFile(new Path(logPath, jsonName(1))).split("\n").toSeq ==
           Seq(protocol, metadata))
+        assert(readLogFile(new Path(logPath, jsonName(3))) == addFile)
+        assert(ids.filter(blockManager.getStatus(_).isDefined) == Seq(id1, id3, listingId))
+        assert(blockManager.getStatus(id0).isEmpty)
+
+        // Version 4 is beyond the log, so the boundary is version 3, and the protocol and
+        // metadata carry across the gap from version 1.
+        tryToCleanUpPreviousBlocks(logPath.toString, 4L, preserveProtocolAndMetadata = true)
+        assert(listedNames(logPath) == Seq(
+          f"${2}%020d.checkpoint.parquet", jsonName(3), "_last_checkpoint"))
+        assert(readLogFile(new Path(logPath, jsonName(3))).split("\n").toSeq ==
+          Seq(protocol, metadata))
+        assert(ids.filter(blockManager.getStatus(_).isDefined) == Seq(id3, listingId))
       } finally {
         tryToCleanUpDeltaLog(logPath.toString)
       }
