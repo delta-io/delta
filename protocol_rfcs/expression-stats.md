@@ -67,9 +67,9 @@ Requirements](#reader-requirements-for-expression-statistics).
   implement the feature could drop entries that other writers collected.
 - Minimum protocol versions: writer version 7. The reader version is unchanged.
 - Required features: `domainMetadata`.
-- Features it can't be used with: `icebergWriterCompatV1` and `icebergWriterCompatV3`, until
-  separate changes add this feature to their allowlists; and the proposed `icebergNativeV4`
-  ([delta-io/delta#7374][iceberg-native-v4]), until its allowlist includes this feature.
+- Features it can't be used with: `icebergWriterCompatV1`, `icebergWriterCompatV3` and the proposed
+  `icebergNativeV4` ([delta-io/delta#7374][iceberg-native-v4]), whose allowlists don't include this
+  feature.
 - Features with rules of their own: `adaptiveMetadata`. On a table that supports both, the entries
   of files in its metadata tree are kept in `content_stats`, in the stats structs for the field IDs
   to which the registry maps their entry keys (see Expression Statistics with Adaptive Metadata).
@@ -100,11 +100,11 @@ data skipping today handles predicates that compare a column with a literal, so 
 a new skipping path for predicates that apply a function to columns.
 
 No Writer Requirement needs a writer to evaluate a registration's function. A writer that can't
-evaluate it keeps still-valid entries on unchanged re-adds, in checkpoints and in log compaction
-files. It sets `stats.tightBounds` to `false` after a delete through a deletion vector and, on a
-table that also supports `adaptiveMetadata`, follows [Expression Statistics with Adaptive
-Metadata](#expression-statistics-with-adaptive-metadata). Computing entries is only recommended, for
-a writer's own registrations.
+evaluate it still keeps the entries that Writer Requirements require it to keep, on unchanged
+re-adds, in checkpoints and in log compaction files. It sets `stats.tightBounds` to `false` after a
+delete through a deletion vector and, on a table that also supports `adaptiveMetadata`, follows
+[Expression Statistics with Adaptive Metadata](#expression-statistics-with-adaptive-metadata).
+Computing entries is only recommended, for a writer's own registrations.
 
 ## Interactions with other features
 
@@ -112,7 +112,7 @@ a writer's own registrations.
 |-|-|
 | [Column Mapping][column-mapping] | Column arguments are ID references to a column's `delta.columnMapping.id` in modes `id` and `name`, as Iceberg's stored expressions reference columns by field ID. In mode `none`, they are name references (see Registry). In modes `id` and `name`, a rename keeps registrations valid, but a dropped and re-added column, which gets a new `delta.columnMapping.id`, makes them stale. Enabling column mapping makes registrations with name references stale. On `adaptiveMetadata` tables, entry keys' field IDs come from `delta.columnMapping.maxColumnId`. |
 | [Deletion Vectors][deletion-vectors] | Entries follow `stats.tightBounds`, as per-column statistics do (see Per-file Entries). A re-add that makes a deleted row valid again is not unchanged, so it may drop the source's entries. |
-| [Checkpoints][checkpoints] (classic, multi-part, [V2][v2-checkpoint], sidecars) | Still-valid entries are kept in `stats`, and in `stats_parsed` when the checkpoint writes that field, typed by each registration's `resultType` (see Per-file Entries and Writer Requirements). On a table that supports `adaptiveMetadata`, writers write none of these checkpoints except that feature's standalone checkpoints (see Expression Statistics with Adaptive Metadata). |
+| [Checkpoints][checkpoints] (classic, multi-part, [V2][v2-checkpoint], sidecars) | Entries of registrations in the registry are kept in `stats`, and still-valid entries in `stats_parsed` when the checkpoint writes that field, typed by each registration's `resultType` (see Per-file Entries and Writer Requirements). On a table that supports `adaptiveMetadata`, writers write none of these checkpoints except that feature's standalone checkpoints (see Expression Statistics with Adaptive Metadata). |
 | [Log Compaction Files][log-compaction-files] | Compaction files keep the `expressionStats` member of each `add` unchanged. |
 | [Metadata Cleanup][metadata-cleanup] and VACUUM | None: the feature adds no files. |
 | [VACUUM Protocol Check][vacuum-protocol-check] | None: the feature adds no files, and the check covers this writer feature like any other. |
@@ -127,23 +127,23 @@ a writer's own registrations.
 | [Generated Columns][generated-columns], [`CHECK` Constraints][check-constraints], [Column Invariants][column-invariants], [Default Columns][default-columns], [Identity Columns][identity-columns] | None: entries only describe values, and registrations don't constrain them. |
 | [Clustered Table][clustered-table] and partitioning | A clustering rewrite keeps no entries; the writer collects new ones for its own registrations, as Writer Requirements recommend. Partition columns can be arguments; each row's value is the partition value. |
 | [Per-file Statistics][per-file-statistics] and data skipping | Entries hold the statistics that Per-file Statistics defines for a column of the result type, with the same encoding, tightness and reader handling (see Per-file Entries). |
-| [Iceberg Compatibility V1][iceberg-compat-v1] and [V2][iceberg-compat-v2], [IcebergCompatV3][iceberg-compat-v3] (proposed), [IcebergWriterCompatV1][iceberg-writer-compat-v1] (proposed), `icebergWriterCompatV3` (no published RFC yet; its allowlist is in the [Delta Kernel source][kernel-iceberg-writer-compat-v3]) | IcebergCompatV1, V2 and V3 don't exclude this feature. IcebergWriterCompatV1 and `icebergWriterCompatV3` allow only the features on their allowlists, and this one isn't on them yet. Entries aren't keyed by column, so a conversion that maps per-column statistics to Iceberg has no column to map them to. |
+| [Iceberg Compatibility V1][iceberg-compat-v1] and [V2][iceberg-compat-v2], [IcebergCompatV3][iceberg-compat-v3] (proposed), [IcebergWriterCompatV1][iceberg-writer-compat-v1] (proposed), `icebergWriterCompatV3` (no published RFC; its allowlist is in the [Delta Kernel source][kernel-iceberg-writer-compat-v3]) | IcebergCompatV1, V2 and V3 don't exclude this feature. IcebergWriterCompatV1 and `icebergWriterCompatV3` allow only the features on their allowlists, and this one isn't on them. Entries aren't keyed by column, so a conversion that maps per-column statistics to Iceberg has no column to map them to. |
 | [Catalog-managed Tables][catalog-managed-tables] | None: registry updates are ordinary commits. |
-| CLONE and RESTORE | A clone or RESTORE that copies registrations copies them with their IDs, except where Removing the feature forbids it. Restored and cloned `add` actions keep their still-valid entries, except those whose field ID mapping a clone can't keep (see [Expression Statistics with Adaptive Metadata](#expression-statistics-with-adaptive-metadata)). |
+| CLONE and RESTORE | A clone copies registrations with their IDs, except where Removing the feature forbids it. A RESTORE copies none from the restored version, so it keeps the table's current registrations, unless it removes the feature (see Writer Requirements and Removing the feature). Restored and cloned `add` actions keep the entries of registrations in the registry, except those whose field ID mapping a clone can't keep (see [Expression Statistics with Adaptive Metadata](#expression-statistics-with-adaptive-metadata)). |
 | [Collated String Type][collated-string-type] (proposed), [Variant Data Type][variant-data-type], [Timestamp without Timezone][timestamp-ntz], other types | A collation change makes a registration stale. Entries are separate from the Collated String Type RFC's per-column `statsWithCollation`, and a collation library version that changes results is another behavior. A variant column can be an argument, and `variant` can be a result type. An entry with a variant result can have the statistics that Per-file Statistics defines for a variant column: a null count and, where the table enables variant shredding, per-path bounds. A result type must be one the table's protocol allows, such as `timestamp_ntz` only with `timestampNtz`, and must be primitive on a table that also supports `adaptiveMetadata` (see Registry). |
-| [Iceberg V4 Adaptive Metadata Tree][adaptive-metadata] (`adaptiveMetadata`, proposed) | Supported together if that RFC allows stats structs for the field IDs that the registry maps. It gives them only to leaf columns today ("Only leaf (primitive) columns get stats structs"). Each entry key gets a field ID from `delta.columnMapping.maxColumnId`, and `content_stats` carries the entry as if it were a column's statistics, under that RFC's rules for per-column statistics, including its `tightStats` flag, which marks a file's per-column statistics as tight or wide (see Expression Statistics with Adaptive Metadata). |
+| [Iceberg V4 Adaptive Metadata Tree][adaptive-metadata] (`adaptiveMetadata`, proposed) | Supported together if that RFC allows stats structs for the field IDs that the registry maps. It gives them only to leaf columns ("Only leaf (primitive) columns get stats structs"). Each entry key gets a field ID from `delta.columnMapping.maxColumnId`, and `content_stats` carries the entry as if it were a column's statistics, under that RFC's rules for per-column statistics, including its `tightStats` flag, which marks a file's per-column statistics as tight or wide (see Expression Statistics with Adaptive Metadata). |
 | [Column Updates][column-updates] (proposed) | A re-add that changes values in valid rows is not unchanged, so it may drop the source's entries (Writer Requirements). |
 | [Materialize Partition Columns][materialize-partition-columns] | None: an entry over a partition column uses the file's partition value, which that feature says readers should keep reading from the `add` action. Its rules that partition columns get no file-level statistics concern the column's own statistics, not entries over it. |
 | [Checkpoint Protection][checkpoint-protection] (proposed) | None beyond that feature's rule: a writer that it allows to checkpoint an earlier version must support that version's protocol, so it follows this feature's checkpoint requirements when that protocol includes Expression Statistics. |
 | [Column Mapping Usage Tracking][column-mapping-usage-tracking] (proposed) | None beyond the Column Mapping row: that feature's rule that a new column's physical name contain a UUID, once a column has been dropped or renamed, doesn't affect registrations, whose column arguments are ID references in modes `id` and `name`. |
 | [Concurrent Identity Columns][concurrent-identity-columns] (proposed) | None: it changes how identity values are allocated, not what an entry means. Identity columns can be arguments. |
 | [Interval Types][interval-types], [Nanosecond Timestamps][nanosecond-timestamps], [User-Defined Types][user-defined-types], [File Data Type][file-type] (all proposed) | Interval and nanosecond timestamp columns can be arguments. Results of these types get the statistics that Per-file Statistics, as those RFCs change it, allows for such a column, and an interval result gets only a null count. The Interval Types RFC bans bounds and data skipping for interval columns and keeps their null counts "since they do not require interpreting interval values". Entries over interval arguments with other result types are outside that ban, because a behavior fixes how the function interprets interval values. Reader Requirements apply that RFC's rule on interval partition values. User-defined type and `file` columns can be neither arguments nor results, as their types are neither primitive nor `variant`. |
-| [Geospatial Types][geospatial-types] (proposed in delta-io/delta#8240) | None yet: the protocol defines no geospatial type. Once it does, the argument and result-type rules apply as for any other type. |
-| [Clustering by Expressions][clustering-expressions] (proposed in delta-io/delta#6737) | Conflicts as written: that RFC also writes statistics into a member named `expressionStats` of `stats`, but as members keyed by its own signatures. This feature's readers ignore those members, and its writers may drop them (see Per-file Entries). The two RFCs need to agree, for example by building that feature's statistics on this feature's entries. |
-| [Iceberg Native V4][iceberg-native-v4] (proposed in delta-io/delta#7374) | Can't be used together yet: that RFC rejects enablement while a writer feature outside its allowlist is present, and the allowlist doesn't include this feature. |
+| [Geospatial Types][geospatial-types] (proposed in delta-io/delta#8240) | None: the protocol defines no geospatial type. |
+| [Clustering by Expressions][clustering-expressions] (proposed in delta-io/delta#6737) | Conflicts as written: that RFC also writes statistics into a member named `expressionStats` of `stats`, but as members keyed by its own signatures. This feature's readers ignore those members, and its writers may drop them (see Per-file Entries). A revision of that RFC, or an RFC that replaces it, is expected to build its statistics on this feature's entries. |
+| [Iceberg Native V4][iceberg-native-v4] (proposed in delta-io/delta#7374) | Can't be used together: that RFC rejects enablement while a writer feature outside its allowlist is present, and the allowlist doesn't include this feature. |
 | [Parquet Encryption][parquet-encryption] (proposed in delta-io/delta#7470) | That RFC forbids per-file statistics for encrypted columns, and column statistics in Delta metadata files under uniform encryption (all columns encrypted with the footer key), because they may reveal sensitive information. This RFC extends that rule to entries: on a table with both features, writers must not publish an entry whose registration has a column argument that is encrypted in the entry's data file, nor any entry for a data file written with uniform encryption (see Writer Requirements). |
 | [Invisible Columns][invisible-columns] (proposed in delta-io/delta#7732) | On a table with that feature, column arguments resolve against that RFC's complete data schema, which merges the visible and invisible schemas, so they can name invisible columns. Those columns get per-column statistics under the normal rules, and entries over them follow this RFC's rules. |
-| Float16 (delta-io/delta#6557), unsigned integer (#7106), DECFLOAT (#7722) and parameterized-precision timestamp (#7135) types (all proposed) | Each adds primitive types, so a column of one can be an argument, and the type can be a result type where the table's protocol allows it. An entry gets the statistics that Per-file Statistics allows for a column of the type, unless the type's RFC limits them (DECFLOAT allows only a null count). A literal of one of these types has no encoding until the encoding table in [Registry](#registry) lists it, so a registration with such a literal is stale. |
+| Float16 (delta-io/delta#6557), unsigned integer (#7106), DECFLOAT (#7722) and parameterized-precision timestamp (#7135) types (all proposed) | Each adds primitive types, so a column of one can be an argument, and the type can be a result type where the table's protocol allows it. An entry gets the statistics that Per-file Statistics allows for a column of the type, unless the type's RFC limits them (DECFLOAT allows only a null count). The encoding table in [Registry](#registry) lists none of these types, so a registration with a literal of one of them is stale. |
 
 ## Concurrency
 
@@ -217,14 +217,18 @@ that changes no metadata to fail because an overlapping commit changed only
   bounds would be wide after clustering.
 - Keeping entries on every re-add that keeps the data file. This is unsafe when the re-add makes
   valid a row that the existing bounds don't cover.
+- Letting writers drop the entries of stale registrations whenever they re-add a file unchanged or
+  write a checkpoint's JSON `stats`, so that those entries go away sooner. A writer can't tell
+  whether such entries still mean something to a reader. A registration can become valid again, for
+  example when a collation change is undone, and one that is stale because of a field that this
+  specification doesn't define can mean something to a reader that knows the field. Writers can
+  still drop these entries where Writer Requirements allow it, for example once their registration
+  leaves the registry.
 - Keeping a registration valid when [Type Widening][type-widening] widens a column argument. Readers
   convert the values of files written before the change to the wider type, which can change a
   function's result. The shortest round-trip decimal string of the `float` nearest 0.1 is `0.1`, and
   that of the same value as a `double` is `0.10000000149011612`. Whether results change depends on
-  the behavior, which the protocol doesn't define, so the registration becomes stale. A later
-  revision can relax this rule safely, as long as such a registration keeps its recorded type, which
-  writers can't change. Readers built to this specification would still treat it as stale and not
-  use its entries.
+  the behavior, which the protocol doesn't define, so the registration becomes stale.
 - Reading entries as wide whatever `tightBounds` says. Under the one tightness flag per file that
   [apache/iceberg#18585][iceberg-tight-stats] adopted for Iceberg format version 4, every file with
   entries would then have to be marked as not tight.
@@ -253,14 +257,11 @@ that changes no metadata to fail because an overlapping commit changed only
   once the feature is added back. An enablement epoch, recorded in the registry and in each entry,
   would keep such entries out at a higher cost. Removing the registry follows the precedent of [Type
   Widening][type-widening], whose removal also requires cleaning up the feature's metadata.
-- Declaring each entry key as an Iceberg [stats-only field][iceberg-stats-fields] now, so that
-  Iceberg writers keep the entries on a table that is also maintained as an Iceberg table. No table
-  with this feature could carry such a field yet. This RFC gives entry keys field IDs only on tables
-  that support `adaptiveMetadata`, whose RFC gives Iceberg engines no access to the table, and
-  `icebergNativeV4` can't be used together with this feature yet. A later revision can add the
-  declaration once a table with this feature can carry such a field. Its expression would be the
-  registration's `expr`, unchanged, because the function name already identifies the entry's
-  behavior.
+- Declaring each entry key as an Iceberg [stats-only field][iceberg-stats-fields], so that Iceberg
+  writers keep the entries on a table that is also maintained as an Iceberg table. No table with
+  this feature can carry such a field. This RFC gives entry keys field IDs only on tables that
+  support `adaptiveMetadata`, whose RFC gives Iceberg engines no access to the table, and
+  `icebergNativeV4` can't be used together with this feature.
 
 ## Open questions
 
@@ -541,8 +542,10 @@ argument differs (see [Reader Requirements](#reader-requirements-for-expression-
 
 A registration is **valid** in a snapshot if all of the following hold, and **stale** otherwise:
 
-- it has every required field, each field it has is of the type and form described, and no other
-  registration in the registry has the same `id`;
+- it has every required field and no field that this specification doesn't define, each field it
+  has is of the type and form described, and no other registration in the registry has the same
+  `id`;
+- `expr` and each member of `referenceTypes` have no field that this specification doesn't define;
 - its `resultType` is a primitive type or `variant`, and the table's protocol allows a column of
   that type in that snapshot;
 - on a table that supports `adaptiveMetadata`, its `resultType` is a primitive type, because that
@@ -563,6 +566,9 @@ A registration is **valid** in a snapshot if all of the following hold, and **st
   named `a.b` and the field `b` of a struct column `a`, resolves to no field;
 - for every column argument, the resolved field's data type equals the recorded `type`, and its
   collation is the recorded `collation`, or the default collation when `collation` is absent.
+
+A field that this specification doesn't define makes a registration stale because it could change
+what the registration means to a reader that knows the field.
 
 For a writer, the **current snapshot** is the snapshot that its commit produces or, when it writes a
 checkpoint, the snapshot that the checkpoint represents. The registry is the registry of the current
@@ -636,10 +642,18 @@ A reader that uses entries MUST ignore:
 - any of these fields whose value is not a JSON object; and
 - any value that it can't read as a statistic of a column of the registration's `resultType`.
 
-Writers MAY drop such members and values when they re-add a file or write a checkpoint. The
-requirements for keeping still-valid entries in [Writer
-Requirements](#writer-requirements-for-expression-statistics) do not apply to such members and
-values.
+When they re-add a file or write a checkpoint, writers MAY drop:
+
+- any member of the `expressionStats` object other than these three fields;
+- any of these fields whose value is not a JSON object;
+- any member of these fields whose name is not an entry key; and
+- any value of a still-valid entry that they can't read as a statistic of a column of the
+  registration's `resultType`.
+
+The requirements for keeping entries in [Writer
+Requirements](#writer-requirements-for-expression-statistics) don't apply to these members and
+values. Where those requirements keep an entry that is not still valid, writers keep it whether or
+not they can read its values.
 
 An entry under the key `<id>` describes the results that the behavior identified by the function
 name of registration `<id>` produces on the file's rows, for the registration's arguments: each
@@ -666,10 +680,10 @@ supports `adaptiveMetadata`, see also [Expression Statistics with Adaptive
 Metadata](#expression-statistics-with-adaptive-metadata)). When it marks the statistics as tight,
 each entry's statistics population is exactly the valid rows. When it marks them as wide, the
 population can also include rows that the deletion vector deletes. A delete can make entries no
-longer tight. So, on a table that supports this feature, a writer that deletes rows of a file with
-entries through a deletion vector sets `stats.tightBounds` to `false`, unless it recomputes both the
-per-column statistics and the entries, because every entry a writer publishes MUST meet this
-definition.
+longer tight, and every entry that a writer publishes MUST meet this section's definition. So, on a
+table that supports this feature, a writer that deletes rows of a file with entries through a
+deletion vector sets `stats.tightBounds` to `false`, unless it recomputes both the per-column
+statistics and every entry it keeps.
 
 For example, a two-row file of the table in the [Registry](#registry) example, with `name` values
 `active` and `Inactive`, holds entries for the `upper(name)` and `lower(name)` registrations,
@@ -736,9 +750,9 @@ For a file in the metadata tree, its `add` action in a snapshot (the one that th
 refer to) is the one that the `adaptiveMetadata` RFC reconstructs from its manifest entry, with its
 entries taken from `content_stats` as described below. As the `adaptiveMetadata` RFC requires,
 writers write no classic or V2 checkpoints of such a table, other than the standalone checkpoints
-that it defines. A standalone checkpoint keeps the still-valid entries of the file actions it
-carries, as [Writer Requirements](#writer-requirements-for-expression-statistics) require of every
-checkpoint.
+that it defines. For the entries of the file actions that it carries, a standalone checkpoint
+follows the checkpoint rule in [Writer
+Requirements](#writer-requirements-for-expression-statistics).
 
 The registry's field `fieldIds` maps entry keys to field IDs, which are positive integers for which
 the `adaptiveMetadata` RFC can derive a stats struct ID, as it does for a column ID. Because an
@@ -850,9 +864,12 @@ action contains `expressionStats-dev`), then:
 
 - A writer that adds a new registration MUST generate its ID as 8 random bytes, independently of any
   other ID. A registration ID MUST NOT name two different registrations across all versions of the
-  table: a writer that copies a registration, for example when restoring or cloning a table, copies
-  it with its ID unchanged, except where [Removing the feature](#removing-the-feature) forbids the
-  copy.
+  table: a writer that copies a registration from another table, for example when cloning it,
+  copies it with its ID unchanged.
+- A writer MUST NOT copy into the registry a registration from any version of the same table other
+  than the one that its commit is based on, for example when it restores an earlier version. So a
+  RESTORE brings back no registration that the table removed, whether by a commit that removed it
+  or by removing the feature.
 - Writers SHOULD add only registrations that they implement, with the argument types that the
   function takes and the result type it produces for them.
 - Writers MUST NOT change a registration, including any of its fields that this specification does
@@ -880,26 +897,33 @@ action contains `expressionStats-dev`), then:
 - A writer MAY publish entries for any other currently valid registration that it implements. The
   requirements below for keeping entries apply whether or not it implements the entry's
   registration.
-- A writer that re-adds a file unchanged MUST keep every still-valid entry of the **source** `add`,
-  by copying it unchanged or by replacing it with a new entry under the same key. A re-add is
-  unchanged when every valid row of the new `add` is a valid row of the source `add`, with the same
-  value in every column. The source `add` is the file's `add` in the snapshot that the writer's
-  commit is based on or, when the writer restores the file to an earlier table version, the file's
-  `add` in that version. A re-add that changes the value of any column in a valid row of the new
-  `add`, or that makes valid a row that the source `add` deletes, is not unchanged. Like a rewrite,
-  it MAY drop the source's entries, and any entry it publishes MUST still meet the definition in
-  [Per-file Entries](#per-file-entries).
+- A writer that re-adds a file unchanged MUST keep every entry of the **source** `add` whose key is
+  the ID of a registration in the registry, whether the registration is valid or stale, except as
+  the next item allows. It keeps an entry by copying it unchanged or, for a still-valid entry, by
+  replacing it with a new entry under the same key. A re-add is unchanged when every valid row of
+  the new `add` is a valid row of the source `add`, with the same value in every column. The source
+  `add` is the file's `add` in the snapshot that the writer's commit is based on or, when the writer
+  restores the file to an earlier table version, the file's `add` in that version. A re-add that
+  changes the value of any column in a valid row of the new `add`, or that makes valid a row that
+  the source `add` deletes, is not unchanged. Like a rewrite, it MAY drop the source's entries, and
+  any entry it publishes MUST still meet the definition in [Per-file Entries](#per-file-entries).
+- A writer that re-adds a file unchanged and marks its statistics as tight MAY drop the source's
+  entries whose registration is stale, since every entry it keeps must then be tight and it can
+  replace only still-valid entries. This exception doesn't apply when the source `add` marks its
+  statistics as tight and has the same valid rows as the new `add`, because the source's entries are
+  then tight already.
 - A writer that re-adds a file that the table contains, to publish entries without changing its
   valid rows or their values, MUST set `dataChange` to `false` on the `add` action, since such an
   action only adds statistics ([Add File and Remove File][add-file-and-remove-file]). On a table
   that also supports `adaptiveMetadata`, a commit whose actions only add statistics MUST also set
   `commitInfo.dataChange` to `false`, as the `adaptiveMetadata` RFC requires.
-- A writer MAY drop an entry that is not still valid, whenever it re-adds a file or writes a
-  checkpoint.
-- A writer that writes a checkpoint MUST represent every still-valid entry of each `add` action in
-  the checkpoint as the entry is, without dropping or recomputing it, in each form of statistics it
-  writes for that action: the JSON `stats` field and the typed `stats_parsed` field, typed as
-  described in [Per-file Entries](#per-file-entries).
+- A writer MAY drop an entry whose key is the ID of no registration in the registry, whenever it
+  re-adds a file or writes a checkpoint.
+- A writer that writes a checkpoint MUST write the following entries of each `add` action as they
+  are, without recomputing them, in each form of statistics that it writes for that action:
+  - in the JSON `stats` field, every entry whose key is the ID of a registration in the registry;
+  - in the typed `stats_parsed` field, every still-valid entry, typed as described in [Per-file
+    Entries](#per-file-entries).
 - A writer that writes a [log compaction file][log-compaction-files] MUST keep the `expressionStats`
   object of each `add` action that it includes unchanged.
 - On a table that also supports `adaptiveMetadata`, writers MUST also follow the rules of
@@ -910,7 +934,9 @@ action contains `expressionStats-dev`), then:
 In the version that removes `expressionStats-dev` from the `writerFeatures` field of the table's
 `protocol` action, whatever command commits it, including a RESTORE, the writer MUST remove the
 `delta.expressionStats` domain if the table has it, with a `domainMetadata` action whose `removed`
-field is `true`. The writer MAY leave every entry unchanged. From that version on, no entry has a
+field is `true`. Writers MUST treat two overlapping transactions as conflicting if one removes the
+feature and the other writes the `delta.expressionStats` domain, so that no registration outlives
+the removal. The writer MAY leave every entry unchanged. From that version on, no entry has a
 registration, so no reader uses an entry. Because a registration ID never names two registrations
 across all versions of the table, and a registration from before the removal can't be brought
 back (see below), no later registration gives such an entry a meaning again. Readers of earlier
@@ -919,10 +945,11 @@ describe those versions' files.
 
 When the feature is added again, the registry holds none of the registrations from before the
 removal. A writer MUST NOT bring back into the registry a registration that the table had before the
-feature was removed, for example when it restores an earlier version of the table. This is an
-exception to the rule in [Writer Requirements](#writer-requirements-for-expression-statistics) that
-a writer copies a registration with its ID unchanged. A clone into another table is not affected,
-because it copies the registry and the `add` actions of one version of its source.
+feature was removed. A RESTORE meets this rule without inspecting the table's history, because it
+copies no registration (see [Writer Requirements](#writer-requirements-for-expression-statistics)).
+A writer that copies registrations from another table into this one, for example when it replaces
+this table with a clone, has to check them against this table's history. A clone into another table
+is not affected, because it copies the registry and the `add` actions of one version of its source.
 
 The requirements of [Writer Requirements](#writer-requirements-for-expression-statistics) and of
 [Expression Statistics with Adaptive Metadata](#expression-statistics-with-adaptive-metadata),
@@ -938,13 +965,12 @@ and [Protocol Evolution][protocol-evolution] makes other clients ignore unrecogn
   with Adaptive Metadata](#expression-statistics-with-adaptive-metadata) gives the rules.
 - **IcebergWriterCompatV1 and V3.** The [IcebergWriterCompatV1 RFC][iceberg-writer-compat-v1]
   requires every enabled feature of a table with `icebergWriterCompatV1` to be on its allowlist,
-  which does not include `expressionStats-dev`, so such tables can support Expression Statistics
-  only after a separate change adds the feature to that allowlist. The same applies to
-  `icebergWriterCompatV3`, which has no published RFC yet and has an allowlist of its own that does
-  not include `expressionStats-dev`.
+  which does not include `expressionStats-dev`, so such tables can't support Expression Statistics.
+  The same applies to `icebergWriterCompatV3`, which has no published RFC and has an allowlist of
+  its own that does not include `expressionStats-dev`.
 - **Iceberg Native V4.** The proposed [Iceberg Native V4 RFC][iceberg-native-v4] rejects enablement
   while a writer feature outside its allowlist is present, and the allowlist doesn't include
-  `expressionStats-dev`, so the two can't be used together yet.
+  `expressionStats-dev`, so the two can't be used together.
 
 ## Examples
 
@@ -965,7 +991,7 @@ its `integer` column `qty`:
 
 If [Type Widening][type-widening] later changes `qty` to `long`, the reference resolves to a field
 of type `long`, not the `type` that `referenceTypes` records, so the registration is stale from that
-version on. Readers don't use entries under its ID, and writers may drop them. A writer that wants
+version on. Readers don't use entries under its ID. A writer that wants
 statistics for `abs(qty)` again adds a new registration with a new random ID, such as
 `0f6b2d8e4a1c9357`, whose `referenceTypes` records the type `long` for `qty` and whose `resultType`
 is `long`.
