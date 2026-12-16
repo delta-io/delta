@@ -3933,10 +3933,14 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
               assertEquals(seed, log.getLatestMetadata().get());
             } else {
               DeltaRuntimeException error = assertThrows(DeltaRuntimeException.class, writeEntry);
-              String config =
+              // The config parameter lists table properties in map iteration order.
+              Set<String> expectedProperties =
                   ScalaUtils.toJavaMap(changed.configuration()).entrySet().stream()
                       .map(entry -> entry.getKey() + ":" + entry.getValue())
-                      .collect(Collectors.joining(", "));
+                      .collect(Collectors.toSet());
+              String config = error.getMessageParameters().getOrDefault("config", "");
+              assertEquals(
+                  expectedProperties, config.isEmpty() ? Set.of() : Set.of(config.split(", ")));
               checkError(
                   error,
                   "DELTA_STREAMING_METADATA_EVOLUTION",
