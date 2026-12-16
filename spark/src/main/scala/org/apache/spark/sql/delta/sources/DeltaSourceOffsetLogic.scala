@@ -605,6 +605,11 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
   // Next offset
   // ---------------------------------------------------------------------------------------------
 
+  /** The read limit that the source returns from `getDefaultReadLimit`. */
+  protected def defaultReadLimit: ReadLimit = {
+    DeltaSource.AdmissionLimits.toReadLimit(options)
+  }
+
   /**
    * Returns the offset that starts from a specific delta table version. This function is
    * called when starting a new stream query.
