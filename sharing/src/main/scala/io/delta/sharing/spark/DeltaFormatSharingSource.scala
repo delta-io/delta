@@ -402,8 +402,9 @@ case class DeltaFormatSharingSource(
       case o: DeltaSharingSourceOffset =>
         (convertDeltaSharingSourceOffsetToDeltaSourceOffset(o), true)
       case _ =>
-        // For JSON (SerializedOffset): parse as DeltaSourceOffset first,
-        // if that throws or yields empty reservoirId, parse as legacy DeltaSharingSourceOffset.
+        // For JSON (SerializedOffset): parse as DeltaSourceOffset first. If that throws or
+        // yields empty reservoirId, and the JSON has a legacy tableId, parse as legacy
+        // DeltaSharingSourceOffset.
         try {
           val deltaOffset = deltaSource.toDeltaSourceOffset(offset)
           val reservoirIdEmpty =
@@ -420,7 +421,9 @@ case class DeltaFormatSharingSource(
           // yields a null reservoirId, causing an exception
           // since toDeltaSourceOffset expects it to match tableId.
           case e: Exception =>
-            if (!isAutoResolveEnabled) {
+            // Without a tableId the legacy parse fails too, and its error would hide this one,
+            // e.g. DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE for another table's checkpoint.
+            if (!isAutoResolveEnabled || !hasLegacyTableId(offset)) {
               throw e
             }
             logInfo(s"Offset JSON not valid Delta format, parsing as legacy: ${e.getMessage}")
@@ -456,6 +459,18 @@ case class DeltaFormatSharingSource(
   private def toDeltaSourceOffsetFromLegacyJson(offset: streaming.Offset): DeltaSourceOffset = {
     val legacy = DeltaSharingSourceOffset(tableId, offset)
     convertDeltaSharingSourceOffsetToDeltaSourceOffset(legacy)
+  }
+
+  /**
+   * Whether the offset JSON has a tableId, the table id field of the legacy
+   * DeltaSharingSourceOffset format. A DeltaSourceOffset has a reservoirId instead.
+   */
+  private def hasLegacyTableId(offset: streaming.Offset): Boolean = {
+    try {
+      JsonUtils.mapper.readTree(offset.json).path("tableId").isTextual
+    } catch {
+      case _: Exception => false
+    }
   }
 
   private def convertDeltaSharingSourceOffsetToDeltaSourceOffset(
