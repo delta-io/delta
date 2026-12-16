@@ -26,7 +26,8 @@ import org.apache.spark.SparkException
  * The on-disk contract of the non-content sidecars of an AMT checkpoint: parquet files under
  * `_delta_log/_sidecars/` that hold the set transactions (`type = txn`) or the spillable domain
  * metadata (`type = domainMetadata`) of the checkpoint, one [[SingleAction]] row per entry with
- * only the column of the sidecar type populated.
+ * only the column of the sidecar type populated. A checkpoint references each one by its file
+ * name, like a V2 checkpoint sidecar, and readers read only the column of the sidecar type.
  *
  * Each key (txn `appId`, domain name) is inline or in exactly one sidecar, never both. A kind may
  * be split across inline entries and sidecars, so readers always take the union of the two.

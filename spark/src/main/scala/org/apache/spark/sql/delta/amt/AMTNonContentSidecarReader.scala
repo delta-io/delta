@@ -22,6 +22,7 @@ import org.apache.spark.sql.delta.metering.DeltaLogging
 
 import org.apache.spark.sql.Dataset
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
+import org.apache.spark.sql.types.StructType
 
 /**
  * Reads the non-content (txn and domain metadata) sidecars of an AMT checkpoint (see
@@ -40,6 +41,8 @@ object AMTNonContentSidecarReader extends DeltaLogging {
   /**
    * Helper to read bunch of sidecar files of `sidecarType` as `DataSet[SingleAction]`.
    * Also validates that all the rows in the given sidecars have data for given sidecarType.
+   * Only the column named by `sidecarType` is read: the other action columns are nulls, so a
+   * sidecar that carries other columns cannot add other actions.
    */
   private def sidecarRows(
       deltaLog: DeltaLog,
@@ -54,10 +57,14 @@ object AMTNonContentSidecarReader extends DeltaLogging {
       .otherwise(col(column))
     // Project exactly the log schema columns (the log scan may add others, like the commit
     // version), in encoder order, so the result unions by position with other SingleActions.
-    val columns = Action.logSchema.fieldNames.toSeq.map { name =>
-      if (name == column) validatedColumnExpr.as(name) else col(name)
+    val columns = Action.logSchema.fields.toSeq.map { field =>
+      if (field.name == column) {
+        validatedColumnExpr.as(field.name)
+      } else {
+        lit(null).cast(field.dataType).as(field.name)
+      }
     }
-    deltaLog.loadIndex(index, Action.logSchema)
+    deltaLog.loadIndex(index, StructType(Seq(Action.logSchema(column))))
       .select(columns: _*)
       .as[SingleAction]
   }

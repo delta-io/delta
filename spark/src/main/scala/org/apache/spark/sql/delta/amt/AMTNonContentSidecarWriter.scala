@@ -402,8 +402,8 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
     import org.apache.spark.sql.delta.implicits._
     val hadoopConf = deltaLog.newDeltaHadoopConf()
     val column = singleActionColumnName(sidecarType)
-    // Only the column of the sidecar type is written; readers project the full log schema and
-    // see the other action columns as null.
+    // Only the column of the sidecar type is written; readers read only that column and see the
+    // other action columns as null.
     val toRows = (chunk: Seq[SingleAction]) =>
       spark.createDataset(chunk).toDF().select(col(column))
     val schema = toRows(chunks.head.take(1)).schema.asNullable
