@@ -76,26 +76,26 @@ object AMTDowngrade extends DeltaLogging {
    * it add no AMT fields to new actions. These commands still copy the fields of the snapshot
    * files, and this function removes them.
    */
-  // TODO(v4amt): turn `tightStats` into `tightBounds`. Clients without AMT read only
-  // `tightBounds`, so a file whose stats have only `tightStats = false` reads as tight there.
   def toNonAMTForm(action: Action, tableRoot: Path): Action = action match {
     case a: AddFile => toNonAMTForm(a, tableRoot)
     case r: RemoveFile => toNonAMTForm(r, tableRoot)
     case other => other
   }
 
+  // TODO(v4amt): once `tightStats` bounds exclude NaN, drop the float and double bounds
+  // of a column whose nanCount is above 0. Clients without AMT do not read nanCount.
   def toNonAMTForm(add: AddFile, tableRoot: Path): AddFile = add.copy(
     backReference = None,
     snapshotId = None,
     modifiedSnapshotId = None,
     amtPassthrough = None,
-    deletionVector = toClassicDV(add.deletionVector, tableRoot))
+    deletionVector = toClassicDV(add.deletionVector, tableRoot)).withLegacyTightnessFlags
 
   def toNonAMTForm(remove: RemoveFile, tableRoot: Path): RemoveFile = remove.copy(
     backReference = None,
     snapshotId = None,
     modifiedSnapshotId = None,
-    deletionVector = toClassicDV(remove.deletionVector, tableRoot))
+    deletionVector = toClassicDV(remove.deletionVector, tableRoot)).withLegacyTightnessFlags
 
   /**
    * Whether a client without AMT reads `action` wrong. It ignores the AMT fields it does not know,
