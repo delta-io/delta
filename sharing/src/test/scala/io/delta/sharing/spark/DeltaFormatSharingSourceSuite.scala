@@ -356,8 +356,8 @@ class DeltaFormatSharingSourceSuite
     }
   }
 
-  // With one file per batch, cleanup after batch 1 drops 1.json, the only commit with metadata.
-  // Batch 2 then rebuilds the version 3 snapshot, which unlike the latest version 4 is not cached.
+  // With one file per batch, cleanup drops 1.json, the only commit with metadata. A later batch
+  // then rebuilds a snapshot older than the latest version 4, which is the only one cached.
   // Flag on, cleanup keeps protocol and metadata and the rows match the provider. Flag off, the
   // snapshot has no metadata, so CDF appears disabled.
   Seq(true, false).foreach { preserveOn =>
@@ -411,14 +411,15 @@ class DeltaFormatSharingSourceSuite
                     case cdfError: DeltaAnalysisException => cdfError
                     case other => fail(s"Expected a DeltaAnalysisException, got $other", e)
                   }
+                  val failedVersion = 2
                   checkError(
                     exception = cause,
                     condition = "DELTA_MISSING_CHANGE_DATA",
                     sqlState = Some("KD002"),
                     parameters = Map(
-                      "startVersion" -> "3",
-                      "endVersion" -> "4",
-                      "version" -> "3",
+                      "startVersion" -> failedVersion.toString,
+                      "endVersion" -> (failedVersion + 1).toString,
+                      "version" -> failedVersion.toString,
                       "key" -> DeltaConfigs.CHANGE_DATA_FEED.key))
                 }
               } finally {
