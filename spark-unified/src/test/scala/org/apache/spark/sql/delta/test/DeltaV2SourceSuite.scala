@@ -70,6 +70,8 @@ object DeltaV2SourceSuite {
   val PassingTests: Set[String] = Set(
     // ========== Core streaming tests ==========
     "basic",
+    "protocol-metadata mismatch fails a stream that starts on the table",
+    "protocol-metadata mismatch committed after a batch fails the running stream",
     "session time zone reads timestamp partitions",
     "malformed partition values in commits read as null",
     "new commits arrive after stream initialization - with explicit startingVersion",
