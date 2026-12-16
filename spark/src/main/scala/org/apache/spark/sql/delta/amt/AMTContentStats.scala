@@ -20,6 +20,7 @@ import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaColumnMappingMode}
 import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.stats.{DeltaStatistics, SkippingEligibleDataType, StatisticsCollection, StatsCollectionUtils}
+import org.apache.spark.sql.delta.util.DeltaStatsJsonUtils.to_json_for_delta_stats
 
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
@@ -345,9 +346,10 @@ private[amt] object AMTContentStats extends DeltaLogging {
       // Delta's stats schema of the manifests' own metadata, so that every persisted statistic is
       // matched; `to_json` leaves out the null ones, as Delta writes no stats it does not have.
       val fields = parsedStatsFields(stats, stats.statsSchema, omitMissing = true)
-      val encoded = to_json(struct(fields.map { case (field, value) =>
-        value.as(field.name)
-      }: _*))
+      // Keep the microseconds of the persisted timestamp bounds, which `tightStats` stats require.
+      val encoded = to_json_for_delta_stats(
+        struct(fields.map { case (field, value) => value.as(field.name) }: _*),
+        stats.statsSchema)
       when(col(CONTENT_STATS_FIELD).isNull, lit(null).cast(StringType)).otherwise(encoded)
     }
   }

@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.delta.amt
 
-import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, DeltaColumnMapping, DeltaLog, DeltaOperations, TableFeature}
+import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, DeltaColumnMapping, DeltaLog, DeltaOperations, DeltaTableProvider, TableFeature}
 import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.DataSkippingDeltaTestsUtils
@@ -27,13 +27,17 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.functions.{from_json, lit}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StructType}
 
 /**
  * Tests for the `tightStats` stats flag, which writers of tables with the `adaptiveMetadata` AMT
  * feature emit instead of `tightBounds`.
  */
-class AMTTightStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTestsUtils {
+class AMTTightStatsSuite
+  extends AMTCheckpointTestBase
+  with DataSkippingDeltaTestsUtils
+  with DeltaTableProvider {
 
   // TODO(v4amt): test tables that gain or lose `adaptiveMetadata` once upgrades and downgrades are
   //   supported. Enabling the feature keeps the legacy stats of existing files. Dropping it must
@@ -75,6 +79,19 @@ class AMTTightStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTes
   private def parseStats(add: AddFile): ObjectNode =
     JsonUtils.mapper.readTree(add.stats).asInstanceOf[ObjectNode]
 
+  /** `add` with its parsed stats changed by `change`, as a rewrite that changes no data. */
+  private def withChangedStats(add: AddFile)(change: ObjectNode => Unit): AddFile = {
+    val stats = parseStats(add)
+    change(stats)
+    add.copy(stats = JsonUtils.mapper.writeValueAsString(stats), dataChange = false)
+  }
+
+  /** Commits `add` of the table of `deltaLog` with its stats changed by `change`. */
+  private def commitChangedStats(deltaLog: DeltaLog, add: AddFile)(
+      change: ObjectNode => Unit): Unit =
+    deltaLog.startTransaction().commit(
+      Seq(withChangedStats(add)(change)), DeltaOperations.ManualUpdate)
+
   test("writers of adaptiveMetadata tables collect tightStats stats instead of tightBounds") {
     withNullsTable() { deltaLog =>
       val stats = parseStats(onlyFile(deltaLog))
@@ -108,11 +125,9 @@ class AMTTightStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTes
    * writers collected `tightStats`.
    */
   private def commitLegacyStats(deltaLog: DeltaLog): Unit = {
-    val legacyFiles = liveAddFiles(deltaLog.update()).map { add =>
-      val stats = parseStats(add)
+    val legacyFiles = liveAddFiles(deltaLog.update()).map(withChangedStats(_) { stats =>
       stats.put(TIGHT_BOUNDS, stats.remove(TIGHT_STATS).asBoolean())
-      add.copy(stats = JsonUtils.mapper.writeValueAsString(stats), dataChange = false)
-    }
+    })
     deltaLog.startTransaction().commit(legacyFiles, DeltaOperations.ManualUpdate)
   }
 
@@ -343,6 +358,63 @@ class AMTTightStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTes
     }
   }
 
+  /** The min and max timestamps of the timestamp test table, with microsecond precision. */
+  private val minTimestamp = "2026-10-01 01:02:01.123456"
+  private val maxTimestamp = "2026-10-01 01:02:03.456789"
+
+  /**
+   * Runs `body` in UTC on an AMT table whose only data file holds two rows, `minTimestamp` and
+   * `maxTimestamp`, in a TIMESTAMP and a TIMESTAMP_NTZ column. The literals are read in
+   * `writeTimeZone`.
+   */
+  private def withTimestampTable(writeTimeZone: String = "UTC")(body: DeltaLog => Unit): Unit =
+    withTable(testTable) {
+      withConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> writeTimeZone) {
+        // A large checkpoint interval keeps the file's stats in the delta log, unconverted by AMT.
+        createAMTTable(testTable, checkpointInterval = 100,
+          tableSchema = "id INT, ts TIMESTAMP, ts_ntz TIMESTAMP_NTZ",
+          amtFeature = AdaptiveMetadataTableFeature)
+        appendRowsAsSeparateFiles(testTable, numFiles = 1, rowsPerFile = 2, columnExprs = Seq(
+          "CAST(id AS INT)",
+          s"IF(id = 0, TIMESTAMP'$minTimestamp', TIMESTAMP'$maxTimestamp')",
+          s"IF(id = 0, TIMESTAMP_NTZ'$minTimestamp', TIMESTAMP_NTZ'$maxTimestamp')"))
+      }
+      withConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        body(deltaLogForName(testTable))
+      }
+    }
+
+  /** The physical name of `column` of the table of `deltaLog`. */
+  private def physicalName(deltaLog: DeltaLog, column: String): String =
+    DeltaColumnMapping.getPhysicalName(deltaLog.update().metadata.schema(column))
+
+  /** The `statType` stat of `column` in the stats of `add`. */
+  private def stat(deltaLog: DeltaLog, add: AddFile, statType: String, column: String): String =
+    parseStats(add).get(statType).get(physicalName(deltaLog, column)).asText()
+
+  test("AMT writers collect tightStats stats with microsecond timestamps") {
+    // A TIMESTAMP stat keeps the offset of the writer's time zone: Los Angeles is UTC-7 in October.
+    withTimestampTable(writeTimeZone = "America/Los_Angeles") { deltaLog =>
+      val add = onlyFile(deltaLog)
+      assert(parseStats(add).get(TIGHT_STATS).asBoolean(false))
+      assert(stat(deltaLog, add, MIN, "ts") == "2026-10-01T01:02:01.123456-07:00")
+      assert(stat(deltaLog, add, MAX, "ts") == "2026-10-01T01:02:03.456789-07:00")
+      assert(stat(deltaLog, add, MIN, "ts_ntz") == minTimestamp.replace(' ', 'T'))
+      assert(stat(deltaLog, add, MAX, "ts_ntz") == maxTimestamp.replace(' ', 'T'))
+    }
+  }
+
+  test("DELETE with deletion vectors keeps the microsecond timestamps of a tightStats file") {
+    withTimestampTable() { deltaLog =>
+      val written = onlyFile(deltaLog)
+      sql(s"DELETE FROM $testTable WHERE id = 0")
+      val widened = onlyFile(deltaLog)
+      assert(!parseStats(widened).get(TIGHT_STATS).asBoolean(true))
+      Seq(MIN, MAX).foreach(statType =>
+        assert(parseStats(widened).get(statType) == parseStats(written).get(statType)))
+    }
+  }
+
   private def fileWithStats(stats: String): AddFile =
     AddFile(
       "file.parquet", Map.empty, size = 1L, modificationTime = 1L, dataChange = true, stats = stats)
@@ -413,33 +485,86 @@ class AMTTightStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaTes
 
   test("commits reject stats with tightStats = true and tightBounds = false in tests") {
     withNullsTable() { deltaLog =>
-      val add = onlyFile(deltaLog)
-      val stats = parseStats(add)
-      stats.put(TIGHT_BOUNDS, false)
-      val contradictory =
-        add.copy(stats = JsonUtils.mapper.writeValueAsString(stats), dataChange = false)
+      val contradictory = withChangedStats(onlyFile(deltaLog))(_.put(TIGHT_BOUNDS, false))
       val e = intercept[SparkException] {
         deltaLog.startTransaction().commit(Seq(contradictory), DeltaOperations.ManualUpdate)
       }
-      checkError(e, condition = "INTERNAL_ERROR", parameters = Map("message" ->
+      checkError(e, condition = "INTERNAL_ERROR", sqlState = "XX000", parameters = Map("message" ->
         (s"AddFile '${contradictory.path}' has tightStats = true but tightBounds = false: a " +
           "rewrite that widened its stats must set tightStats to false too: " +
           contradictory.stats)))
     }
   }
 
+  /**
+   * Checks that a commit of the only file of the table of `deltaLog`, with its stats changed by
+   * `change` to keep the timestamp `value` of `column`, fails the microsecond timestamp check.
+   */
+  private def checkCommitRejectsTimestamp(deltaLog: DeltaLog, column: String, value: String)(
+      change: ObjectNode => Unit): Unit = {
+    val add = withChangedStats(onlyFile(deltaLog))(change)
+    val e = intercept[SparkException] {
+      deltaLog.startTransaction().commit(Seq(add), DeltaOperations.ManualUpdate)
+    }
+    checkError(e, condition = "INTERNAL_ERROR", sqlState = "XX000", parameters = Map(
+      "message" -> (s"AddFile '${add.path}' has tightStats, but the stats of its column " +
+        s"'$column' keep a timestamp at less than microsecond precision or with the wrong " +
+        s"zone: $value. Write the stats JSON with DeltaStatsJsonUtils.to_json_for_delta_stats: " +
+        add.stats)))
+  }
+
+  for (column <- Seq("ts", "ts_ntz")) {
+    test(s"commits reject millisecond $column stats of a tightStats file in tests") {
+      withTimestampTable() { deltaLog =>
+        // The default `to_json` options write the max of the table at millisecond precision.
+        val millis = maxTimestamp.replace(' ', 'T').dropRight(3) + (if (column == "ts") "Z" else "")
+        checkCommitRejectsTimestamp(deltaLog, column, millis) { stats =>
+          stats.get(MAX).asInstanceOf[ObjectNode].put(physicalName(deltaLog, column), millis)
+        }
+      }
+    }
+
+    test(s"commits reject $column stats of a tightStats file with the wrong zone in tests") {
+      withTimestampTable() { deltaLog =>
+        // A TIMESTAMP stat has a zone offset and a TIMESTAMP_NTZ stat has none.
+        val wrongZone = maxTimestamp.replace(' ', 'T') + (if (column == "ts") "" else "Z")
+        checkCommitRejectsTimestamp(deltaLog, column, wrongZone) { stats =>
+          stats.get(MAX).asInstanceOf[ObjectNode].put(physicalName(deltaLog, column), wrongZone)
+        }
+      }
+    }
+  }
+
+  test("commits reject millisecond timestamp stats nested in a struct of a tightStats file") {
+    withTable(testTable) {
+      withConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        createAMTTable(testTable, checkpointInterval = 100,
+          tableSchema = "id INT, s STRUCT<t: TIMESTAMP>", amtFeature = AdaptiveMetadataTableFeature)
+        appendRowsAsSeparateFiles(testTable, numFiles = 1, rowsPerFile = 2, columnExprs = Seq(
+          "CAST(id AS INT)", s"named_struct('t', TIMESTAMP'$maxTimestamp')"))
+        val deltaLog = deltaLogForName(testTable)
+        val structField = deltaLog.update().metadata.schema("s")
+        val s = DeltaColumnMapping.getPhysicalName(structField)
+        val t = DeltaColumnMapping.getPhysicalName(
+          structField.dataType.asInstanceOf[StructType]("t"))
+        val millis = maxTimestamp.replace(' ', 'T').dropRight(3) + "Z"
+        checkCommitRejectsTimestamp(deltaLog, "t", millis) { stats =>
+          stats.get(MAX).get(s).asInstanceOf[ObjectNode].put(t, millis)
+        }
+      }
+    }
+  }
+
   test("commits reject stats with tightStats on tables without adaptiveMetadata in tests") {
     def check(deltaLog: DeltaLog): Unit = {
-      val add = onlyFile(deltaLog)
-      val stats = parseStats(add)
-      stats.remove(TIGHT_BOUNDS)
-      stats.put(TIGHT_STATS, true)
-      val withTightStats =
-        add.copy(stats = JsonUtils.mapper.writeValueAsString(stats), dataChange = false)
+      val withTightStats = withChangedStats(onlyFile(deltaLog)) { stats =>
+        stats.remove(TIGHT_BOUNDS)
+        stats.put(TIGHT_STATS, true)
+      }
       val e = intercept[SparkException] {
         deltaLog.startTransaction().commit(Seq(withTightStats), DeltaOperations.ManualUpdate)
       }
-      checkError(e, condition = "INTERNAL_ERROR", parameters = Map("message" ->
+      checkError(e, condition = "INTERNAL_ERROR", sqlState = "XX000", parameters = Map("message" ->
         (s"AddFile '${withTightStats.path}' has tightStats, but its table doesn't support " +
           s"${AdaptiveMetadataTableFeature.name}: ${withTightStats.stats}")))
     }

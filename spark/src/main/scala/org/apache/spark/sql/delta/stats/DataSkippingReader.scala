@@ -446,7 +446,7 @@ trait DataSkippingReaderBase
   }
 
   /** Whether the stats schema has a [[DeltaStatistics.TIGHT_STATS]] field. */
-  protected def statsSchemaHasTightStats: Boolean = statsSchema.fieldNames.contains(TIGHT_STATS)
+  protected def statsSchemaHasTightStats: Boolean = StatsTightness.schemaHasTightStats(statsSchema)
 
   /** Overload for delta table property override */
   override protected def getDataSkippingStringPrefixLength: Int =

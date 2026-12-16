@@ -1875,6 +1875,30 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
     }
   }
 
+  /**
+   * The predicates that `data skipping on <timestampType>` expects to read and to skip its file,
+   * whose `ts` and `nested.ts` are 2019-09-09 01:02:03.456789.
+   */
+  protected def timestampSkippingProbes(timestampType: String): (Seq[String], Seq[String]) = (
+    // Check to ensure that the value actually in the file is always in range queries.
+    Seq(
+      s"""ts >= cast("2019-09-09 01:02:03.456789" AS $timestampType)""",
+      s"""ts <= cast("2019-09-09 01:02:03.456789" AS $timestampType)""",
+      s"""nested.ts >= cast("2019-09-09 01:02:03.456789" AS $timestampType)""",
+      s"""nested.ts <= cast("2019-09-09 01:02:03.456789" AS $timestampType)""",
+      s"""TS >= cast("2019-09-09 01:02:03.456789" AS $timestampType)""",
+      s"""nEstED.tS >= cast("2019-09-09 01:02:03.456789" AS $timestampType)"""),
+    // Check the range of values that are far enough away to be data skipped. Note that the
+    // values are aligned with millisecond boundaries because of the JSON serialization
+    // truncation.
+    Seq(
+      s"""ts >= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
+      s"""ts <= cast("2019-09-04 01:02:03.455999" AS $timestampType)""",
+      s"""nested.ts >= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
+      s"""nested.ts <= cast("2019-09-09 01:02:03.455999" AS $timestampType)""",
+      s"""TS >= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
+      s"""nEstED.tS >= cast("2019-09-09 01:02:03.457001" AS $timestampType)"""))
+
   // Note that we cannot use testSkipping here, because the JSON parsing bug we're working around
   // prevents specifying a microsecond timestamp as input data.
   for (timestampType <- Seq("TIMESTAMP", "TIMESTAMP_NTZ")) {
@@ -1890,31 +1914,33 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
         df.coalesce(1).write.format("delta").saveAsTable(t)
         val log = DeltaLog.forTable(spark, TableIdentifier(t))
 
+        val (hits, misses) = timestampSkippingProbes(timestampType)
         checkSkipping(
           log,
-          // Check to ensure that the value actually in the file is always in range queries.
-          hits = Seq(
-            s"""ts >= cast("2019-09-09 01:02:03.456789" AS $timestampType)""",
-            s"""ts <= cast("2019-09-09 01:02:03.456789" AS $timestampType)""",
-            s"""nested.ts >= cast("2019-09-09 01:02:03.456789" AS $timestampType)""",
-            s"""nested.ts <= cast("2019-09-09 01:02:03.456789" AS $timestampType)""",
-            s"""TS >= cast("2019-09-09 01:02:03.456789" AS $timestampType)""",
-            s"""nEstED.tS >= cast("2019-09-09 01:02:03.456789" AS $timestampType)"""),
-          // Check the range of values that are far enough away to be data skipped. Note that the
-          // values are aligned with millisecond boundaries because of the JSON serialization
-          // truncation.
-          misses = Seq(
-            s"""ts >= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
-            s"""ts <= cast("2019-09-04 01:02:03.455999" AS $timestampType)""",
-            s"""nested.ts >= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
-            s"""nested.ts <= cast("2019-09-09 01:02:03.455999" AS $timestampType)""",
-            s"""TS >= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
-            s"""nEstED.tS >= cast("2019-09-09 01:02:03.457001" AS $timestampType)"""),
+          hits = hits,
+          misses = misses,
           data = data,
           checkEmptyUnusedFiltersForHits = false)
       }
     }
   }
+
+  /**
+   * The predicates that `data skipping on <timestampType> with Long.MaxValue` expects to read and
+   * to skip its file, whose `ts` is `maxVal`.
+   */
+  protected def timestampMaxValueSkippingProbes(
+      timestampType: String,
+      maxVal: String): (Seq[String], Seq[String]) = (
+    Seq(
+      s"""ts >= cast("$maxVal" AS $timestampType)""",
+      s"""ts >= "$maxVal"""",
+      s"""ts >= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
+      // This still hits because of JSON truncation to milliseconds
+      s"""ts < cast("$maxVal" AS $timestampType)"""),
+    Seq(
+      s"""ts <= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
+      s"""ts > cast("$maxVal" AS $timestampType)"""))
 
   for (timestampType <- Seq("TIMESTAMP", "TIMESTAMP_NTZ")) {
     test(s"data skipping on $timestampType with Long.MaxValue") {
@@ -1929,22 +1955,34 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
           .saveAsTable(t)
         val log = DeltaLog.forTable(spark, TableIdentifier(t))
 
+        val (hits, misses) = timestampMaxValueSkippingProbes(timestampType, maxVal)
         checkSkipping(
           log,
-          hits = Seq(
-            s"""ts >= cast("$maxVal" AS $timestampType)""",
-            s"""ts >= "$maxVal"""",
-            s"""ts >= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
-            // This still hits because of JSON truncation to milliseconds
-            s"""ts < cast("$maxVal" AS $timestampType)""".stripMargin),
-          misses = Seq(
-            s"""ts <= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
-            s"""ts > cast("$maxVal" AS $timestampType)"""),
+          hits = hits,
+          misses = misses,
           data = maxVal,
           checkEmptyUnusedFiltersForHits = false)
       }
     }
   }
+
+  /**
+   * The predicates that `data skipping on <timestampType> near Long.MaxValue` expects to read and
+   * to skip its file, whose `ts` is `TIMESTAMP_MICROS(nearMaxMicros)`.
+   */
+  protected def timestampNearMaxValueSkippingProbes(
+      timestampType: String,
+      nearMaxMicros: Long): (Seq[String], Seq[String]) = (
+    // maxValue of the stats on ts will be saturated to Long.MaxValue instead
+    // of being added 1000 microseconds, which will cause a long overflow.
+    Seq(
+      s"ts >= TIMESTAMP_MICROS($nearMaxMicros)",
+      s"ts >= TIMESTAMP_MICROS(${nearMaxMicros - 100})",
+      s"""ts >= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
+      s"ts >= TIMESTAMP_MICROS(${Long.MaxValue - 1000})",
+      s"ts < TIMESTAMP_MICROS($nearMaxMicros)"),
+    Seq(
+      s"""ts <= cast("2019-09-09 01:02:03.457001" AS $timestampType)"""))
 
   for (timestampType <- Seq("TIMESTAMP", "TIMESTAMP_NTZ")) {
     test(s"data skipping on $timestampType near Long.MaxValue") {
@@ -1962,18 +2000,11 @@ trait DataSkippingDeltaTests extends DataSkippingDeltaTestsBase
           .saveAsTable(t)
         val log = DeltaLog.forTable(spark, TableIdentifier(t))
 
+        val (hits, misses) = timestampNearMaxValueSkippingProbes(timestampType, nearMaxMicros)
         checkSkipping(
           log,
-          // maxValue of the stats on ts will be saturated to Long.MaxValue instead
-          // of being added 1000 microseconds, which will cause a long overflow.
-          hits = Seq(
-            s"ts >= TIMESTAMP_MICROS($nearMaxMicros)",
-            s"ts >= TIMESTAMP_MICROS(${nearMaxMicros - 100})",
-            s"""ts >= cast("2019-09-09 01:02:03.457001" AS $timestampType)""",
-            s"ts >= TIMESTAMP_MICROS(${Long.MaxValue - 1000})",
-            s"ts < TIMESTAMP_MICROS($nearMaxMicros)"),
-          misses = Seq(
-            s"""ts <= cast("2019-09-09 01:02:03.457001" AS $timestampType)"""),
+          hits = hits,
+          misses = misses,
           data = nearMaxMicros.toString,
           checkEmptyUnusedFiltersForHits = false)
       }
