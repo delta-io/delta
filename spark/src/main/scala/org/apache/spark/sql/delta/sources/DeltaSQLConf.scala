@@ -800,7 +800,7 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "_delta_log/_sidecars/ once a kind exceeds its inline threshold. Readers always read " +
         "such sidecars, whatever the value of this flag.")
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD =
     buildConf("amt.nonContentSidecar.txnThreshold")
