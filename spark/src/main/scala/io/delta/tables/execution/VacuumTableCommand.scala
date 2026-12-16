@@ -20,7 +20,7 @@ import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.UnresolvedTable
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.delta.DataFrameUtils
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.{DeltaErrors, DeltaLog, DeltaTableIdentifier, DeltaTableUtils, UnresolvedDeltaPathOrIdentifier}
@@ -65,9 +65,8 @@ case class VacuumTableCommand(
         "VACUUM",
         DeltaTableIdentifier(path = Some(deltaTable.path.toString)))
     }
-    val inventory = inventoryTable.map(sparkSession.sessionState.analyzer.execute)
-      .map(plan => Some(DataFrameUtils.ofRows(sparkSession, plan)))
-      .getOrElse(inventoryQuery.map(sparkSession.sql))
+    val inventory = inventoryTable.map(plan => DataFrameUtils.ofRows(sparkSession, plan))
+      .orElse(inventoryQuery.map(sparkSession.sql))
     VacuumCommand.gc(sparkSession, deltaTable, dryRun, horizonHours,
       inventory, vacuumType).collect()
   }
@@ -84,7 +83,7 @@ object VacuumTableCommand {
       vacuumType: Option[String],
       options: Map[String, String]): VacuumTableCommand = {
     val child = UnresolvedDeltaPathOrIdentifier(path, table, options, "VACUUM")
-    val unresolvedInventoryTable = inventoryTable.map(rt => UnresolvedTable(rt.nameParts, "VACUUM"))
+    val unresolvedInventoryTable = inventoryTable.map(rt => UnresolvedRelation(rt.nameParts))
     VacuumTableCommand(child, horizonHours, unresolvedInventoryTable, inventoryQuery, dryRun,
       vacuumType)
   }
