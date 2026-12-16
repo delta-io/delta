@@ -18,6 +18,7 @@ package io.delta.sharing.spark
 
 import java.nio.charset.StandardCharsets.UTF_8
 
+import org.apache.spark.sql.delta.DeltaTestUtils.collectUsageLogs
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
@@ -311,13 +312,50 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
       val ids = putSyntheticLog(logPath, Map(0L -> addFile, 1L -> addFile))
       try {
         val listing = listedNames(logPath)
-        tryToCleanUpPreviousBlocks(logPath.toString, 1L, preserveProtocolAndMetadata = true)
+        val events = collectUsageLogs(
+          "delta.sharing.streaming.logCleanup.missingProtocolAndMetadata") {
+          tryToCleanUpPreviousBlocks(logPath.toString, 1L, preserveProtocolAndMetadata = true)
+        }
+        assert(events.map(_.blob) == Seq("""{"maxVersion":1,"boundaryVersion":1}"""))
         assert(listedNames(logPath) == listing)
         assert(ids.filter(SparkEnv.get.blockManager.getStatus(_).isEmpty).isEmpty)
         assert(readLogFile(new Path(logPath, f"${1}%020d.json")) == addFile)
       } finally {
         tryToCleanUpDeltaLog(logPath.toString)
       }
+  }
+
+  test("delta log cleanup releases the locks of partly read commits") {
+    val logPath = readerLogPath("cleanup_partly_read")
+    val protocol = Protocol(1, 2).json
+    val metadata = Metadata(schemaString = """{"type":"struct","fields":[]}""").json
+    val addFile = AddFile("file", Map.empty, 1L, 0L, dataChange = true).json + "\n"
+    // Like log construction, store one element per action, so compaction stops mid-block.
+    val contents = Seq(Seq(s"$protocol\n$metadata\n", addFile, addFile), Seq(addFile, addFile),
+      Seq(addFile, addFile))
+    val jsonPaths = contents.indices.map(version => new Path(logPath, f"$version%020d.json"))
+    val ids = jsonPaths.map(path => getDeltaSharingLogBlockId(path.toString))
+    val listingId = getDeltaSharingLogBlockId(logPath.toString)
+    val blockManager = SparkEnv.get.blockManager
+    try {
+      ids.zip(contents).foreach { case (id, lines) =>
+        assert(blockManager.putIterator(id, lines.iterator, StorageLevel.MEMORY_ONLY))
+      }
+      assert(blockManager.putIterator(listingId, jsonPaths.zip(contents).map {
+        case (path, lines) =>
+          DeltaSharingLogFileStatus(path.toString, lines.map(_.getBytes(UTF_8).length).sum, 7L)
+      }.iterator, StorageLevel.MEMORY_ONLY))
+
+      // Each round overwrites the boundary and removes older blocks, which would wait forever on
+      // a read lock that compaction leaked.
+      tryToCleanUpPreviousBlocks(logPath.toString, 1L, preserveProtocolAndMetadata = true)
+      assert(ids.filter(blockManager.getStatus(_).isDefined) == ids.tail)
+      tryToCleanUpPreviousBlocks(logPath.toString, 2L, preserveProtocolAndMetadata = true)
+      assert(ids.filter(blockManager.getStatus(_).isDefined) == Seq(ids(2)))
+      assert(readLogFile(jsonPaths(2)).split("\n").toSeq == Seq(protocol, metadata))
+    } finally {
+      tryToCleanUpDeltaLog(logPath.toString)
+    }
   }
 
   test("exists works ok") {
