@@ -430,6 +430,7 @@ object DeltaSourceMetadataEvolutionSupport extends Logging {
       snapshotAtSourceInit: SnapshotDescriptor,
       customMetadata: PersistedMetadata): SnapshotDescriptor = {
     new SnapshotDescriptor {
+      // TODO: Move the metadata overlay into SnapshotDescriptor to remove this DeltaLog dependency.
       val deltaLog: DeltaLog = snapshotAtSourceInit.deltaLog
       override val dataPath: Path = snapshotAtSourceInit.dataPath
       val logPath: Path = snapshotAtSourceInit.logPath
