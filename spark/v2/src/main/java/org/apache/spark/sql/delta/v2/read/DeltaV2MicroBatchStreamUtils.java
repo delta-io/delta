@@ -23,6 +23,7 @@ import org.apache.spark.sql.delta.DeltaErrors;
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset;
 import org.apache.spark.sql.delta.sources.IndexedFile;
 import org.apache.spark.sql.delta.storage.ClosableIterator;
+import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorCloseOps;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
@@ -199,5 +200,19 @@ final class DeltaV2MicroBatchStreamUtils {
     return endOffsetOpt.isPresent()
         && endOffsetOpt.get().reservoirVersion() == version
         && endOffsetOpt.get().index() == DeltaSourceOffset.BASE_INDEX();
+  }
+
+  /** Return CDC entries through the first schema change barrier without reading past it. */
+  static ClosableIterator<Tuple2<IndexedFile, CDCDataFile>>
+      stopCDCFileIteratorAtSchemaChangeBarrier(
+          ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> files) {
+    return new IteratorCloseOps<>(files)
+        .withClose(
+            iter -> {
+              var split =
+                  iter.span(
+                      entry -> entry._1().index() != DeltaSourceOffset.METADATA_CHANGE_INDEX());
+              return split._1().$plus$plus(() -> split._2().take(1));
+            });
   }
 }

@@ -17,13 +17,16 @@ package org.apache.spark.sql.delta.v2.read;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.Files;
 import java.sql.Timestamp;
@@ -35,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -42,6 +46,7 @@ import java.util.stream.Stream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.Path;
+import org.apache.spark.SparkThrowable;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.catalyst.InternalRow;
@@ -56,6 +61,7 @@ import org.apache.spark.sql.delta.*;
 import org.apache.spark.sql.delta.actions.Action;
 import org.apache.spark.sql.delta.actions.AddFile;
 import org.apache.spark.sql.delta.actions.FileAction;
+import org.apache.spark.sql.delta.actions.Metadata;
 import org.apache.spark.sql.delta.actions.Protocol;
 import org.apache.spark.sql.delta.actions.Protocol$;
 import org.apache.spark.sql.delta.amt.AMTTriggerMode;
@@ -81,11 +87,13 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import scala.Option;
 import scala.collection.JavaConverters;
 import scala.collection.immutable.Map$;
@@ -104,9 +112,16 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     return createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
   }
 
-  /** A stream on the given table manager, so that a test can spy on its log store. */
+  /** A stream on the given table manager, so that a test can spy on its reads. */
   private DeltaV2MicroBatchStream createTestStream(
       DeltaV2TableManager tableManager, Snapshot snapshot) {
+    return createTestStream(tableManager, snapshot, Option.empty());
+  }
+
+  private DeltaV2MicroBatchStream createTestStream(
+      DeltaV2TableManager tableManager,
+      Snapshot snapshot,
+      Option<DeltaSourceMetadataTrackingLog> metadataTrackingLog) {
     String snapshotPath = snapshot.dataPath().toString();
     return new DeltaV2MicroBatchStream(
         tableManager,
@@ -121,7 +136,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         new StructType(),
         new org.apache.spark.sql.sources.Filter[0],
         Map$.MODULE$.empty(),
-        Option.empty(),
+        metadataTrackingLog,
         snapshotPath + "/_checkpoint",
         DeltaV2QueryContext$.MODULE$.empty());
   }
@@ -3850,6 +3865,132 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     List<String> committedBatchColumns = Arrays.asList(e.readSchema().fieldNames());
     assertTrue(committedBatchColumns.contains("id") && !committedBatchColumns.contains("userId"));
     assertTrue(Arrays.asList(e.incompatibleSchema().fieldNames()).contains("userId"));
+  }
+
+  /** Both tracking-log write paths load the latest table id before writing an entry. */
+  @ParameterizedTest(name = "atBarrier={0}, failLookup={1}")
+  @CsvSource({"true, false", "false, false", "true, true", "false, true"})
+  void schemaLogEntryNamesTheLatestTableId(
+      boolean atBarrier, boolean failLookup, @TempDir File tempDir) throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "schema_log_table_id_" + System.nanoTime();
+    createEmptyTestTable(tablePath, tableName);
+    withSQLConf(
+        DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT().key(),
+        "0",
+        () -> {
+          PathBasedSnapshotManager manager =
+              new PathBasedSnapshotManager(
+                  tablePath, createKernelContext(spark.sessionState().newHadoopConf()));
+          Snapshot initial = manager.loadLatestSnapshot();
+          String checkpoint = initial.dataPath() + "/_checkpoint";
+          DeltaSourceMetadataTrackingLog log =
+              createTrackingLog(
+                  manager,
+                  new File(tempDir, "schema_tracking").getAbsolutePath(),
+                  checkpoint,
+                  Collections.emptyMap());
+          PersistedMetadata seed =
+              log.writeNewMetadata(
+                  PersistedMetadata.apply(
+                      initial.metadata().id(),
+                      initial.version(),
+                      initial.metadata(),
+                      initial.protocol(),
+                      checkpoint),
+                  false);
+          DeltaV2TableManager tableManager =
+              spy(
+                  DeltaV2TableManagerCache$.MODULE$.forTable(
+                      spark, tablePath, Collections.emptyMap(), Option.empty()));
+          DeltaV2MicroBatchStream stream =
+              createTestStream(tableManager, initial, Option.apply(log));
+          try {
+            spark.sql("ALTER TABLE " + tableName + " ADD COLUMNS (age INT)");
+            Metadata changed = stream.streamingBackend().getSnapshotAt(1L).metadata();
+            String replacementId = UUID.randomUUID().toString();
+            // Replace the table id at v2 after the stream has pinned v0 for reading.
+            Files.writeString(
+                new File(tempDir, "_delta_log/00000000000000000002.json").toPath(),
+                changed.json().replace(changed.id(), replacementId) + "\n");
+
+            long barrier = DeltaSourceOffset.METADATA_CHANGE_INDEX();
+            DeltaSourceOffset offset = DeltaSourceOffset.apply(changed.id(), 1L, barrier, false);
+            Executable writeEntry =
+                () -> {
+                  if (atBarrier) {
+                    stream.commit(offset);
+                  } else {
+                    stream.getSnapshotAt(2L);
+                  }
+                };
+            if (failLookup) {
+              IllegalStateException failure =
+                  new IllegalStateException("latest snapshot unavailable");
+              doThrow(failure).when(tableManager).loadLatestSnapshot(any(), eq(false));
+              assertSame(failure, assertThrows(IllegalStateException.class, writeEntry));
+              assertEquals(0L, log.getCurrentTrackedSeqNum());
+              assertEquals(seed, log.getLatestMetadata().get());
+            } else {
+              DeltaRuntimeException error = assertThrows(DeltaRuntimeException.class, writeEntry);
+              String config =
+                  ScalaUtils.toJavaMap(changed.configuration()).entrySet().stream()
+                      .map(entry -> entry.getKey() + ":" + entry.getValue())
+                      .collect(Collectors.joining(", "));
+              checkError(
+                  error,
+                  "DELTA_STREAMING_METADATA_EVOLUTION",
+                  "22000",
+                  Map.of(
+                      "schema", changed.schema().treeString(),
+                      "config", config,
+                      "protocol", initial.protocol().simpleString()));
+              assertEquals(replacementId, log.getCurrentTrackedMetadata().get().tableId());
+            }
+          } finally {
+            stream.stop();
+          }
+        });
+  }
+
+  @ParameterizedTest(name = "plannedEndVersion={0}")
+  @ValueSource(booleans = {false, true})
+  void logInitializationTranslatesAMissingStartSnapshotFile(
+      boolean plannedEndVersion, @TempDir File tempDir) {
+    String tablePath = tempDir.getAbsolutePath();
+    createEmptyTestTable(tablePath, "missing_start_snapshot_" + System.nanoTime());
+    // Inject a raw file error at the backend boundary, after the stream captures its snapshot.
+    DeltaV2TableManager manager =
+        spy(
+            DeltaV2TableManagerCache$.MODULE$.forTable(
+                spark, tablePath, Collections.emptyMap(), Option.empty()));
+    Snapshot snapshot = manager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
+    DeltaV2MicroBatchStream stream = createTestStream(manager, snapshot);
+    FileNotFoundException missing = new FileNotFoundException("missing commit file");
+    doAnswer(
+            invocation -> {
+              throw missing;
+            })
+        .when(manager)
+        .loadSnapshotAt(eq(0L), any());
+    try {
+      Option<Object> endVersion = plannedEndVersion ? Option.apply(0L) : Option.empty();
+      DeltaFileNotFoundException error =
+          assertThrows(
+              DeltaFileNotFoundException.class,
+              () -> stream.initializeMetadataTrackingAndExitStream(0L, endVersion, false));
+      checkError(error, "DELTA_LOG_FILE_NOT_FOUND_FOR_STREAMING_SOURCE", "42K03", Map.of());
+      assertSame(missing, error.getCause());
+    } finally {
+      stream.stop();
+    }
+  }
+
+  private static void checkError(
+      SparkThrowable error, String condition, String sqlState, Map<String, String> parameters) {
+    assertEquals(condition, error.getCondition());
+    assertEquals(sqlState, error.getSqlState());
+    assertEquals(parameters, error.getMessageParameters());
   }
 
   /**

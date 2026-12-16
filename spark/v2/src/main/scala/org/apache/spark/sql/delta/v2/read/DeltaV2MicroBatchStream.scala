@@ -45,7 +45,7 @@ import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.sources.DeltaSource
-import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.collectMetadataActions
+import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.{buildReadSnapshotDescriptor, collectMetadataActions}
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset
 import org.apache.spark.sql.delta.sources.DeltaSourceOffsetLogic
@@ -53,7 +53,6 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.sources.DeltaStreamingBackend
 import org.apache.spark.sql.delta.sources.DeltaStreamUtils
 import org.apache.spark.sql.delta.sources.IndexedFile
-import org.apache.spark.sql.delta.sources.PersistedMetadata
 import org.apache.spark.sql.delta.storage.ClosableIterator
 import org.apache.spark.sql.delta.storage.ClosableIterator.ClosableWrapper
 import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorCloseOps
@@ -103,7 +102,7 @@ private[read] class DeltaV2MicroBatchStream(
       inputDataFilters: Array[Filter],
       scalaOptions: scala.collection.immutable.Map[String, String],
       override protected val metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog],
-      metadataPath: String,
+      override protected val metadataPath: String,
       originalStreamingQueryContext: DeltaV2QueryContext)
     extends MicroBatchStream
         with SupportsAdmissionControl
@@ -176,17 +175,15 @@ private[read] class DeltaV2MicroBatchStream(
 
   // The effective descriptor for reading, mirroring v1's readSnapshotDescriptor. When schema
   // tracking has a persisted entry, layer it onto the source-init descriptor so
-  // the read schema/protocol/config reflect the evolved state. The merged entry has already
-  // been written to the durable schema log during analysis (by DeltaV2Table's call to
-  // getPersistedMetadataForMicroBatchStream with mergeConsecutiveSchemaChanges=true), so
-  // reading it back from the log here yields the same value V1 obtains.
-  override protected val readSnapshotDescriptor: SnapshotDescriptor = {
-    val persistedMetadataAtSourceInit: Option[PersistedMetadata] =
-        if (metadataTrackingLog.isDefined) metadataTrackingLog.get.getCurrentTrackedMetadata
-        else Option.empty
+  // the read schema/protocol/config reflect the evolved state. When mergeConsecutiveSchemaChanges
+  // is enabled, DeltaV2Table's call to getPersistedMetadataForMicroBatchStream writes any merged
+  // entry to the durable schema log during analysis. Reading it back here yields the same value
+  // V1 obtains.
+  // Lazy: DeltaSourceOffsetLogic reads it while the trait is initialized, before this class body.
+  override protected lazy val readSnapshotDescriptor: SnapshotDescriptor = {
     Objects.requireNonNull(
         if (persistedMetadataAtSourceInit.isDefined) {
-          MetadataEvolutionHandler.buildReadSnapshotDescriptorFromPersistedMetadata(
+          buildReadSnapshotDescriptor(
               snapshotAtSourceInit, persistedMetadataAtSourceInit.get)
         } else snapshotAtSourceInit,
         "readSnapshotDescriptor is null")
@@ -234,38 +231,6 @@ private[read] class DeltaV2MicroBatchStream(
             spark, isStreamingFromColumnMappingTable, isTypeWideningSupportedInProtocol),
         "schemaReadOptions is null")
   }
-  /** Handler for non-additive schema evolution (rename/drop/type widening). */
-  private val metadataEvolutionHandler: MetadataEvolutionHandler =
-      new MetadataEvolutionHandler(
-          spark,
-          tableId,
-          streamingBackend,
-          options,
-          schemaReadOptions,
-          metadataTrackingLog,
-          readSnapshotDescriptor,
-          metadataPath)
-
-  override protected def initializeMetadataTrackingAndExitStream(
-      batchStartVersion: Long,
-      batchEndVersionOpt: Option[Long],
-      alwaysFailUponLogInitialized: Boolean): Unit = {
-    metadataEvolutionHandler.initializeMetadataTrackingAndExitStream(
-        batchStartVersion, batchEndVersionOpt.map(Long.box).orNull, alwaysFailUponLogInitialized)
-  }
-
-  override protected def getNextOffsetFromPreviousOffsetIfPendingSchemaChange(
-      previousOffset: DeltaSourceOffset): Option[DeltaSourceOffset] =
-      ScalaUtils.toScalaOption(
-          metadataEvolutionHandler.getNextOffsetFromPreviousOffsetIfPendingSchemaChange(
-              previousOffset))
-
-  override protected def getMetadataOrProtocolChangeIndexedFileIterator(
-      metadataChangeOpt: Option[Metadata],
-      protocolChangeOpt: Option[Protocol],
-      version: Long): ClosableIterator[IndexedFile] =
-      metadataEvolutionHandler.getMetadataOrProtocolChangeIndexedFileIterator(
-          metadataChangeOpt.orNull, protocolChangeOpt.orNull, version)
 
   locally {
     val shouldValidateSchemaOnRestart: Boolean =
@@ -273,8 +238,8 @@ private[read] class DeltaV2MicroBatchStream(
             .sessionState
             .conf
             .getConf(DeltaSQLConf.STREAMING_SCHEMA_VALIDATION_ON_RESTART)
-    // When schema tracking is enabled, the MetadataEvolutionHandler manages schema changes via
-    // the schema log; the analysis-vs-snapshot mismatch this check guards against is expected on
+    // With schema tracking enabled, DeltaSourceMetadataEvolutionSupport manages schema changes via
+    // the schema log. The analysis-vs-snapshot mismatch this check guards against is expected on
     // restart and is surfaced via the schema-log evolution exception instead.
     if (shouldValidateSchemaOnRestart && !trackingMetadataChange) {
       validateSchemaCompatibilityOnStartup(dataSchema, partitionSchema, readSchemaAtSourceInit)
@@ -382,11 +347,10 @@ private[read] class DeltaV2MicroBatchStream(
     } else {
       startVersionForMetadataLogInit = previousOffset.reservoirVersion
     }
+    // getMetadataTrackingLogForMicroBatchStream creates V2 logs with initMetadataLogEagerly set
+    // to true, so an empty V2 log can be initialized here on restart.
     if (readyToInitializeMetadataTrackingEagerly) {
-      metadataEvolutionHandler.initializeMetadataTrackingAndExitStream(
-          startVersionForMetadataLogInit,
-          /* batchEndVersion= */ null,
-          /* alwaysFailUponLogInitialized= */ false)
+      initializeMetadataTrackingAndExitStream(startVersionForMetadataLogInit)
     }
     checkReadIncompatibleSchemaChangeOnStreamStartOnce(
         startVersionForMetadataLogInit, batchEndVersionOpt = None)
@@ -525,7 +489,7 @@ private[read] class DeltaV2MicroBatchStream(
       // Release snapshot resources after initial snapshot processing has completed.
       cleanUpSnapshotResources()
     }
-    metadataEvolutionHandler.updateMetadataTrackingLogAndFailTheStreamIfNeeded(offset)
+    updateMetadataTrackingLogAndFailTheStreamIfNeeded(offset)
   }
 
   override def stop(): Unit = {
@@ -596,10 +560,8 @@ private[read] class DeltaV2MicroBatchStream(
             ScalaUtils.toScalaOption(limits)
         )
 
-    // Stop before any schema change barrier if detected.
-    // Mirrors v1's stopIndexedFileIteratorAtSchemaChangeBarrier call in
-    // getFileChangesWithRateLimit.
-    metadataEvolutionHandler.stopIndexedFileIteratorAtSchemaChangeBarrier(changes)
+    // Stop at the first schema change barrier, including the barrier in the returned iterator.
+    stopIndexedFileIteratorAtSchemaChangeBarrier(changes)
       .withClose(_.map { file =>
         checkDeletionVectorsReadable(file, cdcFile = null)
         file
@@ -688,12 +650,11 @@ private[read] class DeltaV2MicroBatchStream(
     // Start boundary already applied above (before admission). Only apply end boundary here.
     result = applyEndBoundaryFiltering(result, endOffset, _._1)
 
-    // Stop before any schema change barrier if detected. V1's wrap is in
-    // DeltaSource.getFileChangesWithRateLimit, shared by CDC and non-CDC; V2 applies it inside
-    // this CDC-specific method because both planInputPartitions and the outer
-    // getFileChangesWithRateLimit reach the CDC iterator through here.
-    metadataEvolutionHandler.stopIndexedFileIteratorAtSchemaChangeBarrier(
-      result, (file: (IndexedFile, CDCDataFile)) => file._1)
+    // Stop at the first schema change barrier, including the barrier in the returned iterator.
+    // V1 applies this in DeltaSource.getFileChangesWithRateLimit for both CDC and non-CDC reads.
+    // V2 applies it here because both planInputPartitions and the outer getFileChangesWithRateLimit
+    // reach the CDC iterator through this method.
+    stopCDCFileIteratorAtSchemaChangeBarrier(result)
   }
 
   /**
@@ -806,10 +767,7 @@ private[read] class DeltaV2MicroBatchStream(
 
     // For eager initialization, we initialize the log right now.
     if (readyToInitializeMetadataTrackingEagerly) {
-      metadataEvolutionHandler.initializeMetadataTrackingAndExitStream(
-          startVersion,
-          endVersionForMetadataLogInit,
-          /* alwaysFailUponLogInitialized= */ false)
+      initializeMetadataTrackingAndExitStream(startVersion, Some(endVersionForMetadataLogInit))
     }
 
     // Check for column mapping + streaming incompatible schema changes
@@ -841,8 +799,8 @@ private[read] class DeltaV2MicroBatchStream(
    */
   override protected def checkReadIncompatibleSchemaChangeOnStreamStartOnce(
       batchStartVersion: Long, batchEndVersionOpt: Option[Long]): Unit = {
-    // When schema tracking is enabled, the MetadataEvolutionHandler manages schema changes
-    // through the barrier protocol - skip the traditional compatibility check.
+    // With schema tracking enabled, DeltaSourceMetadataEvolutionSupport handles schema changes
+    // through the barrier protocol, so skip the traditional compatibility check.
     if (trackingMetadataChange) return
 
     if (hasCheckedReadIncompatibleSchemaChangesOnStreamStart) return
@@ -923,12 +881,12 @@ private[read] class DeltaV2MicroBatchStream(
       // a tracked schema, and reinitialize the log if needed.
       if (trackingMetadataChange
           && snapshot.version >= readSnapshotDescriptor.version) {
-        metadataEvolutionHandler.updateMetadataTrackingLogAndFailTheStreamIfNeeded(
-            snapshot.metadata,
-            snapshot.protocol,
+        updateMetadataTrackingLogAndFailTheStreamIfNeeded(
+            Some(snapshot.metadata),
+            Some(snapshot.protocol),
             snapshot.version,
             // The new schema should replace the previous initialized schema for initial snapshot
-            /* replace= */ true)
+            replace = true)
       }
 
       // The V2 snapshot collects its files on the driver, so the stream bounds their number. The
@@ -1077,8 +1035,8 @@ private[read] class DeltaV2MicroBatchStream(
     // V1 injects in DeltaSourceCDCSupport.filterAndIndexDeltaLogs and short-circuits in
     // IndexedChangeFileSeq.filterFiles; V2 does both here.
     val barrierResult = Using.resource(
-        metadataEvolutionHandler.getMetadataOrProtocolChangeIndexedFileIterator(
-            metadataAction, protocolAction, version)) { barrierIter =>
+        getMetadataOrProtocolChangeIndexedFileIterator(
+            Option(metadataAction), Option(protocolAction), version)) { barrierIter =>
       if (barrierIter.hasNext) {
         val result: List[(IndexedFile, CDCDataFile)] = new ArrayList[(IndexedFile, CDCDataFile)]()
         result.add((barrierIter.next(), null))
