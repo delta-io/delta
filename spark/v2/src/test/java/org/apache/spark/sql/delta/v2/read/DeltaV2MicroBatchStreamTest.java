@@ -140,7 +140,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         spy(
             DeltaV2TableManagerCache$.MODULE$.forTable(
                 spark, tablePath, Collections.emptyMap(), Option.empty()));
-    Snapshot snapshot = tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty());
+    Snapshot snapshot =
+        tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
     String snapshotPath = snapshot.dataPath().toString();
     DeltaV2MicroBatchStream stream = createTestStream(tableManager, snapshot);
     Protocol protocol;
@@ -231,7 +232,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         spy(
             DeltaV2TableManagerCache$.MODULE$.forTable(
                 spark, tablePath, Collections.emptyMap(), Option.empty()));
-    Snapshot snapshot = tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty());
+    Snapshot snapshot =
+        tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
     DeltaV2MicroBatchStream stream = createTestStream(tableManager, snapshot);
     long firstVersion = snapshot.version() + 1;
     long lastVersion = firstVersion + 1;

@@ -800,7 +800,7 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "_delta_log/_sidecars/ once a kind exceeds its inline threshold. Readers always read " +
         "such sidecars, whatever the value of this flag.")
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD =
     buildConf("amt.nonContentSidecar.txnThreshold")
@@ -838,6 +838,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "background thread while it writes the content manifest tree, and waits for both " +
         "before it builds the checkpoint. When disabled, the sidecars are written after the " +
         "content manifest tree. The checkpoint is the same either way.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val AMT_NON_CONTENT_SIDECAR_PARALLEL_READ_ENABLED =
+    buildConf("amt.nonContentSidecar.parallelRead.enabled")
+      .internal()
+      .doc("When enabled, an incremental AMT manifest commit reads the non-content sidecars of " +
+        "the previous AMT checkpoint that it does not reuse on a background thread while it " +
+        "reads the root manifest of the previous AMT, and waits for both before it replays " +
+        "them. When disabled, the sidecars are read after the root manifest. The checkpoint is " +
+        "the same either way.")
       .booleanConf
       .createWithDefault(true)
 
@@ -2751,6 +2762,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
     .intConf
     .createWithDefault(1000000)
 
+  val DELTA_UNIFORM_V1_SAVE_AS_TABLE_OVERWRITE_SKIP_WRITER_CONFIG_CHECK_ENABLED =
+    buildConf("uniform.v1SaveAsTableOverwrite.skipWriterConfigCheck.enabled")
+      .internal()
+      .doc("When true, a DataFrameWriter V1 saveAsTable overwrite of an existing table does " +
+        "not check the writer's table properties for UniForm and IcebergCompat before the " +
+        "write, because the overwrite does not commit them. The commit still checks the " +
+        "metadata it writes. When false, the check runs before the write on the snapshot's " +
+        "properties merged with the writer's.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_OPTIMIZE_MIN_FILE_SIZE =
     buildConf("optimize.minFileSize")
         .internal()
@@ -2906,6 +2928,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "finite max could otherwise hide a NaN value and make data skipping wrongly skip files " +
         "that contain one. Stats from parquet-mr (Spark) are kept, since parquet-mr records NaN " +
         "as the max when present.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val DELTA_COLLECT_STATS_UNSIGNED_INT_FOOTER_FIX_ENABLED =
+    buildConf("collectStats.unsignedIntFooterStatsFix.enabled")
+      .internal()
+      .doc("When true, Parquet footer stats collection reads the min/max of unsigned Parquet " +
+        "integers as unsigned. When false, they are read as signed, which can write wrong " +
+        "min/max stats.")
       .booleanConf
       .createWithDefault(true)
 

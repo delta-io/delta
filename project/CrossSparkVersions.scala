@@ -147,7 +147,7 @@ import Unidoc._
  * - Spark-dependent modules are built for each Spark version
  *
  * For manual testing during development:
- *   build/sbt publishM2  # Publishes delta-spark_4.2_2.13 (default, with suffix)
+ *   build/sbt publishM2  # Publishes delta-spark_4.3_2.13 (default, with suffix)
  *
  * For manual release testing:
  *   build/sbt -DskipSparkSuffix=true publishM2  # Without suffix (backward compat)
@@ -195,7 +195,7 @@ import Unidoc._
  *   Example:
  *     build/sbt exportSparkVersionsJson
  *     # Generates: target/spark-versions.json
- *     # Output: [{"fullVersion": "4.1.0", ...}, ..., {"fullVersion": "4.2.0", "isDefault": true, ...}]
+ *     # Output: [{"fullVersion": "4.1.0", ...}, ..., {"fullVersion": "4.3.0", "isDefault": true, ...}]
  *
  *   Use with Python utilities to extract specific fields:
  *     python3 project/scripts/get_spark_version_info.py --all-spark-versions
@@ -329,7 +329,7 @@ object SparkVersionSpec {
   )
 
   /** Default Spark version */
-  val DEFAULT = spark42
+  val DEFAULT = spark43
 
   /** Spark master branch version (optional). Release branches should not build against master */
   val MASTER: Option[SparkVersionSpec] = None

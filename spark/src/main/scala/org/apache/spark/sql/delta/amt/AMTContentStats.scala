@@ -68,8 +68,11 @@ private[amt] object AMTContentStats extends DeltaLogging {
    * and each statistic within it sits at a fixed offset from that base. See
    * https://iceberg.apache.org/spec/#content-stats.
    */
-  private val STATS_ID_START: Long = 10000L
-  private val STATS_IDS_PER_FIELD: Long = 200L
+  private[amt] val STATS_ID_START: Long = 10000L
+  private[amt] val STATS_IDS_PER_FIELD: Long = 200L
+
+  // Exclusive end of the reserved stats ID range: https://iceberg.apache.org/spec/#content-stats.
+  private[amt] val STATS_ID_END_EXCLUSIVE: Long = 200000000L
 
   /**
    * Per-statistic offsets from a sub-struct's base id, as defined by the Iceberg V4 spec
@@ -341,14 +344,17 @@ private[amt] object AMTContentStats extends DeltaLogging {
     } else {
       // Delta's stats schema of the manifests' own metadata, so that every persisted statistic is
       // matched; `to_json` leaves out the null ones, as Delta writes no stats it does not have.
-      val encoded = to_json(parsedStats(stats, stats.statsSchema, omitMissing = true))
+      val fields = parsedStatsFields(stats, stats.statsSchema, omitMissing = true)
+      val encoded = to_json(struct(fields.map { case (field, value) =>
+        value.as(field.name)
+      }: _*))
       when(col(CONTENT_STATS_FIELD).isNull, lit(null).cast(StringType)).otherwise(encoded)
     }
   }
 
   /**
-   * The persisted stats of an entry row as Delta's parsed stats struct of type `statsSchema`, built
-   * out of plain field accesses into the typed `content_stats` struct.
+   * The fields of Delta's parsed stats struct of type `statsSchema`, built out of plain field
+   * accesses into the typed `content_stats` struct.
    *
    * Statistics are matched by their physical path, so `statsSchema` may come from newer metadata
    * than `stats` describes: statistics `content_stats` lacks, or that AMT does not persist (e.g.
@@ -363,10 +369,10 @@ private[amt] object AMTContentStats extends DeltaLogging {
    *                    the `minValues` of columns AMT keeps no bounds for, is null rather than a
    *                    struct of nulls, so that `to_json` leaves it out
    */
-  private def parsedStats(
+  private def parsedStatsFields(
       stats: StatisticsCollection,
       statsSchema: StructType,
-      omitMissing: Boolean): Column = {
+      omitMissing: Boolean): Seq[(StructField, Column)] = {
     val columns = statsColumns(stats.statCollectionPhysicalSchema)
     // With no per-column stats, `content_stats` is dropped from the persisted schema.
     val typedStatsOpt = if (columns.isEmpty) None else Some(col(CONTENT_STATS_FIELD))
@@ -413,12 +419,12 @@ private[amt] object AMTContentStats extends DeltaLogging {
         None
       } else {
         Some(struct(values.map { case (field, value) =>
-          value.getOrElse(lit(null).cast(field.dataType)).as(field.name)
+          value.getOrElse(lit(null).cast(field.dataType)).as(field.name, field.metadata)
         }: _*))
       }
     }
 
-    struct(statsSchema.fields.toIndexedSeq.map { field =>
+    statsSchema.fields.toIndexedSeq.map { field =>
       val value = (field.name, field.dataType) match {
         case (DeltaStatistics.NUM_RECORDS, dataType) => col("record_count").cast(dataType)
         case (DeltaStatistics.MIN, schema: StructType) =>
@@ -435,11 +441,11 @@ private[amt] object AMTContentStats extends DeltaLogging {
             check = false,
             name = "amt.unmappedStatistic",
             msg = "The Delta statistic " + name + " is not mapped to AMT content stats; map it " +
-              "in AMTContentStats.parsedStats.")
+              "in AMTContentStats.parsedStatsFields.")
           lit(null).cast(dataType)
       }
-      value.as(field.name)
-    }: _*)
+      field -> value
+    }
   }
 
   /**

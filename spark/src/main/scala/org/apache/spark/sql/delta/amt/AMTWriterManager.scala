@@ -188,7 +188,9 @@ case class SingleAMTWriteMetrics(
     trigger: String,
     // Whether the tree was built incrementally (true) or fully re-materialized (false).
     incremental: Boolean,
-    // Wall-clock time to materialize the manifest tree, in milliseconds.
+    // Wall-clock time of the whole AMT write, in milliseconds: the content manifest tree write
+    // and the non-content sidecar write (or, with the parallel sidecar write, the wait for it),
+    // for both full and incremental writes.
     materializeDurationMs: Long,
     // Size of the root manifest file, in bytes.
     contentRootSizeInBytes: Long,
@@ -245,8 +247,8 @@ case class SingleAMTWriteMetrics(
     // Total size of the non-content sidecars referenced by the new checkpoint, in bytes.
     nonContentSidecarSizeInBytes: Long = 0L,
     // Wall-clock time to split the non-content state into inline entries and sidecars and to
-    // write those sidecars, in milliseconds. With the parallel sidecar write it overlaps
-    // materializeDurationMs.
+    // write those sidecars, in milliseconds. It is part of materializeDurationMs; with the
+    // parallel sidecar write it overlaps the content tree write.
     sidecarWriteDurationMs: Long = 0L) {
 
   /**
@@ -346,7 +348,8 @@ case class IncrementalAMTWriteMetrics(
     numLeavesModifiedStatus: Int = 0,
     numLeavesDeletedStatus: Int = 0,
     numStaleDeletedLeavesDropped: Int = 0,
-    numRootEntriesCopiedUndecoded: Int = 0)
+    numRootEntriesCopiedUndecoded: Int = 0,
+    numRootEntriesSpilledUndecoded: Int = 0)
 
 /**
  * The outcome of an AMT write for a single commit attempt.

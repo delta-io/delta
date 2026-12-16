@@ -219,6 +219,28 @@ public class DeltaV2ScanBuilderTest extends DeltaV2TestBase {
         });
   }
 
+  @Test
+  public void testBatchScanFailsLikeV1OnFeatureMismatch(@TempDir File tempDir) throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String tableName = "scan_builder_feature_mismatch_test";
+    withTable(
+        new String[] {tableName},
+        () -> {
+          createEmptyTestTable(path, tableName);
+          StructType schema =
+              DataTypes.createStructType(
+                  new StructField[] {
+                    DataTypes.createStructField("id", DataTypes.IntegerType, true),
+                    DataTypes.createStructField("name", DataTypes.StringType, true)
+                  });
+
+          // Loading the V2 snapshot for the scan runs V1's feature-match check.
+          assertFailsLikeV1OnFeatureMismatch(
+              tempDir,
+              () -> newScanBuilder(tableName, path, schema, new StructType(), schema).build());
+        });
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"INFO", "DEBUG"})
   public void testScanDiagnosticsPreserveDeferredFileSelection(String level, @TempDir File tempDir)
