@@ -746,8 +746,7 @@ private[read] class DeltaV2MicroBatchStream(
       }
     }
     if (!CDCReader.isCDCEnabledOnTable(startSnapshot.metadata, spark)) {
-      throw new RuntimeException(
-          DeltaErrors.changeDataNotRecordedException(startVersion, startVersion, startVersion))
+      throw DeltaErrors.changeDataNotRecordedException(startVersion, startVersion, startVersion)
     }
     cdfEnabledOnStreamStartValidated = true
   }
@@ -860,7 +859,6 @@ private[read] class DeltaV2MicroBatchStream(
         && schemaReadOptions.isStreamingFromColumnMappingTable
         && (err != null)) {
       throw DeltaErrors.failedToGetSnapshotDuringColumnMappingStreamingReadCheck(err)
-          .asInstanceOf[RuntimeException]
     }
 
     // Perform schema check if we need to, considering all escape flags.
@@ -1044,11 +1042,10 @@ private[read] class DeltaV2MicroBatchStream(
                     endOffsetOpt,
                     /* verifyMetadataAction= */ !trackingMetadataChange)
             if (!CDCReader.isCDCEnabledOnTable(metadataAction, spark)) {
-              throw new RuntimeException(
-                  DeltaErrors.changeDataNotRecordedException(
-                      version,
-                      startVersion,
-                      endOffsetOpt.map[java.lang.Long](_.reservoirVersion).orElse(version)))
+              throw DeltaErrors.changeDataNotRecordedException(
+                  version,
+                  startVersion,
+                  endOffsetOpt.map[java.lang.Long](_.reservoirVersion).orElse(version))
             }
           case protocol: Protocol =>
             Protocol.protocolRead(spark, protocol, tablePath, readSnapshotDescriptor)

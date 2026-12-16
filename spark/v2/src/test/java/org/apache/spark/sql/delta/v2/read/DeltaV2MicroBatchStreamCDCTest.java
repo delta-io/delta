@@ -94,9 +94,9 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     DeltaV2MicroBatchStream stream =
         createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
 
-    RuntimeException exception =
+    AnalysisException exception =
         assertThrows(
-            RuntimeException.class,
+            AnalysisException.class,
             () -> {
               try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
                   stream.getFileChangesWithRateLimitForCDC(
@@ -108,12 +108,9 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
                 while (iter.hasNext()) iter.next();
               }
             });
-    Throwable cause = exception.getCause() != null ? exception.getCause() : exception;
-    assertInstanceOf(AnalysisException.class, cause);
-    AnalysisException analysisException = (AnalysisException) cause;
     assertEquals(
         "DELTA_MISSING_CHANGE_DATA",
-        analysisException.getErrorClass(),
+        exception.getErrorClass(),
         "Expected DELTA_MISSING_CHANGE_DATA error class");
   }
 
@@ -155,11 +152,9 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
 
     // Init snapshot has CDF=on (v3), but startVersion=0 had CDF=off. The check must use the
     // metadata at startVersion, not at source-init time.
-    RuntimeException exception =
-        assertThrows(RuntimeException.class, () -> stream.validateCDFEnabledOnTable(0L));
-    Throwable cause = exception.getCause() != null ? exception.getCause() : exception;
-    assertInstanceOf(AnalysisException.class, cause);
-    assertEquals("DELTA_MISSING_CHANGE_DATA", ((AnalysisException) cause).getErrorClass());
+    AnalysisException exception =
+        assertThrows(AnalysisException.class, () -> stream.validateCDFEnabledOnTable(0L));
+    assertEquals("DELTA_MISSING_CHANGE_DATA", exception.getErrorClass());
   }
 
   @Test
