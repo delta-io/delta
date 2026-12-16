@@ -3138,13 +3138,29 @@ trait OptimisticTransactionImpl extends TransactionHelper
           currentTransactionInfo.copy(actions = actionsWithSnapshotIds)
         }
     }
+    // A writer that read before the AMT enablement commit built its CommitInfo without
+    // `dataChange`, which every AMT commit carries.
+    val transactionInfoWithDataChange: CurrentTransactionInfo =
+      transactionInfoWithSnapshotIds.commitInfo match {
+        case Some(commitInfo) if commitInfo.dataChange.isEmpty =>
+          CommitInfo.dataChangeForCommitInfo(
+            transactionInfoWithSnapshotIds.actions,
+            transactionInfoWithSnapshotIds.metadata,
+            transactionInfoWithSnapshotIds.protocol,
+            spark) match {
+            case dataChange @ Some(_) => transactionInfoWithSnapshotIds.copy(
+              commitInfo = Some(commitInfo.copy(dataChange = dataChange)))
+            case None => transactionInfoWithSnapshotIds
+          }
+        case _ => transactionInfoWithSnapshotIds
+      }
     val isDowngrading = AMTUtils.amtState(
       currentTransactionInfo.metadata, currentTransactionInfo.protocol) == AMTUtils.Downgrading
     val transactionInfoToWrite = if (isDowngrading) {
-      transactionInfoWithSnapshotIds.copy(actions = transactionInfoWithSnapshotIds.actions
+      transactionInfoWithDataChange.copy(actions = transactionInfoWithDataChange.actions
         .map(AMTDowngrade.toNonAMTForm(_, deltaLog.dataPath)))
     } else {
-      transactionInfoWithSnapshotIds
+      transactionInfoWithDataChange
     }
     val amtWriteResultOpt = amtWriterManager.writeAMT(
       nextAttemptVersion = attemptVersion,

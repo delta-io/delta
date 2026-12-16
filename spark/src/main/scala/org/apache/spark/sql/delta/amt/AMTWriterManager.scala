@@ -931,7 +931,10 @@ class AMTWriterManager(
     pendingBackRefRebaseMetrics =
       BackRefRebaseMetrics(SKIP_REASON_NO_NEW_TREE)
     val actions = currentTransactionInfo.actions
-    if (!AMTUtils.amtEnabled(readSnapshot, isPreviewCompatible = true)) {
+    if (!AMTUtils.amtEnabled(
+        currentTransactionInfo.metadata,
+        currentTransactionInfo.protocol,
+        isPreviewCompatible = true)) {
       return currentTransactionInfo
     }
     if (!winningCommitInstalledNewAMTTree(currentTransactionInfo)) {
