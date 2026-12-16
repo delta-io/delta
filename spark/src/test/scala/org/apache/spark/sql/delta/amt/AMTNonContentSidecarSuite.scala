@@ -22,7 +22,7 @@ import java.util.UUID
 
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions, UsageRecord}
 import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CommitStats, DeltaConfigs, DeltaIllegalStateException, DeltaLog, DeltaOperations, DeltaTestUtils, Snapshot, TableFeature, VersionChecksum}
-import org.apache.spark.sql.delta.actions.{Action, Checkpoint, DomainMetadata, SetTransaction, SidecarFile, SidecarType, SingleAction}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, Checkpoint, DomainMetadata, SetTransaction, SidecarFile, SidecarType, SingleAction}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 
@@ -313,6 +313,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       val file = new File(sidecarDir, sidecar.path)
       assert(file.isFile, s"missing sidecar ${sidecar.path}")
       assert(file.length() == sidecar.sizeInBytes)
+      // The file holds exactly one top-level column, the one named by the sidecar type.
+      assert(spark.read.parquet(file.getAbsolutePath).schema.fieldNames.toSeq ==
+        Seq(AMTNonContentSidecars.singleActionColumnName(sidecarType)), sidecar.path)
     }
     // Each sidecar is read on its own, so the keys come back in reference order.
     val keys = sidecars.flatMap { sidecar =>
@@ -1494,6 +1497,38 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       assert(loadTxns(deltaLog, withUntagged).toSet == (1 to 5).map(txn(_)).toSet)
       assert(AMTNonContentSidecarReader.readTxnSidecars(deltaLog, withUntagged.sidecars).toSet ==
         (1 to 5).map(txn(_)).toSet)
+    }
+  }
+
+  test("only the column of the sidecar type is read") {
+    withTestTable("amt_sidecar_foreign_columns") {
+      val name = "amt_sidecar_foreign_columns"
+      commit(name, txns = (1 to 3).map(txn(_)))
+      checkpoint(name, incremental = false)
+      val deltaLog = deltaLogForName(name)
+      val original = deltaLog.update()
+      // A txn sidecar from another writer whose rows also carry a populated add column.
+      val foreignAdd = AddFile(
+        path = "foreign.parquet",
+        partitionValues = Map.empty,
+        size = 1L,
+        modificationTime = 1L,
+        dataChange = true)
+      val foreign = writeSidecar(deltaLog, SidecarType.Type.Txn,
+        (1 to 3).map(i => SingleAction(txn = txn(i), add = foreignAdd)))()
+      val edited = withEditedCheckpoint(original) { cp =>
+        rebuilt(cp, txns = Nil, cp.domainMetadata, Seq(foreign))
+      }
+      assert(edited.setTransactions.toSet == (1 to 3).map(txn(_)).toSet)
+      assert(edited.allFiles.collect().map(_.path).toSet ==
+        original.allFiles.collect().map(_.path).toSet)
+      assert(!edited.allFiles.collect().exists(_.path.contains("foreign.parquet")))
+      val sidecarActions = AMTNonContentSidecarReader
+        .loadSidecarActions(deltaLog, amtProvider(edited).get.checkpointAction)
+        .getOrElse(fail("expected sidecar actions"))
+        .collect()
+      assert(sidecarActions.map(_.txn).toSet == (1 to 3).map(txn(_)).toSet)
+      assert(sidecarActions.forall(_.add == null), "the add column of the sidecar is not read")
     }
   }
 
