@@ -54,12 +54,6 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
    */
   protected def snapshotAtSourceInit: SnapshotDescriptor
 
-  /**
-   * The snapshot that the source reads with: [[snapshotAtSourceInit]] with the metadata from the
-   * metadata tracking log, if the stream has one.
-   */
-  protected def readSnapshotDescriptor: SnapshotDescriptor
-
   /** The Delta log operations that the source uses to read the table. */
   protected def streamingBackend: DeltaStreamingBackend
 
@@ -128,16 +122,22 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
 
   /**
    * The persisted schema from the schema log that must be used to read data files in this Delta
-   * streaming source. Keep it above [[readProtocolAtSourceInit]]: a source's lazy
-   * [[readSnapshotDescriptor]] can read it, and the trait sets the vals in declaration order.
+   * streaming source. Analysis may already have written a merged entry for consecutive schema
+   * changes.
    */
   protected val persistedMetadataAtSourceInit: Option[PersistedMetadata] =
     metadataTrackingLog.flatMap(_.getCurrentTrackedMetadata)
 
   /**
-   * The protocol that the source reads with. It is set while this trait is initialized, so a
-   * source must not define [[readSnapshotDescriptor]] as a strict `val` in its class body.
+   * The snapshot that the source reads with, using the tracked metadata when available.
    */
+  protected final val readSnapshotDescriptor: SnapshotDescriptor =
+    persistedMetadataAtSourceInit
+      .map(DeltaSourceMetadataEvolutionSupport.buildReadSnapshotDescriptor(
+        snapshotAtSourceInit, _))
+      .getOrElse(snapshotAtSourceInit)
+
+  /** The protocol that the source reads with. */
   protected val readProtocolAtSourceInit: Protocol = readSnapshotDescriptor.protocol
 
   /**

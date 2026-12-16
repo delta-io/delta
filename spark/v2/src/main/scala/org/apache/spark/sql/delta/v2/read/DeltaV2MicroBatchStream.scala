@@ -33,7 +33,6 @@ import org.apache.spark.sql.delta.DeltaOptions
 import org.apache.spark.sql.delta.DeltaSingleCommit
 import org.apache.spark.sql.delta.NoMapping
 import org.apache.spark.sql.delta.Snapshot
-import org.apache.spark.sql.delta.SnapshotDescriptor
 import org.apache.spark.sql.delta.TypeWidening
 import org.apache.spark.sql.delta.actions.AddCDCFile
 import org.apache.spark.sql.delta.actions.AddFile
@@ -45,7 +44,7 @@ import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.sources.DeltaSource
-import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.{buildReadSnapshotDescriptor, collectMetadataActions}
+import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.collectMetadataActions
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset
 import org.apache.spark.sql.delta.sources.DeltaSourceOffsetLogic
@@ -173,21 +172,6 @@ private[read] class DeltaV2MicroBatchStream(
 
   override protected val tableId: String = this.snapshotAtSourceInit.metadata.id
 
-  // The effective descriptor for reading, mirroring v1's readSnapshotDescriptor. When schema
-  // tracking has a persisted entry, layer it onto the source-init descriptor so
-  // the read schema/protocol/config reflect the evolved state. When mergeConsecutiveSchemaChanges
-  // is enabled, DeltaV2Table's call to getPersistedMetadataForMicroBatchStream writes any merged
-  // entry to the durable schema log during analysis. Reading it back here yields the same value
-  // V1 obtains.
-  // Lazy: DeltaSourceOffsetLogic reads it while the trait is initialized, before this class body.
-  override protected lazy val readSnapshotDescriptor: SnapshotDescriptor = {
-    Objects.requireNonNull(
-        if (persistedMetadataAtSourceInit.isDefined) {
-          buildReadSnapshotDescriptor(
-              snapshotAtSourceInit, persistedMetadataAtSourceInit.get)
-        } else snapshotAtSourceInit,
-        "readSnapshotDescriptor is null")
-  }
   private val readSchemaAtSourceInit: StructType =
       Objects.requireNonNull(readSnapshotDescriptor.schema, "readSchemaAtSourceInit is null")
   override protected val schema: StructType =

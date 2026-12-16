@@ -138,15 +138,6 @@ trait DeltaSourceBase extends Source
   protected val readSchemaAtSourceInit: StructType = readSnapshotDescriptor.metadata.schema
 
   /**
-   * Create a snapshot descriptor, customizing its metadata using metadata tracking if necessary
-   */
-  protected lazy val readSnapshotDescriptor: SnapshotDescriptor =
-    persistedMetadataAtSourceInit
-      .map(DeltaSourceMetadataEvolutionSupport.buildReadSnapshotDescriptor(
-        snapshotAtSourceInit, _))
-      .getOrElse(snapshotAtSourceInit)
-
-  /**
    * A global flag to mark whether we have done a per-stream start check for column mapping
    * schema changes (rename / drop).
    */
