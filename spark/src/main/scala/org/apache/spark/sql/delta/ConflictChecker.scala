@@ -146,9 +146,11 @@ object CurrentTransactionInfo {
 
 /**
  * Summary of the Winning commit against which we want to check the conflict
- * @param actions - delta log actions committed by the winning commit
+ * @param actions - delta log actions committed by the winning commit. An inline AMT manifest
+ *                  commit's AddFile and RemoveFile actions come from its tree (see
+ *                  [[SingleCommit.getActionsIterator]]).
  * @param fileStatus - descriptor for the commit file
- * @param readTimeMs - time taken to read the commit file
+ * @param readTimeMs - time taken to read `actions`
  */
 private[delta] class WinningCommitSummary(
       val actions: Seq[Action],
@@ -254,10 +256,9 @@ object WinningCommitSummary {
       fileStatus: FileStatus): WinningCommitSummary = {
     val startTimeNs = System.nanoTime()
 
-    val actions = deltaLog.store.read(
-      fileStatus,
-      deltaLog.newDeltaHadoopConf()
-    ).map(Action.fromJson)
+    val actions = SingleCommit(deltaLog, FileNames.deltaVersion(fileStatus), fileStatus)
+      .getActionsIterator()
+      .processAndClose(_.toList)
 
     val readTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTimeNs)
 
@@ -838,6 +839,7 @@ private[delta] class ConflictChecker(
       .++(v2CheckpointAllowList)
       .++(catalogManagedAllowList)
       .++(ictAllowList)
+      .++(Set(DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key))
   }
 
   /**
@@ -905,15 +907,20 @@ private[delta] class ConflictChecker(
         case DeltaConfigs.CHECKPOINT_POLICY.key =>
           currentTransactionInfo.protocol.isFeatureSupported(V2CheckpointTableFeature) &&
             value == CheckpointPolicy.V2.name
+        case DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key =>
+          // The enablement commit of an AMT upgrade sets it to true. Writers convert their
+          // actions to the AMT form on rebase.
+          AMTUtils.amtSupported(currentTransactionInfo.protocol, isPreviewCompatible = false) &&
+            value.toBoolean
         // ICT enablement configurations.
         case DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key =>
           currentTransactionInfo.protocol.isFeatureSupported(InCommitTimestampTableFeature) &&
             value.toBoolean // only allow enabling, not disabling
         case DeltaConfigs.IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION.key => isNew
         case DeltaConfigs.IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP.key => isNew
-        // Catalog-owned enablement configuration
+        // Catalog-managed enablement configuration
         case UCCommitCoordinatorClient.UC_TABLE_ID_KEY
-            if currentTransactionInfo.protocol.isFeatureSupported(CatalogOwnedTableFeature) =>
+            if currentTransactionInfo.protocol.isFeatureSupported(CatalogManagedTableFeature) =>
           isNew
         case _ => true
       }

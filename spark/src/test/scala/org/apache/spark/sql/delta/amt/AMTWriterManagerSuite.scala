@@ -18,7 +18,7 @@ package org.apache.spark.sql.delta.amt
 
 import com.databricks.spark.util.Log4jUsageLogger
 import org.apache.spark.sql.delta.{ConcurrentAMTCheckpointLandedException, CurrentTransactionInfo, DeltaIllegalStateException, DeltaOperations, FullAMTWriteFailedWithConflict, LogSegment, Snapshot, SnapshotManagement, WinningCommitMetrics, WinningCommitSummary}
-import org.apache.spark.sql.delta.actions.{Action, AddFile, BackReference, Checkpoint, CheckpointMetadata, ContentRoot, RemoveFile}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, BackReference, Checkpoint, CheckpointMetadata, CommitInfo, ContentRoot, LastManifestCommit, RemoveFile}
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.hadoop.fs.{FileStatus, Path}
 
@@ -27,6 +27,8 @@ import org.apache.hadoop.fs.{FileStatus, Path}
  * triggers), the unsupported OPTIMIZE-checkpoint branch, and the conflict-rebase hard-fail.
  */
 class AMTWriterManagerSuite extends AMTCheckpointTestBase {
+
+  private val managerSnapshotId = 37L
 
   // Models conflict resolution advancing the read snapshot's segment by one log-only commit.
   private def advanceSegmentByOneCommit(segment: LogSegment): LogSegment = {
@@ -42,16 +44,18 @@ class AMTWriterManagerSuite extends AMTCheckpointTestBase {
       operation: DeltaOperations.Operation = DeltaOperations.ManualUpdate):
       (AMTWriterManager, Snapshot) = {
     val snapshot = deltaLogForName(tableName).update()
-    (new AMTWriterManager("txn", snapshot, operation), snapshot)
+    (new AMTWriterManager("txn", managerSnapshotId, snapshot, operation), snapshot)
   }
 
   // A minimal transaction info over `snapshot` carrying `actions`, for direct writeAMT calls.
   // `preCommitLatestAMTCheckpointOpt` models the base AMT the attempt would build on: on a rebase
   // it is the tree the conflict fold advanced to (the winner's, if the winner wrote one).
+  // `lastManifestCommit` names that tree, as the conflict fold sets it on the commitInfo.
   private def txnInfoFor(
       snapshot: Snapshot,
       actions: Seq[Action],
-      preCommitLatestAMTCheckpointOpt: Option[Checkpoint] = None) =
+      preCommitLatestAMTCheckpointOpt: Option[Checkpoint] = None,
+      lastManifestCommit: Option[LastManifestCommit] = None) =
     CurrentTransactionInfo(
       txnId = "txn",
       readPredicates = Vector.empty,
@@ -62,12 +66,17 @@ class AMTWriterManagerSuite extends AMTCheckpointTestBase {
       protocol = snapshot.protocol,
       actions = actions,
       readSnapshot = snapshot,
-      commitInfo = None,
+      commitInfo = Some(CommitInfo.empty().copy(
+        lastManifestCommit = lastManifestCommit.orElse(snapshot.lastManifestCommitOpt))),
       readRowIdHighWatermark = 0L,
       catalogTable = None,
       domainMetadata = Seq.empty,
       op = DeltaOperations.ManualUpdate,
       preCommitLatestAMTCheckpointOpt = preCommitLatestAMTCheckpointOpt)
+
+  // The tree a winner at `winnerVersion` wrote.
+  private def winnerManifestCommit(winnerVersion: Long, winnerTree: Checkpoint) =
+    Some(LastManifestCommit(winnerVersion, winnerTree.contentRoot.version))
 
   // A neutral single-winner metric for a one-version conflicted range, for direct writeAMT rebase
   // tests that do not exercise the base-reuse decision (the loser is log-only, or the manager has
@@ -132,11 +141,11 @@ class AMTWriterManagerSuite extends AMTCheckpointTestBase {
         }
         assert(error.getMessage.contains("nonCompactedDeltas are absent in an AMT log segment"))
       }
-      val events = filterUsageRecords(
-        usageRecords, s"delta.assertions.${AMTUsageLogs.ALERT_MISSING_NON_COMPACTED_DELTAS}")
+      val events = filterUsageRecords(usageRecords,
+        s"delta.assertions.${AMTUsageLogs.INCREMENTAL_LOG_SELECTION_MISSING_NON_COMPACTED_DELTAS}")
       assert(events.size == 1)
       val eventData = JsonUtils.fromJson[Map[String, Any]](events.head.blob)
-      assert(eventData("logSegmentVersion") == 9L)
+      assert(eventData("preCommitLogSegmentVersion") == 9L)
       assert(eventData("oldAMTVersion") == 4L)
     }
   }
@@ -157,6 +166,7 @@ class AMTWriterManagerSuite extends AMTCheckpointTestBase {
           winningCommitMetricsForConflictedRange = Seq.empty).getOrElse(
             fail("OPTIMIZE checkpoint must materialize an AMT."))
         assertLeafCount(result.leaves)
+        assert(result.leaves.forall(_.tracking.snapshot_id.contains(managerSnapshotId)))
         // The commit carries no user actions, so the tree describes state as of the read version.
         assert(result.contentRootVersion == snapshot.version)
       }
@@ -209,7 +219,8 @@ class AMTWriterManagerSuite extends AMTCheckpointTestBase {
       val result = manager.writeAMT(
         nextAttemptVersion = snapshot.version + 2,
         currentTransactionInfo = txnInfoFor(
-          snapshot, actions = Seq.empty, preCommitLatestAMTCheckpointOpt = Some(winnerTree)),
+          snapshot, actions = Seq.empty, preCommitLatestAMTCheckpointOpt = Some(winnerTree),
+          lastManifestCommit = winnerManifestCommit(snapshot.version + 1, winnerTree)),
         preCommitLogSegment = retrySegment,
         winningCommitMetricsForConflictedRange = Seq(anyWinner))
       assert(result.isEmpty,
@@ -249,7 +260,8 @@ class AMTWriterManagerSuite extends AMTCheckpointTestBase {
           manager.writeAMT(
             nextAttemptVersion = snapshot.version + 2,
             currentTransactionInfo = txnInfoFor(
-              snapshot, actions = Seq.empty, preCommitLatestAMTCheckpointOpt = Some(fullWinner)),
+              snapshot, actions = Seq.empty, preCommitLatestAMTCheckpointOpt = Some(fullWinner),
+              lastManifestCommit = winnerManifestCommit(snapshot.version + 1, fullWinner)),
             preCommitLogSegment = retrySegment,
             winningCommitMetricsForConflictedRange = Seq(fullWinnerMetric))
         }
@@ -270,8 +282,12 @@ class AMTWriterManagerSuite extends AMTCheckpointTestBase {
 
         val (manager, snapshot) = managerFor(name, DeltaOperations.OptimizeCheckpoint(
           incremental = true, triggerName = AMTTriggerMode.CheckpointIntervalIncremental.name))
-        val baseTree = amtProvider(snapshot).map(_.checkpointAction).getOrElse(
+        val baseProvider = amtProvider(snapshot).getOrElse(
           fail("the table must be AMT-backed for this case."))
+        val baseTree = baseProvider.checkpointAction
+        val baseSnapshotIds = baseProvider.leaves.map { leaf =>
+          leaf.location -> (leaf.tracking.snapshot_id, leaf.tracking.modified_snapshot_id)
+        }.toMap
         // First attempt: the incremental checkpoint extends the base tree, caching an incremental
         // last-write result on the manager.
         val incrementalResult = manager.writeAMT(
@@ -284,6 +300,9 @@ class AMTWriterManagerSuite extends AMTCheckpointTestBase {
               "attempt."))
         assert(incrementalResult.checkpoint.contentRoot.isIncremental.contains(true),
           "precondition: the first attempt must write an incremental tree.")
+        assert(incrementalResult.leaves.map { leaf =>
+          leaf.location -> (leaf.tracking.snapshot_id, leaf.tracking.modified_snapshot_id)
+        }.toMap == baseSnapshotIds)
 
         // A concurrent winner installed a newer tree. Any winner tree supersedes a losing
         // incremental checkpoint, so it is redundant and skips.
@@ -295,7 +314,8 @@ class AMTWriterManagerSuite extends AMTCheckpointTestBase {
           manager.writeAMT(
             nextAttemptVersion = snapshot.version + 2,
             currentTransactionInfo = txnInfoFor(
-              snapshot, actions = Seq.empty, preCommitLatestAMTCheckpointOpt = Some(winnerTree)),
+              snapshot, actions = Seq.empty, preCommitLatestAMTCheckpointOpt = Some(winnerTree),
+              lastManifestCommit = winnerManifestCommit(snapshot.version + 1, winnerTree)),
             preCommitLogSegment = retrySegment,
             winningCommitMetricsForConflictedRange = Seq(anyWinner))
         }
@@ -340,7 +360,8 @@ class AMTWriterManagerSuite extends AMTCheckpointTestBase {
             nextAttemptVersion = snapshot.version + 2,
             currentTransactionInfo = txnInfoFor(
               snapshot, actions = Seq.empty,
-              preCommitLatestAMTCheckpointOpt = Some(incrementalWinner)),
+              preCommitLatestAMTCheckpointOpt = Some(incrementalWinner),
+              lastManifestCommit = winnerManifestCommit(snapshot.version + 1, incrementalWinner)),
             preCommitLogSegment = retrySegment,
             winningCommitMetricsForConflictedRange = Seq(anyWinner))
         }

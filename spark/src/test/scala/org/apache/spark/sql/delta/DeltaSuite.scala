@@ -25,7 +25,7 @@ import org.apache.spark.sql.delta.DeltaTestUtils.BOOLEAN_DOMAIN
 import org.apache.spark.sql.delta.actions.{Action, TableFeatureProtocolUtils}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedMaintenanceIncompatible, CatalogOwnedTableUtils, CatalogOwnedTestBaseSuite}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedMaintenanceIncompatible, CatalogManagedTableUtils, CatalogManagedTestBaseSuite}
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
@@ -59,9 +59,9 @@ class DeltaSuite extends QueryTest
   with DeltaColumnMappingTestUtils
   with DeltaSQLTestUtils
   with DeltaSQLCommandTest
-  with CatalogOwnedTestBaseSuite {
+  with CatalogManagedTestBaseSuite {
 
-  import testImplicits._
+  import deltaImplicits._
 
   private def tryDeleteNonRecursive(fs: FileSystem, path: Path): Boolean = {
     try fs.delete(path, false) catch {
@@ -1804,7 +1804,7 @@ class DeltaSuite extends QueryTest
           Seq((2, 99), (5, 99)).toDF("key", "value")
         )
 
-        assume(!catalogOwnedDefaultCreationEnabledInTests,
+        assume(!catalogManagedDefaultCreationEnabledInTests,
           "VACUUM is blocked on catalog-managed tables")
 
         // VACUUM
@@ -2133,7 +2133,7 @@ class DeltaSuite extends QueryTest
   }
 
   // This test is only compatible w/ backfill batch size = 1.
-  testWithCatalogOwned(backfillBatchSize = 1)(
+  testWithCatalogManaged(backfillBatchSize = 1)(
       "An external write should be reflected during analysis of a path based query") {
     val tempDir = Utils.createTempDir().toString
     spark.range(10).coalesce(1).write.format("delta").mode("append").save(tempDir)
@@ -2158,7 +2158,8 @@ class DeltaSuite extends QueryTest
     // Now make a commit that comes from an "external" writer that deletes existing data and
     // changes the schema
     val actions = Seq(Action.supportedProtocolVersion(
-      featuresToExclude = Seq(CatalogOwnedTableFeature, AdaptiveMetadataTableFeature)),
+      featuresToExclude =
+        Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features),
       newMetadata) ++ files.map(_.remove)
     deltaLog.store.write(
       FileNames.unsafeDeltaFile(deltaLog.logPath, snapshot.version + 1),
@@ -2364,7 +2365,7 @@ class DeltaSuite extends QueryTest
             .filter { case (k, _) => !k.startsWith("delta.columnMapping.") &&
               !k.startsWith("delta.enableDeletionVectors")} ===
           Map("delta.logRetentionDuration" -> "123 days") ++
-            extractCatalogOwnedSpecificPropertiesIfEnabled(metadata))
+            extractCatalogManagedSpecificPropertiesIfEnabled(metadata))
       }
     }
   }
@@ -3158,7 +3159,7 @@ class DeltaSuite extends QueryTest
 class DeltaNameColumnMappingSuite extends DeltaSuite
   with DeltaColumnMappingEnableNameMode {
 
-  import testImplicits._
+  import deltaImplicits._
 
   override protected def runOnlyTests = Seq(
     "handle partition filters and data filters",

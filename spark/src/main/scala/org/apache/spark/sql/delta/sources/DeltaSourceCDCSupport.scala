@@ -42,10 +42,12 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
    * for a particular version.
    * @param fileActionsItr - Iterator of IndexedFiles for a particular commit.
    * @param isInitialSnapshot - Indicates whether the commit version is the initial snapshot or not.
+   * @param isInlineManifestCommit - Whether the commit is an inline AMT manifest commit.
    */
   class IndexedChangeFileSeq(
       fileActionsItr: Iterator[IndexedFile],
-      isInitialSnapshot: Boolean) {
+      isInitialSnapshot: Boolean,
+      isInlineManifestCommit: Boolean = false) {
 
     private def moreThanFrom(
         indexedFile: IndexedFile, fromVersion: Long, fromIndex: Long): Boolean = {
@@ -170,11 +172,28 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
             case remove: RemoveFile => remove.deletionVector != null
             case _ => false
           }
-          if (hasDeletionVectors) {
+          val hasAddsAndRemoves =
+            filteredFiles.exists(_.add != null) && filteredFiles.exists(_.remove != null)
+          val admitMixedCommitAtomically = hasAddsAndRemoves && spark.sessionState.conf.getConf(
+            DeltaSQLConf.STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY)
+          if (hasDeletionVectors || isInlineManifestCommit || admitMixedCommitAtomically) {
             // We cannot split up add/remove pairs with Deletion Vectors, because we will get the
-            // wrong result.
+            // wrong result. Same goes for an inline AMT manifest commit, as CDF actions may not
+            // in the same order before and after single commit read enablement.
+            // We also cannot split a commit with both adds and removes (for example, INSERT
+            // OVERWRITE): a sink that applies the batches in order would see the inserts and the
+            // deletes in separate batches and could end with wrong data.
             // So in this case we behave as above with CDC files and either admit all or none.
             if (admissionControl.admit(filteredFiles)) {
+              if (admitMixedCommitAtomically && !hasDeletionVectors && !isInlineManifestCommit &&
+                  (admissionControl.filesToTake < 0 || admissionControl.bytesToTake < 0)) {
+                val dataFiles = filteredFiles.filter(_.hasFileAction)
+                logInfo(log"Admitted the CDF commit at " +
+                  log"version=${MDC(DeltaLogKeys.VERSION, dataFiles.head.version)}, which has " +
+                  log"both adds and removes, as one unit past the rate limit: " +
+                  log"numFiles=${MDC(DeltaLogKeys.NUM_FILES, dataFiles.size.toLong)}, " +
+                  log"numBytes=${MDC(DeltaLogKeys.NUM_BYTES, dataFiles.map(_.getFileSize).sum)}")
+              }
               filteredFiles.toIterator
             } else {
               Iterator()
@@ -292,7 +311,11 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
       require(options.failOnDataLoss || !trackingMetadataChange,
         "Using schema from schema tracking log cannot tolerate missing commit files.")
       deltaLog.getChanges(
-          startVersion, catalogTableOpt, options.failOnDataLoss).map { case (version, actions) =>
+          startVersion,
+          catalogTableOpt,
+          options.failOnDataLoss,
+          skipNoDataChangeFileActions = true)
+          .map { case (version, actions) =>
         // skipIndexedFile must be applied after creating IndexedFile so that
         // IndexedFile.index is consistent across all versions.
         val (fileActions, skipIndexedFile, metadataOpt, protocolOpt, commitInfoOpt) =
@@ -323,7 +346,13 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
                   remove = remove,
                   shouldSkip = skipIndexedFile)
             })
-        (version, new IndexedChangeFileSeq(itr, isInitialSnapshot = false), commitInfoOpt)
+        val isInlineManifestCommit = actions.exists {
+          case checkpoint: Checkpoint => checkpoint.contentRoot.version == version
+          case _ => false
+        }
+        (version,
+          new IndexedChangeFileSeq(itr, isInitialSnapshot = false, isInlineManifestCommit),
+          commitInfoOpt)
       }
     }
 
@@ -457,7 +486,7 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
           shouldSkipIndexedFile = CDCReader.shouldSkipFileActionsInCommit(commitInfo)
           commitInfoAction = Some(commitInfo)
           false
-        case _: AddCDCFile | _: SetTransaction | _: DomainMetadata =>
+        case _: AddCDCFile | _: SetTransaction | _: DomainMetadata | _: Checkpoint =>
           false
         case null => // Some crazy future feature. Ignore
           false

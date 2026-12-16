@@ -148,6 +148,9 @@ object SuiteGeneratorConfig {
     val UPDATE_ROW_TRACKING_DV = DimensionMixin("RowTrackingUpdateDV")
     val UPDATE_AMT = DimensionMixin("UpdateAMT", alias = Some("AMT"))
     val ROW_TRACKING_UPDATE_AMT = DimensionMixin("RowTrackingUpdateAMT", alias = Some("AMT"))
+    val DELETE_AMT = DimensionMixin("DeleteAMT", alias = Some("AMT"))
+    val ROW_TRACKING_DELETE_AMT = DimensionMixin("RowTrackingDeleteAMT", alias = Some("AMT"))
+    val INSERT_AMT = DimensionMixin("InsertAMT", alias = Some("AMT"))
     val DELETE_SCALA = DimensionMixin("DeleteScala", alias = Some("Scala"))
     val DELETE_SQL = DimensionMixin("DeleteSQL", alias = Some("SQL"))
     val DELETE_WITH_DVS = DimensionMixin("DeleteSQLWithDeletionVectors", alias = Some("DV"))
@@ -222,9 +225,24 @@ object SuiteGeneratorConfig {
    * generation of a suite for it.
    */
   lazy val TEST_GROUPS: List[TestGroup] = List(
-    // scalastyle:off line.size.limit
-    // V1 data-skipping suites. The base trait (DataSkippingDeltaV1Tests) and the dimension mixins
-    // used here all live in DataSkippingDeltaTests.scala.
+    dataSkippingGroup,
+    mergeGroup,
+    mergeAmtGroup,
+    updateGroup,
+    updateAmtGroup,
+    deleteGroup,
+    deleteAmtGroup,
+    insertGroup,
+    insertAmtGroup,
+    readCdcV2Group
+  )
+
+  // Each group is its own member so that no single method exceeds the JVM 64 KB limit
+  // under coverage instrumentation.
+  // scalastyle:off line.size.limit
+  // V1 data-skipping suites. The base trait (DataSkippingDeltaV1Tests) and the dimension mixins
+  // used here all live in DataSkippingDeltaTests.scala.
+  private def dataSkippingGroup: TestGroup =
     TestGroup(
       packageName = "dataskipping",
       imports = List(
@@ -251,7 +269,9 @@ object SuiteGeneratorConfig {
           )
         )
       )
-    ),
+    )
+
+  private def mergeGroup: TestGroup =
     TestGroup(
       packageName = "merge",
       imports = List(
@@ -328,7 +348,9 @@ object SuiteGeneratorConfig {
           )
         )
       )
-    ),
+    )
+
+  private def mergeAmtGroup: TestGroup =
     TestGroup(
       packageName = "mergeamt",
       imports = List(
@@ -352,7 +374,9 @@ object SuiteGeneratorConfig {
           List(List(Dims.NAME_BASED, Dims.MERGE_AMT, Dims.MERGE_ROW_TRACKING_DV.asOptional))
         )
       )
-    ),
+    )
+
+  private def updateGroup: TestGroup =
     TestGroup(
       packageName = "update",
       imports = List(
@@ -395,7 +419,9 @@ object SuiteGeneratorConfig {
           )
         )
       )
-    ),
+    )
+
+  private def updateAmtGroup: TestGroup =
     TestGroup(
       packageName = "updateamt",
       imports = List(
@@ -413,7 +439,9 @@ object SuiteGeneratorConfig {
           List(List(Dims.UPDATE_ROW_TRACKING_DV.asOptional, Dims.ROW_TRACKING_UPDATE_AMT))
         )
       )
-    ),
+    )
+
+  private def deleteGroup: TestGroup =
     TestGroup(
       packageName = "delete",
       imports = List(
@@ -452,7 +480,31 @@ object SuiteGeneratorConfig {
           )
         )
       )
-    ),
+    )
+
+  private def deleteAmtGroup: TestGroup =
+    TestGroup(
+      packageName = "deleteamt",
+      imports = List(
+        importer"org.apache.spark.sql.delta._",
+        importer"org.apache.spark.sql.delta.amt._",
+        importer"org.apache.spark.sql.delta.rowid._"
+      ),
+      testConfigs = List(
+        TestConfig(
+          List("DeleteBaseTests"),
+          List(List(Dims.DELETE_SQL, Dims.NAME_BASED, Dims.DELETE_AMT))
+        ),
+        // Not RowTrackingDeleteDvBase: its only test disables deletion vectors on new tables, which
+        // AMT tables require.
+        TestConfig(
+          List("RowTrackingDeleteSuiteBase"),
+          List(List(Dims.PERSISTENT_DV, Dims.ROW_TRACKING_DELETE_AMT))
+        )
+      )
+    )
+
+  private def insertGroup: TestGroup =
     TestGroup(
       packageName = "insert",
       imports = List(
@@ -466,7 +518,24 @@ object SuiteGeneratorConfig {
           )
         )
       )
-    ),
+    )
+
+  private def insertAmtGroup: TestGroup =
+    TestGroup(
+      packageName = "insertamt",
+      imports = List(
+        importer"org.apache.spark.sql.delta._",
+        importer"org.apache.spark.sql.delta.amt._"
+      ),
+      testConfigs = List(
+        TestConfig(
+          List("DeltaInsertIntoSQLSuite"),
+          List(List(Dims.INSERT_AMT))
+        )
+      )
+    )
+
+  private def readCdcV2Group: TestGroup =
     TestGroup(
       packageName = "readcdcv2",
       imports = List(
@@ -488,8 +557,7 @@ object SuiteGeneratorConfig {
         )
       )
     )
-    // scalastyle:on line.size.limit
-  )
+  // scalastyle:on line.size.limit
 
   /**
    * Decides if a suite with the given base test and mixins should be generated or not. This is used

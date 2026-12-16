@@ -107,6 +107,8 @@ import org.apache.hadoop.fs.Path;
 public class UCDeltaTokenBasedRestClient implements UCDeltaClient {
 
   private static final int HTTP_BAD_REQUEST = 400;
+  private static final int HTTP_UNAUTHORIZED = 401;
+  private static final int HTTP_FORBIDDEN = 403;
   private static final int HTTP_CONFLICT = 409;
   private static final int HTTP_NOT_FOUND = 404;
 
@@ -342,8 +344,7 @@ public class UCDeltaTokenBasedRestClient implements UCDeltaClient {
               actualTableId));
     }
 
-    Path basePath = CoordinatedCommitsUtils.commitDirPath(
-        CoordinatedCommitsUtils.logDirPath(new Path(tableUri)));
+    Path logPath = CoordinatedCommitsUtils.logDirPath(new Path(tableUri));
     List<Commit> commits = new ArrayList<>();
     if (response.getCommits() != null) {
       for (DeltaCommit deltaCommit : response.getCommits()) {
@@ -354,7 +355,7 @@ public class UCDeltaTokenBasedRestClient implements UCDeltaClient {
         if (endVersion.isPresent() && version > endVersion.get()) {
           continue;
         }
-        commits.add(fromDeltaCommit(deltaCommit, basePath));
+        commits.add(fromDeltaCommit(deltaCommit, logPath));
       }
     }
 
@@ -364,15 +365,19 @@ public class UCDeltaTokenBasedRestClient implements UCDeltaClient {
     return new UCDeltaGetCommitsResponse(commits, latestTableVersion, storageUniform);
   }
 
-  /** Converts a UC SDK {@link DeltaCommit} to a Delta {@link Commit}. */
-  private Commit fromDeltaCommit(DeltaCommit deltaCommit, Path basePath) {
+  /**
+   * Converts a UC SDK {@link DeltaCommit} to a Delta {@link Commit}. The commit may be staged or
+   * already published.
+   */
+  private Commit fromDeltaCommit(DeltaCommit deltaCommit, Path logPath) {
     FileStatus fileStatus = new FileStatus(
         deltaCommit.getFileSize(),
         false /* isdir */,
         0 /* block_replication */,
         0 /* blocksize */,
         deltaCommit.getFileModificationTimestamp(),
-        new Path(basePath, deltaCommit.getFileName()));
+        CoordinatedCommitsUtils.catalogCommitPath(
+            logPath, deltaCommit.getVersion(), deltaCommit.getFileName()));
     return new Commit(deltaCommit.getVersion(), fileStatus, deltaCommit.getTimestamp());
   }
 
@@ -999,6 +1004,15 @@ public class UCDeltaTokenBasedRestClient implements UCDeltaClient {
             false /* conflict */,
             String.format("Invalid updateTable request for %s.%s.%s: %s",
                 catalog, schema, table, responseBody),
+            e);
+      case HTTP_UNAUTHORIZED:
+      case HTTP_FORBIDDEN:
+        // Only a new token or a grant fixes these, so a retry cannot succeed.
+        throw new CommitFailedException(
+            false /* retryable */,
+            false /* conflict */,
+            String.format("Not authorized to update %s.%s.%s (HTTP %s): %s",
+                catalog, schema, table, statusCode, responseBody),
             e);
       case HTTP_CONFLICT:
         throw new CommitFailedException(

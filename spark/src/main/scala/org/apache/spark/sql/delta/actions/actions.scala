@@ -17,6 +17,7 @@
 package org.apache.spark.sql.delta.actions
 
 // scalastyle:off import.ordering.noEmptyLine
+import java.io.StringWriter
 import java.net.URI
 import java.sql.Timestamp
 import java.util.Locale
@@ -36,12 +37,14 @@ import org.apache.spark.sql.delta.amt.{AMTPassthrough, AMTUtils}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.metering.{DeltaLogging, DeltaLoggingProvider}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.stats.{DeltaStatistics, StatsTightness}
+import org.apache.spark.sql.delta.stats.DeltaStatistics.{TIGHT_BOUNDS, TIGHT_STATS}
 import org.apache.spark.sql.delta.util.{DeltaEncoder, DeltaFileOperations, JsonUtils, Utils => DeltaUtils}
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.delta.util.PartitionUtils
 import com.fasterxml.jackson.annotation._
 import com.fasterxml.jackson.annotation.JsonInclude.Include
-import com.fasterxml.jackson.core.{JsonGenerator, JsonParser}
+import com.fasterxml.jackson.core.{JsonGenerator, JsonParser, JsonToken}
 import com.fasterxml.jackson.databind._
 import com.fasterxml.jackson.databind.annotation.{JsonDeserialize, JsonSerialize}
 import com.fasterxml.jackson.databind.node.ObjectNode
@@ -87,6 +90,13 @@ object Action extends DeltaLogging {
       data: AnyRef = null,
       path: Option[Path] = None): Unit = {
     super.recordDeltaEvent(provider, opType, tags, data, path)
+  }
+
+  override def recordDeltaEventOncePerTable(
+      provider: DeltaLoggingProvider,
+      opType: String,
+      data: => AnyRef = null): Unit = {
+    super.recordDeltaEventOncePerTable(provider, opType, data)
   }
 
   /**
@@ -315,7 +325,7 @@ case class Protocol private (
   override def getWriterFeatures: java.util.Set[String] = writerFeatures.map(_.asJava).orNull
 }
 
-object Protocol {
+object Protocol extends DeltaLogging {
   import TableFeatureProtocolUtils._
 
   val MIN_READER_VERSION_PROP = "delta.minReaderVersion"
@@ -678,6 +688,100 @@ object Protocol {
       }
     }
   }
+
+  /**
+   * Asserts that the client is up to date with the protocol and allowed to read the table that is
+   * using the given `protocol`.
+   */
+  private[delta] def protocolRead(
+      spark: SparkSession,
+      protocol: Protocol,
+      tablePath: String,
+      loggingProvider: DeltaLoggingProvider): Unit = {
+    protocolCheck(spark, protocol, "read", tablePath, loggingProvider)
+  }
+
+
+  /**
+   * Asserts the highest protocol supported by this client is not less than what required by the
+   * table for performing read or write operations. This ensures the client to support a
+   * greater-or-equal protocol versions and recognizes/supports all features enabled by the table.
+   *
+   * The operation type to be checked is passed as a string in `readOrWrite`. Valid values are
+   * `read` and `write`.
+   */
+  private[delta] def protocolCheck(
+      spark: SparkSession,
+      tableProtocol: Protocol,
+      readOrWrite: String,
+      tablePath: String,
+      loggingProvider: DeltaLoggingProvider): Unit = {
+    val unsupportedTestFeatures =
+      if (spark.conf.get(DeltaSQLConf.UNSUPPORTED_TESTING_FEATURES_ENABLED)) {
+        TableFeature.testUnsupportedFeatures.toSeq
+      } else {
+        Seq.empty
+      }
+
+    val clientSupportedProtocol =
+      Action.supportedProtocolVersion(featuresToExclude = unsupportedTestFeatures)
+    // Depending on the operation, pull related protocol versions out of Protocol objects.
+    // `getEnabledFeatures` is a pointer to pull reader/writer features out of a Protocol.
+    val (clientSupportedVersions, tableRequiredVersion, getEnabledFeatures) = readOrWrite match {
+      case "read" => (
+        Action.supportedReaderVersionNumbers,
+        tableProtocol.minReaderVersion,
+        (f: Protocol) => f.readerFeatureNames)
+      case "write" => (
+        Action.supportedWriterVersionNumbers,
+        tableProtocol.minWriterVersion,
+        (f: Protocol) => f.writerFeatureNames)
+      case _ =>
+        throw new IllegalArgumentException("Table operation must be either `read` or `write`.")
+    }
+
+    // Check is complete when both the protocol version and all referenced features are supported.
+    val clientSupportedFeatureNames = getEnabledFeatures(clientSupportedProtocol)
+    val tableEnabledFeatureNames = getEnabledFeatures(tableProtocol)
+    if (tableEnabledFeatureNames.subsetOf(clientSupportedFeatureNames) &&
+      clientSupportedVersions.contains(tableRequiredVersion)) {
+      return
+    }
+
+    // Otherwise, either the protocol version, or few features referenced by the table, is
+    // unsupported.
+    val clientUnsupportedFeatureNames =
+      tableEnabledFeatureNames.diff(clientSupportedFeatureNames)
+    // Prepare event log constants and the appropriate error message handler.
+    val (opType, versionKey, unsupportedFeaturesException) = readOrWrite match {
+      case "read" => (
+          "delta.protocol.failure.read",
+          "minReaderVersion",
+          DeltaErrors.unsupportedReaderTableFeaturesInTableException _)
+      case "write" => (
+          "delta.protocol.failure.write",
+          "minWriterVersion",
+          DeltaErrors.unsupportedWriterTableFeaturesInTableException _)
+    }
+    recordDeltaEvent(
+      loggingProvider,
+      opType,
+      data = Map(
+        "clientVersion" -> clientSupportedVersions.max,
+        versionKey -> tableRequiredVersion,
+        "clientFeatures" -> clientSupportedFeatureNames.mkString(","),
+        "clientUnsupportedFeatures" -> clientUnsupportedFeatureNames.mkString(",")))
+    if (!clientSupportedVersions.contains(tableRequiredVersion)) {
+      throw new InvalidProtocolVersionException(
+        tablePath,
+        tableProtocol.minReaderVersion,
+        tableProtocol.minWriterVersion,
+        Action.supportedReaderVersionNumbers.toSeq,
+        Action.supportedWriterVersionNumbers.toSeq)
+    } else {
+      throw unsupportedFeaturesException(tablePath, clientUnsupportedFeatureNames)
+    }
+  }
 }
 
 /**
@@ -767,7 +871,8 @@ sealed trait FileAction extends Action {
    * types for comparison purposes. When false, they are returned as string literals,
    * using verbatim value written in the action.
    *
-   * @param deltaLog The DeltaLog for logging events. May be null if unavailable.
+   * @param deltaLog Identifies the table for logging events, which are recorded once per table
+   *                 and opType. May be null if unavailable, in which case no events are recorded.
    * @param errorOpType Prefix for logging event opTypes.
    * @param errorData Extra fields to include in logging events.
    * @return Map of partition column names to literals.
@@ -778,7 +883,7 @@ sealed trait FileAction extends Action {
       parseToTypedLiterals: Boolean,
       deltaLog: DeltaLog,
       errorOpType: String,
-      errorData: Map[String, Any]): Map[String, Literal] = {
+      errorData: => Map[String, Any]): Map[String, Literal] = {
     val timeZone = spark.sessionState.conf.sessionLocalTimeZone
 
     try {
@@ -797,7 +902,7 @@ sealed trait FileAction extends Action {
             useUtcNormalizedTimestamp = true))
         }
         if (stringNormalizedPartitionValues != partitionValues) {
-          Action.recordDeltaEvent(
+          Action.recordDeltaEventOncePerTable(
             deltaLog,
             opType = errorOpType + ".unnormalizedValuesExist",
             data = errorData
@@ -808,7 +913,7 @@ sealed trait FileAction extends Action {
     } catch {
       case NonFatal(e) =>
         val opTypeSuffix = PartitionUtils.classifyPartitionValueParsingError(e)
-        Action.recordDeltaEvent(
+        Action.recordDeltaEventOncePerTable(
           deltaLog,
           opType = errorOpType + ".partitionValueParsingError" + opTypeSuffix,
           data = errorData ++ Map(
@@ -861,7 +966,7 @@ object FileAction {
       metadata: Metadata,
       protocol: Protocol,
       spark: SparkSession): Boolean =
-    AMTUtils.amtEnabled(metadata, protocol) ||
+    AMTUtils.amtSupported(protocol, isPreviewCompatible = true) ||
       spark.conf.get(DeltaSQLConf.DELETION_VECTORS_USE_OBJECT_IDENTITY_FOR_NON_AMT)
 
   /**
@@ -888,11 +993,27 @@ object FileAction {
         action.pathAsUri,
         Option(action.deletionVector).map(_.uniqueId(tableRoot, useObjectIdentity)))
   }
+
+  /**
+   * Whether `action` is an [[AddFile]] or a [[RemoveFile]], the file actions an AMT manifest
+   * commit reads from its tree rather than from its log file.
+   */
+  private[delta] def isAddOrRemove(action: Action): Boolean = action match {
+    case _: AddFile | _: RemoveFile => true
+    case _ => false
+  }
 }
 
+/**
+ * The fields [[HasNumRecords]] reads from a file's stats JSON. `tightBounds` and `tightStats` are
+ * the two tightness flags. `tightBounds` doesn't cover timestamp bounds, which may be truncated
+ * to milliseconds. `tightStats`, which only `adaptiveMetadata-dev` tables have, covers them too,
+ * and its files keep timestamp bounds exact. See [[StatsTightness]].
+ */
 case class ParsedStatsFields(
   numLogicalRecords: Option[Long],
-  tightBounds: Option[Boolean])
+  tightBounds: Option[Boolean],
+  tightStats: Option[Boolean])
 
 /**
  * Common trait for AddFile and RemoveFile actions providing methods for the computation of
@@ -907,15 +1028,17 @@ trait HasNumRecords {
   protected lazy val parsedStatsFields: Option[ParsedStatsFields] = Option(stats).collect {
     case stats if stats.nonEmpty =>
       val node = new ObjectMapper().readTree(stats)
-      val numLogicalRecords = if (node.has("numRecords")) {
-        Some(node.get("numRecords")).filterNot(_.isNull).map(_.asLong())
+      val numLogicalRecords = if (node.has(DeltaStatistics.NUM_RECORDS)) {
+        Some(node.get(DeltaStatistics.NUM_RECORDS)).filterNot(_.isNull).map(_.asLong())
           .map(_ - numDeletedRecords)
       } else None
-      val tightBounds = if (node.has("tightBounds")) {
-        Some(node.get("tightBounds")).filterNot(_.isNull).map(_.asBoolean())
-      } else None
+      def booleanField(name: String): Option[Boolean] =
+        Option(node.get(name)).filterNot(_.isNull).map(_.asBoolean())
 
-      ParsedStatsFields(numLogicalRecords, tightBounds)
+      ParsedStatsFields(
+        numLogicalRecords,
+        booleanField(DeltaStatistics.TIGHT_BOUNDS),
+        booleanField(DeltaStatistics.TIGHT_STATS))
   }
 
   /** Returns the number of logical records, which do not include those marked as deleted. */
@@ -949,10 +1072,31 @@ trait HasNumRecords {
   @JsonIgnore
   def deletedToPhysicalRecordsRatio: Option[Double] = logicalToPhysicalRecordsRatio.map(1.0d - _)
 
-  /** Returns whether the statistics are tight or wide. */
+  /**
+   * Returns whether the statistics are tight or wide: the effective tight-bounds flag, which falls
+   * back to `tightStats` for a file that has only that flag. The fallback is safe because
+   * `tightStats` is the stricter flag: `tightStats = true` implies tight bounds, and
+   * `tightStats = false` makes the file read as wide, which is always correct. See
+   * [[StatsTightness]].
+   */
   @JsonIgnore
   @transient
-  lazy val tightBounds: Option[Boolean] = parsedStatsFields.flatMap(_.tightBounds)
+  lazy val tightBounds: Option[Boolean] =
+    parsedStatsFields.flatMap(fields => fields.tightBounds.orElse(fields.tightStats))
+
+  /** Returns the file's `tightStats` flag, if present. See [[StatsTightness]]. */
+  @JsonIgnore
+  def tightStats: Option[Boolean] = parsedStatsFields.flatMap(_.tightStats)
+}
+
+/**
+ * File identity for replay. The key must match the file's AddFile representation.
+ * Reading the key must not decode partition values or content stats.
+ */
+trait AddFileLike {
+  def toUniqueFileActionTuple(
+      tableRoot: Path,
+      useObjectIdentity: Boolean): FileAction.UniqueFileActionTuple
 }
 
 /**
@@ -988,10 +1132,16 @@ case class AddFile(
     snapshotId: Option[Long] = None,
     @JsonDeserialize(contentAs = classOf[java.lang.Long])
     modifiedSnapshotId: Option[Long] = None
-) extends FileAction with HasNumRecords {
+) extends FileAction with AddFileLike with HasNumRecords {
   require(path.nonEmpty)
 
   override def wrap: SingleAction = SingleAction(add = this)
+
+  override def toUniqueFileActionTuple(
+      tableRoot: Path,
+      useObjectIdentity: Boolean): FileAction.UniqueFileActionTuple =
+    new FileAction.FileActionUniqueTupleOps(this)
+      .toUniqueFileActionTuple(tableRoot, useObjectIdentity)
 
   def remove: RemoveFile = removeWithTimestamp()
 
@@ -1087,21 +1237,98 @@ case class AddFile(
     Option(deletionVector).map(_.uniqueId(tableRoot, useObjectIdentity))
   }
 
-  /** Update stats to have tightBounds = false, if file has any stats. */
+  /**
+   * Update stats to be wide, if file has any tight stats: sets `tightStats` to false if the stats
+   * have it, and `tightBounds` to false if they have it or lack `tightStats`. Stats without
+   * `tightStats` never gain it; see [[StatsTightness]].
+   */
   def withoutTightBoundStats: AddFile = {
     if (stats == null || stats.isEmpty) {
       this
     } else {
-      val node = JsonUtils.mapper.readTree(stats).asInstanceOf[ObjectNode]
-      if (node.has("tightBounds") &&
-          !node.get("tightBounds").asBoolean(true)) {
-        this
+      val precisionConf = DeltaSQLConf.DELTA_STATS_WIDEN_BOUNDS_PRESERVE_NUMERIC_PRECISION_ENABLED
+      val preserveStatsPrecision = SQLConf.get.getConf(precisionConf)
+      if (preserveStatsPrecision) {
+        withoutTightBoundStatsPreservingPrecision
       } else {
-        node.put("tightBounds", false)
-        val newStatsString = JsonUtils.mapper.writer.writeValueAsString(node)
-        this.copy(stats = newStatsString)
+        val node = JsonUtils.mapper.readTree(stats).asInstanceOf[ObjectNode]
+        if (StatsTightness.isTight(node)) {
+          widenTightnessFlags(node)
+          val newStatsString = JsonUtils.mapper.writer.writeValueAsString(node)
+          this.copy(stats = newStatsString)
+        } else {
+          this
+        }
       }
     }
+  }
+
+  /**
+   * Marks the stats wide like [[withoutTightBoundStats]], while preserving numeric precision.
+   * Return `this` if bounds are already wide.
+   */
+  private[delta] def withoutTightBoundStatsPreservingPrecision: AddFile = {
+    val writer = new StringWriter()
+    val factory = JsonUtils.mapper.getFactory
+    // The tightness flags of the stats, which are written last, once widened.
+    val flags = JsonUtils.mapper.createObjectNode()
+    var needsUpdate = false
+    // `tightBounds = false` makes the stats wide whatever `tightStats` says, so the copy can stop.
+    var alreadyWide = false
+    Utils.tryWithResource(factory.createParser(stats)) { parser =>
+      require(parser.nextToken() == JsonToken.START_OBJECT,
+        "Expected file statistics to be a JSON object")
+      Utils.tryWithResource(factory.createGenerator(writer)) { generator =>
+        generator.writeStartObject()
+        while (!alreadyWide && parser.nextToken() != JsonToken.END_OBJECT) {
+          val name = parser.currentName()
+          if (StatsTightness.TIGHTNESS_FLAGS.contains(name)) {
+            parser.nextToken()
+            val value = parser.readValueAsTree[JsonNode]()
+            flags.set[JsonNode](name, value)
+            alreadyWide = name == TIGHT_BOUNDS && !value.isNull && !value.asBoolean(true)
+          } else {
+            // Preserve decimal bounds without rounding through Double.
+            // Copy the field name and its value while preserving numeric precision.
+            generator.copyCurrentEventExact(parser)
+            parser.nextToken()
+            var depth = 0
+            do {
+              val token = parser.currentToken()
+              generator.copyCurrentEventExact(parser)
+              if (token.isStructStart) {
+                depth += 1
+              } else if (token.isStructEnd) {
+                depth -= 1
+              }
+              if (depth > 0) {
+                parser.nextToken()
+              }
+            } while (depth > 0)
+          }
+        }
+        needsUpdate = StatsTightness.isTight(flags)
+        if (needsUpdate) widenTightnessFlags(flags)
+        StatsTightness.TIGHTNESS_FLAGS.foreach { name =>
+          Option(flags.get(name)).foreach { value =>
+            generator.writeFieldName(name)
+            generator.writeTree(value)
+          }
+        }
+        generator.writeEndObject()
+      }
+    }
+    if (needsUpdate) this.copy(stats = writer.toString) else this
+  }
+
+  /**
+   * Sets the tightness flags of the parsed stats JSON `node` wide, in place, as described in
+   * [[withoutTightBoundStats]].
+   */
+  private def widenTightnessFlags(node: ObjectNode): Unit = {
+    val hasTightStats = node.hasNonNull(TIGHT_STATS)
+    if (hasTightStats) node.put(TIGHT_STATS, false)
+    if (node.hasNonNull(TIGHT_BOUNDS) || !hasTightStats) node.put(TIGHT_BOUNDS, false)
   }
 
   /**
@@ -1113,7 +1340,19 @@ case class AddFile(
   def normalizedPartitionValues(
       spark: SparkSession,
       deltaTxn: OptimisticTransaction): Map[String, Literal] = {
-    normalizedPartitionValues(spark, deltaTxn.metadata.physicalPartitionSchema, Some(deltaTxn))
+    normalizedPartitionValues(
+      spark,
+      deltaTxn.metadata.physicalPartitionSchema,
+      parseToTypedLiterals =
+        spark.conf.get(DeltaSQLConf.DELTA_NORMALIZE_PARTITION_VALUES_ON_READ),
+      deltaLog = deltaTxn.deltaLog,
+      errorOpType = "delta.normalizedPartitionValues",
+      errorData = Map(
+        "readSnapshotMetadata" -> deltaTxn.snapshot.metadata,
+        "txnMetadata" -> deltaTxn.metadata,
+        "commitInfo" -> deltaTxn.getCommitInfo,
+        "readSnapshotVersion" -> deltaTxn.snapshot.version)
+    )
   }
 
   /**
@@ -1125,19 +1364,19 @@ case class AddFile(
   def normalizedPartitionValues(
       spark: SparkSession,
       partitionSchema: StructType,
-      deltaTxn: Option[OptimisticTransaction] = None): Map[String, Literal] = {
+      snapshot: Snapshot): Map[String, Literal] = {
     normalizedPartitionValues(
       spark,
       partitionSchema,
       parseToTypedLiterals =
         spark.conf.get(DeltaSQLConf.DELTA_NORMALIZE_PARTITION_VALUES_ON_READ),
-      deltaLog = deltaTxn.map(_.deltaLog).orNull,
+      deltaLog = snapshot.deltaLog,
       errorOpType = "delta.normalizedPartitionValues",
       errorData = Map(
-        "readSnapshotMetadata" -> deltaTxn.map(_.snapshot.metadata).orNull,
-        "txnMetadata" -> deltaTxn.map(_.metadata).orNull,
-        "commitInfo" -> deltaTxn.map(_.getCommitInfo).orNull,
-        "readSnapshotVersion" -> deltaTxn.map(_.snapshot.version).getOrElse(-1L))
+        "readSnapshotMetadata" -> snapshot.metadata,
+        "txnMetadata" -> null,
+        "commitInfo" -> null,
+        "readSnapshotVersion" -> snapshot.version)
     )
   }
 
@@ -1584,6 +1823,26 @@ case class CommitInfo(
   @JsonIgnore
   override def getVersion: Long = version.get
 
+  /**
+   * Whether this is the CommitInfo of an AMT manifest commit whose tree describes the commit's own
+   * version.
+   *
+   * @param commitVersion the version of the commit this CommitInfo belongs to.
+   */
+  @JsonIgnore
+  def isAMTInlineManifestCommit(commitVersion: Long): Boolean =
+    lastManifestCommit.contains(
+      LastManifestCommit(version = commitVersion, contentRootVersion = commitVersion))
+
+  /**
+   * The commit-level `dataChange`, which must be present for AMT tables.
+   */
+  @JsonIgnore
+  def getDataChangeOrThrow: Boolean =
+    dataChange.getOrElse(throw new IllegalStateException(
+      s"Commit ${version.map(_.toString).getOrElse("unknown")} does not have a dataChange flag " +
+        "in its CommitInfo."))
+
 }
 
 case class JobInfo(
@@ -1630,6 +1889,31 @@ object CommitInfo {
   def dataChangeFromActions(actions: Iterable[Action]): Boolean = actions.exists {
     case f: FileAction => f.dataChange
     case _ => false
+  }
+
+  /**
+   * Returns the commit-level `dataChange` to write to [[CommitInfo]]. AMT tables always write the
+   * value. Non-AMT tables write it only while the kill switch is enabled.
+   */
+  private[delta] def dataChangeForCommitInfo(
+      dataChange: Boolean,
+      metadata: Metadata,
+      protocol: Protocol,
+      spark: SparkSession): Option[Boolean] = {
+    if (AMTUtils.amtEnabled(metadata, protocol, isPreviewCompatible = true) ||
+        spark.conf.get(DeltaSQLConf.DELTA_COMMIT_INFO_DATA_CHANGE_WRITE_FOR_NON_AMT_ENABLED)) {
+      Some(dataChange)
+    } else {
+      None
+    }
+  }
+
+  private[delta] def dataChangeForCommitInfo(
+      actions: Iterable[Action],
+      metadata: Metadata,
+      protocol: Protocol,
+      spark: SparkSession): Option[Boolean] = {
+    dataChangeForCommitInfo(dataChangeFromActions(actions), metadata, protocol, spark)
   }
 
   def useCommitInfoForDataChangeEnabled: Boolean =
@@ -1803,6 +2087,9 @@ case class ContentRoot(
   /** Number of leaf manifests in this tree, if recorded; `0` means a root-only tree. */
   def numLeaves: Option[Long] = tag(ContentRoot.Tags.NUM_LEAVES).map(_.toLong)
 
+  /** Number of entries in the root manifest, if recorded. */
+  def numRootEntries: Option[Long] = tag(ContentRoot.Tags.NUM_ROOT_ENTRIES).map(_.toLong)
+
   /** The version of the most recent full (non-incremental) manifest rewrite, if recorded. */
   def lastManifestCommitWithFullRewrite: Option[Long] =
     tag(ContentRoot.Tags.LAST_MANIFEST_COMMIT_WITH_FULL_REWRITE).map(_.toLong)
@@ -1848,6 +2135,25 @@ object ContentRoot {
     )
   }
 
+  def apply(
+      path: String,
+      sizeInBytes: Long,
+      version: Long,
+      isIncremental: Boolean,
+      lastManifestCommitWithFullRewrite: Long,
+      numLeaves: Long,
+      numRootEntries: Long): ContentRoot = {
+    val contentRoot = apply(
+      path,
+      sizeInBytes,
+      version,
+      isIncremental,
+      lastManifestCommitWithFullRewrite,
+      numLeaves)
+    contentRoot.copy(tags = contentRoot.tags +
+      (Tags.NUM_ROOT_ENTRIES.name -> numRootEntries.toString))
+  }
+
   object Tags {
     sealed abstract class KeyType(val name: String)
 
@@ -1858,6 +2164,8 @@ object ContentRoot {
       extends KeyType("lastManifestCommitWithFullRewrite")
     /** Number of leaf manifests in the tree; `0` means a root-only tree. */
     object NUM_LEAVES extends KeyType("numLeaves")
+    /** Number of entries in the root manifest. */
+    object NUM_ROOT_ENTRIES extends KeyType("numRootEntries")
   }
 }
 

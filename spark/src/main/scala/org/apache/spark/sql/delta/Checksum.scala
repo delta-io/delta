@@ -170,6 +170,19 @@ trait RecordChecksum extends DeltaLogging {
     eventData("numSetTransactionActions") = checksum.setTransactions.map(_.size).getOrElse(-1)
     val startTimeMs = System.currentTimeMillis()
     try {
+      // A checksum whose setTransactions or domainMetadata hold a key more than once is
+      // ambiguous. Snapshot.setTransactions and Snapshot.domainMetadata check their result for
+      // duplicated keys, but the setTransactionsIfKnown and domainMetadatasIfKnown accessors of
+      // a snapshot served from this checksum return its lists unchecked. So the check runs here,
+      // before the write, and a failed check skips the write.
+      checksum.setTransactions.foreach { txns =>
+        Snapshot.assertNoDuplicateKeys(
+          spark, deltaLog, version, "setTransactions", txns.map(_.appId))
+      }
+      checksum.domainMetadata.foreach { domains =>
+        Snapshot.assertNoDuplicateKeys(
+          spark, deltaLog, version, "domainMetadata", domains.map(_.domain))
+      }
       val toWrite = (if (spark.conf.get(
           DeltaSQLConf.DELTA_CHECKSUM_HISTOGRAM_FIELD_FOLLOWS_PROTOCOL)) {
         JsonUtils.toJson(checksum)
@@ -460,6 +473,37 @@ trait RecordChecksum extends DeltaLogging {
       case _ =>
     }
 
+    // A negative value means the old checksum drifted or this commit removed files that were not
+    // live. Persisting it would propagate the corruption to every later incremental checksum.
+    val negativeFields = findNegativeFields(
+      tableSizeBytes = tableSizeBytes,
+      numFiles = numFiles,
+      numDeletedRecordsOpt = numDeletedRecordsOpt,
+      numDeletionVectorsOpt = numDeletionVectorsOpt,
+      fileSizeHistogram = fileSizeHistogram,
+      deletedRecordCountsHistogramOpt = deletedRecordCountsHistogramOpt)
+    if (negativeFields.nonEmpty) {
+      val skipChecksumWrite =
+        conf.getConf(DeltaSQLConf.INCREMENTAL_COMMIT_SKIP_CHECKSUM_ON_NEGATIVE_FIELD)
+      recordDeltaEvent(
+        deltaLog,
+        opType = "delta.checksum.compute.negativeField",
+        data = Map(
+          "attemptVersion" -> attemptVersion,
+          "operationName" -> operationName,
+          "negativeFields" -> negativeFields,
+          "skippedChecksumWrite" -> skipChecksumWrite,
+          "oldTableSizeBytes" -> oldVersionChecksum.tableSizeBytes,
+          "oldNumFiles" -> oldVersionChecksum.numFiles,
+          "numAddFilesInThisCommit" -> actions.count(_.isInstanceOf[AddFile]),
+          "numRemoveFilesInThisCommit" -> actions.count(_.isInstanceOf[RemoveFile]),
+          "ignoreAddFiles" -> ignoreAddFiles,
+          "ignoreRemoveFiles" -> ignoreRemoveFiles))
+      if (skipChecksumWrite) {
+        return Left("NEGATIVE_CHECKSUM_FIELD")
+      }
+    }
+
     val setTransactions = incrementallyComputeSetTransactions(
       oldSnapshot, oldVersionChecksum, attemptVersion, actions)
 
@@ -554,6 +598,34 @@ trait RecordChecksum extends DeltaLogging {
       fileSizeHistogram = fileSizeHistogram,
       lastManifestCommit = lastManifestCommit
     ))
+  }
+
+  /** Returns the incrementally computed checksum fields (or histogram bins) that are negative. */
+  private def findNegativeFields(
+      tableSizeBytes: Long,
+      numFiles: Long,
+      numDeletedRecordsOpt: Option[Long],
+      numDeletionVectorsOpt: Option[Long],
+      fileSizeHistogram: Option[FileSizeHistogram],
+      deletedRecordCountsHistogramOpt: Option[DeletedRecordCountsHistogram]): Map[String, Any] = {
+    def negativeBins(counts: Array[Long]): Map[Int, Long] =
+      counts.zipWithIndex.collect { case (count, bin) if count < 0 => bin -> count }.toMap
+
+    val scalarFields = Seq(
+      "tableSizeBytes" -> Some(tableSizeBytes),
+      "numFiles" -> Some(numFiles),
+      "numDeletedRecords" -> numDeletedRecordsOpt,
+      "numDeletionVectors" -> numDeletionVectorsOpt
+    ).collect { case (name, Some(value)) if value < 0 => name -> value }
+    val histogramFields = Seq(
+      "fileSizeHistogram.fileCounts" -> fileSizeHistogram.map(_.fileCounts),
+      "fileSizeHistogram.totalBytes" -> fileSizeHistogram.map(_.totalBytes),
+      "deletedRecordCountsHistogram.deletedRecordCounts" ->
+        deletedRecordCountsHistogramOpt.map(_.deletedRecordCounts)
+    ).flatMap { case (name, countsOpt) =>
+      countsOpt.map(negativeBins).filter(_.nonEmpty).map(name -> _)
+    }
+    (scalarFields ++ histogramFields).toMap
   }
 
   /**
@@ -879,7 +951,7 @@ trait ValidateChecksum extends DeltaLogging { self: Snapshot =>
     // AMT manifest trees do not yet round-trip every AddFile field: `DataEntry.toAddFile` zeroes
     // `modificationTime`, forces `dataChange = false`, drops `tags`, and reduces `stats` to
     // `{"numRecords":n}`. Project those lossy fields before comparing.
-    if (AMTUtils.amtEnabled(self)) {
+    if (AMTUtils.amtSupported(protocol, isPreviewCompatible = true)) {
       def normalizeForAmtTreeRoundTrip(f: AddFile): AddFile = f.copy(
         // CRC and AMT reconstruction may use different path encodings for the same on-disk DV,
         // so normalize both to absolute paths before comparing.

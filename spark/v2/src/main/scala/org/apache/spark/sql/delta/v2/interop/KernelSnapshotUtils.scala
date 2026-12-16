@@ -24,10 +24,13 @@ import io.delta.kernel.engine.Engine
 import io.delta.kernel.internal.{ScanImpl, SnapshotImpl}
 import io.delta.kernel.internal.actions.{AddFile => KernelAddFile, DeletionVectorDescriptor => KernelDeletionVectorDescriptor}
 
+import org.apache.spark.sql.delta.DeltaErrors
 import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor => V1DeletionVectorDescriptor}
 import org.apache.spark.sql.delta.implicits._
+import org.apache.spark.sql.delta.v2.DeltaV2Logging
 
 import org.apache.spark.sql.{Dataset, SparkSession}
+import org.apache.spark.util.Utils
 
 /**
  * Helpers for code that has a Kernel snapshot but still needs V1 file actions.
@@ -36,7 +39,7 @@ import org.apache.spark.sql.{Dataset, SparkSession}
  * This object does not create a SparkSession or Kernel Engine. The caller passes them in so the
  * caller controls which Spark context and Hadoop configuration are used.
  */
-private[delta] object KernelSnapshotUtils {
+private[delta] object KernelSnapshotUtils extends DeltaV2Logging {
 
   /**
    * Reads the active files in the Kernel snapshot and returns them as V1 [[AddFile]] rows.
@@ -49,7 +52,51 @@ private[delta] object KernelSnapshotUtils {
       kernelSnapshot: SnapshotImpl,
       spark: SparkSession,
       engine: Engine): Dataset[AddFile] = {
-    spark.createDataset(collectV1AddFiles(kernelSnapshot, engine))
+    recordDeltaOperationForTablePath(
+      kernelSnapshot.getDataPath.toString, "scan.buildAllFiles") {
+      def buildTableState(): Dataset[AddFile] = {
+        spark.createDataset(collectV1AddFiles(kernelSnapshot, engine))
+      }
+      buildTableState()
+    }
+  }
+
+  /**
+   * Fails with DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE when the snapshot has more than
+   * `maxFiles` active files. A V2 stream calls this before it reads its initial snapshot, because
+   * [[buildAllFiles]] collects every file of the snapshot on the driver.
+   *
+   * The count comes from the snapshot's CRC file when there is one. Otherwise this method reads
+   * the scan files without stats and stops at the first file over the limit.
+   */
+  def failIfMoreFilesThan(kernelSnapshot: SnapshotImpl, engine: Engine, maxFiles: Int): Unit = {
+    def tooLarge: Throwable = DeltaErrors.initialSnapshotTooLargeForStreaming(
+      kernelSnapshot.getVersion, maxFiles, kernelSnapshot.getDataPath.toString)
+    kernelSnapshot.getCurrentCrcInfo.toScala match {
+      case Some(crc) =>
+        if (crc.getNumFiles > maxFiles) throw tooLarge
+      case None =>
+        val scan = kernelSnapshot.getScanBuilder.build().asInstanceOf[ScanImpl]
+        val scanFileBatches = scan.getScanFiles(engine, false /* includeStats */ )
+        // Kernel's close() can read another batch and fail; keep the limit error primary.
+        Utils.tryWithSafeFinally {
+          var numFiles = 0L
+          while (scanFileBatches.hasNext) {
+            val rows = scanFileBatches.next().getRows
+            Utils.tryWithSafeFinally {
+              while (rows.hasNext) {
+                rows.next()
+                numFiles += 1
+                if (numFiles > maxFiles) throw tooLarge
+              }
+            } {
+              rows.close()
+            }
+          }
+        } {
+          scanFileBatches.close()
+        }
+    }
   }
 
   /**

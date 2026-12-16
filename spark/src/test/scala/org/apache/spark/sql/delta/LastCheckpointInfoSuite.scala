@@ -18,7 +18,7 @@ package org.apache.spark.sql.delta
 
 // scalastyle:off import.ordering.noEmptyLine
 import org.apache.spark.sql.delta.actions.{Checkpoint, ContentRoot, DomainMetadata, Metadata, Protocol, SetTransaction, SidecarFile, SidecarType}
-import org.apache.spark.sql.delta.amt.{AMTLeafComparisons, AMTSingleAction, AMTWriteResult, DataManifestEntry, ManifestInfo, SingleAMTWriteMetrics, Tracking}
+import org.apache.spark.sql.delta.amt.{AMTLeafComparisons, AMTRootInfo, AMTSingleAction, AMTWriteResult, DataManifestEntry, ManifestInfo, SingleAMTWriteMetrics, Tracking}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
@@ -296,6 +296,7 @@ class LastCheckpointInfoSuite extends SharedSparkSession
     record_count = recordCount,
     file_size_in_bytes = sizeInBytes,
     manifest_info = ManifestInfo(
+      format_version = AMTSingleAction.FormatVersionV4,
       added_files_count = recordCount.toInt,
       existing_files_count = 2,
       deleted_files_count = 3,
@@ -307,8 +308,7 @@ class LastCheckpointInfoSuite extends SharedSparkSession
       replaced_rows_count = 400L,
       modified_rows_count = 500L,
       min_sequence_number = 7L,
-      dv = Some(Array[Byte](9, 8, 7)),
-      dv_cardinality = Some(5L)),
+      dv = Some(Array[Byte](9, 8, 7))),
     partition = Some(Map("part_col" -> "part_val")),
     spec_id = Some(1),
     content_stats = Some("""{"minValues":{"col-1":1}}"""),
@@ -321,7 +321,7 @@ class LastCheckpointInfoSuite extends SharedSparkSession
     AMTWriteResult(
       contentRootVersion = contentRootVersion,
       checkpoint = sampleCheckpointAction(contentRootVersion),
-      leaves = leaves,
+      rootInfo = new AMTRootInfo(leaves, cachedRootRows = None),
       includeActionsInCommitJson = true,
       amtWriteMetrics = sampleAMTWriteMetrics)
 
@@ -408,7 +408,9 @@ class LastCheckpointInfoSuite extends SharedSparkSession
       val newer = AMTWriteResult(
         contentRootVersion = 5,
         checkpoint = sampleCheckpointAction(version = 5, rootPath = "metadata/root-def.parquet"),
-        leaves = Seq(sampleLeaf("metadata/leaf-9.parquet")),
+        rootInfo = new AMTRootInfo(
+          leaves = Seq(sampleLeaf("metadata/leaf-9.parquet")),
+          cachedRootRows = None),
         includeActionsInCommitJson = true,
         amtWriteMetrics = sampleAMTWriteMetrics)
       log.writeLastCheckpointFileForAMT(manifestCommitVersion = 6, newer)
