@@ -1614,14 +1614,15 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
 
   /**
    * Writes a raw JSON commit at `version`. Delta Spark's writer rejects the table-feature mismatch
-   * these tests need. The commit goes to a hidden temp file that is then renamed into place, so a
-   * polling stream never reads a partial commit.
+   * these tests need.
    */
   private def writeRawCommit(tablePath: String, version: Long, actions: Seq[String]): Unit = {
-    val commit = new File(tablePath, f"_delta_log/$version%020d.json").toPath
-    val tmp = commit.resolveSibling(s".${commit.getFileName}.tmp")
-    java.nio.file.Files.write(tmp, java.util.Arrays.asList(actions: _*))
-    java.nio.file.Files.move(tmp, commit, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+    val deltaLog = DeltaLog.forTable(spark, tablePath)
+    deltaLog.store.write(
+      FileNames.unsafeDeltaFile(deltaLog.logPath, version),
+      actions.iterator,
+      overwrite = false,
+      deltaLog.newDeltaHadoopConf())
   }
 
   /**
@@ -1675,9 +1676,11 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
       withTempDir { ckpt =>
         val tablePath = dir.getCanonicalPath
         spark.range(0, 3).write.format("delta").save(tablePath)
+        // Load the stream before the mismatch commit, so the error comes from starting it.
+        val df = loadStreamWithOptions(tablePath, Map.empty)
         commitAppendOnlyMismatch(tablePath)
         val e = intercept[Throwable] {
-          val query = loadStreamWithOptions(tablePath, Map.empty)
+          val query = df
             .writeStream
             .option("checkpointLocation", ckpt.getCanonicalPath)
             .format("noop")
