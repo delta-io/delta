@@ -264,7 +264,9 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     java.nio.file.Files.writeString(
         logDir.resolve(String.format("%020d.json", 0L)),
         "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":4}}\n"
-            + "{\"metaData\":{\"id\":\"" + java.util.UUID.randomUUID() + "\","
+            + "{\"metaData\":{\"id\":\""
+            + java.util.UUID.randomUUID()
+            + "\","
             + "\"format\":{\"provider\":\"parquet\",\"options\":{}},"
             + "\"schemaString\":\"{\\\"type\\\":\\\"struct\\\",\\\"fields\\\":[{\\\"name\\\":"
             + "\\\"id\\\",\\\"type\\\":\\\"integer\\\",\\\"nullable\\\":true,"
