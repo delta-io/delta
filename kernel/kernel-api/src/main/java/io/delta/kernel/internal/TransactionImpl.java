@@ -886,6 +886,20 @@ public class TransactionImpl implements Transaction {
 
   private Optional<CRCInfo> buildPostCommitCrcInfoIfCurrentCrcAvailable(
       long commitAtVersion, TransactionMetricsResult metricsResult) {
+    // Create and replace always commit metadata, so they can compute stats from scratch.
+    long tableSize = metricsResult.getTotalAddFilesSizeInBytes();
+    long numFiles = metricsResult.getNumAddFiles();
+    if (!isCreateOrReplace) {
+      Optional<CRCInfo> baseCrc =
+          currentCrcInfo.filter(crc -> commitAtVersion == crc.getVersion() + 1);
+      if (baseCrc.isEmpty()) {
+        return Optional.empty();
+      }
+      tableSize +=
+          baseCrc.get().getTableSizeBytes() - metricsResult.getTotalRemoveFilesSizeInBytes();
+      numFiles += baseCrc.get().getNumFiles() - metricsResult.getNumRemoveFiles();
+    }
+
     // TODO(#8026): Use the incremental operation allowlist for SIMPLE CRCs.
     Optional<Long> numDeletedRecords =
         baseDvMetric(CRCInfo::getNumDeletedRecords, () -> 0L)
@@ -893,63 +907,56 @@ public class TransactionImpl implements Transaction {
     Optional<Long> numDeletionVectors =
         baseDvMetric(CRCInfo::getNumDeletionVectors, () -> 0L)
             .map(base -> base + metricsResult.getNumDeletionVectorsDelta());
-    // TODO(#8291): Recover a missing base histogram from allFiles or table feature information.
     Optional<DeletedRecordCountsHistogram> deletedRecordCountsHistogram =
-        baseDvMetric(CRCInfo::getDeletedRecordCountsHistogram, DeletedRecordCountsHistogram::empty)
+        baseDvMetric(
+                crc -> crc.getDeletedRecordCountsHistogram().or(() -> recoverBaseDvHistogram(crc)),
+                DeletedRecordCountsHistogram::empty)
             .flatMap(
                 base ->
                     metricsResult
                         .getDeletedRecordCountsHistogramDelta()
                         .map(delta -> new DeletedRecordCountsHistogram(delta).applyToBase(base)));
-    if (isCreateOrReplace) {
-      // We don't need to worry about conflicting transaction here since new tables always commit
-      // metadata (and thus fail any conflicts)
-      return Optional.of(
-          new CRCInfo(
-              commitAtVersion,
-              metadata,
-              protocol,
-              metricsResult.getTotalAddFilesSizeInBytes(),
-              metricsResult.getNumAddFiles(),
-              Optional.of(txnId.toString()),
-              domainMetadataState.getPostCommitDomainMetadatas(),
-              metricsResult
-                  .getTableFileSizeHistogram()
-                  .map(FileSizeHistogram::fromFileSizeHistogramResult),
-              Optional.empty(), // inCommitTimestamp
-              Optional.empty(), // setTransactions
-              numDeletedRecords,
-              numDeletionVectors,
-              Optional.empty(), // allFiles
-              deletedRecordCountsHistogram));
+    return Optional.of(
+        new CRCInfo(
+            commitAtVersion,
+            metadata,
+            protocol,
+            tableSize,
+            numFiles,
+            Optional.of(txnId.toString()),
+            domainMetadataState.getPostCommitDomainMetadatas(),
+            metricsResult
+                .getTableFileSizeHistogram()
+                .map(FileSizeHistogram::fromFileSizeHistogramResult),
+            Optional.empty(), // inCommitTimestamp
+            Optional.empty(), // setTransactions
+            numDeletedRecords,
+            numDeletionVectors,
+            Optional.empty(), // allFiles
+            deletedRecordCountsHistogram));
+  }
+
+  /** Recovers the base histogram when the CRC determines every bucket without log replay. */
+  private static Optional<DeletedRecordCountsHistogram> recoverBaseDvHistogram(CRCInfo crc) {
+    Optional<List<AddFile>> allFiles = crc.getAllFiles();
+    if (allFiles.isPresent()) {
+      DeletedRecordCountsHistogram histogram = DeletedRecordCountsHistogram.empty();
+      for (AddFile file : allFiles.get()) {
+        histogram.applyDvChange(
+            file.getDeletionVector().map(DeletionVectorDescriptor::getCardinality).orElse(0L), 1);
+      }
+      return Optional.of(histogram);
     }
 
-    return currentCrcInfo
-        // Ensure current currentCrcInfo is exactly commitAtVersion - 1
-        .filter(crcInfo -> commitAtVersion == crcInfo.getVersion() + 1)
-        .map(
-            lastCrcInfo ->
-                new CRCInfo(
-                    commitAtVersion,
-                    metadata,
-                    protocol,
-                    lastCrcInfo.getTableSizeBytes()
-                        + metricsResult.getTotalAddFilesSizeInBytes()
-                        - metricsResult.getTotalRemoveFilesSizeInBytes(),
-                    lastCrcInfo.getNumFiles()
-                        + metricsResult.getNumAddFiles()
-                        - metricsResult.getNumRemoveFiles(),
-                    Optional.of(txnId.toString()),
-                    domainMetadataState.getPostCommitDomainMetadatas(),
-                    metricsResult
-                        .getTableFileSizeHistogram()
-                        .map(FileSizeHistogram::fromFileSizeHistogramResult),
-                    Optional.empty(), // inCommitTimestamp
-                    Optional.empty(), // setTransactions
-                    numDeletedRecords,
-                    numDeletionVectors,
-                    Optional.empty(), // allFiles
-                    deletedRecordCountsHistogram));
+    long numFiles = crc.getNumFiles();
+    if (numFiles == 0
+        || !crc.getProtocol().supportsFeature(TableFeatures.DELETION_VECTORS_RW_FEATURE)
+        || crc.getNumDeletedRecords().filter(count -> count == 0L).isPresent()) {
+      DeletedRecordCountsHistogram histogram = DeletedRecordCountsHistogram.empty();
+      histogram.applyDvChange(0, numFiles);
+      return Optional.of(histogram);
+    }
+    return Optional.empty();
   }
 
   private <T> Optional<T> baseDvMetric(
