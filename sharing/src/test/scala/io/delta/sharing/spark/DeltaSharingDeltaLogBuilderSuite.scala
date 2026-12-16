@@ -26,11 +26,13 @@ import java.util.concurrent.locks.ReentrantLock
 import scala.util.Try
 
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.util.FileNames
 import io.delta.sharing.client.{DeltaSharingClient, DeltaSharingFileProfileProvider, DeltaSharingRestClient}
 import io.delta.sharing.client.model.{Table => DeltaSharingTable}
+import io.delta.sharing.spark.model.{DeltaSharingMetadata, DeltaSharingProtocol}
 import org.apache.commons.io.FileUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
@@ -41,6 +43,7 @@ import org.apache.spark.SparkEnv
 import org.apache.spark.delta.sharing.{CachedTableManager, QuerySpecificCachedTable}
 import org.apache.spark.sql.{QueryTest, SparkSession}
 import org.apache.spark.sql.delta.sharing.DeltaSharingTestSparkUtils
+import org.apache.spark.sql.types.StructType
 
 /**
  * A file profile provider that also supplies a query id and a refresher wrapper, so that with the
@@ -204,6 +207,67 @@ class DeltaSharingDeltaLogBuilderSuite
       val snapshot = DeltaLog.forTable(SparkSession.active, encodedPath).update()
       assert(snapshot.version == 0)
       assert(snapshot.allFiles.count() == 2)
+    }
+  }
+
+  test("preserving cleanup keeps historical metadata and protocol without hiding later changes") {
+    withProfile { profilePath =>
+      val customPath = s"$profilePath#share.default.cleanup"
+      val tablePath = DeltaSharingLogFileSystem.encode(customPath)
+      val logPath = new Path(tablePath, "_delta_log").toString
+      val metadata = Metadata(
+        schemaString = new StructType().add("id", "long").json,
+        configuration = Map("delta.enableChangeDataFeed" -> "true"))
+      val changedMetadata = metadata.copy(
+        schemaString = new StructType().add("id", "long").add("value", "string").json,
+        configuration = Map("delta.enableChangeDataFeed" -> "false"))
+      val protocol = Protocol(1, 4)
+      val changedProtocol = Protocol(1, 5)
+      val lines = Seq(
+        DeltaSharingProtocol(protocol).json,
+        DeltaSharingMetadata(version = 1L, deltaMetadata = metadata).json,
+        DeltaSharingProtocol(changedProtocol, version = 4L).json,
+        DeltaSharingMetadata(version = 5L, deltaMetadata = changedMetadata).json)
+
+      def jsonBlockExists(version: Long): Boolean = {
+        val blockId = DeltaSharingLogFileSystem.getDeltaSharingLogBlockId(
+          FileNames.unsafeDeltaFile(new Path(logPath), version).toString)
+        SparkEnv.get.blockManager.getStatus(blockId).isDefined
+      }
+
+      def checkSnapshot(
+          version: Long,
+          expectedMetadata: Metadata,
+          expectedProtocol: Protocol): Unit = {
+        DeltaLog.invalidateCache(spark, tablePath)
+        val snapshot = DeltaLog.forTable(spark, tablePath).getSnapshotAt(version)
+        assert((snapshot.protocol, snapshot.metadata) == (expectedProtocol, expectedMetadata))
+      }
+
+      def cleanup(version: Long): Unit = {
+        DeltaSharingLogFileSystem.tryToCleanUpPreviousBlocks(
+          logPath, version, preserveProtocolAndMetadata = true)
+        // The boundary JSON keeps the state actions; earlier JSON files are removed.
+        assert(jsonBlockExists(version))
+        assert(!jsonBlockExists(version - 1))
+      }
+
+      try {
+        DeltaSharingLogFileSystem.constructLocalDeltaLogAcrossVersions(
+          lines, customPath, Some(1L), Some(7L))
+        checkSnapshot(3L, metadata, protocol)
+        Seq(1L, 2L).foreach { version =>
+          cleanup(version)
+          checkSnapshot(3L, metadata, protocol)
+        }
+        Seq(4L, 5L).foreach { version =>
+          cleanup(version)
+          checkSnapshot(6L, changedMetadata, changedProtocol)
+        }
+      } finally {
+        DeltaSharingLogFileSystem.tryToCleanUpDeltaLog(logPath)
+        DeltaLog.invalidateCache(spark, tablePath)
+      }
     }
   }
 
