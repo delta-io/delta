@@ -507,6 +507,57 @@ class DeltaFormatSharingSourceSuite
     }
   }
 
+  // Cleanup runs between these batches in both layouts; flag off is the production default.
+  Seq(false, true).foreach { preserveOn =>
+    test("DeltaFormatSharingSource streaming: one file per batch matches provider rows " +
+      s"[preserveLogState=$preserveOn]") {
+      withTempDirs { (_, outputDir, checkpointDir) =>
+        val deltaTableName = "delta_table_one_file_per_batch"
+        withTable(deltaTableName) {
+          sql(s"CREATE TABLE $deltaTableName (c1 INT, c2 STRING) USING DELTA")
+          (1 to 4).foreach { i =>
+            sql(s"""INSERT INTO $deltaTableName VALUES ($i, "v$i")""") // version i
+          }
+
+          val sharedTableName = "shared_one_file_per_batch"
+          prepareMockedClientMetadata(deltaTableName, sharedTableName)
+          prepareMockedClientAndFileSystemResultForStreaming(
+            deltaTableName, sharedTableName, 1L, 4L)
+          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+          withTempDir { tempDir =>
+            val profileFile = prepareProfileFile(tempDir)
+            withConf((getDeltaSharingClassesSQLConf ++ Map(
+              DeltaSQLConf.DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP.key ->
+                preserveOn.toString)).toSeq: _*) {
+              val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+              val q = spark.readStream
+                .format("deltaSharing")
+                .option("responseFormat", "delta")
+                .option("startingVersion", "1")
+                .option("maxFilesPerTrigger", "1")
+                .load(tablePath)
+                .writeStream
+                .format("delta")
+                .option("checkpointLocation", checkpointDir.toString)
+                .start(outputDir.toString)
+              try {
+                q.processAllAvailable()
+              } finally {
+                q.stop()
+              }
+              checkAnswer(
+                spark.read.format("delta").load(outputDir.getCanonicalPath),
+                spark.table(deltaTableName))
+              assert(q.recentProgress.count(_.numInputRows > 0) > 2,
+                "The stream must read the versions across more than two microbatches.")
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("DeltaFormatSharingSource CDF streaming: DV-based delete produces delete change rows") {
     // Verifies that when a CDF-enabled table also has deletion vectors enabled, a DELETE
     // operation (which writes a DV file on the data file alongside the CDC file) is correctly

@@ -138,6 +138,8 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
 
         tryToCleanUpPreviousBlocks(
           logPath.toString, maxVersion = 0, preserveProtocolAndMetadata = false)
+        assert(listedNames(logPath) ==
+          Seq(f"${0}%020d.checkpoint.parquet", f"${1}%020d.json", "_last_checkpoint"))
         assert(blockManager.getStatus(ids.head).isEmpty)
         assert(blockManager.getStatus(ids.last).isDefined)
         assert(blockManager.getStatus(otherId).isDefined)
@@ -262,6 +264,33 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
           f"${2}%020d.checkpoint.parquet", f"${3}%020d.json", "_last_checkpoint"))
         assert(readLogFile(new Path(logPath, f"${3}%020d.json")).split("\n").toSeq ==
           Seq(protocol, metadata))
+      } finally {
+        tryToCleanUpDeltaLog(logPath.toString)
+      }
+  }
+
+  test("delta log cleanup after a refetch removes the unlisted blocks") {
+      val logPath = readerLogPath("cleanup_after_refetch")
+      val protocol = Protocol(1, 2).json
+      val metadata = Metadata(schemaString = """{"type":"struct","fields":[]}""").json
+      val addFile = AddFile("file", Map.empty, 1L, 0L, dataChange = true).json + "\n"
+      // A refetch from version 3 relisted the log; versions 1 and 2 are still stored.
+      val listedIds = putSyntheticLog(logPath, Map(
+        3L -> s"$protocol\n$metadata\n$addFile", 4L -> addFile))
+      val unlistedIds = Seq(1L, 2L).map { version =>
+        val id = getDeltaSharingLogBlockId(new Path(logPath, f"$version%020d.json").toString)
+        assert(SparkEnv.get.blockManager.putSingle(id, addFile, StorageLevel.MEMORY_ONLY))
+        id
+      }
+      val blockManager = SparkEnv.get.blockManager
+      try {
+        val listing = listedNames(logPath)
+        tryToCleanUpPreviousBlocks(logPath.toString, 2L, preserveProtocolAndMetadata = true)
+        assert(unlistedIds.filter(blockManager.getStatus(_).isDefined).isEmpty)
+        assert(listedIds.filter(blockManager.getStatus(_).isEmpty).isEmpty)
+        assert(listedNames(logPath) == listing)
+        assert(readLogFile(new Path(logPath, f"${3}%020d.json")) ==
+          s"$protocol\n$metadata\n$addFile")
       } finally {
         tryToCleanUpDeltaLog(logPath.toString)
       }
