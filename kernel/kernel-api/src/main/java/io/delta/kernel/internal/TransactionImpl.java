@@ -959,8 +959,13 @@ public class TransactionImpl implements Transaction {
     if (allFiles.isPresent()) {
       DeletedRecordCountsHistogram histogram = DeletedRecordCountsHistogram.empty();
       for (AddFile file : allFiles.get()) {
-        histogram.applyDvChange(
-            file.getDeletionVector().map(DeletionVectorDescriptor::getCardinality).orElse(0L), 1);
+        long cardinality =
+            file.getDeletionVector().map(DeletionVectorDescriptor::getCardinality).orElse(0L);
+        if (cardinality < 0) {
+          // The commit has already succeeded, so a malformed base CRC must not fail it.
+          return Optional.empty();
+        }
+        histogram.applyDvChange(cardinality, 1);
       }
       return Optional.of(histogram);
     }

@@ -134,6 +134,8 @@ class DeletedRecordCountsHistogramSimpleCrcSuite extends AnyFunSuite with WriteU
   private val dvStates = Seq(unsupported, disabled, enabled)
 
   private val histogramField = "deletedRecordCountsHistogramOpt"
+  private val numDeletedRecordsField = "numDeletedRecordsOpt"
+  private val numDvsField = "numDeletionVectorsOpt"
   private val baseFileHistogram = histogram(1)
 
   private def checkWrittenDvHistogram(
@@ -263,48 +265,54 @@ class DeletedRecordCountsHistogramSimpleCrcSuite extends AnyFunSuite with WriteU
     }
   }
 
-  // Writes version 0 with `baseFiles` and a `mode` CRC without `removedFields`, appends c, and
+  // Writes version 0 with `baseFiles` and a `mode` CRC edited by `editCrc`, appends c, and
   // checks the histogram in the SIMPLE CRC for version 1.
   private def checkRecoveredHistogram(
       baseFiles: Seq[AddFile],
       mode: ChecksumWriteMode,
-      removedFields: Seq[String],
-      expected: DeletedRecordCountsHistogram): Unit = {
+      expected: Option[DeletedRecordCountsHistogram])(editCrc: ObjectNode => Unit): Unit = {
     withTempDirAndMetricsEngine { (path, engine) =>
       val create = TableManager.buildCreateTableTransaction(path, testSchema, "test")
         .withTableProperties(Map(enableDvs -> "true").asJava).build(engine)
       val rows = baseFiles.map(file => createAddFileSingleAction(file.toRow))
       create.commit(engine, inMemoryIterable(toCloseableIterator(rows.iterator.asJava)))
         .getPostCommitSnapshot.get().writeChecksum(engine, mode)
-      rewriteCrc(path, engine, 0)(crc => crc.remove(removedFields.asJava))
+      rewriteCrc(path, engine, 0)(editCrc)
       val baseCrc = readCrc(path, engine, 0)
       assert(!baseCrc.getDeletedRecordCountsHistogram.isPresent)
       assert(baseCrc.getAllFiles.isPresent === (mode == ChecksumWriteMode.FULL))
 
       val append = TableManager.loadSnapshot(path).build(engine)
         .buildUpdateTableTransaction("test", Operation.WRITE).build(engine)
-      val postCommit = append.commit(engine, addFileToActionRow(c)).getPostCommitSnapshot.get()
       engine.resetMetrics()
+      val postCommit = append.commit(engine, addFileToActionRow(c)).getPostCommitSnapshot.get()
       postCommit.writeChecksum(engine, ChecksumWriteMode.SIMPLE)
       assertMetrics(engine, Nil, Nil, expChecksumReadSet = Nil)
-      assert(readCrc(path, engine, 1).getDeletedRecordCountsHistogram === Optional.of(expected))
+      assert(readCrc(path, engine, 1).getDeletedRecordCountsHistogram.toScala === expected)
     }
   }
 
   test("SIMPLE CRC recovers a missing DV histogram from an empty base without DV totals") {
-    checkRecoveredHistogram(
-      Nil,
-      ChecksumWriteMode.SIMPLE,
-      Seq(histogramField, "numDeletedRecordsOpt", "numDeletionVectorsOpt"),
-      histogram(0, 0, 1))
+    checkRecoveredHistogram(Nil, ChecksumWriteMode.SIMPLE, Some(histogram(0, 0, 1))) {
+      _.remove(Seq(histogramField, numDeletedRecordsField, numDvsField).asJava)
+    }
   }
 
   test("SIMPLE CRC recovers a missing DV histogram from allFiles with a file without a DV") {
     checkRecoveredHistogram(
       Seq(addFileWithDv("plain.parquet", None), b),
       ChecksumWriteMode.FULL,
-      Seq(histogramField),
-      histogram(1, 1, 1))
+      Some(histogram(1, 1, 1))) {
+      _.remove(Seq(histogramField, numDeletedRecordsField, numDvsField).asJava)
+    }
+  }
+
+  test("SIMPLE CRC omits the DV histogram when allFiles has a negative DV cardinality") {
+    checkRecoveredHistogram(Seq(b), ChecksumWriteMode.FULL, None) { crc =>
+      crc.remove(histogramField)
+      crc.get("allFiles").get(0).get("deletionVector").asInstanceOf[ObjectNode]
+        .put("cardinality", -1L)
+    }
   }
 
   test("SIMPLE CRC updates the DV histogram when it is the only optional field in the base CRC") {
