@@ -239,7 +239,7 @@ class DeletedRecordCountsHistogramSimpleCrcSuite extends AnyFunSuite with WriteU
   }
 
   Seq(true, false).foreach { retainAllFiles =>
-    test(s"SIMPLE CRC recovers a missing DV histogram only with allFiles=$retainAllFiles") {
+    test(s"SIMPLE CRC handles a missing DV histogram (base has allFiles=$retainAllFiles)") {
       withBaseCrc { (path, engine) =>
         rewriteCrc(path, engine, 1) { crc =>
           crc.remove("deletedRecordCountsHistogramOpt")
@@ -261,6 +261,50 @@ class DeletedRecordCountsHistogramSimpleCrcSuite extends AnyFunSuite with WriteU
         assert(crc.getNumDeletedRecords.get().longValue() === 19L)
       }
     }
+  }
+
+  // Writes version 0 with `baseFiles` and a `mode` CRC without `removedFields`, appends c, and
+  // checks the histogram in the SIMPLE CRC for version 1.
+  private def checkRecoveredHistogram(
+      baseFiles: Seq[AddFile],
+      mode: ChecksumWriteMode,
+      removedFields: Seq[String],
+      expected: DeletedRecordCountsHistogram): Unit = {
+    withTempDirAndMetricsEngine { (path, engine) =>
+      val create = TableManager.buildCreateTableTransaction(path, testSchema, "test")
+        .withTableProperties(Map(enableDvs -> "true").asJava).build(engine)
+      val rows = baseFiles.map(file => createAddFileSingleAction(file.toRow))
+      create.commit(engine, inMemoryIterable(toCloseableIterator(rows.iterator.asJava)))
+        .getPostCommitSnapshot.get().writeChecksum(engine, mode)
+      rewriteCrc(path, engine, 0)(crc => crc.remove(removedFields.asJava))
+      val baseCrc = readCrc(path, engine, 0)
+      assert(!baseCrc.getDeletedRecordCountsHistogram.isPresent)
+      assert(baseCrc.getAllFiles.isPresent === (mode == ChecksumWriteMode.FULL))
+
+      val append = TableManager.loadSnapshot(path).build(engine)
+        .buildUpdateTableTransaction("test", Operation.WRITE).build(engine)
+      val postCommit = append.commit(engine, addFileToActionRow(c)).getPostCommitSnapshot.get()
+      engine.resetMetrics()
+      postCommit.writeChecksum(engine, ChecksumWriteMode.SIMPLE)
+      assertMetrics(engine, Nil, Nil, expChecksumReadSet = Nil)
+      assert(readCrc(path, engine, 1).getDeletedRecordCountsHistogram === Optional.of(expected))
+    }
+  }
+
+  test("SIMPLE CRC recovers a missing DV histogram from an empty base without DV totals") {
+    checkRecoveredHistogram(
+      Nil,
+      ChecksumWriteMode.SIMPLE,
+      Seq(histogramField, "numDeletedRecordsOpt", "numDeletionVectorsOpt"),
+      histogram(0, 0, 1))
+  }
+
+  test("SIMPLE CRC recovers a missing DV histogram from allFiles with a file without a DV") {
+    checkRecoveredHistogram(
+      Seq(addFileWithDv("plain.parquet", None), b),
+      ChecksumWriteMode.FULL,
+      Seq(histogramField),
+      histogram(1, 1, 1))
   }
 
   test("SIMPLE CRC updates the DV histogram when it is the only optional field in the base CRC") {
