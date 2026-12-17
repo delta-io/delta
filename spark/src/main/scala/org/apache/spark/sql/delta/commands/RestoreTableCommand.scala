@@ -19,6 +19,7 @@ package org.apache.spark.sql.delta.commands
 import java.sql.Timestamp
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable
 import scala.util.{Success, Try}
 
 import org.apache.spark.sql.delta.{DeltaConfigs, DeltaErrors, DeltaLog, DeltaOperations, DomainMetadataUtils, IdentityColumn, Snapshot}
@@ -26,7 +27,7 @@ import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, Fi
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.DeltaFileOperations.absolutePath
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileSystem, Path}
 
 import org.apache.spark.sql.{Column, DataFrame, Dataset, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Literal}
@@ -337,9 +338,17 @@ case class RestoreTableCommand(sourceTable: DeltaTableV2)
 
     val missedFiles = files
       .mapPartitions { files =>
-        val path = new Path(pathString)
-        val fs = path.getFileSystem(hadoopConf.value.value)
-        files.filterNot(f => fs.exists(absolutePath(pathString, f.path)))
+        val conf = hadoopConf.value.value
+        // A shallow clone holds absolute paths into its source, which can be on another file
+        // system (another S3 bucket, scheme or cluster): check each file on its own file system.
+        val fileSystems = mutable.Map.empty[(String, String), FileSystem]
+        files.filterNot { f =>
+          val path = absolutePath(pathString, f.path)
+          val uri = path.toUri
+          fileSystems
+            .getOrElseUpdate((uri.getScheme, uri.getAuthority), path.getFileSystem(conf))
+            .exists(path)
+        }
       }
       .map(_.path)
       .head(100)

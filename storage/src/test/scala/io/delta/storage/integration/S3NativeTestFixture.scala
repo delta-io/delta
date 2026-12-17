@@ -121,7 +121,8 @@ object S3NativeTestFixture {
 class S3NativeTrackedFileSystem extends S3AFileSystem {
   override def initialize(uri: URI, conf: Configuration): Unit = {
     super.initialize(uri, conf)
-    S3NativeTestFixture.registerClient(conf.get("fs.s3a.endpoint"), this)
+    // `getConf` holds the per-bucket options (`fs.s3a.bucket.<name>.endpoint`) that S3A applied.
+    S3NativeTestFixture.registerClient(getConf.get("fs.s3a.endpoint"), this)
   }
 }
 
@@ -138,10 +139,10 @@ class S3NativeTrackedFileSystem extends S3AFileSystem {
  * Production tests use actual S3A and SDK serialization, retries and exception translation.
  */
 final class S3NativeTestFixture(
-    settings: Map[String, String] = Map.empty) extends AutoCloseable {
+    settings: Map[String, String] = Map.empty,
+    val bucket: String = "delta-native-test") extends AutoCloseable {
   import S3NativeTestFixture._
 
-  val bucket: String = "delta-native-test"
   private case class Stored(data: Array[Byte], metadata: Map[String, String], etag: String)
   private case class Upload(key: String, metadata: Map[String, String],
       parts: mutable.Map[Int, Stored] = mutable.Map.empty)
@@ -201,6 +202,8 @@ final class S3NativeTestFixture(
   def seed(key: String, bytes: Array[Byte], metadata: Map[String, String] = Map.empty): Unit = {
     lock.synchronized { objects(key) = stored(bytes.clone(), metadata) }
   }
+  /** Removes an object out of band, without an HTTP request: returns whether it existed. */
+  def remove(key: String): Boolean = lock.synchronized { objects.remove(key).isDefined }
   def failNext(operation: String, key: String, status: Int, code: String,
       times: Int = 1): Unit = lock.synchronized {
     faults ++= Vector.fill(times)(Fault(operation, key, status, code, false))
