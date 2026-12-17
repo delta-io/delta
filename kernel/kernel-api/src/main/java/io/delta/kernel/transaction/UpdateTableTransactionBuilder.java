@@ -181,6 +181,15 @@ public interface UpdateTableTransactionBuilder {
   UpdateTableTransactionBuilder withOperationMetrics(Map<String, String> operationMetrics);
 
   /**
+   * Set the {@code tags} that the commit records in its commitInfo. Kernel writes the tags as given
+   * and does not act on them. By default, or when the map is empty, the commit writes no {@code
+   * tags} field, the same as Delta Spark.
+   *
+   * @param tags The tags to record. Cannot be null.
+   */
+  UpdateTableTransactionBuilder withCommitTags(Map<String, String> tags);
+
+  /**
    * Set the maximum number of retries for handling concurrent write conflicts.
    *
    * <p>When multiple writers attempt to modify the same Delta table simultaneously, conflicts can

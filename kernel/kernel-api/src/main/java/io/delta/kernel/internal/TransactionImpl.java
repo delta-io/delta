@@ -147,6 +147,7 @@ public class TransactionImpl implements Transaction {
   private final Map<String, String> operationParameters;
 
   private final Map<String, String> operationMetrics;
+  private final Map<String, String> commitTags;
   private final Protocol protocol;
   private final boolean shouldUpdateProtocol;
   private Metadata metadata;
@@ -185,6 +186,7 @@ public class TransactionImpl implements Transaction {
       Optional<UUID> txnIdOpt,
       Map<String, String> operationParameters,
       Map<String, String> operationMetrics,
+      Map<String, String> commitTags,
       Optional<Protocol> newProtocol,
       Optional<Metadata> newMetadata,
       Committer committer,
@@ -209,6 +211,7 @@ public class TransactionImpl implements Transaction {
     this.txnId = txnIdOpt.orElseGet(UUID::randomUUID);
     this.operationParameters = operationParameters;
     this.operationMetrics = operationMetrics;
+    this.commitTags = commitTags;
     this.protocol = newProtocol.orElseGet(() -> readSnapshotOpt.get().getProtocol());
     this.shouldUpdateProtocol = newProtocol.isPresent();
     this.metadata = newMetadata.orElseGet(() -> readSnapshotOpt.get().getMetadata());
@@ -659,7 +662,8 @@ public class TransactionImpl implements Transaction {
         getOperationParameters(), /* operationParameters */
         isBlindAppend(), /* isBlindAppend */
         Optional.of(txnId.toString()), /* txnId */
-        operationMetrics /* operationMetrics */);
+        operationMetrics, /* operationMetrics */
+        commitTags /* tags */);
   }
 
   /**

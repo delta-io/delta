@@ -240,6 +240,7 @@ public class TransactionBuilderImpl implements TransactionBuilder {
           Optional.empty() /* txnId */,
           emptyMap() /* operationParameters */,
           emptyMap() /* operationMetrics */,
+          emptyMap() /* commitTags */,
           Optional.empty(), // newProtocol
           Optional.empty(), // newMetadata
           committer,
@@ -311,6 +312,7 @@ public class TransactionBuilderImpl implements TransactionBuilder {
         Optional.empty() /* txnId */,
         emptyMap() /* operationParameters */,
         emptyMap() /* operationMetrics */,
+        emptyMap() /* commitTags */,
         outputMetadata.newProtocol,
         outputMetadata.newMetadata,
         committer,

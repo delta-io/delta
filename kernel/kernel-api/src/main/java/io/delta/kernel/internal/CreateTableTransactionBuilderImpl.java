@@ -49,6 +49,7 @@ public class CreateTableTransactionBuilderImpl implements CreateTableTransaction
   private Optional<DataLayoutSpec> dataLayoutSpec = Optional.empty();
   private Optional<Integer> userProvidedMaxRetries = Optional.empty();
   private Optional<Committer> userProvidedCommitter = Optional.empty();
+  private Map<String, String> commitTags = emptyMap();
 
   public CreateTableTransactionBuilderImpl(String tablePath, StructType schema, String engineInfo) {
     this.unresolvedPath = requireNonNull(tablePath, "tablePath is null");
@@ -117,6 +118,13 @@ public class CreateTableTransactionBuilderImpl implements CreateTableTransaction
     return this;
   }
 
+  @Override
+  public CreateTableTransactionBuilder withCommitTags(Map<String, String> tags) {
+    requireNonNull(tags, "tags cannot be null");
+    this.commitTags = Collections.unmodifiableMap(new HashMap<>(tags));
+    return this;
+  }
+
   @VisibleForTesting
   public CreateTableTransactionBuilder withClock(Clock clock) {
     this.clock = requireNonNull(clock, "clock cannot be null");
@@ -160,6 +168,7 @@ public class CreateTableTransactionBuilderImpl implements CreateTableTransaction
         Optional.empty() /* txnId */,
         emptyMap() /* operationParameters */,
         emptyMap() /* operationMetrics */,
+        commitTags,
         txnMetadata.newProtocol,
         txnMetadata.newMetadata,
         userProvidedCommitter.orElse(DefaultFileSystemManagedTableOnlyCommitter.INSTANCE),

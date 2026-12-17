@@ -55,6 +55,7 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
   private Optional<UUID> commitInfoTxnIdOpt = Optional.empty();
   private Map<String, String> operationParameters = Collections.emptyMap();
   private Map<String, String> operationMetrics = Collections.emptyMap();
+  private Map<String, String> commitTags = Collections.emptyMap();
 
   /** Number of commits between producing a log compaction file. */
   private int logCompactionInterval = 0;
@@ -151,6 +152,13 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
   }
 
   @Override
+  public UpdateTableTransactionBuilder withCommitTags(Map<String, String> tags) {
+    requireNonNull(tags, "tags cannot be null");
+    this.commitTags = Collections.unmodifiableMap(new HashMap<>(tags));
+    return this;
+  }
+
+  @Override
   public UpdateTableTransactionBuilder withMaxRetries(int maxRetries) {
     checkArgument(maxRetries >= 0, "maxRetries must be >= 0");
     this.userProvidedMaxRetries = Optional.of(maxRetries);
@@ -206,6 +214,7 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
         commitInfoTxnIdOpt,
         operationParameters,
         operationMetrics,
+        commitTags,
         txnMetadata.newProtocol,
         txnMetadata.newMetadata,
         snapshot.getCommitter(),

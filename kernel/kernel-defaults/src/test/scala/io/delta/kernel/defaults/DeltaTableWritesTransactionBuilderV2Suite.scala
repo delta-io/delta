@@ -29,9 +29,10 @@ import io.delta.kernel.defaults.utils.WriteUtilsWithV2Builders
 import io.delta.kernel.engine.{Engine, JsonHandler}
 import io.delta.kernel.exceptions.{KernelException, MaxCommitRetryLimitReachedException, TableAlreadyExistsException}
 import io.delta.kernel.expressions.Column
-import io.delta.kernel.internal.TableConfig
-import io.delta.kernel.internal.actions.{AddFile, SingleAction}
+import io.delta.kernel.internal.{SnapshotImpl, TableConfig}
+import io.delta.kernel.internal.actions.{AddFile, CommitInfo, SingleAction}
 import io.delta.kernel.internal.commit.DefaultFileSystemManagedTableOnlyCommitter
+import io.delta.kernel.internal.fs.{Path => KernelPath}
 import io.delta.kernel.internal.table.SnapshotBuilderImpl
 import io.delta.kernel.internal.tablefeatures.TableFeatures
 import io.delta.kernel.internal.util.ColumnMapping
@@ -333,6 +334,65 @@ class DeltaTableWritesTransactionBuilderV2Suite extends DeltaTableWritesSuite
       .next()
       ._2
       .collectFirst { case commitInfo: SparkCommitInfo => commitInfo }
+      .get
+  }
+
+  test("transaction builders record the caller's commit tags in the commitInfo") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val createTags = Map("purpose" -> "create")
+      val updateTags = Map("purpose" -> "update", "maintenance" -> "true")
+      val replaceTags = Map("purpose" -> "replace")
+
+      TableManager.buildCreateTableTransaction(tablePath, testSchema, testEngineInfo)
+        .withCommitTags(createTags.asJava)
+        .build(engine)
+        .commit(engine, emptyIterable[Row]())
+      TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .buildUpdateTableTransaction(testEngineInfo, Operation.WRITE)
+        .withCommitTags(updateTags.asJava)
+        .build(engine)
+        .commit(engine, emptyIterable[Row]())
+      TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .asInstanceOf[SnapshotImpl]
+        .buildReplaceTableTransaction(testSchema, testEngineInfo)
+        .withCommitTags(replaceTags.asJava)
+        .build(engine)
+        .commit(engine, emptyIterable[Row]())
+
+      // Kernel and Delta Spark read the tags of each commit
+      Seq(createTags, updateTags, replaceTags).zipWithIndex.foreach { case (tags, version) =>
+        assert(kernelCommitInfo(engine, tablePath, version).getTags.asScala === tags)
+        assert(sparkCommitInfo(tablePath, version).tags === Some(tags))
+      }
+    }
+  }
+
+  test("transaction builders write no commit tags when the caller sets none or an empty map") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(engine, tablePath, testSchema)
+      TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .buildUpdateTableTransaction(testEngineInfo, Operation.WRITE)
+        .withCommitTags(Map.empty[String, String].asJava)
+        .build(engine)
+        .commit(engine, emptyIterable[Row]())
+
+      Seq(0L, 1L).foreach { version =>
+        assert(kernelCommitInfo(engine, tablePath, version).getTags.isEmpty)
+        assert(sparkCommitInfo(tablePath, version).tags === None)
+      }
+    }
+  }
+
+  /** Returns the commitInfo that Kernel reads from the commit at the given version. */
+  private def kernelCommitInfo(engine: Engine, tablePath: String, version: Long): CommitInfo = {
+    CommitInfo
+      .unsafeTryReadCommitInfoFromPublishedDeltaFile(
+        engine,
+        new KernelPath(tablePath, "_delta_log"),
+        version)
       .get
   }
 
