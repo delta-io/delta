@@ -183,13 +183,18 @@ trait RecordChecksum extends DeltaLogging {
         Snapshot.assertNoDuplicateKeys(
           spark, deltaLog, version, "domainMetadata", domains.map(_.domain))
       }
+      // The duplicate key check is timed on its own, so jsonSerializationTimeTakenMs covers only
+      // the serialization.
+      val serializationStartTimeMs = System.currentTimeMillis()
+      eventData("duplicateKeyCheckTimeTakenMs") = serializationStartTimeMs - startTimeMs
       val toWrite = (if (spark.conf.get(
           DeltaSQLConf.DELTA_CHECKSUM_HISTOGRAM_FIELD_FOLLOWS_PROTOCOL)) {
         JsonUtils.toJson(checksum)
       } else {
         JsonUtils.toJson(checksum.toLegacy)
       }) + "\n"
-      eventData("jsonSerializationTimeTakenMs") = System.currentTimeMillis() - startTimeMs
+      eventData("jsonSerializationTimeTakenMs") =
+        System.currentTimeMillis() - serializationStartTimeMs
       eventData("checksumLength") = toWrite.length
       val stream = writer.createAtomic(
         FileNames.checksumFile(deltaLog.logPath, version),
