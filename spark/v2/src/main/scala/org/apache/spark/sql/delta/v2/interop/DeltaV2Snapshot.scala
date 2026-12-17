@@ -270,6 +270,14 @@ class DeltaV2Snapshot(
 object DeltaV2Snapshot {
 
   /**
+   * Compares table identity and version, without implying identical log segments or cached state.
+   */
+  private[v2] def sameTableVersion(left: Snapshot, right: Snapshot): Boolean =
+    left.dataPath.toString == right.dataPath.toString &&
+      left.version == right.version &&
+      left.metadata.id == right.metadata.id
+
+  /**
    * Returns the Kernel snapshot wrapped by a Kernel-backed V1 snapshot facade.
    *
    * Temporary: this accessor exists for code paths that still consume Kernel's SnapshotImpl

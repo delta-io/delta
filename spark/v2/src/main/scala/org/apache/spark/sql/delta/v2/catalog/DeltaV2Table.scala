@@ -612,11 +612,7 @@ class DeltaV2Table private (
       Objects.equals(tablePath, that.tablePath) &&
       Objects.equals(options, that.options) &&
       Objects.equals(catalogTableValue, that.catalogTableValue) &&
-      Objects.equals(
-        initialSnapshotValue.dataPath.toString, that.initialSnapshotValue.dataPath.toString) &&
-      initialSnapshotValue.version == that.initialSnapshotValue.version &&
-      Objects.equals(
-        initialSnapshotValue.metadata.getId, that.initialSnapshotValue.metadata.getId)
+      DeltaV2Snapshot.sameTableVersion(initialSnapshotValue, that.initialSnapshotValue)
   }
 
   override def hashCode(): Int =
