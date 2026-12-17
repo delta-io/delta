@@ -174,8 +174,8 @@ private[read] class DeltaV2MicroBatchStream(
 
   override protected val tableId: String = this.snapshotAtSourceInit.metadata.id
 
-  // Streaming progress consumers parse this format to identify the connector and table path.
-  override def toString(): String = s"DeltaV2MicroBatchStream[${snapshotAtSourceInit.dataPath}]"
+  // Match the V1 description so streaming listeners can identify the same Delta table.
+  override def toString(): String = s"DeltaSource[${snapshotAtSourceInit.dataPath}]"
 
   // The effective descriptor for reading, mirroring v1's readSnapshotDescriptor. When schema
   // tracking has a persisted entry, layer it onto the source-init descriptor so
