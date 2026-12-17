@@ -820,8 +820,14 @@ class ChecksumSuite
 
   test("a checksum with duplicated txn or domain keys is not written") {
     val rejectDuplicateKeys = DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS.key
-    // The rejection checks below depend on the check being on, so pin it.
-    withSQLConf(rejectDuplicateKeys -> "true") {
+    // The rejection checks below depend on the check being on, so pin it. The checksum write
+    // reads setTransactions and domainMetadata through the IfKnown accessors, which serve the
+    // injected checksum only on the fast query path and, for setTransactions, only when reads
+    // from the CRC are on, so pin those too.
+    withSQLConf(
+        rejectDuplicateKeys -> "true",
+        DeltaSQLConf.FAST_QUERY_PATH_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_READ_SET_TRANSACTIONS_FROM_CRC.key -> "true") {
       withCrcTable { tableName =>
         spark.range(1).write.format("delta").saveAsTable(tableName)
         val snapshot = freshSnapshot(tableName)
