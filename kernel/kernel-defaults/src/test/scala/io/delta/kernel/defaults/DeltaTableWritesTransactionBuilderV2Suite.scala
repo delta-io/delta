@@ -386,6 +386,26 @@ class DeltaTableWritesTransactionBuilderV2Suite extends DeltaTableWritesSuite
     }
   }
 
+  test("commitInfo records the version that the transaction read as readVersion") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(engine, tablePath, testSchema)
+      // Built on version 0, but another append commits version 1 first
+      val txn = TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .buildUpdateTableTransaction(testEngineInfo, Operation.WRITE)
+        .build(engine)
+      appendData(engine, tablePath, data = seqOfUnpartitionedDataBatch1)
+      // The commit resolves the conflict with version 1 and lands at version 2
+      assert(commitAppendData(engine, txn, seqOfUnpartitionedDataBatch2).getVersion === 2)
+
+      // A create read no version; both appends read version 0
+      assert(sparkCommitInfo(tablePath, 0).readVersion === None)
+      assert(sparkCommitInfo(tablePath, 1).readVersion === Some(0L))
+      assert(sparkCommitInfo(tablePath, 2).readVersion === Some(0L))
+      assert(kernelCommitInfo(engine, tablePath, 2).getReadVersion === Optional.of(0L))
+    }
+  }
+
   /** Returns the commitInfo that Kernel reads from the commit at the given version. */
   private def kernelCommitInfo(engine: Engine, tablePath: String, version: Long): CommitInfo = {
     CommitInfo

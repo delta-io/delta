@@ -654,6 +654,10 @@ public class TransactionImpl implements Transaction {
 
   private CommitInfo generateCommitAction(Engine engine) {
     long commitAttemptStartTime = clock.getTimeMillis();
+    // The version this transaction read; a new table has none. A commit generates its commitInfo
+    // once, so a retry after a conflict still records the version that was read, as Delta Spark
+    // does.
+    Optional<Long> readVersion = readSnapshotOpt.map(SnapshotImpl::getVersion);
     return new CommitInfo(
         generateInCommitTimestampForFirstCommitAttempt(engine, commitAttemptStartTime),
         commitAttemptStartTime, /* timestamp */
@@ -663,7 +667,8 @@ public class TransactionImpl implements Transaction {
         isBlindAppend(), /* isBlindAppend */
         Optional.of(txnId.toString()), /* txnId */
         operationMetrics, /* operationMetrics */
-        commitTags /* tags */);
+        commitTags, /* tags */
+        readVersion);
   }
 
   /**
