@@ -705,8 +705,10 @@ For every `DATA` entry of a partitioned table, writers must write the stats stru
 |-------------|--------------------------|----------------------|
 | `lower_bound` | The partition value | null |
 | `upper_bound` | The partition value | null |
-| `null_value_count` | 0 | `record_count` |
-| `value_count` | `record_count`, or null | `record_count`, or null |
+| `null_value_count` | 0 | *rows* |
+| `value_count` | *rows*, or null | *rows*, or null |
+
+*rows* is the number of live rows when `tight_stats` is `true`: `record_count` minus the `cardinality` of the entry's deletion vector, as tight counts cover live rows only (see [Content Stats](#content-stats)). Otherwise it is `record_count`, which a reader takes as the wide count meaning every live row (see [Stats Reconciliation](#stats-reconciliation)).
 
 - Writers obtain the value by parsing the file's `partitionValues` entry for the column into the column's type, as described in [Partition Value Serialization](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization).
 - The bounds are the exact value. Writers must not truncate them, including for `string` and `binary` columns. Unlike the bounds of other columns, they are exact whatever the value of `tight_stats`.
@@ -717,7 +719,7 @@ When producing an `add` or `remove` from a `DATA` entry, readers restore `partit
 
 Readers may skip files and leaf manifests by evaluating partition predicates against these stats, as for any other column. Because `DATA_MANIFEST` entries aggregate them (see [Content Stats](#content-stats)), a reader can skip a leaf manifest whose entries all fail a partition predicate without reading it.
 
-For example, take a table with columns `id` (field ID 1), `region` (field ID 2, physical name `col-2`) and `day` (field ID 3, physical name `col-3`), partitioned by `region` and `day`. The `DATA` entry of a file with 100 rows and `partitionValues` `{"col-2": "EU", "col-3": null}` has these stats structs for the partition columns:
+For example, take a table with columns `id` (field ID 1), `region` (field ID 2, physical name `col-2`) and `day` (field ID 3, physical name `col-3`), partitioned by `region` and `day`. The `DATA` entry of a file with 100 rows, no deletion vector and `partitionValues` `{"col-2": "EU", "col-3": null}` has these stats structs for the partition columns:
 
 ```
 10_400 region: { 10_401 lower_bound: "EU", 10_402 upper_bound: "EU", 10_404 null_value_count: 0 }
