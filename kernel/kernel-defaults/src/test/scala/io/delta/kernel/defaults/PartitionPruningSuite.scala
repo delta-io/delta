@@ -260,6 +260,24 @@ class PartitionPruningSuite extends AnyFunSuite with TestUtils with ExpressionTe
     }
   }
 
+  test("partition pruning on a timestamp_ntz value in a DST gap of the JVM time zone") {
+    withTempDir { path =>
+      // 2024-03-10 02:30:00 doesn't exist in America/Los_Angeles: clocks went from 02:00 to 03:00.
+      spark.sql(s"CREATE TABLE delta.`$path` (id INT, part TIMESTAMP_NTZ) USING delta " +
+        "PARTITIONED BY (part)")
+      spark.sql(s"INSERT INTO delta.`$path` VALUES " +
+        "(1, TIMESTAMP_NTZ'2024-03-10 02:30:00'), (2, TIMESTAMP_NTZ'2024-03-10 03:30:00')")
+      val dstGapMicros = 1710037800000000L // 2024-03-10T02:30:00Z
+      withTimeZone("America/Los_Angeles") {
+        checkTable(
+          path = path.toString,
+          expectedAnswer = Seq(TestRow(1, dstGapMicros)),
+          filter = predicate("=", col("part"), ofTimestampNtz(dstGapMicros)),
+          expectedRemainingFilter = null)
+      }
+    }
+  }
+
   test("partition pruning from checkpoint") {
     withTempDir { path =>
       withTempTable { tbl =>

@@ -21,7 +21,6 @@ import io.delta.kernel.internal.util.PartitionUtils;
 import io.delta.kernel.types.*;
 import java.math.BigDecimal;
 import java.sql.Date;
-import java.sql.Timestamp;
 
 /** Utility methods to evaluate {@code partition_value} expression */
 class PartitionValueEvaluator {
@@ -85,7 +84,7 @@ class PartitionValueEvaluator {
           return PartitionUtils.tryParseTimestamp(input.getString(rowId));
         } else if (partitionType.equivalent(TimestampNTZType.TIMESTAMP_NTZ)) {
           // For TIMESTAMP_NTZ the format should never have timezone info
-          return InternalUtils.microsSinceEpoch(Timestamp.valueOf(input.getString(rowId)));
+          return PartitionUtils.parseTimestampWithoutTimeZone(input.getString(rowId));
         }
         throw new UnsupportedOperationException("Invalid value request for data type");
       }

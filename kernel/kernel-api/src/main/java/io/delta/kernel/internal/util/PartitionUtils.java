@@ -36,10 +36,13 @@ import io.delta.kernel.types.*;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.Date;
-import java.sql.Timestamp;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.time.format.SignStyle;
+import java.time.temporal.ChronoField;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -48,6 +51,25 @@ public class PartitionUtils {
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS");
   private static final DateTimeFormatter PARTITION_TIMESTAMP_UTC_FORMATTER =
       DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'").withZone(ZoneOffset.UTC);
+  // Parses the `yyyy-[m]m-[d]d hh:mm:ss[.f...]` format that java.sql.Timestamp.valueOf accepts.
+  private static final DateTimeFormatter PARTITION_TIMESTAMP_PARSER =
+      new DateTimeFormatterBuilder()
+          .appendValue(ChronoField.YEAR, 4)
+          .appendLiteral('-')
+          .appendValue(ChronoField.MONTH_OF_YEAR, 1, 2, SignStyle.NOT_NEGATIVE)
+          .appendLiteral('-')
+          .appendValue(ChronoField.DAY_OF_MONTH, 1, 2, SignStyle.NOT_NEGATIVE)
+          .appendLiteral(' ')
+          .appendValue(ChronoField.HOUR_OF_DAY, 1, 2, SignStyle.NOT_NEGATIVE)
+          .appendLiteral(':')
+          .appendValue(ChronoField.MINUTE_OF_HOUR, 1, 2, SignStyle.NOT_NEGATIVE)
+          .appendLiteral(':')
+          .appendValue(ChronoField.SECOND_OF_MINUTE, 1, 2, SignStyle.NOT_NEGATIVE)
+          .optionalStart()
+          .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+          .optionalEnd()
+          .toFormatter(Locale.ROOT)
+          .withResolverStyle(ResolverStyle.STRICT);
 
   private PartitionUtils() {}
 
@@ -522,8 +544,7 @@ public class PartitionUtils {
    */
   private static Optional<Long> tryParseStandardTimestamp(String value) {
     try {
-      Timestamp ts = Timestamp.valueOf(value);
-      return Optional.of(InternalUtils.microsSinceEpoch(ts));
+      return Optional.of(parseTimestampWithoutTimeZone(value));
     } catch (IllegalArgumentException e) {
       return Optional.empty();
     }
@@ -538,6 +559,26 @@ public class PartitionUtils {
       return Optional.of(TimestampUtils.toEpochMicros(Instant.parse(value)));
     } catch (DateTimeParseException e) {
       return Optional.empty();
+    }
+  }
+
+  /**
+   * Parses a timestamp in the standard format (e.g. 2024-03-11 11:00:00.123456) and returns the
+   * number of microseconds since epoch, reading the date and time as UTC.
+   *
+   * <p>This doesn't use {@code java.sql.Timestamp.valueOf}, which goes through the JVM default time
+   * zone. That moves a time that doesn't exist in that zone, such as 2024-03-10 02:30:00 in
+   * America/Los_Angeles, forward by an hour.
+   *
+   * @throws IllegalArgumentException if the value isn't in the standard format
+   */
+  public static long parseTimestampWithoutTimeZone(String value) {
+    try {
+      return TimestampUtils.toEpochMicros(
+          LocalDateTime.parse(value.trim(), PARTITION_TIMESTAMP_PARSER));
+    } catch (DateTimeParseException e) {
+      throw new IllegalArgumentException(
+          "Timestamp format must be yyyy-mm-dd hh:mm:ss[.fffffffff]: " + value, e);
     }
   }
 
@@ -615,10 +656,7 @@ public class PartitionUtils {
       return Literal.ofTimestamp(tryParseTimestamp(partitionValue));
     }
     if (dataType instanceof TimestampNTZType) {
-      // Both the timestamp and timestamp_ntz have no timezone info, so they are interpreted
-      // in local time zone.
-      return Literal.ofTimestampNtz(
-          InternalUtils.microsSinceEpoch(Timestamp.valueOf(partitionValue)));
+      return Literal.ofTimestampNtz(parseTimestampWithoutTimeZone(partitionValue));
     }
 
     throw new UnsupportedOperationException("Unsupported partition column: " + dataType);
