@@ -59,15 +59,13 @@ public class AddFile extends RowBackedAction {
               new MapType(StringType.STRING, StringType.STRING, true /* valueContainsNull */),
               true /* nullable */)
           .add("baseRowId", LongType.LONG, true /* nullable */)
-          .add("defaultRowCommitVersion", LongType.LONG, true /* nullable */);
+          .add("defaultRowCommitVersion", LongType.LONG, true /* nullable */)
+          .add("clusteringProvider", StringType.STRING, true /* nullable */);
 
   public static final StructType SCHEMA_WITH_STATS = SCHEMA_WITHOUT_STATS.add(JSON_STATS_FIELD);
 
   /** Full schema of the {@code add} action in the Delta Log. */
   public static final StructType FULL_SCHEMA = SCHEMA_WITH_STATS;
-
-  // There are more fields which are added when row-id tracking and clustering is enabled.
-  // When Kernel starts supporting row-ids and clustering, we should add those fields here.
 
   /**
    * Utility to generate {@link AddFile} action instance from the given {@link DataFileStatus} and
@@ -228,6 +226,15 @@ public class AddFile extends RowBackedAction {
     return Optional.ofNullable(row.isNullAt(index) ? null : row.getLong(index));
   }
 
+  /**
+   * Returns the name of the clustering implementation that clustered this file, such as {@code
+   * liquid}, or empty if the file is not clustered.
+   */
+  public Optional<String> getClusteringProvider() {
+    int index = getFieldIndex("clusteringProvider");
+    return Optional.ofNullable(row.isNullAt(index) ? null : row.getString(index));
+  }
+
   public Optional<Long> getNumRecords() {
     return getFieldIndexOpt("stats")
         .flatMap(
@@ -323,6 +330,7 @@ public class AddFile extends RowBackedAction {
     sb.append(", tags=").append(getTags().map(VectorUtils::toJavaMap));
     sb.append(", baseRowId=").append(getBaseRowId());
     sb.append(", defaultRowCommitVersion=").append(getDefaultRowCommitVersion());
+    sb.append(", clusteringProvider=").append(getClusteringProvider());
     sb.append(", stats=").append(getStats(null).map(d -> d.serializeAsJson(null)).orElse(""));
     sb.append('}');
     return sb.toString();
@@ -346,6 +354,7 @@ public class AddFile extends RowBackedAction {
             getTags().map(VectorUtils::toJavaMap), other.getTags().map(VectorUtils::toJavaMap))
         && Objects.equals(getBaseRowId(), other.getBaseRowId())
         && Objects.equals(getDefaultRowCommitVersion(), other.getDefaultRowCommitVersion())
+        && Objects.equals(getClusteringProvider(), other.getClusteringProvider())
         && Objects.equals(getStats(null), other.getStats(null));
   }
 
@@ -363,6 +372,7 @@ public class AddFile extends RowBackedAction {
         getTags().map(VectorUtils::toJavaMap),
         getBaseRowId(),
         getDefaultRowCommitVersion(),
+        getClusteringProvider(),
         getStats(null));
   }
 }
