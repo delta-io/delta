@@ -23,7 +23,7 @@ import java.util.{Date, Locale}
 import scala.collection.mutable
 import scala.language.implicitConversions
 
-import org.apache.spark.sql.delta.DeltaTestUtils.modifyCommitTimestamp
+import org.apache.spark.sql.delta.DeltaTestUtils.{assertReadsWithExpectedSource, modifyCommitTimestamp}
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, RemoveFile}
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.sources.{DeltaSourceOffset, DeltaSQLConf}
@@ -1037,9 +1037,7 @@ trait DeltaCDCStreamSuiteBase
         .start()
       try {
         query.processAllAvailable()
-        // The stream must run on the connector under test, not fall back to the other one.
-        val expectedSource = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource"
-        assert(query.lastProgress.sources.head.description.contains(expectedSource))
+        assertReadsWithExpectedSource(query, useDsv2)
       } finally {
         query.stop()
       }

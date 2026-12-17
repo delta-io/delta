@@ -37,6 +37,7 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.test.shims.ChangelogSyntaxSupportedShim
+import org.apache.spark.sql.delta.test.shims.StreamingTestShims.StreamingQueryWrapper
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames}
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
@@ -44,7 +45,7 @@ import io.delta.tables.{DeltaTable => IODeltaTable}
 import org.apache.hadoop.fs.FileStatus
 import org.apache.hadoop.fs.Path
 import org.scalactic.source.Position
-import org.scalatest.{BeforeAndAfterEach, Tag}
+import org.scalatest.{Assertions, BeforeAndAfterEach, Tag}
 
 import org.apache.spark.{SparkConf, SparkContext, SparkFunSuite, SparkThrowable}
 import org.apache.spark.scheduler.{JobFailed, SparkListener, SparkListenerJobEnd, SparkListenerJobStart}
@@ -55,6 +56,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.{quietly, FailFastMode}
 import org.apache.spark.sql.execution.{FileSourceScanLike, QueryExecution, RDDScanExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.util.{ManualClock, SystemClock, Utils}
@@ -553,6 +555,17 @@ trait DeltaMinorCompactionTestUtils extends DeltaTestUtilsBase {
 }
 
 object DeltaTestUtils extends DeltaTestUtilsBase {
+
+  /** Checks which Delta connector committed offsets for a single-source streaming query. */
+  def assertReadsWithExpectedSource(
+      query: StreamingQuery,
+      useDsv2: Boolean,
+      clue: String = ""): Unit = {
+    val execution = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
+    val sources = execution.committedOffsets.keysIterator.map(_.getClass.getSimpleName).toList
+    val expectedSource = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource"
+    Assertions.assert(sources == Seq(expectedSource), clue)
+  }
 
   sealed trait TableIdentifierOrPath
   object TableIdentifierOrPath {

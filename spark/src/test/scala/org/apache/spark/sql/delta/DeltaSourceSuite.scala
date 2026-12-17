@@ -28,7 +28,7 @@ import scala.jdk.CollectionConverters._
 import scala.language.implicitConversions
 
 import org.apache.spark.sql.delta.DataFrameUtils
-import org.apache.spark.sql.delta.DeltaTestUtils.{modifyCommitTimestamp, modifyCommitTimestamps}
+import org.apache.spark.sql.delta.DeltaTestUtils.{assertReadsWithExpectedSource, modifyCommitTimestamp, modifyCommitTimestamps}
 import org.apache.spark.sql.delta.Relocated
 import org.apache.spark.sql.delta.actions.{AddFile, Protocol}
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedMaintenanceIncompatible
@@ -584,16 +584,6 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
     }
   }
 
-  /** Fails unless `q` read its one source with the connector that this suite runs. */
-  private def assertReadsWithExpectedSource(q: StreamingQuery, clue: String): Unit = {
-    // A source description is its toString: "DeltaSource[<path>]" on V1, and the class name of
-    // DeltaV2MicroBatchStream on V2.
-    val expected = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource["
-    val sources = q.lastProgress.sources.map(_.description)
-    assert(sources.length == 1 && sources.head.contains(expected),
-      s"expected one source matching $expected, got ${sources.mkString(", ")}; $clue")
-  }
-
   test("restart reruns an uncommitted first batch with startingVersion, then reads the rest") {
     // restartMaxFiles=10: the rerun keeps the planned range of batch 0. restartMaxFiles=1: the
     // batch after the rerun gets the end of batch 0 as its start, which is not a first batch.
@@ -633,7 +623,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         // maxFilesPerTrigger=1 plans one batch for each of versions 1, 2 and 3.
         val q = startQuery(Trigger.ProcessingTime(0), maxFiles = "1", batch0Sink = firstBatch0)
         try q.processAllAvailable() finally q.stop()
-        assertReadsWithExpectedSource(q, clue)
+        assertReadsWithExpectedSource(q, useDsv2, clue)
         assert(seqOf(rows).sorted === Seq("1", "2", "3"), clue)
         assert(seqOf(firstBatch0) === Seq("1"), clue)
 
@@ -660,7 +650,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         } finally {
           q2.stop()
         }
-        assertReadsWithExpectedSource(q2, clue)
+        assertReadsWithExpectedSource(q2, useDsv2, clue)
         assert(seqOf(rows).sorted === Seq("1", "2", "3"), clue)
         assert(seqOf(replayBatch0) === Seq("1"), clue)
       }
@@ -686,7 +676,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           .foreachBatch(collectRows)
           .start()
         try assert(q.awaitTermination(streamingTimeout.toMillis)) finally q.stop()
-        assertReadsWithExpectedSource(q, clue)
+        assertReadsWithExpectedSource(q, useDsv2, clue)
       }
       def readRows(): Seq[String] = rows.toArray(new Array[String](0)).toSeq.sorted
 
@@ -2785,7 +2775,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
                   assert(Utils.getRootCause(error).getMessage == sinkFailure)
                 } else {
                   assert(query.awaitTermination(streamingTimeout.toMillis))
-                  assertReadsWithExpectedSource(query, name)
+                  assertReadsWithExpectedSource(query, useDsv2, name)
                 }
                 rows.iterator().asScala.toVector.sorted
               } finally {
