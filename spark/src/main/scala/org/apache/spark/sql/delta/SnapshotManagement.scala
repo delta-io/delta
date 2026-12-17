@@ -30,7 +30,7 @@ import scala.util.control.NonFatal
 // scalastyle:off import.ordering.noEmptyLine
 import com.databricks.spark.util.TagDefinitions.TAG_ASYNC
 import org.apache.spark.sql.delta.actions.{Checkpoint, Metadata}
-import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTUsageLogs, AMTUtils, UninitializedAMTCheckpointProvider}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCheckpointProviderBase, AMTUsageLogs, AMTUtils, UninitializedAMTCheckpointProvider}
 import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CoordinatedCommitsUsageLogs, CoordinatedCommitsUtils, TableCommitCoordinatorClient}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
@@ -2146,7 +2146,11 @@ case class LogSegment(
               s"${nonCompactedDeltas.map(_.getPath.getName)}.")
         }
         val actualVersions = nonCompactedDeltas.map(deltaVersion).toList
-        val expectedVersions = ((checkpointProvider.version + 1) to version).toList
+        val expectedStartVersion = (checkpointProvider match {
+          case amt: AMTCheckpointProviderBase => amt.checkpointAction.contentRoot.version
+          case other => other.version
+        }) + 1
+        val expectedVersions = (expectedStartVersion to version).toList
         if (actualVersions != expectedVersions) {
           throw new IllegalArgumentException(
             s"Expected nonCompactedDeltasOpt to be $expectedVersions, but got $actualVersions.")
