@@ -31,12 +31,14 @@ import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import io.delta.sharing.client.DeltaSharingRestClient
 import io.delta.sharing.client.model.{Table => DeltaSharingTable}
 import org.apache.hadoop.fs.Path
+import org.scalatest.concurrent.Eventually.{eventually, timeout}
 
 import org.apache.spark.SparkEnv
 import org.apache.spark.sql.Dataset
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.SyntheticLogTestUtils.withSyntheticLogCoordinatorConf
 import org.apache.spark.sql.delta.sharing.DeltaSharingTestSparkUtils
 import io.delta.sharing.spark.test.shims.SharingStreamingTestShims.{
   CheckpointFileManager,
@@ -46,8 +48,10 @@ import io.delta.sharing.spark.test.shims.SharingStreamingTestShims.{
   StreamingCheckpointConstants,
   StreamMetadata
 }
+import org.apache.spark.sql.execution.streaming.sources.MemorySink
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamTest, Trigger}
+import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types.{
   DateType,
   IntegerType,
@@ -209,6 +213,87 @@ class DeltaFormatSharingSourceSuite
     commitOut.close()
   }
 
+  test("retained catalogManaged stream recovers from a durable mid-version offset") {
+    try {
+      withTempDirs { (inputDir, _, checkpointDir) =>
+        val deltaTableName = "delta_table_retained_cm_recovery"
+        withTable(deltaTableName) {
+          createTableForStreaming(deltaTableName) // v0
+          withConf(DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED.key -> "false") {
+            Seq("a", "b", "c").toDF("value").repartition(3)
+              .write.format("delta").mode("append").saveAsTable(deltaTableName) // v1, three files
+          }
+          Seq("d", "e", "f", "g", "h").foreach { value =>
+            sql(s"INSERT INTO $deltaTableName VALUES ('$value')") // v2 through v6
+          }
+          val sharedTableName = "shared_retained_cm_recovery"
+          withServedCatalogManagedProtocol {
+            prepareMockedClientMetadata(deltaTableName, sharedTableName)
+            Seq((1L, 2L), (3L, 4L), (5L, 6L)).foreach {
+              case (startingVersion, endingVersion) =>
+                prepareMockedClientAndFileSystemResultForStreaming(
+                  deltaTableName, sharedTableName, startingVersion, endingVersion)
+            }
+          }
+          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName, Some(6L))
+
+          val tablePath = prepareProfileFile(inputDir).getCanonicalPath +
+            s"#share1.default.$sharedTableName"
+          withSyntheticLogCoordinatorConf(spark, enabled = true) {
+            withConf((getDeltaSharingClassesSQLConf ++ Map[String, String](
+            )).toSeq: _*) {
+              val stream = spark.readStream
+                .format("deltaSharing")
+                .option("responseFormat", "delta")
+                .option("startingVersion", "1")
+                .option("maxVersionsPerRpc", "2")
+                .option("maxFilesPerTrigger", "1")
+                .load(tablePath)
+              val clock = new StreamManualClock
+              val sink = new MemorySink()
+
+              val firstRunResponses = trackGetCommitsResponses(testStream(stream, sink = sink)(
+                StartStream(
+                  Trigger.ProcessingTime(1000), clock, checkpointLocation = checkpointDir.toString),
+                AssertOnQuery { query =>
+                  eventually(timeout(streamingTimeout)) {
+                    assert(query.commitLog.getLatestBatchId().contains(0L))
+                  }
+                  val committed = query.offsetLog.get(0L).flatMap(_.offsets.head)
+                    .getOrElse(fail("no durable offset for batch 0"))
+                  val offset = DeltaSourceOffset(
+                    DeltaLog.forTable(spark, TableIdentifier(deltaTableName)).tableId,
+                    SerializedOffset(committed.json()))
+                  assert(offset.reservoirVersion == 1 && offset.index == 0, offset)
+                  true
+                },
+                StopStream
+              ))
+              assert(firstRunResponses.map(_.latestTableVersion).filter(_ > 0).distinct == Seq(2L),
+                firstRunResponses)
+
+              assertBlocksAreCleanedUp()
+              DeltaLog.clearCache()
+
+              val restartResponses = trackGetCommitsResponses(testStream(stream, sink = sink)(
+                StartStream(checkpointLocation = checkpointDir.toString),
+                ProcessAllAvailable(),
+                CheckAnswer("a", "b", "c", "d", "e", "f", "g", "h"),
+                StopStream
+              ))
+              val allResponses = firstRunResponses ++ restartResponses
+              assert(allResponses.forall(_.commitsSize == 0L), allResponses)
+              assert(restartResponses.map(_.latestTableVersion).filter(_ > 0).distinct ==
+                Seq(2L, 4L, 6L), restartResponses)
+              assertBlocksAreCleanedUp()
+            }
+          }
+        }
+      }
+    } finally cleanUpDeltaSharingBlocks()
+  }
+
+
   test("DeltaFormatSharingSource able to get schema") {
     withTempDir { tempDir =>
       val deltaTableName = "delta_table_schema"
@@ -358,85 +443,89 @@ class DeltaFormatSharingSourceSuite
 
   // With one file per batch, cleanup drops 1.json, the only commit with metadata. A later batch
   // then rebuilds a snapshot older than the latest version 4, which is the only one cached.
-  // Flag on, cleanup keeps protocol and metadata and the rows match the provider. Flag off, the
-  // snapshot has no metadata, so CDF appears disabled.
-  Seq(true, false).foreach { preserveOn =>
+  // With either flag, cleanup keeps protocol and metadata and the rows match the provider.
+  // Otherwise the snapshot has no metadata, so CDF appears disabled. The synthetic coordinator
+  // requires the preserving layout.
+  Seq((true, false), (false, true), (false, false)).foreach { case (preserveOn, coordinatorOn) =>
+    val preserved = preserveOn || coordinatorOn
     val outcome =
-      if (preserveOn) "matches provider rows" else "fails with DELTA_MISSING_CHANGE_DATA"
+      if (preserved) "matches provider rows" else "fails with DELTA_MISSING_CHANGE_DATA"
     test("DeltaFormatSharingSource CDF streaming: cleanup across microbatches " +
-      s"[preserveLogState=$preserveOn] $outcome") {
-      withTempDirs { (_, outputDir, checkpointDir) =>
-        val deltaTableName = "delta_table_cdf_cleanup"
-        withTable(deltaTableName) {
-          sql(s"""CREATE TABLE $deltaTableName (c1 INT, c2 STRING) USING DELTA
-                 |TBLPROPERTIES (delta.enableChangeDataFeed = true)""".stripMargin)
-          sql(s"""INSERT INTO $deltaTableName VALUES (1, "a"), (2, "b")""") // version 1
-          sql(s"""UPDATE $deltaTableName SET c2 = "updated" WHERE c1 = 1""") // version 2
-          sql(s"""DELETE FROM $deltaTableName WHERE c1 = 2""") // version 3
-          sql(s"""INSERT INTO $deltaTableName VALUES (4, "d")""") // version 4
+      s"[preserveLogState=$preserveOn, syntheticCoordinator=$coordinatorOn] $outcome") {
+      withSyntheticLogCoordinatorConf(spark, enabled = coordinatorOn) {
+        withTempDirs { (_, outputDir, checkpointDir) =>
+          val deltaTableName = "delta_table_cdf_cleanup"
+          withTable(deltaTableName) {
+            sql(s"""CREATE TABLE $deltaTableName (c1 INT, c2 STRING) USING DELTA
+                   |TBLPROPERTIES (delta.enableChangeDataFeed = true)""".stripMargin)
+            sql(s"""INSERT INTO $deltaTableName VALUES (1, "a"), (2, "b")""") // version 1
+            sql(s"""UPDATE $deltaTableName SET c2 = "updated" WHERE c1 = 1""") // version 2
+            sql(s"""DELETE FROM $deltaTableName WHERE c1 = 2""") // version 3
+            sql(s"""INSERT INTO $deltaTableName VALUES (4, "d")""") // version 4
 
-          val sharedTableName = "shared_cdf_cleanup"
-          prepareMockedClientMetadata(deltaTableName, sharedTableName)
-          prepareMockedClientAndFileSystemResult(
-            deltaTableName, sharedTableName, versionAsOf = Some(0L))
-          prepareMockedClientAndFileSystemResultForCdf(deltaTableName, sharedTableName, 1L)
-          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+            val sharedTableName = "shared_cdf_cleanup"
+            prepareMockedClientMetadata(deltaTableName, sharedTableName)
+            prepareMockedClientAndFileSystemResult(
+              deltaTableName, sharedTableName, versionAsOf = Some(0L))
+            prepareMockedClientAndFileSystemResultForCdf(deltaTableName, sharedTableName, 1L)
+            prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
 
-          withTempDir { tempDir =>
-            val profileFile = prepareProfileFile(tempDir)
-            withConf((getDeltaSharingClassesSQLConf ++ Map(
-              DeltaSQLConf.DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP.key ->
-                preserveOn.toString)).toSeq: _*) {
-              val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
-              val q = spark.readStream
-                .format("deltaSharing")
-                .option("responseFormat", "delta")
-                .option("readChangeFeed", "true")
-                .option("startingVersion", "1")
-                .option("maxFilesPerTrigger", "1")
-                .load(tablePath)
-                .select("c1", "c2", "_change_type", "_commit_version", "_commit_timestamp")
-                .writeStream
-                .format("delta")
-                .option("checkpointLocation", checkpointDir.toString)
-                .start(outputDir.toString)
-              try {
-                if (preserveOn) {
-                  q.processAllAvailable()
-                } else {
-                  val e = intercept[StreamingQueryException] {
-                    q.processAllAvailable()
-                  }
-                  val cause = e.getCause match {
-                    case cdfError: DeltaAnalysisException => cdfError
-                    case other => fail(s"Expected a DeltaAnalysisException, got $other", e)
-                  }
-                  val failedVersion = 2
-                  checkError(
-                    exception = cause,
-                    condition = "DELTA_MISSING_CHANGE_DATA",
-                    sqlState = Some("KD002"),
-                    parameters = Map(
-                      "startVersion" -> failedVersion.toString,
-                      "endVersion" -> (failedVersion + 1).toString,
-                      "version" -> failedVersion.toString,
-                      "key" -> DeltaConfigs.CHANGE_DATA_FEED.key))
-                }
-              } finally {
-                q.stop()
-              }
-              if (preserveOn) {
-                val result = spark.read.format("delta").load(outputDir.getCanonicalPath)
-                  .select("c1", "c2", "_change_type", "_commit_version", "_commit_timestamp")
-                val expected = spark.read
-                  .format("delta")
+            withTempDir { tempDir =>
+              val profileFile = prepareProfileFile(tempDir)
+              withConf((getDeltaSharingClassesSQLConf ++ Map(
+                DeltaSQLConf.DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP.key ->
+                  preserveOn.toString)).toSeq: _*) {
+                val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+                val q = spark.readStream
+                  .format("deltaSharing")
+                  .option("responseFormat", "delta")
                   .option("readChangeFeed", "true")
                   .option("startingVersion", "1")
-                  .table(deltaTableName)
+                  .option("maxFilesPerTrigger", "1")
+                  .load(tablePath)
                   .select("c1", "c2", "_change_type", "_commit_version", "_commit_timestamp")
-                checkAnswer(result, expected)
-                assert(q.recentProgress.count(_.numInputRows > 0) > 2,
-                  "The stream must read the versions across more than two microbatches.")
+                  .writeStream
+                  .format("delta")
+                  .option("checkpointLocation", checkpointDir.toString)
+                  .start(outputDir.toString)
+                try {
+                  if (preserved) {
+                    q.processAllAvailable()
+                  } else {
+                    val e = intercept[StreamingQueryException] {
+                      q.processAllAvailable()
+                    }
+                    val cause = e.getCause match {
+                      case cdfError: DeltaAnalysisException => cdfError
+                      case other => fail(s"Expected a DeltaAnalysisException, got $other", e)
+                    }
+                    val failedVersion = 2
+                    checkError(
+                      exception = cause,
+                      condition = "DELTA_MISSING_CHANGE_DATA",
+                      sqlState = Some("KD002"),
+                      parameters = Map(
+                        "startVersion" -> failedVersion.toString,
+                        "endVersion" -> (failedVersion + 1).toString,
+                        "version" -> failedVersion.toString,
+                        "key" -> DeltaConfigs.CHANGE_DATA_FEED.key))
+                  }
+                } finally {
+                  q.stop()
+                }
+                if (preserved) {
+                  val result = spark.read.format("delta").load(outputDir.getCanonicalPath)
+                    .select("c1", "c2", "_change_type", "_commit_version", "_commit_timestamp")
+                  val expected = spark.read
+                    .format("delta")
+                    .option("readChangeFeed", "true")
+                    .option("startingVersion", "1")
+                    .table(deltaTableName)
+                    .select("c1", "c2", "_change_type", "_commit_version", "_commit_timestamp")
+                  checkAnswer(result, expected)
+                  assert(q.recentProgress.count(_.numInputRows > 0) > 2,
+                    "The stream must read the versions across more than two microbatches.")
+                }
               }
             }
           }

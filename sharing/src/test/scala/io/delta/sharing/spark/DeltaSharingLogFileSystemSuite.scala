@@ -17,13 +17,21 @@
 package io.delta.sharing.spark
 
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.{Collections, Optional}
 
 import org.apache.spark.sql.delta.DeltaTestUtils.collectUsageLogs
+import org.apache.spark.sql.delta.DeltaUnsupportedOperationException
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
+import org.apache.spark.sql.delta.coordinatedcommits.{
+  DeltaSharingSyntheticLogCommitCoordinatorProvider,
+  InMemoryCommitCoordinator
+}
+import io.delta.storage.commit.{CommitCoordinatorClient, TableDescriptor}
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.hadoop.fs.{FileSystem, Path, RawLocalFileSystem}
 
-import org.apache.spark.{SharedSparkContext, SparkEnv, SparkFunSuite}
+import org.apache.spark.{SharedSparkContext, SparkEnv, SparkException, SparkFunSuite}
+import org.apache.spark.sql.delta.SyntheticLogTestUtils.withSyntheticLogCoordinatorConf
 import org.apache.spark.sql.delta.sharing.DeltaSharingTestSparkUtils
 import org.apache.spark.storage.{BlockId, StorageLevel}
 
@@ -40,6 +48,9 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
       s"spark.hadoop.fs.${DeltaSharingLogFileSystem.SCHEME}.impl",
       classOf[DeltaSharingLogFileSystem].getName
     )
+    sc.hadoopConfiguration.setIfUnset(
+      s"fs.${DeltaSharingLogFileSystem.SCHEME}.impl",
+      classOf[DeltaSharingLogFileSystem].getName)
     hadoopConf = DeltaSharingTestSparkUtils.getHadoopConf(conf)
 
     path = encode(table1)
@@ -221,8 +232,121 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
       }
   }
 
+  private def syntheticLogPath(customTablePath: String): Path =
+    new Path(encode(customTablePath), "_delta_log")
+
+  private def descriptor(logPath: Path): TableDescriptor =
+    new TableDescriptor(logPath, Optional.empty(), Collections.emptyMap[String, String]())
+
   private def listedNames(logPath: Path): Seq[String] =
     fs.listStatus(logPath).map(_.getPath.getName).toSeq.sorted
+
+  test("synthetic coordinator resolves the enabled filesystem and reports its highest version") {
+    withSyntheticLogCoordinatorConf(sc, enabled = true) {
+      val logPath = syntheticLogPath("coordinator_versions")
+      val listingId = getDeltaSharingLogBlockId(logPath.toString)
+      val blockManager = SparkEnv.get.blockManager
+      def setListing(names: String*): Unit = {
+        blockManager.removeBlock(listingId)
+        assert(blockManager.putIterator(listingId, names.iterator.map { name =>
+          DeltaSharingLogFileStatus(new Path(logPath, name).toString, 0, 0)
+        }, StorageLevel.MEMORY_ONLY))
+      }
+      try {
+        setListing("00000000000000000010.json", "00000000000000000012.json",
+          "00000000000000000099.checkpoint.parquet", "_last_checkpoint")
+        val coordinator =
+          DeltaSharingSyntheticLogCommitCoordinatorProvider.forPath(sc, logPath, hadoopConf).get
+        assert(coordinator.isInstanceOf[DeltaSharingSyntheticLogCommitCoordinatorClient])
+        Seq((0L, 5L), (13L, 14L)).foreach { case (start, end) =>
+          val response = coordinator.getCommits(descriptor(logPath), start, end)
+          assert(response.getCommits.isEmpty)
+          assert(response.getLatestTableVersion == 12)
+        }
+        setListing("00000000000000000010.json", "00000000000000000012.json",
+          "00000000000000000009.checkpoint.parquet", "_last_checkpoint")
+        val originalListing = listedNames(logPath)
+        tryToCleanUpPreviousBlocks(logPath.toString, 9L, preserveProtocolAndMetadata = true)
+        assert(listedNames(logPath) == originalListing)
+        setListing("00000000000000000013.json")
+        assert(coordinator.getCommits(descriptor(logPath), null, null).getLatestTableVersion == 13)
+        setListing("00000000000000000099.checkpoint.parquet")
+        val error = intercept[SparkException] {
+          coordinator.getCommits(descriptor(logPath), null, null)
+        }
+        checkError(
+          error,
+          condition = "INTERNAL_ERROR",
+          sqlState = "XX000",
+          parameters = Map(
+            "message" -> "The synthetic Delta Sharing log has no Delta JSON file."))
+      } finally {
+        tryToCleanUpDeltaLog(logPath.toString)
+      }
+    }
+  }
+
+  test("synthetic log commit coordinator equality accepts only synthetic coordinators") {
+    val first = new DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf)
+    val second = new DeltaSharingSyntheticLogCommitCoordinatorClient(new Configuration(hadoopConf))
+    assert(first.semanticEquals(second))
+    assert(!first.semanticEquals(null))
+    val ordinaryCoordinator = new InMemoryCommitCoordinator(batchSize = 1L)
+    assert(!first.semanticEquals(ordinaryCoordinator))
+  }
+
+  gridTest("coordinator rejects disabled or ordinary paths before configuration access")(
+      Seq((false, syntheticLogPath("disabled")), (true, new Path("file:/table/_delta_log")))) {
+    case (enabled, logPath) =>
+      withSyntheticLogCoordinatorConf(sc, enabled) {
+        assert(DeltaSharingSyntheticLogCommitCoordinatorProvider.forPath(
+          sc, logPath, fail("Unexpected configuration access")).isEmpty)
+      }
+  }
+
+  test("synthetic coordinator trusts the built-in filesystem by its current class name") {
+    // Delta core names this class instead of importing it, so a rename must fail here.
+    assert(DeltaSharingSyntheticLogCommitCoordinatorProvider.BUILT_IN_FILE_SYSTEM_CLASS_NAME ==
+      classOf[DeltaSharingLogFileSystem].getName)
+  }
+
+  test("synthetic coordinator resolution rejects an untrusted provider") {
+    withSyntheticLogCoordinatorConf(sc, enabled = true) {
+      val reboundConf = new Configuration(hadoopConf)
+      reboundConf.set(
+        "fs.delta-sharing-log.impl",
+        classOf[UntrustedSyntheticLogFileSystem].getName)
+      reboundConf.setBoolean("fs.delta-sharing-log.impl.disable.cache", true)
+      assert(DeltaSharingSyntheticLogCommitCoordinatorProvider.forPath(
+        sc, syntheticLogPath("rebound"), reboundConf).isEmpty)
+    }
+  }
+
+  test("synthetic log commit coordinator rejects all mutations with read-only errors") {
+    val logPath = syntheticLogPath("read_only")
+    val coordinator = new DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf)
+    val desc = descriptor(logPath)
+    val rejections = Seq(
+      "registerTable" -> intercept[DeltaUnsupportedOperationException] {
+        coordinator.registerTable(logPath, Optional.empty(), 1L, null, null)
+      },
+      "commit" -> intercept[DeltaUnsupportedOperationException] {
+        coordinator.commit(null, hadoopConf, desc, 2L, Collections.emptyIterator[String](), null)
+      },
+      "backfillToVersion" -> intercept[DeltaUnsupportedOperationException] {
+        coordinator.backfillToVersion(null, hadoopConf, desc, 1L, 0L)
+      }
+    )
+    rejections.foreach {
+      case (operation, error) =>
+        checkError(
+          error,
+          condition = "DELTA_SHARING_SYNTHETIC_LOG_READ_ONLY",
+          sqlState = "0A000",
+          parameters = Map("operation" -> operation)
+        )
+    }
+  }
 
   private def readLogFile(path: Path): String = {
     val source = scala.io.Source.fromInputStream(fs.open(path), UTF_8.name())
@@ -400,4 +524,12 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
       fs.listStatus(new Path(newPath, "random"))
     }
   }
+}
+
+class UntrustedSyntheticLogFileSystem
+    extends RawLocalFileSystem
+    with DeltaSharingSyntheticLogCommitCoordinatorProvider {
+  override def readOnlyCommitCoordinator(
+      hadoopConf: Configuration): Option[CommitCoordinatorClient] =
+    Some(new DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf))
 }
