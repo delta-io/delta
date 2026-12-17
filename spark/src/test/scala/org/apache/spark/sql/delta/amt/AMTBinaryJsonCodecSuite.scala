@@ -21,16 +21,17 @@ import java.nio.{ByteBuffer, ByteOrder}
 
 import scala.util.Random
 
-import org.apache.spark.sql.delta.amt.AMTZ85BinaryJsonCodec.{
+import org.apache.spark.sql.delta.amt.AMTBinaryJsonCodec.{
   encodedLength,
-  FORMAT_VERSION_HEADER_SIZE,
+  DEFAULT_COMPRESSION_POLICY,
   MalformedInput,
+  MAX_SUPPORTED_FORMAT_VERSION,
   PayloadTooLarge
 }
-import org.apache.spark.sql.delta.amt.AMTZ85BinaryJsonCodec.ConstantsForFormatVersion1.{
+import org.apache.spark.sql.delta.amt.AMTBinaryJsonCodec.ConstantsForFormatVersion1.{
   MAX_ENCODED_LENGTH,
   MAX_PAYLOAD_BYTES,
-  TOTAL_HEADER_SIZE
+  PAYLOAD_LENGTH_HEADER_SIZE
 }
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.sources.DeltaSQLConf.AMTBinaryJsonCompressionPolicy.{
@@ -45,12 +46,12 @@ import org.apache.spark.{SparkConf, SparkIllegalArgumentException}
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.test.SharedSparkSession
 
-class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSparkSession {
+class AMTBinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSparkSession {
 
   override protected def sparkConf: SparkConf = super.sparkConf
-    .set(DeltaSQLConf.AMT_BINARY_JSON_Z85_FORMAT_VERSION.key, "1")
+    .set(DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION.key, "1")
 
-  private val formatVersion = DeltaSQLConf.AMT_BINARY_JSON_Z85_FORMAT_VERSION.key
+  private val formatVersion = DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION.key
   private val compressionPolicy = DeltaSQLConf.AMT_BINARY_JSON_COMPRESSION_POLICY.key
 
   private def testAllPolicies(name: String)(f: String => Unit): Unit = {
@@ -63,7 +64,7 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
 
   private def encodeBytes(input: Array[Byte], policy: String): String = {
     withSQLConf(compressionPolicy -> policy) {
-      AMTZ85BinaryJsonCodec.encode(spark, input) match {
+      AMTBinaryJsonCodec.encode(spark, input) match {
         case Right(encodedStr) => encodedStr
         case Left(error) => fail(s"Encoding failed: $error")
       }
@@ -71,14 +72,14 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
   }
 
   private def assertDecoded(encodedStr: String, expected: Array[Byte]): Unit = {
-    AMTZ85BinaryJsonCodec.decode(encodedStr) match {
+    AMTBinaryJsonCodec.decode(encodedStr) match {
       case Right(actual) => assert(actual.sameElements(expected))
       case Left(error) => fail(s"Decoding failed: $error")
     }
   }
 
   private def assertMalformed(encodedStr: String, expectedReason: String): Unit = {
-    assert(AMTZ85BinaryJsonCodec.decode(encodedStr) == Left(MalformedInput(expectedReason)))
+    assert(AMTBinaryJsonCodec.decode(encodedStr) == Left(MalformedInput(expectedReason)))
   }
 
   private def randomBytes(length: Int): Array[Byte] = {
@@ -88,9 +89,14 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
   }
 
   /** Construct the header explicitly so decoder tests do not depend on the AMT encoder. */
-  private def envelope(signedLength: Int, payload: Array[Byte], version: Int = 1): String = {
-    val header = Array(version.toByte, (signedLength >> 8).toByte, signedLength.toByte)
-    Base85Codec.encodeBytes(header ++ payload)
+  private def envelope(signedLength: Int, payload: Array[Byte]): String = {
+    val header = Array((signedLength >> 8).toByte, signedLength.toByte)
+    "1:" + Base85Codec.encodeBytes(header ++ payload)
+  }
+
+  private def decodeEnvelope(encodedStr: String): Array[Byte] = {
+    assert(encodedStr.startsWith("1:"))
+    Base85Codec.decodeAlignedBytes(encodedStr.stripPrefix("1:"))
   }
 
   private val ZSTD_COMPRESSION_LEVEL = 1
@@ -133,8 +139,39 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
     framedBytes
   }
 
+  test("session-free encoding defaults to raw bytes in the latest supported format") {
+    val originalBytes = new Array[Byte](1024)
+    assert(MAX_SUPPORTED_FORMAT_VERSION == 1)
+    assert(DEFAULT_COMPRESSION_POLICY == DISABLED)
+    withSQLConf(compressionPolicy -> IF_BENEFICIAL) {
+      val encodedStr = AMTBinaryJsonCodec.encode(originalBytes).toOption.get
+      assert(encodedStr == envelope(originalBytes.length, originalBytes))
+      assertDecoded(encodedStr, originalBytes)
+      assert(AMTBinaryJsonCodec.encode(spark, originalBytes).toOption.get != encodedStr)
+    }
+  }
+
+  test("session-free encoding honors explicit settings and rejects unsupported ones") {
+    val originalBytes = new Array[Byte](1024)
+    for (policy <- VALUES) {
+      val encodedStr = AMTBinaryJsonCodec.encode(
+        originalBytes, formatVersion = 1, compressionPolicy = policy).toOption.get
+      val decodedBytes = decodeEnvelope(encodedStr)
+      assert((ByteBuffer.wrap(decodedBytes).getShort() < 0) == (policy == IF_BENEFICIAL))
+      assertDecoded(encodedStr, originalBytes)
+    }
+    for (version <- Seq(0, MAX_SUPPORTED_FORMAT_VERSION + 1)) {
+      intercept[IllegalArgumentException] {
+        AMTBinaryJsonCodec.encode(originalBytes, formatVersion = version)
+      }
+    }
+    intercept[IllegalArgumentException] {
+      AMTBinaryJsonCodec.encode(originalBytes, compressionPolicy = "unsupported")
+    }
+  }
+
   test("format version config defaults to 1 and rejects unsupported values") {
-    assert(DeltaSQLConf.AMT_BINARY_JSON_Z85_FORMAT_VERSION.defaultValue.contains(1))
+    assert(DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION.defaultValue.contains(1))
     for (version <- Seq(0, 2, 0xff)) {
       intercept[IllegalArgumentException] {
         spark.conf.set(formatVersion, version.toString)
@@ -142,32 +179,32 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
     }
   }
 
-  testAllPolicies("configured version 1 writes a version 1 envelope") { policy =>
+  testAllPolicies("version 1 prefixes the Z85 length and payload with a text version") { policy =>
     withSQLConf(formatVersion -> "1") {
-      val originalBytes = new Array[Byte](1024)
+      val originalBytes = Array[Byte](1, 2, 3)
       val encodedStr = encodeBytes(originalBytes, policy)
-      assert(Base85Codec.decodeAlignedBytes(encodedStr).head == 1)
+      assert(encodedStr == "1:00rl60@@r3")
       assertDecoded(encodedStr, originalBytes)
     }
   }
 
   testAllPolicies("empty input has a canonical raw encoding") { policy =>
     val encodedStr = encodeBytes(Array.emptyByteArray, policy)
-    // [01 version][00 00 length][empty payload][00 padding] -> "0rr91".
-    assert(encodedStr == "0rr91")
+    // "1:" + Z85([00 00 length][empty payload][00 00 padding]).
+    assert(encodedStr == "1:00000")
     assertDecoded(encodedStr, Array.emptyByteArray)
   }
 
   test("raw length header is big-endian and counts only payload bytes") {
     val originalBytes = Array.tabulate[Byte](256)(_.toByte)
     val encodedStr = encodeBytes(originalBytes, DISABLED)
-    val decodedBytes = Base85Codec.decodeAlignedBytes(encodedStr)
-    // [01 version][01 00 length]: 256 = 0x0100, excluding the version, length and padding.
-    assert(decodedBytes.take(TOTAL_HEADER_SIZE).sameElements(Array[Byte](1, 1, 0)))
+    val decodedBytes = decodeEnvelope(encodedStr)
+    // [01 00 length]: 256 = 0x0100, excluding the prefix, length and padding.
+    assert(decodedBytes.take(PAYLOAD_LENGTH_HEADER_SIZE).sameElements(Array[Byte](1, 0)))
     val decodedLength = ByteBuffer
       .wrap(decodedBytes)
       .order(ByteOrder.BIG_ENDIAN)
-      .getShort( /* index = */ FORMAT_VERSION_HEADER_SIZE)
+      .getShort()
     assert(decodedLength == originalBytes.length)
     assert(encodedStr == envelope(256, originalBytes))
     assertDecoded(encodedStr, originalBytes)
@@ -175,17 +212,17 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
 
   for (length <- 1 to 8) {
     test(s"raw round trip preserves trailing zeros at every alignment (length=$length)") {
-      // Before Z85: [version][length][payload    ][padding ]
-      // length 1:   [01     ][00 01 ][7f         ][        ]
-      // length 2:   [01     ][00 02 ][7f 00      ][00 00 00]
-      // length 3:   [01     ][00 03 ][7f 00 00   ][00 00   ]
-      // length 4:   [01     ][00 04 ][7f 00 00 00][00      ]
+      // Before Z85: [length][payload    ][padding ]
+      // length 1:   [00 01 ][7f         ][00      ]
+      // length 2:   [00 02 ][7f 00      ][        ]
+      // length 3:   [00 03 ][7f 00 00   ][00 00 00]
+      // length 4:   [00 04 ][7f 00 00 00][00 00   ]
       // Lengths 5-8 repeat these alignments. Preserve payload zeros and discard padding.
       val originalBytes = Array.tabulate[Byte](length)(i => if (i == 0) 0x7f.toByte else 0.toByte)
       val encodedStr = encodeBytes(originalBytes, DISABLED)
       assert(encodedStr == envelope(length, originalBytes))
-      val padding = Base85Codec.decodeAlignedBytes(encodedStr).drop(TOTAL_HEADER_SIZE + length)
-      assert(padding.length == (4 - (TOTAL_HEADER_SIZE + length) % 4) % 4)
+      val padding = decodeEnvelope(encodedStr).drop(PAYLOAD_LENGTH_HEADER_SIZE + length)
+      assert(padding.length == (4 - (PAYLOAD_LENGTH_HEADER_SIZE + length) % 4) % 4)
       assert(padding.forall(_ == 0))
       assertDecoded(encodedStr, originalBytes)
     }
@@ -226,12 +263,12 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
   }
 
   test("if-beneficial keeps raw bytes when padded Z85 sizes tie") {
-    // This 19-byte payload compresses to 18 bytes; both envelopes pad to 24 bytes.
-    val magicPayloadBytes = Array[Byte](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+    // This 18-byte payload compresses to 17 bytes; both envelopes pad to 20 bytes.
+    val magicPayloadBytes = new Array[Byte](18)
     val compressedBytes = Zstd.compress(magicPayloadBytes, ZSTD_COMPRESSION_LEVEL)
     assert(compressedBytes.length < magicPayloadBytes.length)
-    assert(encodedLength(magicPayloadBytes.length, TOTAL_HEADER_SIZE) ==
-      encodedLength(compressedBytes.length, TOTAL_HEADER_SIZE))
+    assert(encodedLength(magicPayloadBytes.length, PAYLOAD_LENGTH_HEADER_SIZE) ==
+      encodedLength(compressedBytes.length, PAYLOAD_LENGTH_HEADER_SIZE))
 
     val encodedStr = encodeBytes(magicPayloadBytes, IF_BENEFICIAL)
     assert(encodedStr == envelope(magicPayloadBytes.length, magicPayloadBytes))
@@ -241,17 +278,16 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
   test("compression can encode original bytes larger than the raw payload limit") {
     val originalBytes = new Array[Byte](2 * MAX_PAYLOAD_BYTES)
     val encodedStr = encodeBytes(originalBytes, IF_BENEFICIAL)
-    val decodedBytes = Base85Codec.decodeAlignedBytes(encodedStr)
-    assert(decodedBytes.head == 1) // format version
+    val decodedBytes = decodeEnvelope(encodedStr)
     // Signed length header is negative because the payload is compressed.
-    assert(ByteBuffer.wrap(decodedBytes).getShort( /* index = */ FORMAT_VERSION_HEADER_SIZE) < 0)
+    assert(ByteBuffer.wrap(decodedBytes).getShort() < 0)
     assertDecoded(encodedStr, originalBytes)
   }
 
   test("raw payload supports maximum encoded length") {
     val originalBytes = randomBytes(MAX_PAYLOAD_BYTES)
     val encodedStr = encodeBytes(originalBytes, DISABLED)
-    assert(encodedStr.length == MAX_ENCODED_LENGTH)
+    assert(encodedStr.length == "1:".length + MAX_ENCODED_LENGTH)
     assert(encodedStr == envelope(MAX_PAYLOAD_BYTES, originalBytes))
     assertDecoded(encodedStr, originalBytes)
   }
@@ -259,7 +295,7 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
   test("disabled policy rejects oversized input without wrapping the header") {
     withSQLConf(compressionPolicy -> DISABLED) {
       for (length <- Seq(MAX_PAYLOAD_BYTES + 1, 2 * MAX_PAYLOAD_BYTES)) {
-        assert(AMTZ85BinaryJsonCodec.encode(spark, new Array[Byte](length)) ==
+        assert(AMTBinaryJsonCodec.encode(spark, new Array[Byte](length)) ==
           Left(PayloadTooLarge(length, MAX_PAYLOAD_BYTES)))
       }
     }
@@ -270,14 +306,14 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
     val compressedBytes = Zstd.compress(originalBytes, ZSTD_COMPRESSION_LEVEL)
     assert(compressedBytes.length > MAX_PAYLOAD_BYTES)
     withSQLConf(compressionPolicy -> IF_BENEFICIAL) {
-      assert(AMTZ85BinaryJsonCodec.encode(spark, originalBytes).isLeft)
+      assert(AMTBinaryJsonCodec.encode(spark, originalBytes).isLeft)
     }
   }
 
   test("decoder accepts a raw envelope with exactly enough remaining bytes") {
-    val originalBytes = Array[Byte](0x7f, 0, 0, 0, 0)
-    // [01 version][00 05 length][7f 00 00 00 00 payload] fills two Z85 blocks without padding.
-    val encodedStr = Base85Codec.encodeBytes(Array[Byte](1, 0, 5) ++ originalBytes)
+    val originalBytes = Array[Byte](0x7f, 0, 0, 0, 0, 0)
+    // [00 06 length][7f 00 00 00 00 00 payload] fills two Z85 blocks without padding.
+    val encodedStr = envelope(originalBytes.length, originalBytes)
     assertDecoded(encodedStr, originalBytes)
   }
 
@@ -294,7 +330,7 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
     val frame = wrapInZstdFrameWithFixedOverhead(originalBytes)
     assert(frame.length == MAX_PAYLOAD_BYTES)
     val encodedStr = envelope(-MAX_PAYLOAD_BYTES, frame)
-    assert(encodedStr.length == MAX_ENCODED_LENGTH)
+    assert(encodedStr.length == "1:".length + MAX_ENCODED_LENGTH)
     assertDecoded(encodedStr, originalBytes)
   }
 
@@ -317,37 +353,37 @@ class AMTZ85BinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSpar
   }
 
   test("decoder rejects null and empty encoded input") {
-    for (encodedStr <- Seq(null, "")) {
+    for (encodedStr <- Seq(null, "", "1:")) {
       assertMalformed(encodedStr, expectedReason = "Invalid encoded string length")
     }
   }
 
   test("version 1 decoder rejects oversized envelopes") {
-    // Keep a V1 header and exceed the cap by one complete Z85 block, preserving alignment.
-    val oversizedEncodedStr = envelope(0, Array.emptyByteArray) + ("0" * MAX_ENCODED_LENGTH.toInt)
-    assertMalformed(oversizedEncodedStr, expectedReason = "Invalid decoded envelope length")
+    val maxEncodedStr = envelope(MAX_PAYLOAD_BYTES, new Array[Byte](MAX_PAYLOAD_BYTES))
+    // Reject both one extra character and a full extra block before decoding Z85.
+    for (extra <- Seq("0", "00000")) {
+      assertMalformed(maxEncodedStr + extra, expectedReason = "Invalid encoded string length")
+    }
   }
 
   test("decoder returns malformed input for Z85 failures") {
     val nonAscii = "0000" + 0x80.toChar
     for (encodedStr <- Seq("0", "0000", "000000", "0000_", "0000\"", "0000 ", nonAscii)) {
-      assertMalformed(encodedStr, expectedReason = "Z85 decoding failure")
+      assertMalformed("1:" + encodedStr, expectedReason = "Z85 decoding failure")
     }
   }
 
-  test("decoder rejects unsupported versions before interpreting the length") {
-    for (version <- Seq(0, 2, 0xff)) {
-      // The invalid compressed payload must not be decoded under an unknown version.
-      val encodedStr = envelope(-1, Array[Byte](0), version)
-      assertMalformed(encodedStr, expectedReason = s"Unsupported envelope format version: $version")
+  test("decoder rejects missing or unsupported prefixes before decoding Z85") {
+    for (encodedStr <- Seq("0rr91", "00000", "01:00000", "1", "2:~~~~~", "z85:00000")) {
+      assertMalformed(encodedStr, expectedReason = "Missing or unsupported format version prefix")
     }
   }
 
   test("decoder rejects raw and compressed lengths larger than the remaining bytes") {
-    // The three-byte header and one-byte payload fill a block; no padding can satisfy the length.
-    for (signedLength <- Seq(2, -2, MAX_PAYLOAD_BYTES, -MAX_PAYLOAD_BYTES)) {
+    // The two-byte header and two-byte payload fill a block; no padding can satisfy the length.
+    for (signedLength <- Seq(3, -3, MAX_PAYLOAD_BYTES, -MAX_PAYLOAD_BYTES)) {
       assertMalformed(
-        envelope(signedLength, Array[Byte](1)),
+        envelope(signedLength, Array[Byte](1, 2)),
         expectedReason = "Invalid decoded envelope length"
       )
     }
