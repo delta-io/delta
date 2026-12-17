@@ -325,6 +325,8 @@ trait SnapshotStateManager extends DeltaLogging { self: Snapshot =>
   protected[delta] def setTransactionsIfKnown: Option[Seq[SetTransaction]] =
     checksumOptForState
       .filter(_ => spark.conf.get(DeltaSQLConf.DELTA_READ_SET_TRANSACTIONS_FROM_CRC))
+      // The CRC keeps a setTransaction after its retention period expires.
+      .filter(_ => minSetTransactionRetentionTimestamp.isEmpty)
       .flatMap(_.setTransactions)
       .map { setTransactionActions =>
         recordDeltaEvent(deltaLog, "delta.snapshot.setTransactions.viaCRC")
