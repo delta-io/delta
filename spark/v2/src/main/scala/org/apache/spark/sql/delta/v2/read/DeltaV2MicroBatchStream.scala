@@ -532,9 +532,6 @@ private[read] class DeltaV2MicroBatchStream(
     cleanUpSnapshotResources()
   }
 
-  // Match the V1 description so streaming listeners can identify the same Delta table.
-  override def toString(): String = s"DeltaSource[${snapshotAtSourceInit.dataPath}]"
-
   private def cleanUpSnapshotResources(): Unit = {
     if (initialSnapshot != null) {
       initialSnapshot.close(
@@ -542,6 +539,9 @@ private[read] class DeltaV2MicroBatchStream(
       initialSnapshot = null
     }
   }
+
+  // Match the V1 description so streaming listeners can identify the same Delta table.
+  override def toString(): String = s"DeltaSource[${snapshotAtSourceInit.dataPath}]"
 
   private def isExcludedPath(path: String): Boolean = {
     excludeRegex.exists(_.findFirstIn(path).isDefined)
