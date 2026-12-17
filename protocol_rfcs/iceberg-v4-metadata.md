@@ -383,7 +383,6 @@ The root manifest contains entries of the following types:
 | 134 | `content_type` | Int | Required | All | 0=DATA, 3=DATA_MANIFEST |
 | 100 | `location` | String | Required | All | Path relative to table root (e.g., `metadata/leaf-m1.parquet` or `data/part-00001.parquet`). May be absolute URI. |
 | 101 | `file_format` | String | Required | All | File format name. Delta only supports `parquet`. |
-| 102 | `partition` | Struct | Optional | DATA | Partition data tuple. Struct fields are keyed by partition `field-id` (`1000 + i` for the i-th partition column). |
 | 103 | `record_count` | Long | Required | All | Number of records in the file |
 | 104 | `file_size_in_bytes` | Long | Required | All | Total file size in bytes |
 | 141 | `spec_id` | Int | Optional | All | Partition spec ID used for this entry |
@@ -394,6 +393,8 @@ The root manifest contains entries of the following types:
 | 150 | `manifest_info` | Struct ([Manifest Info](#manifest-info)) | Optional | DATA_MANIFEST | Manifest-level summary and MDV |
 | 131 | `key_metadata` | Binary | Optional | All | Implementation-specific key metadata for encryption |
 | 132 | `split_offsets` | Array\<Long\> (element ID 133) | Optional | DATA | Row group split offsets. Must be sorted ascending. |
+
+Content entries do not have Iceberg's `partition` field (ID 102). The values of partition columns are stored in `content_stats`; see [Partition Values](#partition-values).
 
 ### Tracking
 
@@ -494,7 +495,7 @@ When a `DATA_MANIFEST` entry has a non-null MDV, its `content_stats` are stale: 
 
 The `content_stats` field (ID 146) uses Iceberg V4's typed column statistics structure, as defined in the [Iceberg V4 specification](https://iceberg.apache.org/spec/#content-stats).
 
-The `content_stats` struct is optional on the entry, and each per-column stats struct within it is also optional. Writers are not required to produce stats for every column.
+The `content_stats` struct is optional on the entry, and each per-column stats struct within it is also optional. Writers are not required to produce stats for every column. The stats structs of partition columns on `DATA` entries are the exception: they are required, and their bounds are exact (see [Partition Values](#partition-values)).
 
 Only leaf (primitive) columns get stats structs. Complex types (struct, list, map) do not. The stats structs are flat fields in `content_stats`, not nested under parent types. Field IDs are deterministically calculated from table field IDs:
 
@@ -531,7 +532,7 @@ If any child entry is missing a stats field, the aggregate for that field must b
 - `upper_bound`: max of non-null child values
 - `total_bytes`: must be null at the manifest level
 
-File metadata field IDs are not aggregated; see [File Metadata Fields](#file-metadata-fields).
+File metadata field IDs are not aggregated; see [File Metadata Fields](#file-metadata-fields). Partition columns are aggregated by the same rules as other columns, so the stats of a `DATA_MANIFEST` entry bound the partition values of the entries in its leaf manifest.
 
 A `DATA_MANIFEST` entry's `tight_stats` may be `true` only if every constituent entry has `tight_stats = true` and the entry has no MDV.
 
@@ -548,6 +549,8 @@ When writing a log `add` into an AMT manifest, writers convert `add.stats` to `c
 | `minValues[col]` | `lower_bound` |
 | `maxValues[col]` | `upper_bound` |
 | `tightStats` | `tight_stats` |
+
+`partitionValues` is not part of `add.stats`. Writers convert it to the stats structs of the partition columns, and readers restore it from them, as described in [Partition Values](#partition-values); the partition columns never appear in `add.stats`.
 
 `value_count` and `nan_value_count` have no Delta source and are left unpopulated (readers treat them as unknown). `tightStats` carries Delta's wide-stats-under-deletion-vectors semantics to `tight_stats`, consistent with `DATA_MANIFEST` entries having `tight_stats = false` when an MDV is present. Both flags cover the bounds and null counts of every column, and neither covers `string` bounds.
 
@@ -688,15 +691,38 @@ A null (or absent) materialized value resolves to the same result under both pro
 
 Iceberg uses **partition specs** to define how a table is partitioned. Each partition spec has a unique `spec_id` and describes the partition columns.
 
-Delta defines partitioning via `partitionColumns` in the table metadata, supports only identity partitioning, and does not support partition evolution. When `adaptiveMetadata` is enabled, the `partition` struct schema is derived deterministically from `partitionColumns`: the i-th column (0-based) is assigned partition `field-id = 1000 + i` and typed as that column's type. Writers and readers derive the same assignment from `partitionColumns`.
+Delta defines partitioning via `partitionColumns` in the table metadata, supports only identity partitioning, and does not support partition evolution. Because the partitioning is identity, the partition value of a file is the value of a column of the file, so content entries store it in the column's stats struct in `content_stats` rather than in an Iceberg partition tuple (see [Partition Values](#partition-values)).
 
 ## Partition Values
 
-Partition values are stored in the `partition` struct (field ID 102) on each DATA entry. The struct has one field per partition column, keyed by `field-id = 1000 + i` and typed as the i-th partition column's type.
+Content entries store the values of partition columns in `content_stats` (field ID 146). Partition columns are materialized in the data files (see [Writer Requirements for Adaptive Metadata](#writer-requirements-for-adaptive-metadata)), so a file's partition value is an ordinary column statistic of the file.
 
-When producing manifest entries, writers convert Delta's `partitionValues` string map to the typed `partition` struct: each value is parsed into its column's type and placed at that column's `field-id`. When reading manifest entries back into Delta actions, readers extract each value by `field-id = 1000 + i` and map it back to the i-th partition column.
+For every `DATA` entry of a partitioned table, writers must write the stats struct of every partition column, at the stats field ID of the column's field ID (see [Content Stats](#content-stats)), with these fields:
 
-Because partition column values are materialized in the data files (see [Writer Requirements](#writer-requirements)), readers read them from the file like any other column; the `partition` struct is used only for partition pruning.
+| Stats field | Non-null partition value | Null partition value |
+|-------------|--------------------------|----------------------|
+| `lower_bound` | The partition value | null |
+| `upper_bound` | The partition value | null |
+| `null_value_count` | 0 | `record_count` |
+| `value_count` | `record_count`, or null | `record_count`, or null |
+
+- Writers obtain the value by parsing the file's `partitionValues` entry for the column into the column's type, as described in [Partition Value Serialization](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization).
+- The bounds are the exact value. Writers must not truncate them, including for `string` and `binary` columns. Unlike the bounds of other columns, they are exact whatever the value of `tight_stats`.
+- Writers write these stats structs on every `DATA` entry, including the entry of a file whose `add` has no `stats`, and keep them when a `DATA` entry is copied or rewritten, for example during [Manifest Compaction](#manifest-compaction).
+- Writers must not write the Iceberg `partition` field (ID 102) on content entries.
+
+When producing an `add` or `remove` from a `DATA` entry, readers restore `partitionValues` from these stats structs. The value of each partition column is its stats struct's `lower_bound`, serialized as described in [Partition Value Serialization](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization), or null when `lower_bound` is null. The map is keyed by the column's physical name. A `DATA` entry of a partitioned table without a stats struct for a partition column is invalid: readers must fail rather than read the value as null. Readers must ignore a `partition` field (ID 102) on a content entry.
+
+Readers may skip files and leaf manifests by evaluating partition predicates against these stats, as for any other column. Because `DATA_MANIFEST` entries aggregate them (see [Content Stats](#content-stats)), a reader can skip a leaf manifest whose entries all fail a partition predicate without reading it.
+
+For example, take a table with columns `id` (field ID 1), `region` (field ID 2, physical name `col-2`) and `day` (field ID 3, physical name `col-3`), partitioned by `region` and `day`. The `DATA` entry of a file with 100 rows and `partitionValues` `{"col-2": "EU", "col-3": null}` has these stats structs for the partition columns:
+
+```
+10_400 region: { 10_401 lower_bound: "EU", 10_402 upper_bound: "EU", 10_404 null_value_count: 0 }
+10_600 day:    { 10_601 lower_bound: null, 10_602 upper_bound: null, 10_604 null_value_count: 100 }
+```
+
+A reader restores `partitionValues` as `{"col-2": "EU", "col-3": null}`.
 
 ## Commit Types
 
@@ -762,6 +788,7 @@ When `adaptiveMetadata` is supported and active, readers must:
 - Interpret `tightBounds`, `tightStats`, and timestamp bounds in file statistics according to [Per-file Statistics](#per-file-statistics) and [Stats Reconciliation](#stats-reconciliation).
 - Read any `sidecar` entries referenced by the checkpoint to obtain the complete set of transaction identifiers and domain metadata (see [Checkpoint Action](#checkpoint-action)).
 - Restore file metadata fields on `add` actions reconstructed from `DATA` entries (see [File Metadata Fields](#file-metadata-fields)).
+- Restore `partitionValues` on `add` and `remove` actions reconstructed from `DATA` entries from the stats of the partition columns (see [Partition Values](#partition-values)).
 
 ## Writer Requirements for Adaptive Metadata
 
@@ -769,13 +796,13 @@ When `adaptiveMetadata` is supported and active, writers must:
 - Choose a commit type based on operation size: a log commit for small changes, a manifest commit for large changes or when the compaction threshold is reached (see [Commit Types](#commit-types)).
 - Maintain a two-level tree (root -> leaves) and not create nested manifest references.
 - Record a `backReference` for every file read from the tree, and use the accumulated backreferences to build MDVs and re-add entries when producing a manifest commit (see [Backreferences](#backreferences) and [Manifest Deletion Vectors](#manifest-deletion-vectors-mdvs)).
-- Populate manifest entries with partition values, content stats, deletion vectors, and tracking and sequence numbers (see [Content Entry Schema](#content-entry-schema) and [Row Tracking Compatibility](#row-tracking-compatibility)).
+- Populate manifest entries with content stats, including the stats of partition columns, deletion vectors, and tracking and sequence numbers (see [Content Entry Schema](#content-entry-schema), [Partition Values](#partition-values) and [Row Tracking Compatibility](#row-tracking-compatibility)).
 - Store file metadata fields in content stats, and preserve stats structs for unrecognized field IDs when rewriting `DATA` entries (see [File Metadata Fields](#file-metadata-fields)).
 - Carry `amtPassthrough` on `add` and `remove` actions, preserving its fields as described in [Passthrough Fields](#passthrough-fields).
 - Materialize row-tracking and partition columns in data files, tagged with their Iceberg `field_id`s (see [Materialized Row Tracking Columns](#materialized-row-tracking-columns) and [Partition Values](#partition-values)).
 - Assign field IDs to the nested `element` field of ArrayTypes and the nested `key` and `value` fields of MapTypes; ID allocation is the same as in [IcebergCompatV2](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#writer-requirements-for-icebergcompatv2).
 - Write timestamp columns in data files as `int64` `TIMESTAMP(MICROS)`, not `int96`, with `isAdjustedToUTC = true` for `timestamp` and `false` for `timestampNtz`.
-- Write timestamp values in manifests as `int64` `TIMESTAMP(MICROS)`, not `int96`, with `isAdjustedToUTC = true` for `timestamp` and `false` for `timestampNtz`. This covers the `partition` tuple (field 102) and the `lower_bound` / `upper_bound` of [Content Stats](#content-stats) (field 146).
+- Write timestamp values in manifests as `int64` `TIMESTAMP(MICROS)`, not `int96`, with `isAdjustedToUTC = true` for `timestamp` and `false` for `timestampNtz`. This covers the `lower_bound` / `upper_bound` of [Content Stats](#content-stats) (field 146), including those of partition columns.
 - Write `tightStats` and timestamp `minValues` and `maxValues` as described in [Per-file Statistics](#per-file-statistics) and [Stats Reconciliation](#stats-reconciliation), including the rules for legacy files and for converting between `add.stats` and `content_stats`.
 - Resolve conflicts with commits that land concurrently, per [Conflict Resolution](#conflict-resolution).
 - Include the `dataChange` field in the `commitInfo` action of every commit (see [Commit Provenance Information](#commit-provenance-information)).
@@ -803,7 +830,7 @@ When `adaptiveMetadata` is supported and active, writers must:
 5. For adds from the current commit (if any): set status=ADDED.
    Sequence numbers may be null (inherited from root).
 6. For both (4) and (5):
-   a. Convert partitionValues to partition struct
+   a. Convert partitionValues to partition column stats in content_stats
    b. Convert Delta stats JSON to content_stats struct
    c. Small number of adds: inline in root manifest
    d. Large number of adds: create new leaf manifest
@@ -925,3 +952,5 @@ Readers that do not support `adaptiveMetadata` ignore `tightStats` and treat a m
 
 - **Iceberg interoperability**: This feature uses Iceberg V4's manifest
   format internally but does not enable Iceberg reader/writer access to the table. Iceberg interoperability [requires the separate `icebergNativeV4` feature](https://github.com/delta-io/delta/pull/7374/).
+
+- **Partition tuple**: content entries do not have Iceberg's `partition` field (ID 102). A feature that lets Iceberg engines write the table, such as `icebergNativeV4`, must define how a writer that writes partition values only in a `partition` tuple, or with truncated bounds, meets [Partition Values](#partition-values).
