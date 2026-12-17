@@ -56,6 +56,8 @@ import org.slf4j.LoggerFactory;
  *       with list of partition columns is added.
  *   <li>isBlindAppend: Boolean - Is this commit a blind append?
  *   <li>txnId: String - a unique transaction id of this commit
+ *   <li>operationMetrics: Map(String, String) - metrics of the operation, such as the number of
+ *       files it removed and added
  * </ul>
  *
  * The Delta-Spark connector adds lot more fields to this action. We can add them as needed.
