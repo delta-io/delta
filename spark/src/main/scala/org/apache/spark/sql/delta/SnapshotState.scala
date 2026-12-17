@@ -269,7 +269,11 @@ trait SnapshotStateManager extends DeltaLogging { self: Snapshot =>
     val txns = setTransactionsIfKnown.getOrElse {
       recordComputedStateAccess("setTransactions") { computedState.setTransactions }
     }
-    assertNoDuplicateKeys("setTransactions", txns.map(_.appId))
+    if (!(setTransactionsFreeOfDuplicateKeys eq txns) &&
+        Snapshot.assertNoDuplicateKeys(
+          spark, deltaLog, version, "setTransactions", txns.map(_.appId))) {
+      setTransactionsFreeOfDuplicateKeys = txns
+    }
     txns
   }
   def fileSizeHistogram: Option[FileSizeHistogram] =
@@ -282,42 +286,23 @@ trait SnapshotStateManager extends DeltaLogging { self: Snapshot =>
     val domainMetadatas = domainMetadatasIfKnown.getOrElse {
       recordComputedStateAccess("domainMetadata") { computedState.domainMetadata }
     }
-    assertNoDuplicateKeys("domainMetadata", domainMetadatas.map(_.domain))
+    if (!(domainMetadataFreeOfDuplicateKeys eq domainMetadatas) &&
+        Snapshot.assertNoDuplicateKeys(
+          spark, deltaLog, version, "domainMetadata", domainMetadatas.map(_.domain))) {
+      domainMetadataFreeOfDuplicateKeys = domainMetadatas
+    }
     domainMetadatas
   }
 
   /**
-   * Fails with an internal error if a key appears more than once in `keys`, the appIds of the
-   * result of [[setTransactions]] or the domains of the result of [[domainMetadata]] (`kind`).
-   * Such a result is ambiguous: a caller could read either entry of a duplicated key. The check
-   * runs on the driver over the result only, so it reads nothing, and it is skipped when
-   * [[DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS]] is off.
-   *
-   * The error and its assertion event carry only the number of duplicated keys, never the keys:
-   * txn appIds and user domain names are set by the customer.
+   * The last results of [[setTransactions]] and [[domainMetadata]] that passed the duplicate key
+   * check, so each result (the checksum's or the computed state's, the same object on every call)
+   * is checked once per snapshot and not on every call. These are volatile vars, not lazy vals:
+   * a lazy val holds the snapshot's lock while it is computed, which could block other threads
+   * reading the snapshot. Two threads may both check the same result once; that is harmless.
    */
-  private def assertNoDuplicateKeys(kind: String, keys: Seq[String]): Unit = {
-    if (!spark.sessionState.conf.getConf(
-        DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS)) {
-      return
-    }
-    if (keys.toSet.size == keys.size) return
-    val numDuplicates = keys.groupBy(identity).count { case (_, entries) => entries.size > 1 }
-    val message = s"The snapshot at version $version has $numDuplicates duplicated keys in " +
-      s"its $kind."
-    deltaAssertAndThrow(
-      check = false,
-      name = "snapshot.duplicateTxnOrDomainKeys",
-      msg = message,
-      throwable = new DeltaIllegalStateException(
-        errorClass = "INTERNAL_ERROR",
-        messageParameters = Array(message)),
-      deltaLog = deltaLog,
-      data = Map(
-        "version" -> version,
-        "kind" -> kind,
-        "numDuplicates" -> numDuplicates))
-  }
+  @volatile private var setTransactionsFreeOfDuplicateKeys: Seq[SetTransaction] = null
+  @volatile private var domainMetadataFreeOfDuplicateKeys: Seq[DomainMetadata] = null
 
   /**
    * Returns the table size in bytes if it is cheaply available from the checksum or from

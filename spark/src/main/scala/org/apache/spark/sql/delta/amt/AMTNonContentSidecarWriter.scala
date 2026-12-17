@@ -19,7 +19,7 @@ package org.apache.spark.sql.delta.amt
 import java.util.UUID
 
 import org.apache.spark.sql.delta.{Checkpoints, DeltaLog}
-import org.apache.spark.sql.delta.actions.{Action, DomainMetadata, SetTransaction, SidecarFile, SidecarType, SingleAction}
+import org.apache.spark.sql.delta.actions.{Action, DomainMetadata, Protocol, SetTransaction, SidecarFile, SidecarType, SingleAction}
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.FileNames
@@ -108,6 +108,18 @@ case class AMTNonContentSidecarMetrics(
 object AMTNonContentSidecarMetrics {
   /** No non-content sidecar written or referenced. */
   val none: AMTNonContentSidecarMetrics = AMTNonContentSidecarMetrics(0L, 0L, 0, 0, 0, 0, 0L)
+}
+
+object AMTNonContentWriteResult {
+  /** Keeps every set transaction and every domain inline, with no sidecars. */
+  def allInline(
+      txns: Seq[SetTransaction],
+      domainMetadata: Seq[DomainMetadata]): AMTNonContentWriteResult =
+    AMTNonContentWriteResult(
+      inlineTxns = txns,
+      inlineDomainMetadata = domainMetadata,
+      sidecars = Seq.empty,
+      metrics = AMTNonContentSidecarMetrics.none)
 }
 
 /**
@@ -235,9 +247,48 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
         threshold = limits.domainMetadataThreshold))
   }
 
+  /** Whether the txn kind spills: every txn moves into sidecars above the threshold. */
+  private def spillsTxns(txns: Seq[SetTransaction], txnThreshold: Int): Boolean =
+    txns.size > txnThreshold
+
+  /**
+   * Whether the domain metadata kind spills: the spillable domains move into sidecars when all
+   * domains together, always-inline ones included, are above the threshold.
+   */
+  private def spillsDomainMetadata(
+      domainMetadata: Seq[DomainMetadata], domainMetadataThreshold: Int): Boolean =
+    domainMetadata.exists(isSpillable) && domainMetadata.size > domainMetadataThreshold
+
+  /**
+   * Whether a table with `protocol` may write non-content sidecars. PrPr tables
+   * (adaptiveMetadata-preview) may not, as older releases have no read support for them.
+   */
+  private def protocolAllowsSidecars(protocol: Protocol): Boolean =
+    AMTUtils.amtSupported(protocol, isPreviewCompatible = false)
+
+  /**
+   * Whether [[writeSidecarsIfNeeded]] with the same arguments writes any new sidecar. It does
+   * not for a table without the adaptiveMetadata-dev feature, when the sidecar write switch is
+   * off, or when every kind stays inline or is reused.
+   */
+  def writesAnySidecar(
+      spark: SparkSession,
+      protocol: Protocol,
+      txns: Seq[SetTransaction],
+      domainMetadata: Seq[DomainMetadata],
+      reusePlan: AMTNonContentSidecarReusePlan): Boolean = {
+    protocolAllowsSidecars(protocol) && writeEnabled(spark) && {
+      val limits = sidecarLimits(spark)
+      (reusePlan.reusedTxnSidecars.isEmpty && spillsTxns(txns, limits.txnThreshold)) ||
+        (reusePlan.reusedDomainMetadataSidecars.isEmpty &&
+          spillsDomainMetadata(domainMetadata, limits.domainMetadataThreshold))
+    }
+  }
+
   /**
    * Splits the full post-checkpoint non-content sets into inline entries and sidecars.
    *
+   * @param protocol       the protocol of the table at `writeVersion`.
    * @param writeVersion   the version of the checkpoint being written, recorded in the names of
    *                       the new sidecars.
    * @param txns           all live set transactions at the checkpoint version. Empty when the
@@ -249,18 +300,29 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
   def writeSidecarsIfNeeded(
       spark: SparkSession,
       deltaLog: DeltaLog,
+      protocol: Protocol,
       writeVersion: Long,
       txns: Seq[SetTransaction],
       domainMetadata: Seq[DomainMetadata],
       reusePlan: AMTNonContentSidecarReusePlan = AMTNonContentSidecarReusePlan.none)
       : AMTNonContentWriteResult = {
+    // Non-content sidecars are not written for PrPr tables (adaptiveMetadata-preview), as older
+    // releases have no read support for them.
+    if (!protocolAllowsSidecars(protocol)) {
+      // A reused kind is not read, so its entries are not in txns or domainMetadata: keeping them
+      // inline would drop them.
+      if (reusePlan != AMTNonContentSidecarReusePlan.none) {
+        throw SparkException.internalError("Non-content sidecars can be reused only on tables " +
+          "with the adaptiveMetadata-dev feature.")
+      }
+      return AMTNonContentWriteResult.allInline(txns, domainMetadata)
+    }
     if (!writeEnabled(spark)) {
       if (reusePlan != AMTNonContentSidecarReusePlan.none) {
         throw SparkException.internalError(
           "Non-content sidecars can be reused only when the sidecar write switch is on.")
       }
-      return AMTNonContentWriteResult(
-        txns, domainMetadata, Seq.empty, AMTNonContentSidecarMetrics.none)
+      return AMTNonContentWriteResult.allInline(txns, domainMetadata)
     }
     val SidecarLimits(txnThreshold, dmThreshold, maxEntriesPerSidecar) = sidecarLimits(spark)
 
@@ -273,7 +335,7 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
             "A reused txn kind must not carry set transactions inline.")
         }
         (txns, reused)
-      case None if txns.size > txnThreshold =>
+      case None if spillsTxns(txns, txnThreshold) =>
         val writtenSidecar = writeSidecars(spark, deltaLog, SidecarType.Type.Txn, writeVersion,
           txns.sortBy(_.appId).map(_.wrap).grouped(maxEntriesPerSidecar).toSeq)
         (Seq.empty[SetTransaction], writtenSidecar)
@@ -295,8 +357,7 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
         (domainMetadata, reused)
       case None =>
         val (spillable, alwaysInline) = domainMetadata.partition(isSpillable)
-        val spillDms = spillable.nonEmpty && domainMetadata.size > dmThreshold
-        if (spillDms) {
+        if (spillsDomainMetadata(domainMetadata, dmThreshold)) {
           val writtenSidecar = writeSidecars(spark, deltaLog, SidecarType.Type.DomainMetadata,
             writeVersion,
             spillable.sortBy(_.domain).map(_.wrap).grouped(maxEntriesPerSidecar).toSeq)
@@ -341,8 +402,8 @@ object AMTNonContentSidecarWriter extends DeltaLogging {
     import org.apache.spark.sql.delta.implicits._
     val hadoopConf = deltaLog.newDeltaHadoopConf()
     val column = singleActionColumnName(sidecarType)
-    // Only the column of the sidecar type is written; readers project the full log schema and
-    // see the other action columns as null.
+    // Only the column of the sidecar type is written; readers read only that column and see the
+    // other action columns as null.
     val toRows = (chunk: Seq[SingleAction]) =>
       spark.createDataset(chunk).toDF().select(col(column))
     val schema = toRows(chunks.head.take(1)).schema.asNullable

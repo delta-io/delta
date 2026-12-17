@@ -70,6 +70,8 @@ object DeltaV2SourceSuite {
   val PassingTests: Set[String] = Set(
     // ========== Core streaming tests ==========
     "basic",
+    "protocol-metadata mismatch fails a stream that starts on the table",
+    "protocol-metadata mismatch committed after a batch fails the running stream",
     "session time zone reads timestamp partitions",
     "malformed partition values in commits read as null",
     "new commits arrive after stream initialization - with explicit startingVersion",
@@ -104,10 +106,8 @@ object DeltaV2SourceSuite {
       "equivalent to skipChangeCommits",
 
     // === Commit/Checkpoint file missing detection ===
-    "incremental: first commit file missing, fails",
-    "incremental: commit file gap between versions, fails",
-    "incremental: first commit file missing, failOnDataLoss=false succeeds",
-    "incremental: commit file gap between versions, failOnDataLoss=false succeeds",
+    "failOnDataLoss: plan new batch, missing commit versions=[3], no later commit",
+    "failOnDataLoss: plan new batch, missing commit versions=[1, 2, 3], no later commit",
     "initial snapshot: commit file missing but checkpoint intact, succeeds",
     "initial snapshot: checkpoint missing but all commit files intact, succeeds",
     "initial snapshot: both checkpoint and commit file missing, fails",
@@ -137,6 +137,8 @@ object DeltaV2SourceSuite {
     "maxBytesPerTrigger: process at least one file",
     "maxFilesPerTrigger: change and restart",
     "restart reruns a planned but uncommitted first batch, then reads the rest",
+    "restart reruns an uncommitted first batch with startingVersion, then reads the rest",
+    "Trigger.AvailableNow with startingVersion, then a restart reads only the new version",
     "maxFilesPerTrigger: invalid parameter",
     "maxFilesPerTrigger: ignored when using Trigger.Once",
     "maxFilesPerTrigger: Trigger.AvailableNow respects read limits",
@@ -178,6 +180,23 @@ object DeltaV2SourceSuite {
   )
 
   val FailingTests: Set[String] = Set(
+    // With failOnDataLoss=true, report DELTA_MISSING_FILES_UNEXPECTED_VERSION.
+    "failOnDataLoss: plan new batch, missing commit versions=[1], commit 4 exists",
+    "failOnDataLoss: plan new batch, missing commit versions=[2], commit 4 exists",
+    "failOnDataLoss: plan new batch, missing commit versions=[3], commit 4 exists",
+    "failOnDataLoss: plan new batch, missing commit versions=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss: retry uncommitted batch, missing commit versions=[1], commit 4 exists",
+    "failOnDataLoss: retry uncommitted batch, missing commit versions=[2], commit 4 exists",
+
+    // Report DELTA_STREAMING_TRAILING_COMMIT_MISSING when the saved end is gone.
+    "failOnDataLoss: retry uncommitted batch, missing commit versions=[3], no later commit",
+    "failOnDataLoss: retry uncommitted batch, missing commit versions=[1, 2, 3], no later commit",
+
+    // When the next commit is beyond the saved end, report the gap
+    // with failOnDataLoss=true and the missing trailing commit with failOnDataLoss=false.
+    "failOnDataLoss: retry uncommitted batch, missing commit versions=[3], commit 4 exists",
+    "failOnDataLoss: retry uncommitted batch, missing commit versions=[1, 2, 3], commit 4 exists",
+
     // === Null Type Column Handling ===
     "streaming delta source should not drop null columns",
     "streaming delta source should drop null columns without feature flag",

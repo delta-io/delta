@@ -170,6 +170,19 @@ trait RecordChecksum extends DeltaLogging {
     eventData("numSetTransactionActions") = checksum.setTransactions.map(_.size).getOrElse(-1)
     val startTimeMs = System.currentTimeMillis()
     try {
+      // A checksum whose setTransactions or domainMetadata hold a key more than once is
+      // ambiguous. Snapshot.setTransactions and Snapshot.domainMetadata check their result for
+      // duplicated keys, but the setTransactionsIfKnown and domainMetadatasIfKnown accessors of
+      // a snapshot served from this checksum return its lists unchecked. So the check runs here,
+      // before the write, and a failed check skips the write.
+      checksum.setTransactions.foreach { txns =>
+        Snapshot.assertNoDuplicateKeys(
+          spark, deltaLog, version, "setTransactions", txns.map(_.appId))
+      }
+      checksum.domainMetadata.foreach { domains =>
+        Snapshot.assertNoDuplicateKeys(
+          spark, deltaLog, version, "domainMetadata", domains.map(_.domain))
+      }
       val toWrite = (if (spark.conf.get(
           DeltaSQLConf.DELTA_CHECKSUM_HISTOGRAM_FIELD_FOLLOWS_PROTOCOL)) {
         JsonUtils.toJson(checksum)

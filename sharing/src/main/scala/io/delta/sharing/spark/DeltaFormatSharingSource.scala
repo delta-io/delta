@@ -95,6 +95,10 @@ case class DeltaFormatSharingSource(
   private val deltaLogPath =
     s"${DeltaSharingLogFileSystem.encode(customTablePathWithUUIDSuffix).toString}/_delta_log"
 
+  // Read once: switching layouts between cleanups could drop the retained protocol and metadata.
+  private val preserveLogStateOnCleanup =
+    sqlConf.getConf(DeltaSQLConf.DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP)
+
   // The latest metadata of the shared table, fetched at the initialization time of the
   // DeltaFormatSharingSource, used to initialize the wrapped DeltaSource.
   private lazy val deltaSharingTableMetadata =
@@ -1145,7 +1149,8 @@ case class DeltaFormatSharingSource(
     // of whether endOffset is from legacy format.
     DeltaSharingLogFileSystem.tryToCleanUpPreviousBlocks(
       deltaLogPath,
-      endOffset.reservoirVersion - 1
+      endOffset.reservoirVersion - 1,
+      preserveProtocolAndMetadata = preserveLogStateOnCleanup
     )
   }
 

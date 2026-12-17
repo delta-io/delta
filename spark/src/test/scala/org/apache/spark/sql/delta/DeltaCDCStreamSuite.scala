@@ -20,10 +20,11 @@ import java.sql.Timestamp
 import java.text.SimpleDateFormat
 import java.util.{Date, Locale}
 
+import scala.collection.mutable
 import scala.language.implicitConversions
 
 import org.apache.spark.sql.delta.DeltaTestUtils.modifyCommitTimestamp
-import org.apache.spark.sql.delta.actions.AddCDCFile
+import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, RemoveFile}
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.sources.{DeltaSourceOffset, DeltaSQLConf}
 import org.apache.spark.sql.delta.test.{DeltaColumnMappingSelectedTestMixin, DeltaSQLCommandTest}
@@ -33,7 +34,7 @@ import io.delta.tables._
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamTest, Trigger}
@@ -976,6 +977,160 @@ trait DeltaCDCStreamSuiteBase
           (1, 1, 1, "update_postimage", 2)
         )
       )
+    }
+  }
+
+  /**
+   * Writes 8 rows in 2 files at version 0. Then overwrites them at version 1 with 8 rows that have
+   * a new value, in 2 new files. Version 1 has 2 AddFiles, 2 RemoveFiles, and no AddCDCFiles.
+   */
+  private def writeTableWithOverwriteCommit(path: String): Unit = {
+    spark.range(8).withColumn("value", lit(0L)).repartition(2)
+      .write.format("delta").save(path)
+    spark.range(8).withColumn("value", lit(1L)).repartition(2)
+      .write.format("delta").mode("overwrite").save(path)
+    val overwriteActions = DeltaLog.forTable(spark, path).getChanges(1).next()._2
+    assert(overwriteActions.count(_.isInstanceOf[AddFile]) === 2)
+    assert(overwriteActions.count(_.isInstanceOf[RemoveFile]) === 2)
+    assert(!overwriteActions.exists(_.isInstanceOf[AddCDCFile]))
+  }
+
+  /**
+   * Streams the CDF of the table at `path` from version 0 into a sink that applies each batch to
+   * an in-memory table keyed by `id`, as a MERGE-based sink does: first the deletes of the batch,
+   * then the inserts. Returns the final sink table (id -> value) and, for each non-empty batch,
+   * the number of change rows per commit version.
+   *
+   * @param checkpointPath the checkpoint to use; a new temporary one when empty.
+   * @param failOnVersion when set, the sink throws on the first batch with a change row of this
+   *                      commit version, before it applies the batch.
+   */
+  private def runCDFStreamIntoKeyedSink(
+      path: String,
+      options: Map[String, String],
+      checkpointPath: Option[String] = None,
+      failOnVersion: Option[Long] = None): (Map[Long, Long], Seq[Map[Long, Int]]) = {
+    val sinkTable = mutable.Map.empty[Long, Long]
+    val rowsPerVersionInBatches = mutable.ArrayBuffer.empty[Map[Long, Int]]
+    def commitVersion(row: Row): Long = row.getAs[Long](CDCReader.CDC_COMMIT_VERSION)
+    def applyBatch(batch: DataFrame, batchId: Long): Unit = {
+      val rows = batch.collect()
+      if (failOnVersion.exists(version => rows.exists(commitVersion(_) == version))) {
+        throw new IllegalStateException(s"Injected failure in batch $batchId")
+      }
+      if (rows.nonEmpty) {
+        def changeType(row: Row): String = row.getAs[String](CDCReader.CDC_TYPE_COLUMN_NAME)
+        rows.filter(changeType(_) == CDCReader.CDC_TYPE_DELETE)
+          .foreach(row => sinkTable.remove(row.getAs[Long]("id")))
+        rows.filter(changeType(_) == CDCReader.CDC_TYPE_INSERT)
+          .foreach(row => sinkTable(row.getAs[Long]("id")) = row.getAs[Long]("value"))
+        rowsPerVersionInBatches += rows
+          .groupBy(commitVersion)
+          .map { case (version, versionRows) => version -> versionRows.length }
+      }
+    }
+    def run(checkpoint: String): Unit = {
+      val query = loadCDCStream(path, options + (DeltaOptions.STARTING_VERSION_OPTION -> "0"))
+        .writeStream
+        .option("checkpointLocation", checkpoint)
+        .foreachBatch(applyBatch _)
+        .start()
+      try {
+        query.processAllAvailable()
+        // The stream must run on the connector under test, not fall back to the other one.
+        val expectedSource = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource"
+        assert(query.lastProgress.sources.head.description.contains(expectedSource))
+      } finally {
+        query.stop()
+      }
+    }
+    checkpointPath match {
+      case Some(checkpoint) => run(checkpoint)
+      case None => withTempDir(checkpointDir => run(checkpointDir.getCanonicalPath))
+    }
+    (sinkTable.toMap, rowsPerVersionInBatches.toSeq)
+  }
+
+  testRateLimit("commit with both adds and removes is admitted atomically", "2", "1b") {
+    (key, value) =>
+      withConf(DeltaSQLConf.STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY.key -> "true") {
+        withTempDir { inputDir =>
+          val path = inputDir.getCanonicalPath
+          writeTableWithOverwriteCommit(path)
+          val (sinkTable, rowsPerVersionInBatches) =
+            runCDFStreamIntoKeyedSink(path, Map(key -> value))
+          // All 16 change rows of version 1 (8 deletes and 8 inserts) are in one batch.
+          assert(rowsPerVersionInBatches.filter(_.contains(1L)) === Seq(Map(1L -> 16)))
+          assert(sinkTable === (0L until 8L).map(_ -> 1L).toMap)
+        }
+      }
+  }
+
+  testRateLimit("append-only commit is split across batches", "1", "1b") { (key, value) =>
+    withTempDir { inputDir =>
+      val path = inputDir.getCanonicalPath
+      spark.range(8).withColumn("value", lit(0L)).repartition(4)
+        .write.format("delta").save(path)
+      assert(DeltaLog.forTable(spark, path).update().allFiles.count() === 4)
+      val (sinkTable, rowsPerVersionInBatches) =
+        runCDFStreamIntoKeyedSink(path, Map(key -> value))
+      // Each of the 4 files of version 0 is in its own batch.
+      assert(rowsPerVersionInBatches === Seq.fill(4)(Map(0L -> 2)))
+      assert(sinkTable === (0L until 8L).map(_ -> 0L).toMap)
+    }
+  }
+
+  test("commit with both adds and removes is split when atomic admission is disabled") {
+    withConf(DeltaSQLConf.STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY.key -> "false") {
+      withTempDir { inputDir =>
+        val path = inputDir.getCanonicalPath
+        writeTableWithOverwriteCommit(path)
+        val (_, rowsPerVersionInBatches) = runCDFStreamIntoKeyedSink(
+          path, Map(DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> "2"))
+        // The 4 files of version 1 are split into 2 batches of 2 files (8 rows) each.
+        assert(rowsPerVersionInBatches.filter(_.contains(1L)) ===
+          Seq(Map(1L -> 8), Map(1L -> 8)))
+      }
+    }
+  }
+
+  test("commit with both adds and removes is deferred to the next batch when it does not fit") {
+    withConf(DeltaSQLConf.STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY.key -> "true") {
+      withTempDir { inputDir =>
+        val path = inputDir.getCanonicalPath
+        writeTableWithOverwriteCommit(path)
+        // Batch 1 admits the 2 files of version 0, so 1 file of capacity is left. The 4 files of
+        // version 1 do not fit, so none of them go into batch 1 and all of them go into batch 2.
+        val (sinkTable, rowsPerVersionInBatches) = runCDFStreamIntoKeyedSink(
+          path, Map(DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> "3"))
+        assert(rowsPerVersionInBatches === Seq(Map(0L -> 8), Map(1L -> 16)))
+        assert(sinkTable === (0L until 8L).map(_ -> 1L).toMap)
+      }
+    }
+  }
+
+  test("rest of a commit with both adds and removes is admitted atomically after a restart") {
+    withTempDir { inputDir =>
+      withTempDir { checkpointDir =>
+        val path = inputDir.getCanonicalPath
+        writeTableWithOverwriteCommit(path)
+        val options = Map(DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> "1")
+        // With atomic admission off, the stream splits version 1 file by file. The sink fails in
+        // the first batch of version 1, so the checkpoint ends after 1 of its 4 files.
+        withConf(DeltaSQLConf.STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY.key -> "false") {
+          intercept[StreamingQueryException] {
+            runCDFStreamIntoKeyedSink(
+              path, options, Some(checkpointDir.getCanonicalPath), failOnVersion = Some(1L))
+          }
+        }
+        // After the restart, the planned batch runs again with its 1 file (4 rows). The other 3
+        // files (12 rows) still have both adds and removes, so they go into one batch.
+        withConf(DeltaSQLConf.STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY.key -> "true") {
+          val (_, rowsPerVersionInBatches) =
+            runCDFStreamIntoKeyedSink(path, options, Some(checkpointDir.getCanonicalPath))
+          assert(rowsPerVersionInBatches === Seq(Map(1L -> 4), Map(1L -> 12)))
+        }
+      }
     }
   }
 

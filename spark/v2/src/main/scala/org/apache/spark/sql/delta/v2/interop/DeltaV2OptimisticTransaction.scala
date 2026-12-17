@@ -304,6 +304,9 @@ private[v2] class DeltaV2OptimisticTransaction(
         kernelAppendActionsIterable(
           addFiles, kernelTxnState, kernelSnapshotForCommit, dataPath.toString))
       val committedVersion = kernelCommitResult.getVersion
+      // Match OptimisticTransaction.FileSystemBasedCommitCoordinatorClient.commit: notify
+      // after the commit file is written. Kernel bypasses that coordinator.
+      executionObserver.beginBackfill()
       val deltaFile = FileNames.unsafeDeltaFile(logPath, committedVersion)
       val fs = deltaFile.getFileSystem(newDeltaHadoopConf())
       val fileStatus = fs.getFileStatus(deltaFile)

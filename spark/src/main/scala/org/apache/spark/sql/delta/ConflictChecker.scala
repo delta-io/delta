@@ -839,6 +839,7 @@ private[delta] class ConflictChecker(
       .++(v2CheckpointAllowList)
       .++(catalogManagedAllowList)
       .++(ictAllowList)
+      .++(Set(DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key))
   }
 
   /**
@@ -906,6 +907,16 @@ private[delta] class ConflictChecker(
         case DeltaConfigs.CHECKPOINT_POLICY.key =>
           currentTransactionInfo.protocol.isFeatureSupported(V2CheckpointTableFeature) &&
             value == CheckpointPolicy.V2.name
+        case DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key =>
+          // The enablement commit of an AMT upgrade sets it to true. A manifest tree cannot store
+          // inline DVs, so a writer with one fails to rebase.
+          val hasInlineDV = currentTransactionInfo.actions.exists {
+            case a: AddFile => Option(a.deletionVector).exists(_.isInline)
+            case _ => false
+          }
+          AMTUtils.amtSupported(currentTransactionInfo.protocol, isPreviewCompatible = false) &&
+            value.toBoolean &&
+            !hasInlineDV
         // ICT enablement configurations.
         case DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key =>
           currentTransactionInfo.protocol.isFeatureSupported(InCommitTimestampTableFeature) &&

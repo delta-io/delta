@@ -18,11 +18,13 @@ package org.apache.spark.sql.delta
 
 import java.io.{File, FileInputStream, FileNotFoundException, OutputStream, PrintWriter, StringWriter}
 import java.net.URI
+import java.nio.file.Files
 import java.sql.Timestamp
 import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, TimeoutException}
 
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
 import scala.language.implicitConversions
 
 import org.apache.spark.sql.delta.DataFrameUtils
@@ -39,6 +41,7 @@ import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.commons.io.FileUtils
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.fs.{FileStatus, Path, RawLocalFileSystem}
+import org.scalatest.prop.TableDrivenPropertyChecks.{forEvery, Table}
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.{SparkConf, SparkException, SparkThrowable}
@@ -56,6 +59,7 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.{ManualClock, Utils}
 
 class DeltaSourceSuite extends DeltaSourceSuiteBase
+  with DeltaTableProvider
   with DeltaColumnMappingTestUtils
   with DeltaSQLCommandTest {
 
@@ -577,6 +581,124 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           seqOf(replayBatch0) === seqOf(firstBatch0),
           s"availableNow=$availableNow: replayed batch 0 must read the same row as the first run")
       }
+    }
+  }
+
+  /** Fails unless `q` read its one source with the connector that this suite runs. */
+  private def assertReadsWithExpectedSource(q: StreamingQuery, clue: String): Unit = {
+    // A source description is its toString: "DeltaSource[<path>]" on V1, and the class name of
+    // DeltaV2MicroBatchStream on V2.
+    val expected = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource["
+    val sources = q.lastProgress.sources.map(_.description)
+    assert(sources.length == 1 && sources.head.contains(expected),
+      s"expected one source matching $expected, got ${sources.mkString(", ")}; $clue")
+  }
+
+  test("restart reruns an uncommitted first batch with startingVersion, then reads the rest") {
+    // restartMaxFiles=10: the rerun keeps the planned range of batch 0. restartMaxFiles=1: the
+    // batch after the rerun gets the end of batch 0 as its start, which is not a first batch.
+    // A source that took it for one would plan batch 0 again and read nothing after it.
+    for (availableNow <- Seq(false, true); restartMaxFiles <- Seq("1", "10")) {
+      val clue = s"availableNow=$availableNow, restartMaxFiles=$restartMaxFiles"
+      withTempDirs { (inputDir, _, checkpointDir) =>
+        val inputPath = inputDir.getCanonicalPath
+        // Version 0 is before startingVersion, so its row must never be read.
+        (0 until 4).foreach { i =>
+          Seq(i.toString).toDF().write.mode("append").format("delta").save(inputPath)
+        }
+        val rows = new ConcurrentLinkedQueue[String]()
+        val firstBatch0 = new ConcurrentLinkedQueue[String]()
+        val replayBatch0 = new ConcurrentLinkedQueue[String]()
+        def collectRows(batch0Sink: ConcurrentLinkedQueue[String]): (DataFrame, Long) => Unit =
+          (batch, batchId) => {
+            val values = batch.collect().map(_.getString(0))
+            values.foreach(rows.add)
+            if (batchId == 0) values.foreach(batch0Sink.add)
+          }
+        def startQuery(
+            trigger: Trigger,
+            maxFiles: String,
+            batch0Sink: ConcurrentLinkedQueue[String]): StreamingQuery =
+          loadStreamWithOptions(
+            inputPath,
+            Map("startingVersion" -> "1", DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> maxFiles))
+            .writeStream
+            .trigger(trigger)
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .foreachBatch(collectRows(batch0Sink))
+            .start()
+        def seqOf(q: ConcurrentLinkedQueue[String]): Seq[String] =
+          q.toArray(new Array[String](0)).toSeq
+
+        // maxFilesPerTrigger=1 plans one batch for each of versions 1, 2 and 3.
+        val q = startQuery(Trigger.ProcessingTime(0), maxFiles = "1", batch0Sink = firstBatch0)
+        try q.processAllAvailable() finally q.stop()
+        assertReadsWithExpectedSource(q, clue)
+        assert(seqOf(rows).sorted === Seq("1", "2", "3"), clue)
+        assert(seqOf(firstBatch0) === Seq("1"), clue)
+
+        // Keep only the offsets of batch 0, so batch 0 is planned but not committed. On restart,
+        // the source reruns batch 0, and the next batch must start after it.
+        def deleteBatch(dir: String, batchId: Int): Unit = {
+          assert(new File(checkpointDir, s"$dir/$batchId").delete())
+          new File(checkpointDir, s"$dir/.$batchId.crc").delete()
+        }
+        (0 until 3).foreach(deleteBatch("commits", _))
+        (1 until 3).foreach(deleteBatch("offsets", _))
+        rows.clear()
+
+        val q2 = startQuery(
+          if (availableNow) Trigger.AvailableNow() else Trigger.ProcessingTime(0),
+          maxFiles = restartMaxFiles,
+          batch0Sink = replayBatch0)
+        try {
+          if (availableNow) {
+            assert(q2.awaitTermination(streamingTimeout.toMillis))
+          } else {
+            q2.processAllAvailable()
+          }
+        } finally {
+          q2.stop()
+        }
+        assertReadsWithExpectedSource(q2, clue)
+        assert(seqOf(rows).sorted === Seq("1", "2", "3"), clue)
+        assert(seqOf(replayBatch0) === Seq("1"), clue)
+      }
+    }
+  }
+
+  test("Trigger.AvailableNow with startingVersion, then a restart reads only the new version") {
+    withTempDirs { (inputDir, _, checkpointDir) =>
+      val inputPath = inputDir.getCanonicalPath
+      (0 until 3).foreach { i =>
+        Seq(i.toString).toDF().write.mode("append").format("delta").save(inputPath)
+      }
+      val rows = new ConcurrentLinkedQueue[String]()
+      val collectRows: (DataFrame, Long) => Unit =
+        (batch, _) => batch.collect().foreach(r => rows.add(r.getString(0)))
+      def runAvailableNow(clue: String): Unit = {
+        val q = loadStreamWithOptions(
+            inputPath,
+            Map("startingVersion" -> "1", DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> "1"))
+          .writeStream
+          .trigger(Trigger.AvailableNow())
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .foreachBatch(collectRows)
+          .start()
+        try assert(q.awaitTermination(streamingTimeout.toMillis)) finally q.stop()
+        assertReadsWithExpectedSource(q, clue)
+      }
+      def readRows(): Seq[String] = rows.toArray(new Array[String](0)).toSeq.sorted
+
+      // The first run starts at version 1 and stops at the latest version, 2.
+      runAvailableNow("first run")
+      assert(readRows() === Seq("1", "2"))
+
+      // The restart starts from the checkpoint: it ignores startingVersion and reads version 3.
+      Seq("3").toDF().write.mode("append").format("delta").save(inputPath)
+      rows.clear()
+      runAvailableNow("restart")
+      assert(readRows() === Seq("3"))
     }
   }
 
@@ -1490,6 +1612,120 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           s"Caused by: ${sw.toString}")
       } finally {
         stream.stop()
+      }
+    }
+  }
+
+  /**
+   * Writes a raw JSON commit at `version`. Delta Spark's writer rejects the table-feature mismatch
+   * these tests need.
+   */
+  private def writeRawCommit(tablePath: String, version: Long, actions: Seq[String]): Unit = {
+    val deltaLog = DeltaLog.forTable(spark, tablePath)
+    deltaLog.store.write(
+      FileNames.unsafeDeltaFile(deltaLog.logPath, version),
+      actions.iterator,
+      overwrite = false,
+      deltaLog.newDeltaHadoopConf())
+  }
+
+  /**
+   * The metadata and protocol actions of a commit that the table-feature check rejects. The
+   * metadata sets delta.appendOnly, and the protocol (3,7) does not enable the appendOnly feature.
+   */
+  private def appendOnlyMismatchActions(tablePath: String): Seq[String] = {
+    val metadata = DeltaLog.forTable(spark, tablePath).update().metadata
+    Seq(
+      metadata.copy(configuration = Map("delta.appendOnly" -> "true")).json,
+      """{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],""" +
+        """"writerFeatures":[]}}""")
+  }
+
+  private def commitAppendOnlyMismatch(tablePath: String): Unit = {
+    val version = DeltaLog.forTable(spark, tablePath).update().version
+    writeRawCommit(tablePath, version + 1, appendOnlyMismatchActions(tablePath))
+  }
+
+  private def commitAppendOnlyMismatchWithData(tablePath: String): Unit = {
+    val version = DeltaLog.forTable(spark, tablePath).update().version
+    val scratch = Utils.createTempDir()
+    spark.range(3, 6).coalesce(1).write.mode("overwrite").parquet(scratch.getCanonicalPath)
+    val dataFile = scratch.listFiles().filter(_.getName.endsWith(".parquet")).head
+    java.nio.file.Files.copy(dataFile.toPath, new File(tablePath, dataFile.getName).toPath)
+    val add = s"""{"add":{"path":"${dataFile.getName}","partitionValues":{},""" +
+      s""""size":${dataFile.length()},"modificationTime":${System.currentTimeMillis()},""" +
+      s""""dataChange":true}}"""
+    writeRawCommit(tablePath, version + 1, appendOnlyMismatchActions(tablePath) :+ add)
+  }
+
+  private def committedBatches(checkpointPath: String): Set[String] = {
+    Option(new File(checkpointPath, "commits").list()).map(_.toSet).getOrElse(Set.empty)
+  }
+
+  private def assertProtocolMetadataMismatch(e: Throwable): Unit = {
+    val mismatch = ExceptionUtils.getThrowableList(e).toArray.collectFirst {
+      case d: DeltaTableFeatureException => d
+    }
+    assert(mismatch.isDefined, e)
+    checkError(
+      mismatch.get,
+      "DELTA_FEATURES_PROTOCOL_METADATA_MISMATCH",
+      parameters = Map("features" -> "appendOnly"))
+  }
+
+  test("protocol-metadata mismatch fails a stream that starts on the table") {
+    assume(!catalogOwnedDefaultCreationEnabledInTests,
+      "Raw commit files bypass the catalog-owned commit coordinator")
+    withTempDir { dir =>
+      withTempDir { ckpt =>
+        val tablePath = dir.getCanonicalPath
+        spark.range(0, 3).write.format("delta").save(tablePath)
+        // Load the stream before the mismatch commit, so the error comes from starting it.
+        val df = loadStreamWithOptions(tablePath, Map.empty)
+        commitAppendOnlyMismatch(tablePath)
+        val e = intercept[Throwable] {
+          val query = df
+            .writeStream
+            .option("checkpointLocation", ckpt.getCanonicalPath)
+            .format("noop")
+            .start()
+          try {
+            query.awaitTermination(60000L)
+          } finally {
+            query.stop()
+          }
+        }
+        assertProtocolMetadataMismatch(e)
+      }
+    }
+  }
+
+  test("protocol-metadata mismatch committed after a batch fails the running stream") {
+    assume(!catalogOwnedDefaultCreationEnabledInTests,
+      "Raw commit files bypass the catalog-owned commit coordinator")
+    withTempDir { dir =>
+      withTempDir { ckpt =>
+        val tablePath = dir.getCanonicalPath
+        val checkpointPath = ckpt.getCanonicalPath
+        spark.range(0, 3).write.format("delta").save(tablePath)
+        val df = loadStreamWithOptions(tablePath, Map.empty)
+        var committedBeforeMismatch = Set.empty[String]
+        testStream(df)(
+          StartStream(checkpointLocation = checkpointPath),
+          ProcessAllAvailable(),
+          CheckAnswer(0L, 1L, 2L),
+          Execute { _ => committedBeforeMismatch = committedBatches(checkpointPath) },
+          Execute { _ => commitAppendOnlyMismatchWithData(tablePath) },
+          ExpectFailure[DeltaTableFeatureException](e =>
+            checkError(
+              e.asInstanceOf[SparkThrowable],
+              "DELTA_FEATURES_PROTOCOL_METADATA_MISMATCH",
+              parameters = Map("features" -> "appendOnly"))),
+          Execute { q =>
+            assert(!q.isActive)
+            assert(committedBatches(checkpointPath) == committedBeforeMismatch)
+          }
+        )
       }
     }
   }
@@ -2499,159 +2735,166 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
     }
   }
 
-  test("incremental: first commit file missing, fails") {
-    withTempDirs { (srcData, targetData, chkLocation) =>
-      def addData(): Unit = {
-        spark.range(10).write.format("delta").mode("append").save(srcData.getCanonicalPath)
+  // After the files are restored, the stream retries uncommitted rows and continues from the
+  // last committed offset.
+  for {
+    retryBatch <- Seq(false, true)
+    // Filesystem tables without column mapping. Each pair gives the outcome for failOnDataLoss
+    // true / false. A single outcome applies to both settings.
+    (missingVersions, laterCommitExists) <- Seq(
+      // Missing, commit 4       New batch                 Retry with saved end in version 3
+      Seq(1) -> true,         // gap error / skip gap     gap error / skip gap
+      Seq(2) -> true,         // gap error / skip gap     gap error / skip gap
+      Seq(3) -> true,         // gap error / skip gap     gap error / trailing-commit error
+      Seq(3) -> false,        // read versions 1 and 2    trailing-commit error
+      Seq(1, 2, 3) -> true,   // gap error / skip gap     gap error / trailing-commit error
+      Seq(1, 2, 3) -> false)  // stay idle                trailing-commit error
+  } {
+    val missing = missingVersions.mkString("[", ", ", "]")
+    val later = if (laterCommitExists) "commit 4 exists" else "no later commit"
+    val batch = if (retryBatch) "retry uncommitted batch" else "plan new batch"
+    val name = s"failOnDataLoss: $batch, missing commit versions=$missing, $later"
+    test(name) {
+      withSQLConf(DeltaSQLConf.STREAMING_TRAILING_COMMIT_VALIDATION.key -> "true") {
+        forEvery(Table("failOnDataLoss", true, false)) { failOnDataLoss =>
+          withTempDirs { (sourceDir, savedFiles, checkpointDir) =>
+            def append(ids: Long*): Unit = {
+              // One file per ID, so a three-file trigger ends inside the last commit.
+              ids.toDF("id").selectExpr("id", "id AS part").write.format(writeFormat)
+                .partitionBy("part").mode("append").save(sourceDir.getCanonicalPath)
+            }
+            append(0)
+            val options = Map(DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> "3") ++
+              (if (failOnDataLoss) None else Some(DeltaOptions.FAIL_ON_DATA_LOSS_OPTION -> "false"))
+            val source = loadStreamWithOptions(sourceDir.getCanonicalPath, options).select("id")
+
+            def run(trigger: Trigger, failBeforeCommit: Boolean = false): Seq[Long] = {
+              val rows = new ConcurrentLinkedQueue[Long]()
+              val sinkFailure = "stop before committing the planned batch"
+              val query = source.writeStream.trigger(trigger)
+                .option("checkpointLocation", checkpointDir.getCanonicalPath)
+                .foreachBatch { (batch: DataFrame, _: Long) =>
+                  batch.collect().foreach(row => rows.add(row.getLong(0)))
+                  if (failBeforeCommit) throw new IllegalStateException(sinkFailure)
+                }.start()
+              try {
+                if (failBeforeCommit) {
+                  val error = intercept[StreamingQueryException] {
+                    query.awaitTermination(streamingTimeout.toMillis)
+                  }
+                  assert(Utils.getRootCause(error).getMessage == sinkFailure)
+                } else {
+                  assert(query.awaitTermination(streamingTimeout.toMillis))
+                  assertReadsWithExpectedSource(query, name)
+                }
+                rows.iterator().asScala.toVector.sorted
+              } finally {
+                query.stop()
+              }
+            }
+
+            assert(run(Trigger.Once()) == Seq(0))
+            append(10)
+            append(20)
+            append(30, 31)
+            val unread = Seq(10L, 20L, 30L, 31L) ++ (if (laterCommitExists) Seq(40L) else Nil)
+            val visibleRows = unread.filterNot(id => missingVersions.contains((id / 10).toInt))
+            val batchRows = if (retryBatch) {
+              // Spark saves the end offset inside version 3 before the sink fails.
+              val rows = run(Trigger.AvailableNow(), failBeforeCommit = true)
+              assert(rows == Seq(10, 20, 30) || rows == Seq(10, 20, 31))
+              rows
+            } else if (laterCommitExists) {
+              unread
+            } else {
+              // The new batch can advance only through the surviving prefix.
+              visibleRows
+            }
+            assert(new File(checkpointDir, "offsets/1").exists() == retryBatch)
+            val batchCommitFile = new File(checkpointDir, "commits/1")
+            assert(!batchCommitFile.exists())
+
+            val log = DeltaLog.forTable(spark, sourceDir)
+            if (laterCommitExists) append(40)
+            val snapshot = log.update()
+            // A checkpoint at the successor keeps the latest snapshot readable across the gap.
+            // Without a successor, backfill so removing the tail leaves only the surviving prefix.
+            if (laterCommitExists) {
+              log.checkpoint(snapshot)
+            } else {
+              snapshot.ensureCommitFilesBackfilled(None)
+            }
+            val removed = missingVersions.flatMap { version =>
+              val json = new File(FileNames.unsafeDeltaFile(log.logPath, version).toUri)
+              // Keep a truncated table's latest checksum at or below its surviving head.
+              val crc = new File(FileNames.checksumFile(log.logPath, version).toUri)
+              if (crc.exists()) Seq(json, crc) else Seq(json)
+            }
+            removed.foreach { file =>
+              Files.move(file.toPath, new File(savedFiles, file.getName).toPath)
+            }
+
+            // Column mapping needs the pending batch's start snapshot to validate its schema.
+            val missingColumnMappingSnapshot = retryBatch && missingVersions.contains(1) &&
+              snapshot.metadata.columnMappingMode != NoMapping
+            val catalogGap = snapshot.isCatalogManaged && !laterCommitExists
+            val missingSavedEnd = retryBatch && missingVersions.contains(3)
+            val strictVersionGap = failOnDataLoss && laterCommitExists
+            val shouldFail =
+              missingColumnMappingSnapshot || catalogGap || missingSavedEnd || strictVersionGap
+            if (shouldFail) {
+              val error = try {
+                val rows = run(Trigger.Once())
+                fail(s"Expected the read to fail, got $rows of $batchRows, " +
+                  s"checkpoint committed=${batchCommitFile.exists()}")
+              } catch {
+                case e: StreamingQueryException => e
+              }
+              val cause = error.getCause
+              if (missingColumnMappingSnapshot) {
+                checkError(cause.asInstanceOf[DeltaAnalysisException],
+                  "DELTA_STREAMING_CHECK_COLUMN_MAPPING_NO_SNAPSHOT", "KD002",
+                  Map("config" -> DeltaSQLConf
+                    .DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES.key))
+              } else if (catalogGap) {
+                // With column mapping off, the four CCv2 "no later commit" cases reach this guard.
+                // The catalog still reports version 3. SnapshotManagement throws only in test mode,
+                // before the source checks for data loss. Production logs the gap and continues.
+                assert(cause.getClass == classOf[IllegalStateException], cause.toString)
+                assert(cause.getMessage.contains(
+                  "unexpectedly still requires additional file-system listing"))
+                assert(cause.getMessage.contains("latestCommitVersion -> 3"))
+                assert(cause.getMessage.contains(
+                  s"maxDeltaVersionSeen -> ${missingVersions.head - 1}"))
+              } else {
+                val (condition, parameters) = if (strictVersionGap) {
+                  ("DELTA_MISSING_FILES_UNEXPECTED_VERSION", Map(
+                    "startVersion" -> missingVersions.head.toString,
+                    "earliestVersion" -> (missingVersions.last + 1).toString,
+                    "option" -> "failOnDataLoss"))
+                } else {
+                  ("DELTA_STREAMING_TRAILING_COMMIT_MISSING", Map(
+                    "expectedVersion" -> "3", "seenVersion" -> (missingVersions.head - 1).toString))
+                }
+                assert(cause.isInstanceOf[SparkThrowable], s"Expected $condition, got $cause")
+                checkError(cause.asInstanceOf[SparkThrowable], condition, "42K03", parameters)
+              }
+              assert(!batchCommitFile.exists())
+            } else {
+              assert(run(Trigger.Once()) == batchRows.intersect(visibleRows))
+              assert(batchCommitFile.exists() == batchRows.nonEmpty)
+            }
+
+            removed.foreach { file =>
+              Files.move(new File(savedFiles, file.getName).toPath, file.toPath)
+            }
+            val next = if (laterCommitExists) 50L else 40L
+            append(next)
+            val remaining = if (shouldFail) unread else unread.diff(batchRows)
+            assert(run(Trigger.AvailableNow()) == (remaining :+ next).sorted)
+          }
+        }
       }
-
-      addData()
-      val df = loadStreamWithOptions(srcData.getCanonicalPath, Map.empty)
-
-      val q = df.writeStream.format("delta")
-        .option("checkpointLocation", chkLocation.getCanonicalPath)
-        .start(targetData.getCanonicalPath)
-      q.processAllAvailable()
-      q.stop()
-
-      addData()
-      addData()
-      addData()
-
-      val srcLog = DeltaLog.forTable(spark, srcData)
-      // Create a checkpoint so that we can create a snapshot without json files before version 3
-      srcLog.checkpoint()
-      // Delete the first file
-      assert(new File(FileNames.unsafeDeltaFile(srcLog.logPath, 1).toUri).delete())
-
-      val e = intercept[StreamingQueryException] {
-        val q = df.writeStream.format("delta")
-          .option("checkpointLocation", chkLocation.getCanonicalPath)
-          .start(targetData.getCanonicalPath)
-        q.processAllAvailable()
-      }
-      if (useDsv2) {
-        assert(e.getCause.getMessage.contains("no log file found for version"))
-      } else {
-        checkError(e.getCause.asInstanceOf[DeltaIllegalStateException],
-          "DELTA_MISSING_FILES_UNEXPECTED_VERSION", "42K03",
-          Map("startVersion" -> "1", "earliestVersion" -> "2", "option" -> "failOnDataLoss"))
-      }
-    }
-  }
-
-  test("incremental: commit file gap between versions, fails") {
-    withTempDirs { (srcData, targetData, chkLocation) =>
-      def addData(): Unit = {
-        spark.range(10).write.format("delta").mode("append").save(srcData.getCanonicalPath)
-      }
-
-      addData()
-      val df = loadStreamWithOptions(srcData.getCanonicalPath, Map.empty)
-
-      val q = df.writeStream.format("delta")
-        .option("checkpointLocation", chkLocation.getCanonicalPath)
-        .start(targetData.getCanonicalPath)
-      q.processAllAvailable()
-      q.stop()
-
-      addData()
-      addData()
-      addData()
-
-      val srcLog = DeltaLog.forTable(spark, srcData)
-      // Create a checkpoint so that we can create a snapshot without json files before version 3
-      srcLog.checkpoint()
-      // Delete the second file
-      assert(new File(FileNames.unsafeDeltaFile(srcLog.logPath, 2).toUri).delete())
-
-      val e = intercept[StreamingQueryException] {
-        val q = df.writeStream.format("delta")
-          .option("checkpointLocation", chkLocation.getCanonicalPath)
-          .start(targetData.getCanonicalPath)
-        q.processAllAvailable()
-      }
-      if (useDsv2) {
-        assert(e.getCause.getMessage.contains("versions are not contiguous"))
-      } else {
-        checkError(e.getCause.asInstanceOf[DeltaIllegalStateException],
-          "DELTA_MISSING_FILES_UNEXPECTED_VERSION", "42K03",
-          Map("startVersion" -> "2", "earliestVersion" -> "3", "option" -> "failOnDataLoss"))
-      }
-    }
-  }
-
-  test("incremental: first commit file missing, failOnDataLoss=false succeeds") {
-    withTempDirs { (srcData, targetData, chkLocation) =>
-      def addData(): Unit = {
-        spark.range(10).write.format("delta").mode("append").save(srcData.getCanonicalPath)
-      }
-
-      addData()
-      val df = loadStreamWithOptions(
-        srcData.getCanonicalPath,
-        Map("failOnDataLoss" -> "false"))
-
-      val q = df.writeStream.format("delta")
-        .option("checkpointLocation", chkLocation.getCanonicalPath)
-        .start(targetData.getCanonicalPath)
-      q.processAllAvailable()
-      q.stop()
-
-      addData()
-      addData()
-      addData()
-
-      val srcLog = DeltaLog.forTable(spark, srcData)
-      // Create a checkpoint so that we can create a snapshot without json files before version 3
-      srcLog.checkpoint()
-      // Delete the first file
-      assert(new File(FileNames.unsafeDeltaFile(srcLog.logPath, 1).toUri).delete())
-
-      val q2 = df.writeStream.format("delta")
-        .option("checkpointLocation", chkLocation.getCanonicalPath)
-        .start(targetData.getCanonicalPath)
-      q2.processAllAvailable()
-      q2.stop()
-
-      assert(spark.read.format("delta").load(targetData.getCanonicalPath).count() === 30)
-    }
-  }
-
-  test("incremental: commit file gap between versions, failOnDataLoss=false succeeds") {
-    withTempDirs { (srcData, targetData, chkLocation) =>
-      def addData(): Unit = {
-        spark.range(10).write.format("delta").mode("append").save(srcData.getCanonicalPath)
-      }
-
-      addData()
-      val df = loadStreamWithOptions(
-        srcData.getCanonicalPath,
-        Map("failOnDataLoss" -> "false"))
-
-      val q = df.writeStream.format("delta")
-        .option("checkpointLocation", chkLocation.getCanonicalPath)
-        .start(targetData.getCanonicalPath)
-      q.processAllAvailable()
-      q.stop()
-
-      addData()
-      addData()
-      addData()
-
-      val srcLog = DeltaLog.forTable(spark, srcData)
-      // Create a checkpoint so that we can create a snapshot without json files before version 3
-      srcLog.checkpoint()
-      // Delete the second file
-      assert(new File(FileNames.unsafeDeltaFile(srcLog.logPath, 2).toUri).delete())
-
-      val q2 = df.writeStream.format("delta")
-        .option("checkpointLocation", chkLocation.getCanonicalPath)
-        .start(targetData.getCanonicalPath)
-      q2.processAllAvailable()
-      q2.stop()
-
-      assert(spark.read.format("delta").load(targetData.getCanonicalPath).count() === 30)
     }
   }
 
@@ -3568,7 +3811,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         testStream(readStream())(
           StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
             trigger = ProcessingTimeTrigger(1000), triggerClock = clock),
-          ProcessAllAvailable(),
+          awaitStreamParkedOnManualClock(),
           // Write more data and drop NOT NULL constraint
           Execute { _ =>
             // A batch of Delta actions

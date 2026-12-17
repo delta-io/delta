@@ -143,8 +143,10 @@ private[tablemanager] class DeltaV2TableManagerImpl(
     case _ =>
   }
 
-  override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =
-    cachedSnapshotManager.loadLatestSnapshot(queryContext)
+  override def loadLatestSnapshot(
+      queryContext: DeltaV2QueryContext,
+      stalenessAcceptable: Boolean): Snapshot =
+    cachedSnapshotManager.loadLatestSnapshot(queryContext, stalenessAcceptable)
 
   override def loadSnapshotAt(version: Long, queryContext: DeltaV2QueryContext): Snapshot =
     cachedSnapshotManager.loadSnapshotAt(version, queryContext)

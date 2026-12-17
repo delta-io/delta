@@ -20,8 +20,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.delta.kernel.engine.Engine;
 import java.io.File;
 import java.util.Collections;
+import java.util.Map;
 import java.util.Optional;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.spark.SparkFunSuite;
+import org.apache.spark.sql.AnalysisException;
+import org.apache.spark.sql.catalyst.util.QuotingUtils;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.read.Scan;
@@ -35,6 +39,7 @@ import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table;
 import org.apache.spark.sql.delta.v2.kernel.KernelContext;
 import org.apache.spark.sql.delta.v2.snapshot.PathBasedSnapshotManager;
+import org.apache.spark.sql.delta.v2.utils.ScalaUtils;
 import org.apache.spark.sql.execution.datasources.FileFormat$;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
@@ -44,6 +49,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 public class DeltaRowLevelOperationBuilderTest extends DeltaV2TestBase {
 
+  private static final SparkFunSuite ERROR_CHECKS = new SparkFunSuite() {};
+
   @Test
   public void tableExposesRowLevelOperationBuilder(@TempDir File tempDir) {
     DeltaV2Table table = createRowLevelTable(tempDir);
@@ -51,6 +58,32 @@ public class DeltaRowLevelOperationBuilderTest extends DeltaV2TestBase {
     RowLevelOperationBuilder builder =
         table.newRowLevelOperationBuilder(testInfo(RowLevelOperation.Command.DELETE));
     assertTrue(builder instanceof DeltaRowLevelOperationBuilder);
+  }
+
+  @Test
+  public void transactionalDeleteRejectsBeforeChangingTheTable(@TempDir File tempDir) {
+    DeltaV2Table table = createRowLevelTable(tempDir);
+    String path = tempDir.getAbsolutePath();
+    long before = WriteTestUtils.latestSnapshot(WriteTestUtils.tableManager(spark, path)).version();
+    String[] filesBefore = tempDir.list();
+    table.markPinnedByTransaction();
+    AnalysisException error =
+        assertThrows(
+            AnalysisException.class,
+            () -> table.newRowLevelOperationBuilder(testInfo(RowLevelOperation.Command.DELETE)));
+    ERROR_CHECKS.checkError(
+        error,
+        "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        "0A000",
+        ScalaUtils.toScalaMap(
+            Map.of(
+                "tableName",
+                QuotingUtils.quoteIdentifier(table.name()),
+                "operation",
+                "row-level writes in a Spark transaction")));
+    assertEquals(
+        before, WriteTestUtils.latestSnapshot(WriteTestUtils.tableManager(spark, path)).version());
+    assertArrayEquals(filesBefore, tempDir.list());
   }
 
   @Test

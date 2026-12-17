@@ -24,7 +24,6 @@ import io.delta.kernel.expressions.Column;
 import io.delta.kernel.types.*;
 import java.util.*;
 import org.apache.parquet.column.ColumnDescriptor;
-import org.apache.parquet.filter2.compat.FilterCompat.Filter;
 import org.apache.parquet.filter2.predicate.*;
 import org.apache.parquet.filter2.predicate.Operators.*;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
@@ -52,7 +51,11 @@ public class ParquetFilterUtils {
    *     whatever the file stores, and the type of a column that is not read is unknown (e.g. it can
    *     be VOID in the table).
    * @param kernelPredicate Kernel predicate to convert.
-   * @return instance of {@link Filter} (`parquet-mr` filter)
+   * @return a `parquet-mr` filter that every row satisfying {@code kernelPredicate} also satisfies,
+   *     or empty if no such filter can be built. The filter can be weaker than {@code
+   *     kernelPredicate} (e.g. {@code a = 1 AND unsupported(b)} converts to {@code a = 1}), so it
+   *     is only suitable for pruning row groups: the caller must still evaluate the complete
+   *     predicate on the rows it reads.
    */
   public static Optional<FilterPredicate> toParquetFilter(
       MessageType parquetFileSchema, StructType readSchema, Predicate kernelPredicate) {
@@ -61,7 +64,7 @@ public class ParquetFilterUtils {
     }
     // Construct a map of field names to field metadata objects
     Map<Column, ParquetField> parquetFieldMap = extractParquetFields(parquetFileSchema);
-    return convertToParquetFilter(parquetFieldMap, kernelPredicate);
+    return convertToParquetFilter(parquetFieldMap, kernelPredicate, true /* allowWeakening */);
   }
 
   /**
@@ -183,11 +186,24 @@ public class ParquetFilterUtils {
   }
 
   /**
-   * Converts {@code deltaPredicate} exactly, or not at all: AND, OR and NOT are converted only if
-   * all their children are, so a converted filter can safely be negated.
+   * Converts {@code deltaPredicate} into a `parquet-mr` filter that is implied by it: every row
+   * that satisfies {@code deltaPredicate} satisfies the returned filter. The filter is used to
+   * prune row groups, so being weaker than the predicate only costs some extra rows being read.
+   *
+   * <p>A filter that is weaker than the predicate is only correct where it is not negated, because
+   * negating it would remove rows that satisfy the original predicate. {@code allowWeakening}
+   * controls this:
+   *
+   * <ul>
+   *   <li>{@code true}: an AND whose child is not convertible is converted to its other child, e.g.
+   *       {@code a = 1 AND unsupported(b)} becomes {@code a = 1}. OR still requires both children,
+   *       since a row can satisfy it through the child that was not converted.
+   *   <li>{@code false}: the result must be equivalent to {@code deltaPredicate}, so AND, OR and
+   *       NOT are converted only if all their children are. NOT converts its child this way.
+   * </ul>
    */
   private static Optional<FilterPredicate> convertToParquetFilter(
-      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
+      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate, boolean allowWeakening) {
     String name = deltaPredicate.getName().toLowerCase(Locale.ROOT);
     switch (name) {
       case "=":
@@ -199,9 +215,9 @@ public class ParquetFilterUtils {
       case "not":
         return convertNotToParquetFilter(parquetFieldMap, deltaPredicate);
       case "and":
-        return convertAndToParquetFilter(parquetFieldMap, deltaPredicate);
+        return convertAndToParquetFilter(parquetFieldMap, deltaPredicate, allowWeakening);
       case "or":
-        return convertOrToParquetFilter(parquetFieldMap, deltaPredicate);
+        return convertOrToParquetFilter(parquetFieldMap, deltaPredicate, allowWeakening);
       case "is_null":
         return convertIsNullIsNotNull(parquetFieldMap, deltaPredicate, false /* isNotNull */);
       case "is_not_null":
@@ -211,15 +227,37 @@ public class ParquetFilterUtils {
     }
   }
 
+  /** Returns the comparator to use when the operands of a binary comparison are swapped. */
+  private static String reverseComparator(String comparator) {
+    switch (comparator) {
+      case "=":
+        return "=";
+      case "<":
+        return ">";
+      case "<=":
+        return ">=";
+      case ">":
+        return "<";
+      case ">=":
+        return "<=";
+      default:
+        throw new IllegalArgumentException("Unsupported comparator: " + comparator);
+    }
+  }
+
   private static Optional<FilterPredicate> convertComparatorToParquetFilter(
       Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
     Expression child0 = getLeft(deltaPredicate);
     Expression child1 = getRight(deltaPredicate);
+    String comparator = deltaPredicate.getName();
 
     if (child0 instanceof Literal && child1 instanceof Column) {
+      // Put the column on the left. The comparator must be reversed too, otherwise
+      // `literal < column` would be applied as `column < literal`.
       Expression temp = child0;
       child0 = child1;
       child1 = temp;
+      comparator = reverseComparator(comparator);
     }
 
     if (!(child0 instanceof Column) || !(child1 instanceof Literal)) {
@@ -251,7 +289,6 @@ public class ParquetFilterUtils {
 
     PrimitiveType parquetType = parquetField.primitiveType;
     String columnPath = ColumnPath.get(column.getNames()).toDotString();
-    String comparator = deltaPredicate.getName();
 
     switch (parquetType.getPrimitiveTypeName()) {
       case BOOLEAN:
@@ -345,18 +382,27 @@ public class ParquetFilterUtils {
 
   private static Optional<FilterPredicate> convertNotToParquetFilter(
       Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
+    // The child must be converted exactly: negating a filter that is weaker than the child would
+    // remove rows that satisfy the NOT. For example, for `NOT (a = 1 AND unsupported(b))`, a row
+    // with a = 1 can satisfy the NOT, but `NOT (a = 1)` would remove it.
     Optional<FilterPredicate> childFilter =
-        convertToParquetFilter(parquetFieldMap, (Predicate) getUnaryChild(deltaPredicate));
+        convertToParquetFilter(
+            parquetFieldMap, (Predicate) getUnaryChild(deltaPredicate), false /* allowWeakening */);
 
     return childFilter.map(FilterApi::not);
   }
 
   private static Optional<FilterPredicate> convertOrToParquetFilter(
-      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
+      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate, boolean allowWeakening) {
+    // Both sides are required: a row can satisfy the OR through a side that was not converted, so
+    // keeping only the other side would remove it. Each side can itself be weakened (if allowed)
+    // because a weaker side only makes the OR weaker.
     Optional<FilterPredicate> leftFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getLeft(deltaPredicate)));
+        convertToParquetFilter(
+            parquetFieldMap, asPredicate(getLeft(deltaPredicate)), allowWeakening);
     Optional<FilterPredicate> rightFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getRight(deltaPredicate)));
+        convertToParquetFilter(
+            parquetFieldMap, asPredicate(getRight(deltaPredicate)), allowWeakening);
 
     if (leftFilter.isPresent() && rightFilter.isPresent()) {
       return Optional.of(FilterApi.or(leftFilter.get(), rightFilter.get()));
@@ -365,14 +411,26 @@ public class ParquetFilterUtils {
   }
 
   private static Optional<FilterPredicate> convertAndToParquetFilter(
-      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
+      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate, boolean allowWeakening) {
     Optional<FilterPredicate> leftFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getLeft(deltaPredicate)));
+        convertToParquetFilter(
+            parquetFieldMap, asPredicate(getLeft(deltaPredicate)), allowWeakening);
     Optional<FilterPredicate> rightFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getRight(deltaPredicate)));
+        convertToParquetFilter(
+            parquetFieldMap, asPredicate(getRight(deltaPredicate)), allowWeakening);
 
     if (leftFilter.isPresent() && rightFilter.isPresent()) {
       return Optional.of(FilterApi.and(leftFilter.get(), rightFilter.get()));
+    }
+    if (allowWeakening) {
+      // Every row that satisfies `left AND right` satisfies each side, so a converted side alone
+      // is a valid, weaker filter. The engine still evaluates the complete predicate on the rows.
+      if (leftFilter.isPresent()) {
+        return leftFilter;
+      }
+      if (rightFilter.isPresent()) {
+        return rightFilter;
+      }
     }
     return Optional.empty();
   }

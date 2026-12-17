@@ -448,6 +448,7 @@ class TransactionSuite extends AnyFunSuite with VectorTestUtils with MockEngineU
       Optional.of(snapshot.asInstanceOf[SnapshotImpl]),
       "test-engine",
       Operation.WRITE,
+      false, /* isBlindAppend */
       Optional.empty(), /* newProtocol */
       Optional.empty(), /* newMetadata */
       committer,

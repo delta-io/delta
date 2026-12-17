@@ -30,6 +30,7 @@ import org.apache.spark.internal.MDC
 import org.apache.spark.internal.config.ConfigEntry
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 /**
@@ -123,7 +124,7 @@ object IcebergCompatV3 extends IcebergCompatBase(
       .filterNot(_ == VariantType.getClass)
       .exists(targetClass => SchemaUtils.typeExistsRecursively(schema)(_.getClass == targetClass))
     val hasDefaultValue = schema.fields
-      .exists(DeltaColumnDefaults.hasLiteralDefault)
+      .exists(CheckColumnDefaultIsLiteral.acceptsDefault)
     val hasGeoSpatial = CheckTypeInV3AllowList.v3GeoSpatialTypes
       .exists(targetClass =>
         SchemaUtils.typeExistsRecursively(schema)(_.getClass == targetClass))
@@ -318,7 +319,7 @@ case class IcebergCompatBase(
           Some(newestProtocol.merge(tblFeatureUpdates.map(Protocol.forTableFeature).toSeq: _*))
         } else None
 
-        val metadataResult = if (tblPropertyUpdates.nonEmpty) {
+        val metadataWithProperties = if (tblPropertyUpdates.nonEmpty) {
           logInfo(log"[tableId=${MDC(DeltaLogKeys.TABLE_ID, tableId)}] " +
             log"IcebergCompatV1 auto-setting table properties: " +
             log"${MDC(DeltaLogKeys.TBL_PROPERTIES, tblPropertyUpdates)}")
@@ -331,6 +332,15 @@ case class IcebergCompatBase(
 
           Some(tmpNewMetadata)
         } else None
+
+        val metadataResult = if (checks.contains(CheckColumnDefaultIsLiteral)) {
+          CheckColumnDefaultIsLiteral
+            .quoteTypedLiteralDefaultsIfCommitCanAddDefault(
+              prevMetadata, wasEnabled, metadataWithProperties.getOrElse(newestMetadata))
+            .orElse(metadataWithProperties)
+        } else {
+          metadataWithProperties
+        }
 
         // Apply additional checks
         val context = IcebergCompatContext(
@@ -735,6 +745,44 @@ object CheckCannotDisableCompat extends IcebergCompatCheck {
 }
 
 object CheckColumnDefaultIsLiteral extends IcebergCompatCheck {
+  /** Whether this check accepts the default of `field` after [[quoteTypedLiteralDefaults]]. */
+  def acceptsDefault(field: StructField): Boolean = {
+    DeltaColumnDefaults.hasLiteralDefault(field) ||
+      (quotingEnabled && DeltaColumnDefaults.quotedTypedLiteralDefault(field).isDefined)
+  }
+
+  /**
+   * [[quoteTypedLiteralDefaults]], but only in a commit that can add a default: a commit that
+   * changes the schema or enables IcebergCompat. This check runs on every commit, also in runtimes
+   * that do not quote typed literals, so a default must be quoted in the commit that adds it.
+   * Other commits are left without a metadata change.
+   */
+  def quoteTypedLiteralDefaultsIfCommitCanAddDefault(
+      prevMetadata: Metadata,
+      wasEnabled: Boolean,
+      metadata: Metadata): Option[Metadata] = {
+    val canAddDefault = !wasEnabled || prevMetadata.schemaString != metadata.schemaString
+    if (canAddDefault) quoteTypedLiteralDefaults(metadata) else None
+  }
+
+  /**
+   * Returns `metadata` with [[DeltaColumnDefaults.quoteTypedLiteralDefaults]] applied to its
+   * schema, or None if no default changes. Use it directly only for a commit that writes the
+   * metadata anyway, such as CLONE.
+   */
+  def quoteTypedLiteralDefaults(metadata: Metadata): Option[Metadata] = {
+    if (quotingEnabled) {
+      val schema = DeltaColumnDefaults.quoteTypedLiteralDefaults(metadata.schema)
+      if (schema != metadata.schema) Some(metadata.copy(schemaString = schema.json)) else None
+    } else {
+      None
+    }
+  }
+
+  // The same session conf as the one that the parser reads the session time zone from.
+  private def quotingEnabled: Boolean =
+    SQLConf.get.getConf(DeltaSQLConf.DELTA_UNIFORM_ICEBERG_QUOTE_TYPED_LITERAL_DEFAULTS_ENABLED)
+
   override def apply(context: IcebergCompatContext): Unit = {
     val schema = context.newestMetadata.schema
     schema.fields

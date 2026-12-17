@@ -36,6 +36,7 @@ import org.apache.spark.sql.delta.stats.{
   StatisticsCollection,
   StatsCollectionUtils
 }
+import org.apache.spark.sql.delta.util.DeltaStatsJsonUtils.to_json_for_delta_stats
 import org.apache.spark.sql.delta.util.TableParquetVersionOption
 import org.apache.spark.sql.delta.util.Utils
 import org.apache.spark.sql.util.ScalaExtensions._
@@ -328,8 +329,9 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
       statsDataSchema: Seq[Attribute],
       statsCollection: StatisticsCollection): (Expression, Seq[Attribute]) = {
     val resolvedPlan = DataFrameUtils.ofRows(spark, LocalRelation(statsDataSchema))
-      .select(to_json(Column(
-        EncodeNestedVariantAsZ85String(statsCollection.statsCollector.expr))))
+      .select(to_json_for_delta_stats(Column(
+        EncodeNestedVariantAsZ85String(statsCollection.statsCollector.expr)),
+        statsCollection.statsSchema))
       .queryExecution.analyzed
 
     // We have to use the new attributes with regenerated attribute IDs, because the Analyzer

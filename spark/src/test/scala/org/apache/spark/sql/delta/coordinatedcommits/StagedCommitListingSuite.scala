@@ -21,6 +21,8 @@ import java.io.File
 
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.DeltaTestUtils.{createTestAddFile, verifyUnbackfilled}
+import org.apache.spark.sql.delta.actions.SingleAction
+import org.apache.spark.sql.delta.implicits.singleActionEncoder
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.storage.LogStore.logStoreClassConfKey
@@ -269,8 +271,7 @@ class StagedCommitListingSuite extends QueryTest
     }
   }
 
-  test("getAllCommittedFileActions reads only the commits the snapshot names under a " +
-      "recursive listing") {
+  test("loadChangesDf reads only ratified commits under a recursive listing") {
     // The staged-commit filter and a catalog-managed table, as the other tests of this suite.
     withDefaultCCTableFeature {
       withSQLConf(
@@ -289,20 +290,31 @@ class StagedCommitListingSuite extends QueryTest
           // the accepted one, and a recursive listing of `_delta_log/` surfaces both.
           val rejectedRemove =
             createTestAddFile(encodedPath = "rejected-attempt.parquet").removeWithTimestamp(1L)
+          // The recursive listing sorts by filename; put the rejected attempt first.
+          val rejectedCommit = FileNames.unbackfilledDeltaFile(
+            deltaLog.logPath, 1L, Some("00000000-0000-0000-0000-000000000000"))
           deltaLog.store.write(
-            FileNames.unbackfilledDeltaFile(deltaLog.logPath, 1L),
+            rejectedCommit,
             Iterator(rejectedRemove.json),
             overwrite = false,
             deltaLog.newDeltaHadoopConf())
-          assert(stagedCommitFiles(path).size === 2)
+          val stagedFiles = stagedCommitFiles(path)
+          assert(stagedFiles.size === 2)
+          assert(stagedFiles.head.getName == rejectedCommit.getName)
 
-          val removes = deltaLog.history.getAllCommittedFileActions(0, 1, snapshot).collect()
-            .filter(_.remove != null).map(_.remove.path)
           // Version 1 is read once, from the staged file the snapshot names: the overwrite removed
           // every file of version 0 and nothing else.
           val version0Files = deltaLog.getSnapshotAt(0).allFiles.collect().map(_.path)
-          assert(removes.sorted === version0Files.sorted)
-          assert(!removes.contains(rejectedRemove.path))
+          Seq("false", "true").foreach { singleCommitRead =>
+            withSQLConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> singleCommitRead) {
+              val removes = deltaLog.loadChangesDf(
+                0, 1, snapshot, failOnDataLoss = false, skipNoDataChangeFileActions = false,
+                manifestCommitVersionsHintOpt = None)
+                .as[SingleAction].collect().filter(_.remove != null).map(_.remove.path)
+              assert(removes.sorted === version0Files.sorted)
+              assert(!removes.contains(rejectedRemove.path))
+            }
+          }
         }
       }
     }

@@ -37,7 +37,9 @@ import org.apache.spark.sql.execution.streaming.Offset
 import org.apache.spark.sql.types.StructType
 
 /**
- * Helper functions for metadata evolution related handling for DeltaSource.
+ * Helper functions for metadata evolution related handling for the Delta streaming sources. The
+ * shared trait [[DeltaSourceOffsetLogic]] extends this trait, so [[DeltaSource]] (V1) and
+ * `DeltaV2MicroBatchStream` (V2) run the same code.
  * A metadata change is one of:
  * 1. Schema change
  * 2. Delta table configuration change
@@ -91,7 +93,34 @@ import org.apache.spark.sql.types.StructType
  * schema changes to propagate. We detect such non-additive schema changes during stream start by
  * comparing the last schema log entry with the current one.
  */
-trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaSource =>
+trait DeltaSourceMetadataEvolutionSupport { base: DeltaSourceOffsetLogic =>
+
+  /** The metadata tracking log (schema tracking log) of the stream, if it has one. */
+  protected def metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog]
+
+  /** The metadata directory of this source in the checkpoint, which schema log entries name. */
+  protected def metadataPath: String
+
+  /**
+   * The persisted schema from the schema log that must be used to read data files in this Delta
+   * streaming source. Analysis may already have written a merged entry for consecutive schema
+   * changes.
+   */
+  protected val persistedMetadataAtSourceInit: Option[PersistedMetadata] =
+    metadataTrackingLog.flatMap(_.getCurrentTrackedMetadata)
+
+  /** Whether the source reads with a schema from the metadata tracking log. */
+  protected def trackingMetadataChange: Boolean =
+    DeltaSourceMetadataEvolutionSupport.shouldTrackMetadataChange(
+      schemaReadOptions, metadataTrackingLog)
+
+  /**
+   * Whether the tracking log is provided but still empty, so the source initializes it now.
+   * Only consult it before the first write to the log.
+   */
+  protected def readyToInitializeMetadataTrackingEagerly: Boolean =
+    DeltaSourceMetadataEvolutionSupport.shouldInitializeMetadataTrackingEagerly(
+      schemaReadOptions, metadataTrackingLog)
 
 
   /**
@@ -124,9 +153,8 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
   }
 
   /**
-   * If the current stream metadata is not equal to the metadata change in [[metadataChangeOpt]],
-   * return a metadata change barrier [[IndexedFile]].
-   * Only returns something if [[trackingMetadataChange]]is true.
+   * When [[trackingMetadataChange]] is enabled, return a metadata change barrier [[IndexedFile]] if
+   * the metadata or protocol at `version` differs from the metadata or protocol the stream reads.
    */
   protected def getMetadataOrProtocolChangeIndexedFileIterator(
       metadataChangeOpt: Option[Metadata],
@@ -160,7 +188,7 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
       startVersion: Long, endVersion: Long): (Metadata, Protocol) = {
     val metadataChanges = collectMetadataActions(
       streamingBackend, startVersion, Some(endVersion)).map(_._2)
-    val startSnapshot = getSnapshotFromDeltaLog(startVersion)
+    val startSnapshot = getSnapshotFromDeltaBackend(startVersion)
     val startMetadata = startSnapshot.metadata
 
     // Try to find rename or drop columns in between, or nullability/datatype changes by using
@@ -207,8 +235,10 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
    * If the given previous Delta source offset is a schema change offset, returns the appropriate
    * next offset. This should be called before trying any other means of determining the next
    * offset.
-   * If this returns None, then there is no schema change, and the caller should determine the next
-   * offset in the normal way.
+   * At `METADATA_CHANGE_INDEX`, return the same version at `POST_METADATA_CHANGE_INDEX`.
+   * At `POST_METADATA_CHANGE_INDEX`, return the previous offset while the stream's metadata or
+   * protocol still differs from the table's at that version, so the caller does not read past it.
+   * Otherwise return `None`, and the caller reads the file changes after `previousOffset`.
    */
   protected def getNextOffsetFromPreviousOffsetIfPendingSchemaChange(
       previousOffset: DeltaSourceOffset): Option[DeltaSourceOffset] = {
@@ -233,8 +263,10 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
 
   /**
    * Initialize the schema tracking log if an empty schema tracking log is provided.
-   * This method also checks the range between batchStartVersion and batchEndVersion to ensure we
-   * a safe schema to be initialized in the log.
+   * For an already planned batch, check that the schema is safe for the whole version range.
+   * After writing the first entry, fail the stream if the schema, partition schema, tracked
+   * `delta.*` properties, or protocol differ from those at source initialization, or if
+   * `alwaysFailUponLogInitialized` is set.
    * @param batchStartVersion Start version of the batch of data to be proceed, it should typically
    *                          be the schema that is safe to process incoming data.
    * @param batchEndVersionOpt Optionally, if we are looking at a constructed batch with existing
@@ -257,7 +289,7 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
       // `endVersion` should be valid for initialization
       (endVersion, validMetadata, validProtocol)
     }.getOrElse {
-      val startSnapshot = getSnapshotFromDeltaLog(batchStartVersion)
+      val startSnapshot = getSnapshotFromDeltaBackend(batchStartVersion)
       (startSnapshot.version, startSnapshot.metadata, startSnapshot.protocol)
     }
 
@@ -398,6 +430,7 @@ object DeltaSourceMetadataEvolutionSupport extends Logging {
       snapshotAtSourceInit: SnapshotDescriptor,
       customMetadata: PersistedMetadata): SnapshotDescriptor = {
     new SnapshotDescriptor {
+      // TODO: Move the metadata overlay into SnapshotDescriptor to remove this DeltaLog dependency.
       val deltaLog: DeltaLog = snapshotAtSourceInit.deltaLog
       override val dataPath: Path = snapshotAtSourceInit.dataPath
       val logPath: Path = snapshotAtSourceInit.logPath
@@ -424,9 +457,7 @@ object DeltaSourceMetadataEvolutionSupport extends Logging {
       val version: Long = customMetadata.deltaCommitVersion
       val numOfFilesIfKnown = snapshotAtSourceInit.numOfFilesIfKnown
       val sizeInBytesIfKnown = snapshotAtSourceInit.sizeInBytesIfKnown
-      // V2 has no DeltaLog; keep the inherited tag lookup for V1.
-      override def getCommonTags =
-        if (deltaLog == null) snapshotAtSourceInit.getCommonTags else super.getCommonTags
+      override def getCommonTags = snapshotAtSourceInit.getCommonTags
     }
   }
 

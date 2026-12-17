@@ -22,7 +22,7 @@ import java.util.UUID
 // scalastyle:off import.ordering.noEmptyLine
 import com.databricks.spark.util.UsageRecord
 import org.apache.spark.sql.delta.DeltaTestUtils.{collectUsageLogs, createTestAddFile, BOOLEAN_DOMAIN}
-import org.apache.spark.sql.delta.actions.{AddFile, SetTransaction, SingleAction}
+import org.apache.spark.sql.delta.actions.{AddFile, Metadata, SetTransaction, SingleAction}
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
@@ -33,6 +33,7 @@ import org.apache.spark.sql.{QueryTest, SaveMode}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.util.ManualClock
 
 class DeltaIncrementalSetTransactionsSuite
   extends QueryTest
@@ -453,6 +454,22 @@ class DeltaIncrementalSetTransactionsSuite
       assert(newCheckpoint.count() === initialActionCount - 1,
         "Checkpoint file incorrect:\n" + newCheckpoint.collect().mkString("\n"))
     }
+  }
+
+
+  test("minSetTransactionRetentionTimestamp is the clock time minus the txn retention") {
+    val oneDayMillis = 24L * 60 * 60 * 1000
+    val clock = new ManualClock(10 * oneDayMillis)
+    // No txn retention: no txn expires.
+    assert(DeltaLog.minSetTransactionRetentionTimestamp(Metadata(), clock).isEmpty)
+    val metadata = Metadata(configuration =
+      Map(DeltaConfigs.TRANSACTION_ID_RETENTION_DURATION.key -> "interval 1 days"))
+    assert(DeltaLog.minSetTransactionRetentionTimestamp(metadata, clock) ===
+      Some(9 * oneDayMillis))
+    // The cutoff follows the clock.
+    clock.advance(oneDayMillis)
+    assert(DeltaLog.minSetTransactionRetentionTimestamp(metadata, clock) ===
+      Some(10 * oneDayMillis))
   }
 
   private def collectSetTransactionCorruptionReport(f: => Unit): Seq[UsageRecord] = {

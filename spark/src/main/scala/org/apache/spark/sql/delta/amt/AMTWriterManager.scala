@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.delta.{ConcurrentAMTCheckpointLandedException, CurrentTransactionInfo, DeltaErrors, DeltaLog, DeltaOperations, FullAMTWriteFailedWithConflict, LogSegment, MaintenanceOperation, Snapshot, WinningCommitMetrics}
-import org.apache.spark.sql.delta.actions.{Action, Checkpoint, ContentRoot, FileAction, LastManifestCommit, SidecarFile, SidecarType}
+import org.apache.spark.sql.delta.actions.{Action, Checkpoint, ContentRoot, FileAction, LastManifestCommit, Protocol, SidecarFile, SidecarType}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -188,7 +188,9 @@ case class SingleAMTWriteMetrics(
     trigger: String,
     // Whether the tree was built incrementally (true) or fully re-materialized (false).
     incremental: Boolean,
-    // Wall-clock time to materialize the manifest tree, in milliseconds.
+    // Wall-clock time of the whole AMT write, in milliseconds: the content manifest tree write
+    // and the non-content sidecar write (or, with the parallel sidecar write, the wait for it),
+    // for both full and incremental writes.
     materializeDurationMs: Long,
     // Size of the root manifest file, in bytes.
     contentRootSizeInBytes: Long,
@@ -243,13 +245,20 @@ case class SingleAMTWriteMetrics(
     // full rewrite.
     numDomainMetadataSidecarsWithoutCountTag: Int = 0,
     // Total size of the non-content sidecars referenced by the new checkpoint, in bytes.
-    nonContentSidecarSizeInBytes: Long = 0L) {
+    nonContentSidecarSizeInBytes: Long = 0L,
+    // Wall-clock time to split the non-content state into inline entries and sidecars and to
+    // write those sidecars, in milliseconds. It is part of materializeDurationMs; with the
+    // parallel sidecar write it overlaps the content tree write.
+    sidecarWriteDurationMs: Long = 0L) {
 
   /**
    * These metrics with the inline and sidecar counts and the non-content sidecar fields set from
-   * the non-content part `nonContent` of the checkpoint.
+   * the non-content part `nonContent` of the checkpoint, and the sidecar write time
+   * `sidecarWriteDurationMs`.
    */
-  def withNonContentSidecarMetrics(nonContent: AMTNonContentWriteResult): SingleAMTWriteMetrics = {
+  def withNonContentSidecarMetrics(
+      nonContent: AMTNonContentWriteResult,
+      sidecarWriteDurationMs: Long): SingleAMTWriteMetrics = {
     val sidecarMetrics = nonContent.metrics
     copy(
       // Replaces the non-content sidecar size counted so far (none for the content tree alone).
@@ -264,7 +273,8 @@ case class SingleAMTWriteMetrics(
       numTxnSidecarsReused = sidecarMetrics.numTxnSidecarsReused,
       numDomainMetadataSidecarsWritten = sidecarMetrics.numDomainMetadataSidecarsWritten,
       numDomainMetadataSidecarsReused = sidecarMetrics.numDomainMetadataSidecarsReused,
-      nonContentSidecarSizeInBytes = sidecarMetrics.nonContentSidecarSizeInBytes)
+      nonContentSidecarSizeInBytes = sidecarMetrics.nonContentSidecarSizeInBytes,
+      sidecarWriteDurationMs = sidecarWriteDurationMs)
   }
 
   /**
@@ -338,7 +348,8 @@ case class IncrementalAMTWriteMetrics(
     numLeavesModifiedStatus: Int = 0,
     numLeavesDeletedStatus: Int = 0,
     numStaleDeletedLeavesDropped: Int = 0,
-    numRootEntriesCopiedUndecoded: Int = 0)
+    numRootEntriesCopiedUndecoded: Int = 0,
+    numRootEntriesSpilledUndecoded: Int = 0)
 
 /**
  * The outcome of an AMT write for a single commit attempt.
@@ -828,10 +839,10 @@ class AMTWriterManager(
         snapshotId = snapshotId,
         trigger = trigger,
         // Drop the txns that expired under the retention of the metadata this commit writes, as
-        // the snapshot at commitVersion and a full rewrite of it do.
-        minSetTransactionRetentionTimestamp =
-          DeltaLog.minSetTransactionRetentionInterval(currentTransactionInfo.metadata)
-            .map(deltaLog.clock.getTimeMillis() - _))
+        // the snapshot at commitVersion and a full rewrite of it do, with the same formula as
+        // Snapshot.minSetTransactionRetentionTimestamp.
+        minSetTransactionRetentionTimestamp = DeltaLog.minSetTransactionRetentionTimestamp(
+          currentTransactionInfo.metadata, deltaLog.clock))
     } else {
       assert(currentTransactionInfo.actions.isEmpty,
         "A full AMT rewrite must carry no actions, got " +
@@ -920,7 +931,10 @@ class AMTWriterManager(
     pendingBackRefRebaseMetrics =
       BackRefRebaseMetrics(SKIP_REASON_NO_NEW_TREE)
     val actions = currentTransactionInfo.actions
-    if (!AMTUtils.amtEnabled(readSnapshot, isPreviewCompatible = true)) {
+    if (!AMTUtils.amtEnabled(
+        currentTransactionInfo.metadata,
+        currentTransactionInfo.protocol,
+        isPreviewCompatible = true)) {
       return currentTransactionInfo
     }
     if (!winningCommitInstalledNewAMTTree(currentTransactionInfo)) {
@@ -1182,17 +1196,20 @@ object AMTWriterManager extends DeltaLogging {
   def planMaintenance(
       spark: SparkSession,
       readSnapshot: Snapshot,
+      committedProtocolOpt: Option[Protocol],
       initialOperation: DeltaOperations.Operation,
       commitVersion: Long,
       postCommitSnapshot: Snapshot): MaintenanceOperation = {
     require(AMTUtils.amtEnabled(postCommitSnapshot, isPreviewCompatible = true),
       s"AMT writes are off after commit $commitVersion; there is no AMT maintenance to plan.")
-    // The enablement commit of an upgrade: the table existed without AMT, and this commit added
-    // AMT. Its post-commit hook builds the first tree. This case comes before the check below,
-    // which schedules nothing for a commit whose read snapshot has AMT writes off.
+    // The enablement commit of an upgrade: the table existed without AMT, and this commit wrote
+    // the Protocol action that adds AMT. Its post-commit hook builds the first tree. A writer that
+    // read before the upgrade and rebased across it also has a read snapshot without AMT, but it
+    // writes no Protocol action. This case comes before the check below, which schedules nothing
+    // for a commit whose read snapshot has AMT writes off.
     val isUpgradeEnablementCommit = readSnapshot.version >= 0 &&
       !AMTUtils.amtSupported(readSnapshot.protocol, isPreviewCompatible = true) &&
-      AMTUtils.amtSupported(postCommitSnapshot.protocol, isPreviewCompatible = false)
+      committedProtocolOpt.exists(AMTUtils.amtSupported(_, isPreviewCompatible = false))
     if (isUpgradeEnablementCommit && spark.conf.get(DeltaSQLConf.AMT_UPGRADE_BUILD_FIRST_TREE)) {
       return MaintenanceOperation(
         shouldCheckpoint = true, amtTriggerModeOpt = Some(AMTTriggerMode.UpgradeFirstTree))

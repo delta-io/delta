@@ -27,6 +27,7 @@ import io.delta.kernel.internal.util.InternalUtils.daysSinceEpoch
 import io.delta.kernel.test.VectorTestUtils
 import io.delta.kernel.types.{IntegerType, StructType}
 
+import org.apache.parquet.filter2.predicate.{FilterApi, FilterPredicate}
 import org.apache.spark.sql.{types => sparktypes, Row}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
@@ -344,6 +345,34 @@ class ParquetReaderPredicatePushdownSuite extends AnyFunSuite
     checkAnswer(actData, generateExpData(Seq(0)))
   }
 
+  test("literal and column are swapped for inequality comparators") {
+    // longCol is null in row group 3, and in row group k (k != 3) ranges over
+    // [k * 100 + 1, k * 100 + 100], with some nulls.
+    // `1600 > longCol` is `longCol < 1600`: row groups 0-15 except the all-null row group 3.
+    checkAnswer(
+      readUsingKernel(testParquetTable, predicate(">", ofLong(1600), col("longCol"))),
+      generateExpData(Seq(0, 1, 2) ++ Seq.range(4, 16)))
+    // `1600 < longCol` is `longCol > 1600`: row groups 16-19.
+    checkAnswer(
+      readUsingKernel(testParquetTable, predicate("<", ofLong(1600), col("longCol"))),
+      generateExpData(Seq(16, 17, 18, 19)))
+
+    // Each literal-left comparator prunes the same row groups as its column-left equivalent.
+    Seq("<" -> ">", "<=" -> ">=", ">" -> "<", ">=" -> "<=").foreach {
+      case (comparator, reversed) =>
+        Seq(
+          (ofInt(950), col("intCol")),
+          (ofLong(1600), col("longCol")),
+          (ofDouble(1000.0), col("doubleCol")),
+          (ofInt(950), col("nested", "intCol"))).foreach {
+          case (literal, column) =>
+            checkAnswer(
+              readUsingKernel(testParquetTable, predicate(comparator, literal, column)),
+              readUsingKernel(testParquetTable, predicate(reversed, column, literal)))
+        }
+    }
+  }
+
   test("comparator literal value is null") {
     val testPredicate = predicate("=", col("intCol"), ofNull(IntegerType.INTEGER))
     assertConvertedFilterIsEmpty(testPredicate, testParquetTable)
@@ -398,14 +427,117 @@ class ParquetReaderPredicatePushdownSuite extends AnyFunSuite
     checkAnswer(actData, generateExpData(Seq(15)))
   }
 
-  test("one end of the AND is not convertible") {
-    // An AND is pushed down only if both sides are, so that it can be negated safely.
-    val predicate = and(
-      eq(col("intCol"), ofInt(1599)),
-      eq(col("intCol"), ofNull(IntegerType.INTEGER)))
-    assertConvertedFilterIsEmpty(predicate, testParquetTable)
+  // A predicate the Parquet filter conversion doesn't support.
+  private def unsupported(): Predicate =
+    new Predicate("STARTS_WITH", col("stringCol"), ofString("0001"))
+
+  private val intEq1599 = eq(col("intCol"), ofInt(1599)) // only in row group 15
+  private val longEq1600 = eq(col("longCol"), ofLong(1600)) // only in row group 15
+  private val intEq20 = eq(col("intCol"), ofInt(20)) // only in row group 0
+  private val intEq1599Filter = FilterApi.eq(FilterApi.intColumn("intCol"), Int.box(1599))
+
+  /** The Parquet filter that the predicate is converted to. Fails if it is not converted. */
+  private def convertedFilter(predicate: Predicate): FilterPredicate = {
+    val parquetFileSchema =
+      parquetFiles(testParquetTable).map(_.getPath).map(footer(_)).head.getFileMetaData.getSchema
+    val filter = ParquetFilterUtils.toParquetFilter(
+      parquetFileSchema,
+      tableSchema(testParquetTable),
+      predicate)
+    assert(filter.isPresent, s"Predicate should be converted to Parquet filter: $predicate")
+    filter.get
+  }
+
+  test("one end of the AND is not convertible - the other end is pushed down") {
+    // The unconvertible end is dropped: `intCol = 1599` alone still prunes the row groups, and
+    // the caller applies the complete predicate on the rows that are read.
+    val predicate = and(intEq1599, eq(col("intCol"), ofNull(IntegerType.INTEGER)))
+    assert(convertedFilter(predicate) === intEq1599Filter)
     val actData = readUsingKernel(testParquetTable, predicate)
-    checkAnswer(actData, generateExpData(Seq.range(0, 20)))
+    checkAnswer(actData, generateExpData(Seq(15)))
+  }
+
+  test("one end of the AND is not a supported predicate - the other end is pushed down") {
+    // Both operand orders, as the supported end can be on either side.
+    Seq(and(intEq1599, unsupported()), and(unsupported(), intEq1599)).foreach { predicate =>
+      assert(convertedFilter(predicate) === intEq1599Filter, s"predicate: $predicate")
+      val actData = readUsingKernel(testParquetTable, predicate)
+      // Only the 100 rows of row group 15 are read, instead of all 2000 rows.
+      checkAnswer(actData, generateExpData(Seq(15)))
+    }
+  }
+
+  test("one end of the AND has a literal of an incompatible type - the other end is pushed down") {
+    val predicate = and(intEq1599, eq(col("intCol"), ofString("1")))
+    assert(convertedFilter(predicate) === intEq1599Filter)
+    checkAnswer(readUsingKernel(testParquetTable, predicate), generateExpData(Seq(15)))
+  }
+
+  test("both ends of the AND are not convertible") {
+    val predicate = and(unsupported(), eq(col("intCol"), ofString("1")))
+    assertConvertedFilterIsEmpty(predicate, testParquetTable)
+    checkAnswer(readUsingKernel(testParquetTable, predicate), generateExpData(Seq.range(0, 20)))
+  }
+
+  test("nested ANDs with unconvertible ends keep every convertible end") {
+    // (intCol = 1599 AND unsupported) AND (longCol = 1600 AND unsupported)
+    val predicate = and(and(intEq1599, unsupported()), and(longEq1600, unsupported()))
+    assert(convertedFilter(predicate) === FilterApi.and(
+      intEq1599Filter,
+      FilterApi.eq(FilterApi.longColumn("longCol"), Long.box(1600L))))
+    checkAnswer(readUsingKernel(testParquetTable, predicate), generateExpData(Seq(15)))
+  }
+
+  test("AND with an unconvertible end under an OR - both ends of the OR must convert") {
+    // The AND can be weakened as it is not negated. Each side of the OR then has a Parquet filter
+    // and a row group is kept if it can contain a row for either side.
+    val predicate = or(and(intEq20, unsupported()), and(unsupported(), intEq1599))
+    assert(convertedFilter(predicate) ===
+      FilterApi.or(FilterApi.eq(FilterApi.intColumn("intCol"), Int.box(20)), intEq1599Filter))
+    checkAnswer(readUsingKernel(testParquetTable, predicate), generateExpData(Seq(0, 15)))
+  }
+
+  test("OR with an unconvertible end is not pushed down even if the other end is an AND") {
+    // A row can satisfy the OR through the unsupported end, so nothing can be pushed down.
+    val predicate = or(and(intEq1599, longEq1600), unsupported())
+    assertConvertedFilterIsEmpty(predicate, testParquetTable)
+    checkAnswer(readUsingKernel(testParquetTable, predicate), generateExpData(Seq.range(0, 20)))
+
+    // Same when the OR is one end of an AND with a convertible end: only the latter is kept.
+    val andPredicate = and(intEq1599, or(intEq20, unsupported()))
+    assert(convertedFilter(andPredicate) === intEq1599Filter)
+    checkAnswer(readUsingKernel(testParquetTable, andPredicate), generateExpData(Seq(15)))
+  }
+
+  test("NOT of an AND with an unconvertible end is not pushed down") {
+    // `NOT (intCol = 1599 AND unsupported)` is satisfied by the rows of row group 15 that fail the
+    // unsupported end. Pushing down `NOT (intCol = 1599)` would wrongly skip that row group.
+    val predicate = not(and(intEq1599, unsupported()))
+    assertConvertedFilterIsEmpty(predicate, testParquetTable)
+    checkAnswer(readUsingKernel(testParquetTable, predicate), generateExpData(Seq.range(0, 20)))
+
+    // Same for the AND nested deeper under the NOT.
+    val nested = not(or(intEq20, and(intEq1599, unsupported())))
+    assertConvertedFilterIsEmpty(nested, testParquetTable)
+    checkAnswer(readUsingKernel(testParquetTable, nested), generateExpData(Seq.range(0, 20)))
+
+    // And for a double negation, which is conservatively not weakened either.
+    val doubleNot = not(not(and(intEq1599, unsupported())))
+    assertConvertedFilterIsEmpty(doubleNot, testParquetTable)
+  }
+
+  test("AND with a NOT of an AND with an unconvertible end - only the other end is pushed down") {
+    val predicate = and(intEq1599, not(and(longEq1600, unsupported())))
+    assert(convertedFilter(predicate) === intEq1599Filter)
+    checkAnswer(readUsingKernel(testParquetTable, predicate), generateExpData(Seq(15)))
+  }
+
+  test("NOT of an AND with both ends convertible is still pushed down") {
+    val predicate = not(and(intEq1599, longEq1600))
+    assert(convertedFilter(predicate) ===
+      FilterApi.not(FilterApi.and(
+        intEq1599Filter,
+        FilterApi.eq(FilterApi.longColumn("longCol"), Long.box(1600L)))))
   }
 
   test("not support on gt") {
