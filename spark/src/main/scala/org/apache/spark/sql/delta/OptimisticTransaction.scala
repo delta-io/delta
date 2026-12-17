@@ -1656,8 +1656,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       (snapshot.version == -1 ||
         !snapshot.protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
     if (addsRowCommitTimestamps && !spark.conf.get(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED)) {
-      throw DeltaErrors.unsupportedWriterTableFeaturesInTableException(
-        tableName, Seq(RowCommitTimestampsTableFeature.name))
+      throw DeltaErrors.rowCommitTimestampsNotEnabled()
     }
     AMTUtils.assertFeatureCompatibility(
       spark, snapshot, protocol, metadata, isCreatingNewTable, tableName)

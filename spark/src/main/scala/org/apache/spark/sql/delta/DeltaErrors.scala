@@ -3370,6 +3370,12 @@ trait DeltaErrorsBase
         rowTrackingDefaultPropertyKey))
   }
 
+  def rowCommitTimestampsNotEnabled(): Throwable = {
+    new DeltaAnalysisException(
+      errorClass = "DELTA_ROW_COMMIT_TIMESTAMPS_NOT_ENABLED",
+      messageParameters = Array(RowCommitTimestampsTableFeature.name))
+  }
+
   def rowTrackingBackfillRunningConcurrentlyWithUnbackfill(): Throwable = {
     new DeltaIllegalStateException(
       errorClass = "DELTA_ROW_TRACKING_BACKFILL_RUNNING_CONCURRENTLY_WITH_UNBACKFILL")

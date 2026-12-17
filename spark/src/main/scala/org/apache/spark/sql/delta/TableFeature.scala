@@ -1046,6 +1046,7 @@ object AdaptiveMetadataTableFeatureBase {
   def isSupportedBy(protocol: Protocol): Boolean = supportedBy(protocol).isDefined
 }
 
+// Removal needs its own downgrade behavior and is deferred with timestamp processing.
 object RowCommitTimestampsTableFeature
   extends WriterFeature(name = "rowCommitTimestamp")
   with FeatureAutomaticallyEnabledByMetadata {

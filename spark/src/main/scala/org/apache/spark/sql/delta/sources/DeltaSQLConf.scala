@@ -138,15 +138,6 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
-  val ROW_COMMIT_TIMESTAMPS_ENABLED =
-    buildConf("rowCommitTimestamps.enabled")
-      .internal()
-      .doc("Enables adding the row commit timestamp table feature and processing row commit " +
-        "timestamps. When disabled, supporting tables do not validate, assign, or expose row " +
-        "commit timestamps.")
-      .booleanConf
-      .createWithDefault(false)
-
   val DELTA_USER_METADATA =
     buildConf("commitInfo.userMetadata")
       .doc("Arbitrary user-defined metadata to include in CommitInfo.")
@@ -1626,6 +1617,19 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .intConf
       .checkValue(_ >= 0, "'command.fileMaterializationLimit.softMax' must be positive")
       .createWithDefault(10000000)
+
+  ////////////////////////
+  // ROW COMMIT TIMESTAMPS
+  ////////////////////////
+
+  val ROW_COMMIT_TIMESTAMPS_ENABLED =
+    buildConf("rowCommitTimestamps.enabled")
+      .internal()
+      .doc("Enables adding the row commit timestamp table feature and processing row commit " +
+        "timestamps. When disabled, supporting tables do not validate, assign, or expose row " +
+        "commit timestamps.")
+      .booleanConf
+      .createWithDefault(false)
 
   ////////////////////////
   // BACKFILL
