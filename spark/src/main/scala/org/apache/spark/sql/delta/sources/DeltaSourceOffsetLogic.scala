@@ -16,7 +16,9 @@
 
 package org.apache.spark.sql.delta.sources
 
-import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaErrors, DeltaOptions, DeltaSingleCommit, SnapshotDescriptor, TypeWidening}
+import java.io.FileNotFoundException
+
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaErrors, DeltaOptions, DeltaSingleCommit, Snapshot, SnapshotDescriptor, TypeWidening}
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, Metadata, Protocol, RemoveFile}
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
@@ -34,8 +36,9 @@ import org.apache.spark.util.Utils
  * Offset logic shared by the Delta streaming sources: [[DeltaSource]] (V1) and
  * `DeltaV2MicroBatchStream` (V2). Both sources mix in this trait and run the same code.
  * The trait does not extend the Spark source interfaces; each source mixes them in itself.
+ * The metadata evolution logic comes from [[DeltaSourceMetadataEvolutionSupport]].
  */
-trait DeltaSourceOffsetLogic extends DeltaLogging {
+trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolutionSupport {
 
   // ---------------------------------------------------------------------------------------------
   // Required from the source
@@ -50,12 +53,6 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
    * do not call `deltaLog` on it.
    */
   protected def snapshotAtSourceInit: SnapshotDescriptor
-
-  /**
-   * The snapshot that the source reads with: [[snapshotAtSourceInit]] with the metadata from the
-   * metadata tracking log, if the stream has one.
-   */
-  protected def readSnapshotDescriptor: SnapshotDescriptor
 
   /** The Delta log operations that the source uses to read the table. */
   protected def streamingBackend: DeltaStreamingBackend
@@ -77,20 +74,6 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
    * timestamp of that snapshot if it has one.
    */
   protected def getSnapshotAt(version: Long): (Iterator[IndexedFile], Option[Long])
-
-  /** The metadata tracking log (schema tracking log) of the stream, if it has one. */
-  protected def metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog]
-
-  /**
-   * Returns the next offset if `previousOffset` is a schema change offset, see
-   * [[DeltaSourceMetadataEvolutionSupport.getNextOffsetFromPreviousOffsetIfPendingSchemaChange]]:
-   *  - At `METADATA_CHANGE_INDEX`: the same offset at `POST_METADATA_CHANGE_INDEX`.
-   *  - At `POST_METADATA_CHANGE_INDEX`, while the stream's schema still differs from the table's
-   *    schema at that version: the same offset, so the caller does not read past the change.
-   *  - Otherwise `None`, and the caller reads the file changes after `previousOffset`.
-   */
-  protected def getNextOffsetFromPreviousOffsetIfPendingSchemaChange(
-      previousOffset: DeltaSourceOffset): Option[DeltaSourceOffset]
 
   /**
    * Checks read-incompatible schema changes once at stream (re)start, see
@@ -126,42 +109,36 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
   /** The `skipChangeCommits` option. */
   protected def skipChangeCommits: Boolean
 
-  /**
-   * Writes the first entry to the metadata tracking log, and fails the stream when the new
-   * entry's metadata or protocol differs from the source's at initialization (schema, partition
-   * schema, `delta.*` table properties, or protocol), or `alwaysFailUponLogInitialized` is set.
-   */
-  protected def initializeMetadataTrackingAndExitStream(
-      batchStartVersion: Long,
-      batchEndVersionOpt: Option[Long],
-      alwaysFailUponLogInitialized: Boolean): Unit
-
-  /**
-   * When the source tracks metadata changes, returns a metadata change barrier [[IndexedFile]] if
-   * the metadata or protocol change of `version` differs from the stream metadata, see
-   * [[DeltaSourceMetadataEvolutionSupport.getMetadataOrProtocolChangeIndexedFileIterator]].
-   */
-  protected def getMetadataOrProtocolChangeIndexedFileIterator(
-      metadataChangeOpt: Option[Metadata],
-      protocolChangeOpt: Option[Protocol],
-      version: Long): ClosableIterator[IndexedFile]
 
   // ---------------------------------------------------------------------------------------------
   // Metadata tracking
   // ---------------------------------------------------------------------------------------------
 
-  /** Whether the source reads with a schema from the metadata tracking log. */
-  protected def trackingMetadataChange: Boolean =
-    DeltaSourceMetadataEvolutionSupport.shouldTrackMetadataChange(
-      schemaReadOptions, metadataTrackingLog)
+  /**
+   * The snapshot that the source reads with, using the tracked metadata when available.
+   */
+  protected final val readSnapshotDescriptor: SnapshotDescriptor =
+    persistedMetadataAtSourceInit
+      .map(DeltaSourceMetadataEvolutionSupport.buildReadSnapshotDescriptor(
+        snapshotAtSourceInit, _))
+      .getOrElse(snapshotAtSourceInit)
+
+  /** The protocol that the source reads with. */
+  protected val readProtocolAtSourceInit: Protocol = readSnapshotDescriptor.protocol
 
   /**
-   * Whether the tracking log is provided but still empty, so the source initializes it now.
-   * Only consult it before the first write to the log.
+   * Returns the snapshot at `version` from [[streamingBackend]]. A missing log file fails with
+   * `DELTA_LOG_FILE_NOT_FOUND_FOR_STREAMING_SOURCE`.
    */
-  protected def readyToInitializeMetadataTrackingEagerly: Boolean =
-    DeltaSourceMetadataEvolutionSupport.shouldInitializeMetadataTrackingEagerly(
-      schemaReadOptions, metadataTrackingLog)
+  protected def getSnapshotFromDeltaBackend(version: Long): Snapshot = {
+    try {
+      streamingBackend.getSnapshotAt(version)
+    } catch {
+      case e: FileNotFoundException =>
+        throw DeltaErrors.logFileNotFoundExceptionForStreamingSource(e)
+    }
+  }
+
 
   // ---------------------------------------------------------------------------------------------
   // Schema checks
@@ -622,8 +599,7 @@ trait DeltaSourceOffsetLogic extends DeltaLogging {
     // This is one of the two places can initialize schema tracking.
     // This case specifically handles when we have a fresh stream.
     if (readyToInitializeMetadataTrackingEagerly) {
-      initializeMetadataTrackingAndExitStream(
-        fromVersion, batchEndVersionOpt = None, alwaysFailUponLogInitialized = false)
+      initializeMetadataTrackingAndExitStream(fromVersion)
     }
 
     val changes = getFileChangesWithRateLimit(

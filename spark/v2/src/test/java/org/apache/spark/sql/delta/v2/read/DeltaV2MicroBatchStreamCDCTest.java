@@ -1099,42 +1099,53 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
    *   <li>Metadata/protocol capture in {@code collectAndBuildCDCIndexedFiles}.
    *   <li>Barrier emission via {@code getMetadataOrProtocolChangeIndexedFileIterator}.
    *   <li>Barrier passthrough in {@code applyPerCommitCDCAdmission}.
-   *   <li>{@code stopIndexedFileIteratorAtSchemaChangeBarrier} truncating across commits.
+   *   <li>{@code stopCDCFileIteratorAtSchemaChangeBarrier} truncating across commits.
    * </ol>
    *
    * <p>Setup: v0=CREATE, v1=ALTER ENABLE CDF, v2=INSERT, v3=ALTER ADD COLUMNS (metadata-only),
-   * v4=INSERT. Tracking log is seeded at v2 (pre-ALTER schema), so v3 diverges from source-init.
+   * v4=DISABLE CDF. The tracking log is seeded at v2, so the scan must finish at the v3 barrier.
+   * Reading v4 would fail CDC validation.
    */
-  @Test
-  public void testGetFileChangesForCDC_emitsBarrierAtSchemaChange(@TempDir File tempDir)
-      throws Exception {
+  @ParameterizedTest(name = "rateLimited={0}")
+  @ValueSource(booleans = {false, true})
+  public void testGetFileChangesForCDC_emitsBarrierAtSchemaChange(
+      boolean rateLimited, @TempDir File tempDir) throws Exception {
     String tablePath = tempDir.getAbsolutePath();
     String tableName = "test_cdc_barrier_" + System.nanoTime();
     createCDFEnabledTable(tablePath, tableName); // v0=CREATE, v1=ALTER ENABLE CDF
     sql("INSERT INTO %s VALUES (1, 'a')", tableName); // v2 data
     sql("ALTER TABLE %s ADD COLUMNS (c3 INT)", tableName); // v3 metadata-only
-    sql("INSERT INTO %s VALUES (2, 'b', 99)", tableName); // v4 post-barrier
+    sql("ALTER TABLE %s SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')", tableName);
 
     String schemaLogPath = new File(tempDir, "schema_log").getAbsolutePath();
     DeltaV2MicroBatchStream stream =
         createStreamWithSeededTrackingLog(tablePath, schemaLogPath, /* seededVersion= */ 2L);
 
-    // Drive the stream from v2 (inclusive). Expected output structure:
-    //   v2: BASE + CDC data + END  (pre-barrier commit, fully emitted)
+    // With admission limits, v3 ends at the barrier. Keep enough budget to reach v4 if the
+    // iterator reads ahead. Without limits, v3 also contains an END sentinel after the barrier.
+    Optional<DeltaSource.AdmissionLimits> limits =
+        createAdmissionLimits(rateLimited ? Optional.of(10) : Optional.empty(), Optional.empty());
+    // Drive the stream from v2. The v2 BASE is the exclusive start offset.
+    //   v2: CDC data + END
     //   v3: barrier at METADATA_CHANGE_INDEX
-    //   v4: nothing — truncated.
+    //   v4: never read
     List<Tuple2<IndexedFile, CDCDataFile>> result = new ArrayList<>();
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
         stream.getFileChangesWithRateLimitForCDC(
             /* fromVersion= */ 2L,
             /* fromIndex= */ DeltaSourceOffset.BASE_INDEX(),
             /* isInitialSnapshot= */ false,
-            /* limits= */ Optional.empty(),
+            limits,
             /* endOffset= */ Optional.empty())) {
       while (iter.hasNext()) result.add(iter.next());
     }
 
-    assertFalse(result.isEmpty(), "Expected at least the barrier in the output");
+    assertTrue(
+        result.stream()
+            .anyMatch(
+                entry ->
+                    entry._1().version() == 2L && entry._1().hasFileAction() && entry._2() != null),
+        () -> "Expected CDC data from v2 (rateLimited=" + rateLimited + "), got " + result);
     Tuple2<IndexedFile, CDCDataFile> last = result.get(result.size() - 1);
     assertEquals(
         DeltaSourceOffset.METADATA_CHANGE_INDEX(),
