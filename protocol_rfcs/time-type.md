@@ -5,7 +5,7 @@
 
 Delta has no type for a time of day. Users store these values as strings, or as timestamps with a placeholder date, which loses type information and makes comparisons and data skipping unreliable.
 
-Parquet and Iceberg both define a time type, and Apache Spark added `TIME(p)` in 4.1 ([SPARK-51162](https://issues.apache.org/jira/browse/SPARK-51162)). A table format that cannot store the type forces every engine to pick its own workaround. An earlier request for this type is https://github.com/delta-io/delta/issues/2827.
+Parquet and Iceberg both define a time type, and Apache Spark added `TIME(p)` in 4.1 ([SPARK-51162](https://issues.apache.org/jira/browse/SPARK-51162)). There was an earlier request for this type (https://github.com/delta-io/delta/issues/2827) that is now closed.
 
 ## Feature summary
 
@@ -47,9 +47,9 @@ Parquet and Iceberg both define a time type, and Apache Spark added `TIME(p)` in
 | Generated columns, CHECK constraints, invariants, default columns, identity columns | No protocol-level restriction. A `time(p)` column cannot be an identity column because identity columns are `long`. |
 | Clustering and partitioning | A `time(p)` column can be a partition column, using the partition value format below, and can be a clustering column because min/max statistics are defined. |
 | Statistics and data skipping | `nullCount`, `minValues` and `maxValues` are supported. See the statistics section below. |
-| IcebergCompatV1/V2/V3, Iceberg writer compat | `time(0)` to `time(6)` map to the Iceberg `time` type and are allowed. `time(7)` to `time(9)` are blocked because Iceberg has no nanosecond time type. |
+| IcebergCompatV1/V2/V3, Iceberg writer compat | `time(0)` to `time(6)` map to the Iceberg `time` type and are allowed. `time(7)` to `time(9)` are blocked because Iceberg has no nanosecond time type. Please note that mapping `time(0)` to `time(6)` to the Iceberg type will lose the precision parameter. |
 | Catalog-managed tables | None. |
-| Collations, variant, timestamp without timezone, other types | `time(p)` values inside a Variant are governed by the Variant specification and are out of scope. No interaction with the other types. |
+| Collations, variant, timestamp without timezone, other types | `time(p)` values inside a Variant are governed by the Variant specification (spec must be changed to support nanosecond time values) and are out of scope. No interaction with the other types. |
 
 ## Concurrency
 
