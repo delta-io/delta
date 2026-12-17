@@ -2775,7 +2775,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
                   assert(Utils.getRootCause(error).getMessage == sinkFailure)
                 } else {
                   assert(query.awaitTermination(streamingTimeout.toMillis))
-                  assertReadsWithExpectedSource(query, name)
+                  assertReadsWithExpectedSource(query, useDsv2, name)
                 }
                 rows.iterator().asScala.toVector.sorted
               } finally {
