@@ -760,9 +760,20 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .internal()
       .doc("When enabled, DeltaLog.getChanges reads each commit through SingleCommit, which " +
         "reconstructs the AddFile and RemoveFile actions of an inline manifest commit from its " +
-        "AMT. When disabled, it reads each commit's log file as written.")
+        "AMT, unless its log file has them and amt.singleCommitRead.logFileActions.enabled is " +
+        "enabled, in which case they are read as written. When disabled, it reads each commit's " +
+        "log file as written.")
       .booleanConf
       .createWithDefault(false)
+
+  val AMT_SINGLE_COMMIT_READ_LOG_FILE_ACTIONS_ENABLED =
+    buildConf("amt.singleCommitRead.logFileActions.enabled")
+      .internal()
+      .doc("When enabled with amt.singleCommitRead.enabled, an inline manifest commit whose log " +
+        "file has AddFile or RemoveFile actions is read as written, and its tree is not read. " +
+        "When disabled, its file actions always come from its tree.")
+      .booleanConf
+      .createWithDefault(true)
 
   final object AMTBinaryJsonCompressionPolicy {
     final val DISABLED = "disabled"
