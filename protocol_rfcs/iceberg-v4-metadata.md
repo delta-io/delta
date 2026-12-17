@@ -534,6 +534,8 @@ If any child entry is missing a stats field, the aggregate for that field must b
 
 File metadata field IDs are not aggregated; see [File Metadata Fields](#file-metadata-fields). Partition columns are aggregated by the same rules as other columns, so the stats of a `DATA_MANIFEST` entry bound the partition values of the entries in its leaf manifest.
 
+Writers may truncate the `lower_bound` and `upper_bound` of `string` and `binary` columns on `DATA_MANIFEST` entries, provided the truncated `lower_bound` is less than or equal to every child's `lower_bound` and the truncated `upper_bound` is greater than or equal to every child's `upper_bound`. For example, as in Iceberg, a writer may truncate the lower bound to a prefix and truncate the upper bound to a prefix whose last code point (or byte) is incremented. This applies to partition columns too: only the stats of partition columns on `DATA` entries must be exact. Readers must not treat these bounds of `DATA_MANIFEST` entries as exact values.
+
 A `DATA_MANIFEST` entry's `tight_stats` may be `true` only if every constituent entry has `tight_stats = true` and the entry has no MDV.
 
 ### Stats Reconciliation
