@@ -83,8 +83,7 @@ import org.apache.spark.util.{Clock, Utils}
 
 object CoordinatedCommitType extends Enumeration {
   type CoordinatedCommitType = Value
-  val FS_COMMIT, CC_COMMIT, CO_COMMIT,
-    FS_TO_CC_UPGRADE_COMMIT, FS_TO_CO_UPGRADE_COMMIT, CC_TO_FS_DOWNGRADE_COMMIT = Value
+  val FS_COMMIT, CO_COMMIT, FS_TO_CO_UPGRADE_COMMIT = Value
 }
 
 case class CoordinatedCommitsStats(
@@ -2381,7 +2380,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
           TableCommitCoordinatorClient(
             commitCoordinatorClient = new FileSystemBasedCommitCoordinatorClient(deltaLog),
             deltaLog = deltaLog,
-            coordinatedCommitsTableConf = snapshot.metadata.coordinatedCommitsTableConf
+            coordinatedCommitsTableConf = Map.empty
           )
         }
       val updatedActions = new UpdatedActions(
@@ -3586,7 +3585,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       TableCommitCoordinatorClient(
         new FileSystemBasedCommitCoordinatorClient(deltaLog),
         deltaLog,
-        snapshot.metadata.coordinatedCommitsTableConf
+        Map.empty
       )
     }
     val (commitFile, committedTransactionInfo) = writeCommitFileImpl(

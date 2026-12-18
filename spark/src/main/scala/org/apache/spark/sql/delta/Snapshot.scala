@@ -28,7 +28,7 @@ import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.actions.Action.logSchema
 import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCheckpointProviderBase, AMTUsageLogs, AMTUtils}
 import org.apache.spark.sql.delta.ClassicColumnConversions._
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CommitCoordinatorClient, CommitCoordinatorProvider, CoordinatedCommitsUsageLogs, CoordinatedCommitsUtils, TableCommitCoordinatorClient}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CoordinatedCommitsUtils}
 import org.apache.spark.sql.delta.expressions.EncodeNestedVariantAsZ85String
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.{DeltaLogging, DeltaLoggingProvider}
@@ -44,7 +44,6 @@ import org.apache.spark.sql.delta.util.DeltaCommitFileProvider
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.delta.util.StateCache
 import org.apache.spark.sql.util.ScalaExtensions._
-import io.delta.storage.commit.CommitCoordinatorClient
 import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.parquet.format.converter.ParquetMetadataConverter.NO_FILTER
 import org.apache.parquet.hadoop.Footer
@@ -416,60 +415,6 @@ class Snapshot(
 
     ReconstructedProtocolMetadataICTAndLMC(
       protocol, metadata, inCommitTimestamp, lastManifestCommit)
-  }
-
-  /**
-   * [[CommitCoordinatorClient]] for the given delta table as of this snapshot.
-   * - This should not be None when a coordinator has been configured for this table. However, if
-   *   the configured coordinator implementation has not been registered, this will be None. In such
-   *   cases, the user will see potentially stale reads for the table. For strict enforcement of
-   *   coordinated commits, the user can set the configuration
-   *   [[DeltaSQLConf.COORDINATED_COMMITS_IGNORE_MISSING_COORDINATOR_IMPLEMENTATION]] to false.
-   * - This must be None when coordinated commits is disabled.
-   */
-  // `protected` so a subclass without a V1 deltaLog (e.g. DeltaV2Snapshot) can override this to
-  // skip the coordinator lookup, which dereferences `deltaLog`, `metadata`, and `protocol`. The
-  // backing `val` initializer runs during the superclass constructor (Scala does not skip an
-  // overridden `val`'s superclass initializer), so the hook is a `def` to dispatch to the subclass
-  // override at construction time.
-  protected def computeTableCommitCoordinatorClientOpt: Option[TableCommitCoordinatorClient] = {
-    val failIfImplUnavailable =
-      !spark.conf.get(DeltaSQLConf.COORDINATED_COMMITS_IGNORE_MISSING_COORDINATOR_IMPLEMENTATION)
-    CoordinatedCommitsUtils.getTableCommitCoordinator(
-      spark,
-      deltaLog,
-      this,
-      failIfImplUnavailable
-    )
-  }
-  val tableCommitCoordinatorClientOpt: Option[TableCommitCoordinatorClient] =
-    computeTableCommitCoordinatorClientOpt
-
-  /**
-   * Returns the [[TableCommitCoordinatorClient]] that should be used for any type of mutation
-   * operation on the table. This includes, data writes, backfills etc.
-   * This method will throw an error if the configured coordinator could not be instantiated.
-   * @return [[TableCommitCoordinatorClient]] if the table is configured for coordinated commits,
-   *         None if the table is not configured for coordinated commits.
-   */
-  def getTableCommitCoordinatorForWrites: Option[TableCommitCoordinatorClient] = {
-    val coordinatorOpt = tableCommitCoordinatorClientOpt
-      val coordinatorName =
-        DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.fromMetaData(metadata)
-      if (coordinatorName.isDefined && coordinatorOpt.isEmpty) {
-        recordDeltaEvent(
-          deltaLog,
-          CoordinatedCommitsUsageLogs.COMMIT_COORDINATOR_MISSING_IMPLEMENTATION_WRITE,
-          data = Map(
-            "commitCoordinatorName" -> coordinatorName.get,
-            "registeredCommitCoordinators" ->
-              CommitCoordinatorProvider.getRegisteredCoordinatorNames.mkString(", "),
-            "readVersion" -> version.toString
-          )
-        )
-        throw DeltaErrors.unsupportedWritesWithMissingCoordinators(coordinatorName.get)
-      }
-      coordinatorOpt
   }
 
   /** Number of columns to collect stats on for data skipping */
@@ -910,12 +855,9 @@ class Snapshot(
 
   /** Ensures that commit files are backfilled up to the current version in the snapshot. */
   def ensureCommitFilesBackfilled(catalogTableOpt: Option[CatalogTable]): Unit = {
-    val tableCommitCoordinatorClientOpt = if (isCatalogManaged) {
+    val tableCommitCoordinatorClientOpt =
       CatalogManagedTableUtils.populateTableCommitCoordinatorFromCatalog(
         spark, catalogTableOpt, this)
-    } else {
-      getTableCommitCoordinatorForWrites
-    }
     val tableCommitCoordinatorClient = tableCommitCoordinatorClientOpt.getOrElse {
       return
     }
@@ -1251,12 +1193,6 @@ class DummySnapshot(
   /* A dummy snapshot never has a manifest commit. */
   override lazy val lastManifestCommitOpt: Option[LastManifestCommit] = None
   _computedStateTriggered = true
-
-  // The [[InitialSnapshot]] is not backed by any external commit-coordinator.
-  override val tableCommitCoordinatorClientOpt: Option[TableCommitCoordinatorClient] = None
-
-  // Commit 0 cannot be performed through a commit coordinator.
-  override def getTableCommitCoordinatorForWrites: Option[TableCommitCoordinatorClient] = None
 
   override def timestamp: Long = -1L
 }
