@@ -27,7 +27,6 @@ import org.apache.spark.sql.delta.DeltaOperations._
 import org.apache.spark.sql.delta.actions.{CommitInfo, Metadata, Protocol, TableFeatureProtocolUtils}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
-import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, JsonUtils}
 import io.delta.storage.LogStore
 import io.delta.storage.commit.{CommitCoordinatorClient, CommitResponse, TableDescriptor, TableIdentifier, UpdatedActions, GetCommitsResponse => JGetCommitsResponse}
 import io.delta.storage.commit.actions.{AbstractMetadata, AbstractProtocol}
@@ -39,7 +38,6 @@ import org.scalatest.Tag
 import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.sql.{QueryTest, Row, SparkSession}
 import org.apache.spark.sql.catalyst.{TableIdentifier => CatalystTableIdentifier}
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -495,93 +493,15 @@ trait CatalogManagedTestBaseSuite
 /** Old name of [[CatalogManagedTestBaseSuite]], for suites that still extend it. */
 trait CatalogOwnedTestBaseSuite extends CatalogManagedTestBaseSuite
 
-trait CoordinatedCommitsTestUtils
+trait CatalogManagedTestUtils
   extends DeltaTestUtilsBase
-  with CommitCoordinatorUtilBase { self: SparkFunSuite with SharedSparkSession =>
-
-  protected val defaultCommitsCoordinatorName = "tracking-in-memory"
-  protected val defaultCommitsCoordinatorConf = Map("randomConf" -> "randomConfValue")
-
-  override def testWithDefaultCommitCoordinatorUnset(testName: String)(f: => Unit): Unit = {
-    test(testName) {
-      withoutDefaultCCTableFeature {
-        f
-      }
-    }
-  }
-
-  override def withDefaultCCTableFeature(f: => Unit): Unit = {
-    val confJson = JsonUtils.toJson(defaultCommitsCoordinatorConf)
-    withSQLConf(
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.defaultTablePropertyKey ->
-        defaultCommitsCoordinatorName,
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.defaultTablePropertyKey -> confJson) {
-      f
-    }
-  }
-
-  override def withoutDefaultCCTableFeature(f: => Unit): Unit = {
-    val defaultCoordinatedCommitsConfs = CoordinatedCommitsUtils
-      .getDefaultCCConfigurations(spark, withDefaultKey = true)
-    defaultCoordinatedCommitsConfs.foreach { case (defaultKey, _) =>
-      spark.conf.unset(defaultKey)
-    }
-    try { f } finally {
-      defaultCoordinatedCommitsConfs.foreach { case (defaultKey, oldValue) =>
-        spark.conf.set(defaultKey, oldValue)
-      }
-    }
-  }
-
-  def withCustomCoordinatedCommitsTableProperties(
-      commitCoordinatorName: String,
-      conf: Map[String, String] = Map("randomConf" -> "randomConfValue"))(f: => Unit): Unit = {
-    withSQLConf(
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.defaultTablePropertyKey ->
-        commitCoordinatorName,
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.defaultTablePropertyKey ->
-        JsonUtils.toJson(conf)) {
-      f
-    }
-  }
-
-  override def testWithDifferentBackfillInterval(testName: String)(f: Int => Unit): Unit = {
-    Seq(1, 2, 10).foreach { backfillBatchSize =>
-      test(s"$testName [Backfill batch size: $backfillBatchSize]") {
-        CommitCoordinatorProvider.clearNonDefaultBuilders()
-        CommitCoordinatorProvider.registerBuilder(
-          TrackingInMemoryCommitCoordinatorBuilder(backfillBatchSize))
-        CommitCoordinatorProvider.registerBuilder(
-          InMemoryCommitCoordinatorBuilder(backfillBatchSize))
-        f(backfillBatchSize)
-      }
-    }
-  }
-
-  override def registerBuilder(builder: CommitCoordinatorBuilder): Unit = {
-    CommitCoordinatorProvider.registerBuilder(builder)
-  }
-
-  override def clearBuilders(): Unit = {
-    CommitCoordinatorProvider.clearNonDefaultBuilders()
-  }
-
-  override def propertiesString: String = {
-    val coordinatedCommitsConfJson = JsonUtils.toJson(defaultCommitsCoordinatorConf)
-    s"('${DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.key}' =" +
-      s"'$defaultCommitsCoordinatorName', " +
-      s"'${DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.key}' = '$coordinatedCommitsConfJson')"
-  }
-
-  override def isCatalogManagedTest: Boolean = false
+  { self: SparkFunSuite with SharedSparkSession =>
 
   def getUpdatedActionsForZerothCommit(
       commitInfo: CommitInfo,
       oldMetadata: Metadata = Metadata()): UpdatedActions = {
-    val newMetadataConfiguration =
-      oldMetadata.configuration +
-        (DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.key -> defaultCommitsCoordinatorName)
-    val newMetadata = oldMetadata.copy(configuration = newMetadataConfiguration)
+    // UCCommitCoordinatorClient detects metadata updates by object identity.
+    val newMetadata = oldMetadata.copy()
     new UpdatedActions(commitInfo, newMetadata, Protocol(), oldMetadata, Protocol())
   }
 
@@ -729,92 +649,6 @@ class TrackingCommitCoordinatorClient(
     }
 }
 
-/**
- * A helper class which enables coordinated-commits for the test suite based on the given
- * `coordinatedCommitsBackfillBatchSize` conf.
- */
-trait CoordinatedCommitsBaseSuite
-  extends SparkFunSuite
-  with SharedSparkSession
-  with CoordinatedCommitsTestUtils {
-
-  // If this config is not overridden, coordinated commits are disabled.
-  def coordinatedCommitsBackfillBatchSize: Option[Int] = None
-
-  final def coordinatedCommitsEnabledInTests: Boolean = coordinatedCommitsBackfillBatchSize.nonEmpty
-
-  // In case some tests reuse the table path/name with DROP table, this method can be used to
-  // clean the table data in the commit coordinator. Note that we should call this before
-  // the table actually gets DROP.
-  def deleteTableFromCommitCoordinator(tableName: String): Unit = {
-    val location = try {
-      spark.sql(s"describe detail $tableName")
-        .select("location")
-        .first()
-        .getAs[String](0)
-    } catch {
-      case NonFatal(_) =>
-        // Ignore if the table does not exist/broken.
-        return
-    }
-    deleteTableFromCommitCoordinator(new Path(location))
-  }
-
-  def deleteTableFromCommitCoordinator(path: Path): Unit = {
-    val cc = CommitCoordinatorProvider.getCommitCoordinatorClient(
-      defaultCommitsCoordinatorName, defaultCommitsCoordinatorConf, spark)
-    assert(
-      cc.isInstanceOf[TrackingCommitCoordinatorClient],
-      s"Please implement delete/drop method for coordinator: ${cc.getClass.getName}")
-
-    val locKey = path.toString.stripPrefix("file:")
-    if (locRefCount.contains(locKey)) {
-      locRefCount(locKey) -= 1
-    }
-    // When we create an external table in a location where some table already existed, two table
-    // names could be pointing to the same location. We should only clean up the table data in the
-    // commit coordinator when the last table name pointing to the location is dropped.
-    if (locRefCount.getOrElse(locKey, 0) == 0) {
-      val logPath = new Path(path, "_delta_log")
-      cc.asInstanceOf[TrackingCommitCoordinatorClient]
-        .delegatingCommitCoordinatorClient
-        .asInstanceOf[InMemoryCommitCoordinator]
-        .dropTable(logPath)
-    }
-    DeltaLog.clearCache()
-  }
-
-  override protected def sparkConf: SparkConf = {
-    if (coordinatedCommitsBackfillBatchSize.nonEmpty) {
-      val coordinatedCommitsCoordinatorJson = JsonUtils.toJson(defaultCommitsCoordinatorConf)
-      super.sparkConf
-        .set(
-          DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.defaultTablePropertyKey,
-          defaultCommitsCoordinatorName)
-        .set(
-          DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.defaultTablePropertyKey,
-          coordinatedCommitsCoordinatorJson)
-    } else {
-      super.sparkConf
-    }
-  }
-
-  override def beforeEach(): Unit = {
-    super.beforeEach()
-    CommitCoordinatorProvider.clearNonDefaultBuilders()
-    coordinatedCommitsBackfillBatchSize.foreach { batchSize =>
-      CommitCoordinatorProvider.registerBuilder(TrackingInMemoryCommitCoordinatorBuilder(batchSize))
-    }
-    DeltaLog.clearCache()
-  }
-
-  protected def isICTEnabledForNewTables: Boolean = {
-    spark.conf.getOption(
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.defaultTablePropertyKey).nonEmpty ||
-      spark.conf.getOption(
-        DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.defaultTablePropertyKey).contains("true")
-  }
-}
 
 trait WithCatalogOwnedBatch1 { self: CatalogManagedTestBaseSuite =>
   override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(1)

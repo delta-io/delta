@@ -44,7 +44,7 @@ import org.apache.spark.util.{ThreadUtils, Utils}
 trait CommitCoordinatorClientImplSuiteBase extends QueryTest
     with SharedSparkSession
     with LogStoreProvider
-    with CoordinatedCommitsTestUtils
+    with CatalogManagedTestUtils
     with DeltaSQLTestUtils
     with DeltaSQLCommandTest {
 

@@ -23,7 +23,6 @@ import org.apache.spark.sql.delta.actions.{AddFile, FileAction, Metadata, Protoc
 import org.apache.spark.sql.delta.actions.TableFeatureProtocolUtils.TABLE_FEATURES_MIN_WRITER_VERSION
 import org.apache.spark.sql.delta.commands._
 import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CatalogManagedTestBaseSuite}
-import org.apache.spark.sql.delta.coordinatedcommits.CoordinatedCommitsTestUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaColumnMappingSelectedTestMixin, DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.util.FileNames.{isCheckpointFile, unsafeDeltaFile}
@@ -43,7 +42,6 @@ trait CloneTableSuiteBase extends QueryTest
   with DeltaSQLCommandTest
   with DeltaSQLTestUtils
   with CatalogManagedTestBaseSuite
-  with CoordinatedCommitsTestUtils
   with DeletionVectorsTestUtils {
 
   import deltaImplicits._
