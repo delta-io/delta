@@ -213,8 +213,10 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
       batchStartVersion: Long,
       batchEndVersionOpt: Option[Long] = None,
       validatedDuringStreamStart: Boolean = false): Unit = {
-    log.info(s"checking read incompatibility with schema at version $version, " +
-      s"inside batch[$batchStartVersion, ${batchEndVersionOpt.getOrElse("latest")}]")
+    logInfo(log"checking read incompatibility with schema at version " +
+      log"${MDC(DeltaLogKeys.VERSION, version)}, inside batch[" +
+      log"${MDC(DeltaLogKeys.START_VERSION, batchStartVersion)}, " +
+      log"${MDC(DeltaLogKeys.END_VERSION, batchEndVersionOpt.getOrElse("latest"))}]")
 
     val (newMetadata, oldMetadata) = if (version < snapshotAtSourceInit.version) {
       (snapshotAtSourceInit.metadata, metadata)
