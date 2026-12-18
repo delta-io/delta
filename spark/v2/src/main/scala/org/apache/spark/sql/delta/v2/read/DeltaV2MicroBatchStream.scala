@@ -43,6 +43,7 @@ import org.apache.spark.sql.delta.actions.RemoveFile
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
+import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.sources.DeltaSource
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.collectMetadataActions
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog
@@ -67,9 +68,8 @@ import org.apache.spark.sql.delta.v2.utils.PartitionValueCaster
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils
 import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import org.apache.hadoop.conf.Configuration
-import org.slf4j.Logger
-import org.slf4j.LoggerFactory
 
+import org.apache.spark.internal.MDC
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.read.InputPartition
@@ -107,8 +107,6 @@ private[read] class DeltaV2MicroBatchStream(
         with SupportsAdmissionControl
         with SupportsTriggerAvailableNow
         with DeltaSourceOffsetLogic {
-
-  private val logger: Logger = LoggerFactory.getLogger(classOf[DeltaV2MicroBatchStream])
 
   // Spark can call initialOffset multiple times while constructing and executing the first batch.
   private var cachedInitialOffset: DeltaSourceOffset = null
@@ -151,7 +149,7 @@ private[read] class DeltaV2MicroBatchStream(
   override protected val ignoreFileDeletion: Boolean = this.options.ignoreFileDeletion
   // Deprecated. Please use `skipChangeCommits` from now on.
   if (this.ignoreFileDeletion) {
-    logger.warn(DeltaErrors.ignoreStreamingUpdatesAndDeletesWarning(this.spark))
+    logConsole(DeltaErrors.ignoreStreamingUpdatesAndDeletesWarning(spark))
   }
   override protected val skipChangeCommits: Boolean = this.options.skipChangeCommits
   // Normalize tablePath to ensure it ends with "/" for consistent path construction
@@ -422,13 +420,12 @@ private[read] class DeltaV2MicroBatchStream(
     }
     if (!needsDeletionVectors) return
     if (!isExcludedPath(path)) {
-      logger.warn(
-          "Cannot read deletion vectors for table {} at version {} with source-init snapshot "
-              + "version {} (readMode={})",
-          tableId,
-          Long.box(file.version),
-          Long.box(snapshotAtSourceInit.version),
-          if (options.readChangeFeed) "CDC" else "table")
+      val readMode = if (options.readChangeFeed) "CDC" else "table"
+      logWarning(log"Cannot read deletion vectors for table " +
+        log"${MDC(DeltaLogKeys.TABLE_ID, tableId)} " +
+        log"at version ${MDC(DeltaLogKeys.VERSION, file.version)} with source-init snapshot " +
+        log"version ${MDC(DeltaLogKeys.VERSION2, snapshotAtSourceInit.version)} " +
+        log"(readMode=${MDC(DeltaLogKeys.READ_MODE, readMode)})")
       throw DeltaErrors.streamingDeletionVectorsNotReadableException(
           file.version, snapshotAtSourceInit.version)
     }
@@ -1182,9 +1179,11 @@ private[read] class DeltaV2MicroBatchStream(
         if (admitMixedCommitAtomically && !hasCdcFilesOrDeletionVectors &&
             (admissionLimits.filesToTake < 0 || admissionLimits.bytesToTake < 0)) {
           val numBytes: Long = dataFiles.stream().mapToLong(f => f._1.getFileSize).sum()
-          logger.info(s"Admitted the CDF commit at version $commitVersion, which has both adds " +
-            s"and removes, as one unit past the rate limit: numFiles=${dataFiles.size()}, " +
-            s"numBytes=$numBytes")
+          logInfo(log"Admitted the CDF commit at version " +
+            log"${MDC(DeltaLogKeys.VERSION, commitVersion)}, which has both adds and removes, " +
+            log"as one unit past the rate limit: " +
+            log"numFiles=${MDC(DeltaLogKeys.NUM_FILES, dataFiles.size().toLong)}, " +
+            log"numBytes=${MDC(DeltaLogKeys.NUM_BYTES, numBytes)}")
         }
       } else {
         return Collections.emptyList()

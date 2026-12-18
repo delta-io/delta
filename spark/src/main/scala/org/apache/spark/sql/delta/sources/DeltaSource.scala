@@ -112,7 +112,6 @@ private[delta] case class IndexedFile(
 trait DeltaSourceBase extends Source
     with SupportsAdmissionControl
     with SupportsTriggerAvailableNow
-    with DeltaLogging
     with DeltaSourceOffsetLogic { self: DeltaSource =>
 
   /**
