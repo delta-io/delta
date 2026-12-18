@@ -99,7 +99,8 @@ class UniFormConverterSuite extends
       readSnapshot: Snapshot,
       newActions: Seq[Action],
       catalogTable: CatalogTable,
-      newMetadata: Metadata): CurrentTransactionInfo = {
+      newMetadata: Metadata,
+      operation: String = DeltaOperations.OP_WRITE): CurrentTransactionInfo = {
     new CurrentTransactionInfo(
       txnId = s"test-txn-001",
       readPredicates = Vector.empty,
@@ -110,7 +111,7 @@ class UniFormConverterSuite extends
       protocol = readSnapshot.protocol,
       actions = newActions,
       readSnapshot = readSnapshot,
-      commitInfo = Some(CommitInfo.empty(Some(version))),
+      commitInfo = Some(CommitInfo.empty(Some(version)).copy(operation = operation)),
       readRowIdHighWatermark = 0L,
       catalogTable = Some(catalogTable),
       domainMetadata = Seq.empty,
@@ -175,11 +176,15 @@ class UniFormConverterSuite extends
       readSnapshot = snapshot,
       newActions = actions,
       catalogTable = catalogTableWithIcebergInfo,
-      newMetadata = snapshot.metadata)
+      newMetadata = snapshot.metadata,
+      operation = DeltaOperations.OPTIMIZE_OPERATION_NAME)
     val (newMetadataPath, _) = converter.convertUncommitedTxn(
       txnInfo, attemptDeltaVersion, deltaLog, catalogTableWithIcebergInfo)
-    new HadoopTables(deltaLog.newDeltaHadoopConf()).load(newMetadataPath)
-      .currentSnapshot().operation()
+    val metadata = new HadoopTables(deltaLog.newDeltaHadoopConf()).load(newMetadataPath)
+      .asInstanceOf[BaseTable].operations().current()
+    assert(metadata.lastSequenceNumber() === attemptDeltaVersion)
+    assert(metadata.currentSnapshot().sequenceNumber() === attemptDeltaVersion)
+    metadata.currentSnapshot().operation()
   }
 
   test("Verify convertSnapshot writes Iceberg metadata") {
