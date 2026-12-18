@@ -2346,6 +2346,20 @@ trait DeltaErrorsBase
       messageParameters = Array.empty)
   }
 
+  def deltaV2TransactionMixedCatalogRegistrations(
+      firstTable: String,
+      secondTable: String): Throwable = {
+    new DeltaUnsupportedOperationException(
+      errorClass = "DELTA_V2_TRANSACTION_MIXED_CATALOG_REGISTRATIONS",
+      messageParameters = Array(firstTable, secondTable))
+  }
+
+  def deltaV2TransactionMixedTableAccess(tablePath: Path): Throwable = {
+    new DeltaUnsupportedOperationException(
+      errorClass = "DELTA_V2_TRANSACTION_MIXED_TABLE_ACCESS",
+      messageParameters = Array(tablePath.toString))
+  }
+
   /**
    * A step of the plan to read a V2 table cannot run, for example a Kernel plan node with a
    * missing field, an unknown operator or a wrong number of inputs. `step` is a fixed name, written

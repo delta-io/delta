@@ -196,6 +196,22 @@ trait DeltaErrorsSuiteBase
 
   test("test DeltaErrors methods -- part 1") {
     {
+      val firstTable = "`catalog`.`db`.`first`"
+      val secondTable = "`catalog`.`db`.`second`"
+      val e = intercept[DeltaUnsupportedOperationException] {
+        throw DeltaErrors.deltaV2TransactionMixedCatalogRegistrations(firstTable, secondTable)
+      }
+      checkError(e, "DELTA_V2_TRANSACTION_MIXED_CATALOG_REGISTRATIONS", "0A000",
+        Map("firstTable" -> firstTable, "secondTable" -> secondTable))
+    }
+    {
+      val e = intercept[DeltaUnsupportedOperationException] {
+        throw DeltaErrors.deltaV2TransactionMixedTableAccess(new Path(path))
+      }
+      checkError(e, "DELTA_V2_TRANSACTION_MIXED_TABLE_ACCESS", "0A000",
+        Map("tablePath" -> path))
+    }
+    {
       val e = intercept[DeltaIllegalStateException] {
         throw DeltaErrors.tableAlreadyContainsCDCColumns(Seq("col1", "col2"))
       }
