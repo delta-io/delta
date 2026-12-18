@@ -28,6 +28,7 @@ import org.apache.spark.sql.delta.DeltaOptions.{
 import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.delta.sources.{DeltaSourceOffset, DeltaSQLConf}
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
+import org.apache.spark.sql.delta.test.shims.StreamingTestShims.MemoryStream
 import io.delta.sharing.client.DeltaSharingRestClient
 import io.delta.sharing.client.model.{Table => DeltaSharingTable}
 import org.apache.hadoop.fs.Path
@@ -1364,6 +1365,109 @@ class DeltaFormatSharingSourceSuite
             CheckAnswer("keep1", "keep2"),
             StopStream
           )
+        }
+      }
+    }
+  }
+
+  // When the initial snapshot finishes at version v, the committed offset is (v + 1, BASE_INDEX)
+  // while the server is still at v. In a multi-source query another source can then commit an
+  // empty batch for this source (start == end == (v + 1, BASE_INDEX)). Restarting before the
+  // table gets version v + 1 used to fail the priming getBatch and latestOffset, which asked the
+  // server for the invalid range [v + 1, v].
+  test("multi-source query restarts at a version boundary past the latest table version") {
+    withTempDirs { (inputDir, _, checkpointDir) =>
+      val deltaTableName = "delta_table_empty_recovery"
+      withTable(deltaTableName) {
+        createTableForStreaming(deltaTableName)
+        sql(s"INSERT INTO $deltaTableName VALUES ('v1a'), ('v1b')")
+
+        val sharedTableName = "shared_streaming_table_empty_recovery"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        val profileFile = prepareProfileFile(inputDir)
+        val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+
+        withSQLConf(getDeltaSharingClassesSQLConf.toSeq: _*) {
+          // The shared table stays at version 1 until the last step.
+          prepareMockedClientAndFileSystemResult(
+            deltaTableName, sharedTableName, versionAsOf = Some(1L))
+          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+          val memStream = MemoryStream[String]
+          val sharedDf = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .load(tablePath)
+          val df = memStream.toDF().union(sharedDf)
+          val checkpoint = checkpointDir.getCanonicalPath
+
+          testStream(df)(
+            StartStream(checkpointLocation = checkpoint),
+            // Batch 0 reads the whole snapshot at version 1 and moves the offset to (2, -1).
+            AddData(memStream, "m1"),
+            ProcessAllAvailable(),
+            CheckAnswer("v1a", "v1b", "m1"),
+            // Batch 1 advances only the MemoryStream, so this source commits start == end.
+            AddData(memStream, "m2"),
+            ProcessAllAvailable(),
+            CheckAnswer("v1a", "v1b", "m1", "m2"),
+            StopStream,
+            // Restart while the table is still at version 1.
+            StartStream(checkpointLocation = checkpoint),
+            AddData(memStream, "m3"),
+            ProcessAllAvailable(),
+            CheckAnswer("v1a", "v1b", "m1", "m2", "m3"),
+            StopStream,
+            // The table gets version 2: its rows are read once, with no duplicates.
+            Execute { _ =>
+              sql(s"INSERT INTO $deltaTableName VALUES ('v2a'), ('v2b')")
+              prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+              prepareMockedClientAndFileSystemResultForStreaming(
+                deltaTableName, sharedTableName, 2L, 2L)
+            },
+            StartStream(checkpointLocation = checkpoint),
+            ProcessAllAvailable(),
+            CheckAnswer("v1a", "v1b", "m1", "m2", "m3", "v2a", "v2b"),
+            StopStream
+          )
+        }
+      }
+    }
+  }
+
+  // The restart handling above must not hide an invalid numeric startingVersion: it has no start
+  // offset, so the range past the latest table version is still requested and rejected.
+  test("numeric startingVersion past the latest table version still fails") {
+    withTempDirs { (inputDir, outputDir, checkpointDir) =>
+      val deltaTableName = "delta_table_starting_version_past_latest"
+      withTable(deltaTableName) {
+        createTableForStreaming(deltaTableName)
+        sql(s"INSERT INTO $deltaTableName VALUES ('v1a'), ('v1b')")
+
+        val sharedTableName = "shared_streaming_table_starting_version_past_latest"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        val profileFile = prepareProfileFile(inputDir)
+        val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+
+        withSQLConf(getDeltaSharingClassesSQLConf.toSeq: _*) {
+          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+          val q = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .option("startingVersion", "5")
+            .load(tablePath)
+            .writeStream
+            .format("delta")
+            .option("checkpointLocation", checkpointDir.toString)
+            .start(outputDir.toString)
+          val e = intercept[StreamingQueryException] {
+            try {
+              q.processAllAvailable()
+            } finally {
+              q.stop()
+            }
+          }
+          assert(e.getMessage.contains("startingVersion(5)"), e.getMessage)
         }
       }
     }
