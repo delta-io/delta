@@ -33,6 +33,7 @@ import io.delta.kernel.internal.compaction.LogCompactionWriter
 import io.delta.kernel.internal.fs.Path
 import io.delta.kernel.internal.hook.LogCompactionHook
 import io.delta.kernel.internal.replay.ActionsIterator
+import io.delta.kernel.internal.util.FileNames
 import io.delta.kernel.internal.util.FileNames.DeltaLogFileType
 import io.delta.kernel.internal.util.ManualClock
 import io.delta.kernel.internal.util.Utils.singletonCloseableIterator
@@ -41,7 +42,9 @@ import io.delta.kernel.utils.FileStatus
 
 import org.apache.spark.sql.delta.{DeltaLog, DomainMetadataTableFeature}
 import org.apache.spark.sql.delta.DeltaOperations.Truncate
-import org.apache.spark.sql.delta.actions.{DomainMetadata => DeltaSparkDomainMetadata, TableFeatureProtocolUtils}
+import org.apache.spark.sql.delta.actions.{DomainMetadata => DeltaSparkDomainMetadata}
+import org.apache.spark.sql.delta.actions.{SetTransaction => DeltaSparkSetTransaction}
+import org.apache.spark.sql.delta.actions.TableFeatureProtocolUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 
 /**
@@ -58,6 +61,7 @@ class LogCompactionWriterSuite extends CheckpointBase {
       // .add("cdc", new StructType())
       .add("domainMetadata", DomainMetadata.FULL_SCHEMA);
 
+  val TXN_INDEX = 0
   val ADD_INDEX = 1
   val REMOVE_INDEX = 2
   val METADATA_INDEX = 3
@@ -300,6 +304,36 @@ class LogCompactionWriterSuite extends CheckpointBase {
         assert(foundHook == expectHook)
       }
       assert(hooksFound == 2) // expect 0<->2 and 3<->5
+    }
+  }
+
+  test("compacted log keeps the latest txn action for each appId") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      appendCommit(tablePath)
+      val deltaLog = DeltaLog.forTable(spark, tablePath)
+      Seq(
+        DeltaSparkSetTransaction("app-a", 1L, Some(100L)),
+        DeltaSparkSetTransaction("app-b", 7L, None),
+        DeltaSparkSetTransaction("app-a", 2L, Some(200L))).foreach { txn =>
+        deltaLog.startTransaction().commit(txn :: Nil, Truncate())
+      }
+
+      val dataPath = new Path(s"file:${tablePath}")
+      val logPath = new Path(dataPath, "_delta_log")
+      new LogCompactionHook(dataPath, logPath, 0, 3, 0).threadSafeInvoke(engine)
+
+      val compactedPath = FileNames.logCompactionPath(logPath, 0, 3).toString
+      val compactedActions = getActionsFromCompacted(compactedPath, engine)
+      val transactions = compactedActions.filter(!_.isNullAt(TXN_INDEX)).map { row =>
+        val txn = SetTransaction.fromRow(row.getStruct(TXN_INDEX))
+        (txn.getAppId(), txn.getVersion(), txn.getLastUpdated())
+      }
+
+      assert(transactions.sortBy(_._1) === Seq(
+        ("app-a", 2L, Optional.of(java.lang.Long.valueOf(200L))),
+        ("app-b", 7L, Optional.empty[java.lang.Long]())))
+      assert(compactedActions.count(!_.isNullAt(PROTOCOL_INDEX)) === 1)
+      assert(compactedActions.count(!_.isNullAt(METADATA_INDEX)) === 1)
     }
   }
 }
