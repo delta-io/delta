@@ -2995,9 +2995,15 @@
     ],
     "sqlState" : "42KD7"
   },
+  "DELTA_SHARING_SYNTHETIC_LOG_NO_COMMIT_FILE" : {
+    "message" : [
+      "The local copy of the shared table's log contains no commit file."
+    ],
+    "sqlState" : "XX000"
+  },
   "DELTA_SHARING_SYNTHETIC_LOG_READ_ONLY" : {
     "message" : [
-      "Cannot write to a shared table. Delta Sharing recipients can only read data. The failed internal operation was <operation>."
+      "Cannot write to a shared table. Delta Sharing recipients can only read data."
     ],
     "sqlState" : "0A000"
   },

@@ -19,8 +19,8 @@ package io.delta.sharing.spark
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.{Collections, Optional}
 
+import org.apache.spark.sql.delta.{DeltaIllegalStateException, DeltaUnsupportedOperationException}
 import org.apache.spark.sql.delta.DeltaTestUtils.collectUsageLogs
-import org.apache.spark.sql.delta.DeltaUnsupportedOperationException
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
 import org.apache.spark.sql.delta.coordinatedcommits.{
   DeltaSharingSyntheticLogCommitCoordinatorProvider,
@@ -30,7 +30,7 @@ import io.delta.storage.commit.{CommitCoordinatorClient, TableDescriptor}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path, RawLocalFileSystem}
 
-import org.apache.spark.{SharedSparkContext, SparkEnv, SparkException, SparkFunSuite}
+import org.apache.spark.{SharedSparkContext, SparkEnv, SparkFunSuite}
 import org.apache.spark.sql.delta.SyntheticLogTestUtils.withSyntheticLogCoordinatorConf
 import org.apache.spark.sql.delta.sharing.DeltaSharingTestSparkUtils
 import org.apache.spark.storage.{BlockId, StorageLevel}
@@ -271,15 +271,14 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
         setListing("00000000000000000013.json")
         assert(coordinator.getCommits(descriptor(logPath), null, null).getLatestTableVersion == 13)
         setListing("00000000000000000099.checkpoint.parquet")
-        val error = intercept[SparkException] {
+        val error = intercept[DeltaIllegalStateException] {
           coordinator.getCommits(descriptor(logPath), null, null)
         }
         checkError(
           error,
-          condition = "INTERNAL_ERROR",
+          condition = "DELTA_SHARING_SYNTHETIC_LOG_NO_COMMIT_FILE",
           sqlState = "XX000",
-          parameters = Map(
-            "message" -> "The synthetic Delta Sharing log has no Delta JSON file."))
+          parameters = Map.empty[String, String])
       } finally {
         tryToCleanUpDeltaLog(logPath.toString)
       }
@@ -339,12 +338,13 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
     )
     rejections.foreach {
       case (operation, error) =>
-        checkError(
-          error,
-          condition = "DELTA_SHARING_SYNTHETIC_LOG_READ_ONLY",
-          sqlState = "0A000",
-          parameters = Map("operation" -> operation)
-        )
+        withClue(operation) {
+          checkError(
+            error,
+            condition = "DELTA_SHARING_SYNTHETIC_LOG_READ_ONLY",
+            sqlState = "0A000",
+            parameters = Map.empty[String, String])
+        }
     }
   }
 

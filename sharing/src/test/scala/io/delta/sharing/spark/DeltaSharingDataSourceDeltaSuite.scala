@@ -2233,7 +2233,7 @@ class DeltaSharingDataSourceDeltaSuite extends DeltaSharingDataSourceDeltaSuiteB
             rejection,
             condition = "DELTA_SHARING_SYNTHETIC_LOG_READ_ONLY",
             sqlState = "0A000",
-            parameters = Map("operation" -> "commit"))
+            parameters = Map.empty[String, String])
         }
         assert(listing == initialListing)
         DeltaLog.invalidateCache(spark, tablePath)

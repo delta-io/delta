@@ -19,7 +19,7 @@ package io.delta.sharing.spark
 
 import java.util.{Collections, Iterator => JIterator, Map => JMap, Optional}
 
-import org.apache.spark.sql.delta.DeltaUnsupportedOperationException
+import org.apache.spark.sql.delta.{DeltaIllegalStateException, DeltaUnsupportedOperationException}
 import org.apache.spark.sql.delta.util.FileNames
 import io.delta.storage.LogStore
 import io.delta.storage.commit.{
@@ -35,7 +35,6 @@ import io.delta.storage.commit.actions.{AbstractMetadata, AbstractProtocol}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.SparkException
 
 /**
  * The recipient-local commit coordinator of a synthetic Delta Sharing log that retains the
@@ -65,7 +64,7 @@ class DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf: Configuration)
    * response's latest table version.
    *
    * @throws java.io.FileNotFoundException if the synthetic log has no listing, e.g. after cleanup.
-   * @throws org.apache.spark.SparkException if the listing contains no versioned Delta file.
+   * @throws DeltaIllegalStateException if the listing contains no versioned Delta file.
    */
   override def getCommits(
       tableDescriptor: TableDescriptor,
@@ -87,7 +86,8 @@ class DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf: Configuration)
       }
       .reduceOption(_ max _)
     val latestVersion = latestVersionOpt.getOrElse {
-      throw SparkException.internalError("The synthetic Delta Sharing log has no Delta JSON file.")
+      throw new DeltaIllegalStateException(
+        errorClass = "DELTA_SHARING_SYNTHETIC_LOG_NO_COMMIT_FILE")
     }
     new GetCommitsResponse(Collections.emptyList[Commit](), latestVersion)
   }
@@ -98,7 +98,7 @@ class DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf: Configuration)
       currentVersion: Long,
       currentMetadata: AbstractMetadata,
       currentProtocol: AbstractProtocol): JMap[String, String] = {
-    throw unsupportedOperation("registerTable")
+    throw readOnlyError()
   }
 
   override def commit(
@@ -108,7 +108,7 @@ class DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf: Configuration)
       commitVersion: Long,
       actions: JIterator[String],
       updatedActions: UpdatedActions): CommitResponse = {
-    throw unsupportedOperation("commit")
+    throw readOnlyError()
   }
 
   /**
@@ -121,7 +121,7 @@ class DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf: Configuration)
       tableDescriptor: TableDescriptor,
       version: Long,
       lastKnownBackfilledVersion: java.lang.Long): Unit = {
-    throw unsupportedOperation("backfillToVersion")
+    throw readOnlyError()
   }
 
   /**
@@ -134,10 +134,6 @@ class DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf: Configuration)
 
 object DeltaSharingSyntheticLogCommitCoordinatorClient {
 
-  private def unsupportedOperation(operation: String): Throwable = {
-    new DeltaUnsupportedOperationException(
-      errorClass = "DELTA_SHARING_SYNTHETIC_LOG_READ_ONLY",
-      messageParameters = Array(operation)
-    )
-  }
+  private def readOnlyError(): Throwable =
+    new DeltaUnsupportedOperationException(errorClass = "DELTA_SHARING_SYNTHETIC_LOG_READ_ONLY")
 }
