@@ -122,11 +122,14 @@ class UCCommitCoordinatorClientSuite extends UCCommitCoordinatorClientSuiteBase
     }
   }
 
-  test("direct UC commit forwards raw domain metadata intent from CatalogTrackedInfo") {
+  gridTest("direct UC commit forwards raw domain metadata intent from CatalogTrackedInfo")(
+    Seq(false, true)) { metadataChanged =>
     withTempTableDir { tempDir =>
       val log = DeltaLog.forTable(spark, tempDir.toString)
       val logPath = log.logPath
       var capturedDomainMetadata: JList[AbstractDomainMetadata] = null
+      var capturedOldMetadata: Optional[AbstractMetadata] = null
+      var capturedNewMetadata: Optional[AbstractMetadata] = null
       val capturingUCClient = new InMemoryUCClient(metastoreId.toString, ucCommitCoordinator) {
         // scalastyle:off argcount
         override def commit(
@@ -142,6 +145,8 @@ class UCCommitCoordinatorClientSuite extends UCCommitCoordinatorClientSuiteBase
             transactionDomainMetadata: JList[AbstractDomainMetadata],
             uniform: Optional[UniformMetadata]): Unit = {
           capturedDomainMetadata = transactionDomainMetadata
+          capturedOldMetadata = oldMetadata
+          capturedNewMetadata = newMetadata
         }
         // scalastyle:on argcount
       }
@@ -154,7 +159,11 @@ class UCCommitCoordinatorClientSuite extends UCCommitCoordinatorClientSuiteBase
         Map(UCCommitCoordinatorClient.UC_TABLE_ID_KEY -> tableUUID.toString).asJava)
       val commitInfo = CommitInfo.empty(version = Some(1)).withTimestamp(1)
         .copy(inCommitTimestamp = Some(1))
-      val updatedActions = getUpdatedActionsForNonZerothCommit(commitInfo)
+      val updatedActions = if (metadataChanged) {
+        getUpdatedActionsForZerothCommit(commitInfo)
+      } else {
+        getUpdatedActionsForNonZerothCommit(commitInfo)
+      }
       val setDomainMetadata =
         DomainMetadata("delta.clustering", """{"clusteringColumns":[["id"]]}""", removed = false)
       val removeDomainMetadata = DomainMetadata("delta.rowTracking", "{}", removed = true)
@@ -172,6 +181,12 @@ class UCCommitCoordinatorClientSuite extends UCCommitCoordinatorClientSuiteBase
         Iterator(commitInfo.json).asJava,
         catalogTrackedInfo,
         updatedActions)
+
+      assert(capturedOldMetadata.isPresent == metadataChanged)
+      assert(capturedNewMetadata.isPresent == metadataChanged)
+      if (metadataChanged) {
+        assert(capturedNewMetadata.get() == capturedOldMetadata.get())
+      }
 
       assert(capturedDomainMetadata.asScala.map(_.getDomain) ===
         Seq("delta.clustering", "delta.rowTracking"))
