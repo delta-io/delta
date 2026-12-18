@@ -857,6 +857,13 @@ class ChecksumSuite
           }
         }
 
+        // Reads the checksum file `writeChecksum` wrote. DeltaLog.readChecksum is not used: it can
+        // serve the checksum of the commit from the cached snapshot hint (for example for Unity
+        // Catalog managed tables) instead of reading the file.
+        def readWrittenChecksum(): VersionChecksum =
+          JsonUtils.mapper.readValue[VersionChecksum](
+            log.store.read(crcPath, log.newDeltaHadoopConf()).head)
+
         // Each duplicated kind fails the check before the write, so no checksum is written, and
         // neither the failed write event nor the assertion event carries the key.
         Seq(
@@ -883,15 +890,15 @@ class ChecksumSuite
         withSQLConf(rejectDuplicateKeys -> "false") {
           writeChecksum(txns, domains)
         }
-        val written = log.readChecksum(snapshot.version)
-        assert(written.flatMap(_.setTransactions).contains(txns))
-        assert(written.flatMap(_.domainMetadata).contains(domains))
+        val written = readWrittenChecksum()
+        assert(written.setTransactions.contains(txns))
+        assert(written.domainMetadata.contains(domains))
 
         // A checksum without duplicated keys is written.
         writeChecksum(txns.take(2), domains.take(2))
-        val unique = log.readChecksum(snapshot.version)
-        assert(unique.flatMap(_.setTransactions).contains(txns.take(2)))
-        assert(unique.flatMap(_.domainMetadata).contains(domains.take(2)))
+        val unique = readWrittenChecksum()
+        assert(unique.setTransactions.contains(txns.take(2)))
+        assert(unique.domainMetadata.contains(domains.take(2)))
       }
     }
   }
