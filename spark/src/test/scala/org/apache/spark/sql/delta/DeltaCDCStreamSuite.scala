@@ -29,6 +29,7 @@ import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.sources.{DeltaSourceOffset, DeltaSQLConf}
 import org.apache.spark.sql.delta.test.{DeltaColumnMappingSelectedTestMixin, DeltaSQLCommandTest}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
+import org.apache.spark.sql.delta.test.shims.StreamingTestShims.StreamingQueryWrapper
 import org.apache.spark.sql.delta.util.JsonUtils
 import io.delta.tables._
 import org.apache.hadoop.fs.Path
@@ -1039,7 +1040,9 @@ trait DeltaCDCStreamSuiteBase
         query.processAllAvailable()
         // The stream must run on the connector under test, not fall back to the other one.
         val expectedSource = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource"
-        assert(query.lastProgress.sources.head.description.contains(expectedSource))
+        val execution = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
+        val sources = execution.committedOffsets.keysIterator.map(_.getClass.getSimpleName).toList
+        assert(sources == Seq(expectedSource))
       } finally {
         query.stop()
       }

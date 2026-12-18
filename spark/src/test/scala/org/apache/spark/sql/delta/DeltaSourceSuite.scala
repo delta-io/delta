@@ -36,7 +36,7 @@ import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaSQLConf, DeltaS
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.test.shims.StreamingTestShims.{MemoryStream, OffsetSeqLog}
-import org.apache.spark.sql.delta.test.shims.StreamingTestShims.StreamingExecutionRelation
+import org.apache.spark.sql.delta.test.shims.StreamingTestShims.{StreamingExecutionRelation, StreamingQueryWrapper}
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.commons.io.FileUtils
 import org.apache.commons.lang3.exception.ExceptionUtils
@@ -586,12 +586,12 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
 
   /** Fails unless `q` read its one source with the connector that this suite runs. */
   private def assertReadsWithExpectedSource(q: StreamingQuery, clue: String): Unit = {
-    // A source description is its toString: "DeltaSource[<path>]" on V1, and the class name of
-    // DeltaV2MicroBatchStream on V2.
-    val expected = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource["
-    val sources = q.lastProgress.sources.map(_.description)
-    assert(sources.length == 1 && sources.head.contains(expected),
-      s"expected one source matching $expected, got ${sources.mkString(", ")}; $clue")
+    val expected = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource"
+    val sources = q.asInstanceOf[StreamingQueryWrapper].streamingQuery.logicalPlan.collect {
+      case relation: StreamingExecutionRelation => relation.source.getClass.getSimpleName
+      case relation: StreamingDataSourceV2ScanRelation => relation.stream.getClass.getSimpleName
+    }
+    assert(sources == Seq(expected), s"expected one $expected, got $sources; $clue")
   }
 
   test("restart reruns an uncommitted first batch with startingVersion, then reads the rest") {
