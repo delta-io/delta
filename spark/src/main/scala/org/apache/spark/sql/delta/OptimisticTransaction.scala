@@ -1652,11 +1652,10 @@ trait OptimisticTransactionImpl extends TransactionHelper
    */
   protected def performTableFeatureIncompatibilityCheck(op: DeltaOperations.Operation): Unit = {
     val tableName = catalogTable.map(_.qualifiedName).getOrElse(dataPath.toString)
-    val addsRowCommitTimestamps = protocol.isFeatureSupported(RowCommitTimestampsTableFeature) &&
-      (snapshot.version == -1 ||
-        !snapshot.protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
-    if (addsRowCommitTimestamps && !spark.conf.get(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED)) {
-      throw DeltaErrors.rowCommitTimestampsNotEnabled()
+    if (!spark.conf.get(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED) &&
+        DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(metadata)) {
+      throw DeltaErrors.unsupportedTableFeatureConfigsException(
+        Seq(DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key))
     }
     AMTUtils.assertFeatureCompatibility(
       spark, snapshot, protocol, metadata, isCreatingNewTable, tableName)

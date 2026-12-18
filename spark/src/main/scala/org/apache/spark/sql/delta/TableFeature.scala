@@ -395,7 +395,6 @@ object TableFeature {
       VacuumProtocolCheckTableFeature,
       V2CheckpointTableFeature,
       RowTrackingFeature,
-      RowCommitTimestampsTableFeature,
       InCommitTimestampTableFeature,
       VariantTypePreviewTableFeature,
       VariantTypeTableFeature,
@@ -428,6 +427,18 @@ object TableFeature {
         TestFeatureWithDependency,
         TestFeatureWithTransitiveDependency,
         TestWriterFeatureWithTransitiveDependency)
+    }
+    val rowCommitTimestampsEnabled =
+      try {
+        SparkSession
+          .getActiveSession
+          .map(_.conf.get(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED))
+          .getOrElse(false)
+      } catch {
+        case _ => false
+      }
+    if (rowCommitTimestampsEnabled) {
+      features += RowCommitTimestampsTableFeature
     }
     // Both AMT features are always registered, so every client can read and write their tables;
     // their SQL confs only gate creating them (see `AdaptiveMetadataTableFeatureBase`).

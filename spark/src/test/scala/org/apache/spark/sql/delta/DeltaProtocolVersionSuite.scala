@@ -1315,18 +1315,25 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
 
   for {
     create <- BOOLEAN_DOMAIN
-    (property, value) <- Seq(
-      DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "true",
-      TableFeatureProtocolUtils.propertyKey(RowCommitTimestampsTableFeature) -> "supported")
+    (property, value, defaultProperty) <- Seq(
+      (DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key, "true",
+        DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.defaultTablePropertyKey),
+      (TableFeatureProtocolUtils.propertyKey(RowCommitTimestampsTableFeature), "supported",
+        TableFeatureProtocolUtils.defaultPropertyKey(RowCommitTimestampsTableFeature)))
+    sessionDefault <- BOOLEAN_DOMAIN if create || !sessionDefault
   } {
-    test(s"row commit timestamp enablement requires the flag, existing tables remain writable: " +
-        s"create=$create, property=$property") {
+    test(s"row commit timestamp support requires the flag: " +
+        s"create=$create, property=$property, sessionDefault=$sessionDefault") {
       withTempDir { dir =>
         val tableProvider = "delta"
         val table = s"$tableProvider.`${dir.getCanonicalPath}`"
         def enableFeature(): Unit = {
           val properties = s"TBLPROPERTIES ('$property' = '$value')"
-          if (create) {
+          if (sessionDefault) {
+            withSQLConf(defaultProperty -> value) {
+              sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider")
+            }
+          } else if (create) {
             sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider $properties")
           } else {
             sql(s"ALTER TABLE $table SET $properties")
@@ -1338,31 +1345,39 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
           if (!create) {
             sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider")
           }
-          val error = intercept[DeltaAnalysisException] {
+          assert(TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name).isEmpty)
+          RowCommitTimestampsTableFeature.requiredFeatures.foreach { feature =>
+            assert(!TableFeature.getDependentFeatures(feature)
+              .contains(RowCommitTimestampsTableFeature))
+          }
+          val error = intercept[DeltaTableFeatureException] {
             enableFeature()
+          }
+          val expectedConfig = if (!sessionDefault && property.startsWith("delta.feature.")) {
+            property.toLowerCase(Locale.ROOT)
+          } else {
+            property
           }
           checkError(
             error,
-            condition = "DELTA_ROW_COMMIT_TIMESTAMPS_NOT_ENABLED",
-            sqlState = "0A000",
-            parameters = Map("feature" -> RowCommitTimestampsTableFeature.name))
+            condition = "DELTA_UNSUPPORTED_FEATURES_IN_CONFIG",
+            sqlState = "56038",
+            parameters = Map("configs" -> expectedConfig))
           assert(!deltaLog.update().protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
         }
 
         withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "true") {
+          assert(TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name)
+            .contains(RowCommitTimestampsTableFeature))
+          RowCommitTimestampsTableFeature.requiredFeatures.foreach { feature =>
+            assert(TableFeature.getDependentFeatures(feature)
+              .contains(RowCommitTimestampsTableFeature))
+          }
           enableFeature()
           val protocol = deltaLog.update().protocol
           assert(protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
           assert(protocol.isFeatureSupported(RowTrackingFeature))
           assert(protocol.isFeatureSupported(InCommitTimestampTableFeature))
-        }
-        withSQLConf(
-            DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "false",
-            DeltaSQLConf.REPLACE_TABLE_PROTOCOL_DOWNGRADE_ALLOWED.key -> "false") {
-          sql(s"INSERT INTO $table VALUES (1)")
-          checkAnswer(sql(s"SELECT id FROM $table"), spark.range(1, 2).toDF("id"))
-          sql(s"CREATE OR REPLACE TABLE $table (id BIGINT) USING $tableProvider")
-          assert(deltaLog.update().protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
         }
       }
     }
