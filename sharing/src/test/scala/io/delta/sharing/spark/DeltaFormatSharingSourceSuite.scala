@@ -1251,6 +1251,65 @@ class DeltaFormatSharingSourceSuite
     }
   }
 
+  // A restart from a delta-format checkpoint written for another table fails with
+  // DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE, with or without auto-resolve. With it on, the
+  // offset must not reach the legacy-offset fallback: the offset has no tableId, so the legacy
+  // parse fails with "Delta sharing table null doesn't exist", an error without an error class.
+  Seq(true, false).foreach { autoResolve =>
+    test("E2E: restart from another table's delta-format checkpoint fails with " +
+      s"DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE [autoResolve=$autoResolve]") {
+      withTempDirs { (inputDir, outputDir, checkpointDir) =>
+        val deltaTableName = "delta_table_e2e_other_table_checkpoint"
+        withTable(deltaTableName) {
+          sql(s"CREATE TABLE $deltaTableName (value STRING) USING DELTA")
+          sql(s"INSERT INTO $deltaTableName VALUES ('v1')")
+          val tableId = DeltaLog.forTable(spark, new TableIdentifier(deltaTableName))
+            .update().metadata.id
+          val checkpointTableId = "id-of-another-table"
+          val sharedTableName = "shared_table_e2e_other_table_checkpoint"
+          prepareMockedClientMetadata(deltaTableName, sharedTableName)
+          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+          val (checkpointPath, fileManager) = initCheckpointDirs(checkpointDir)
+          writeDeltaSourceOffsetAndCommit(fileManager, checkpointPath,
+            batchId = 0, checkpointTableId, reservoirVersion = 1)
+
+          val profileFile = prepareProfileFile(inputDir)
+          val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+          withSQLConf(
+            (getDeltaSharingClassesSQLConf ++ Seq(
+              DeltaSQLConf.DELTA_SHARING_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT.key ->
+                autoResolve.toString
+            )).toSeq: _*
+          ) {
+            val e = intercept[StreamingQueryException] {
+              val q = spark.readStream
+                .format("deltaSharing")
+                .option("responseFormat", "delta")
+                .load(tablePath)
+                .writeStream
+                .format("delta")
+                .option("checkpointLocation", checkpointDir.toString)
+                .start(outputDir.toString)
+              try {
+                q.processAllAvailable()
+              } finally {
+                q.stop()
+              }
+            }
+            assert(e.getCause.isInstanceOf[DeltaIllegalStateException],
+              s"Expected a DeltaIllegalStateException cause, got: ${e.getCause}")
+            val cause = e.getCause.asInstanceOf[DeltaIllegalStateException]
+            assert(cause.getErrorClass === "DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE")
+            assert(cause.getSqlState === "55019")
+            assert(cause.getMessage.contains(tableId), cause.getMessage)
+            assert(cause.getMessage.contains(checkpointTableId), cause.getMessage)
+          }
+        }
+      }
+    }
+  }
+
   test("DeltaFormatSharingSource simple query works") {
     withTempDir { tempDir =>
       val deltaTableName = "delta_table_simple"
