@@ -122,7 +122,6 @@ trait DeltaSourceMetadataEvolutionSupport { base: DeltaSourceOffsetLogic =>
     DeltaSourceMetadataEvolutionSupport.shouldInitializeMetadataTrackingEagerly(
       schemaReadOptions, metadataTrackingLog)
 
-
   /**
    * This is called from getFileChangesWithRateLimit() during latestOffset().
    */

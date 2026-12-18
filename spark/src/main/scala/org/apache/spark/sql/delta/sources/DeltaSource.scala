@@ -674,12 +674,6 @@ case class DeltaSource(
 
   override def toString(): String = s"DeltaSource[${snapshotAtSourceInit.dataPath}]"
 
-  /**
-   * Extracts whether users provided the option to time travel a relation. If a query restarts from
-   * a checkpoint and the checkpoint has recorded the offset, this method should never been called.
-   */
-  protected lazy val getStartingVersion: Option[Long] = DeltaSource.getStartingVersionFromOptions(
-    spark, options, streamingBackend, snapshotAtSourceInit)
 }
 
 object DeltaSource extends DeltaLogging {
