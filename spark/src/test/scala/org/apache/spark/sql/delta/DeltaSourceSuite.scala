@@ -563,19 +563,19 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         // Restart with a higher limit. Batch 0 must replay its saved offset range (one file), not
         // re-plan from the initial offset; a re-plan would let the higher limit pull all three
         // files into batch 0.
-        val q2 = startQuery(
-          if (availableNow) Trigger.AvailableNow() else Trigger.ProcessingTime(0),
-          maxFiles = "10",
-          batch0Sink = replayBatch0)
-        try {
-          if (availableNow) {
-            assert(q2.awaitTermination(streamingTimeout.toMillis))
-          } else {
-            q2.processAllAvailable()
+          val q2 = startQuery(
+            if (availableNow) Trigger.AvailableNow() else Trigger.ProcessingTime(0),
+            maxFiles = "10",
+            batch0Sink = replayBatch0)
+          try {
+            if (availableNow) {
+              assert(q2.awaitTermination(streamingTimeout.toMillis))
+            } else {
+              q2.processAllAvailable()
+            }
+          } finally {
+            q2.stop()
           }
-        } finally {
-          q2.stop()
-        }
         assert(collectedRows() === Seq("0", "1", "2"), s"availableNow=$availableNow")
         assert(
           seqOf(replayBatch0) === seqOf(firstBatch0),
