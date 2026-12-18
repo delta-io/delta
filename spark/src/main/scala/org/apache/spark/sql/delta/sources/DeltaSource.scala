@@ -17,7 +17,6 @@
 package org.apache.spark.sql.delta.sources
 
 // scalastyle:off import.ordering.noEmptyLine
-import java.io.FileNotFoundException
 import java.sql.Timestamp
 
 import scala.util.{Failure, Success, Try}
@@ -134,27 +133,9 @@ trait DeltaSourceBase extends Source
   }
 
   /**
-   * The persisted schema from the schema log that must be used to read data files in this Delta
-   * streaming source.
-   */
-  protected val persistedMetadataAtSourceInit: Option[PersistedMetadata] =
-    metadataTrackingLog.flatMap(_.getCurrentTrackedMetadata)
-
-  /**
    * The read schema for this source during initialization, taking in account of SchemaLog.
    */
   protected val readSchemaAtSourceInit: StructType = readSnapshotDescriptor.metadata.schema
-
-  protected val readProtocolAtSourceInit: Protocol = readSnapshotDescriptor.protocol
-
-  /**
-   * Create a snapshot descriptor, customizing its metadata using metadata tracking if necessary
-   */
-  protected lazy val readSnapshotDescriptor: SnapshotDescriptor =
-    persistedMetadataAtSourceInit
-      .map(DeltaSourceMetadataEvolutionSupport.buildReadSnapshotDescriptor(
-        snapshotAtSourceInit, _))
-      .getOrElse(snapshotAtSourceInit)
 
   /**
    * A global flag to mark whether we have done a per-stream start check for column mapping
@@ -445,10 +426,9 @@ case class DeltaSource(
     override val metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog] = None,
     filters: Seq[Expression] = Nil)
   extends DeltaSourceBase
-  with DeltaSourceCDCSupport
-  with DeltaSourceMetadataEvolutionSupport {
+  with DeltaSourceCDCSupport {
 
-  private val shouldValidateOffsets =
+  protected val shouldValidateOffsets =
     spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
 
   // Deprecated. Please use `skipChangeCommits` from now on.
@@ -491,7 +471,7 @@ case class DeltaSource(
   protected def getSnapshotAt(version: Long): (Iterator[IndexedFile], Option[Long]) = {
     if (initialState == null || version != initialStateVersion) {
       super[DeltaSourceBase].cleanUpSnapshotResources()
-      val snapshot = getSnapshotFromDeltaLog(version)
+      val snapshot = getSnapshotFromDeltaBackend(version)
 
       initialState = new DeltaSourceSnapshot(spark, snapshot, filters)
       initialStateVersion = version
@@ -529,32 +509,6 @@ case class DeltaSource(
     (addBeginAndEndIndexOffsetsForVersion(version, initialState.iterator()), inCommitTimestampOpt)
   }
 
-  /**
-   * Narrow-waist for generating snapshot from Delta Log within Delta Source
-   */
-  protected def getSnapshotFromDeltaLog(version: Long): Snapshot = {
-    try {
-      streamingBackend.getSnapshotAt(version)
-    } catch {
-      case e: FileNotFoundException =>
-        throw DeltaErrors.logFileNotFoundExceptionForStreamingSource(e)
-    }
-  }
-
-  private def getStartingOffset(
-      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
-
-    val (version, isInitialSnapshot) = getStartingVersion match {
-      case Some(v) => (v, false)
-      case None => (snapshotAtSourceInit.version, true)
-    }
-    if (version < 0) {
-      return None
-    }
-
-    getStartingOffsetFromSpecificDeltaVersion(version, isInitialSnapshot, limits)
-  }
-
   override def getDefaultReadLimit: ReadLimit = {
     DeltaSource.AdmissionLimits.toReadLimit(options)
   }
@@ -573,31 +527,6 @@ case class DeltaSource(
     val deltaStartOffset = Option(startOffset).map(toDeltaSourceOffset)
     initForTriggerAvailableNowIfNeeded(deltaStartOffset)
     latestOffsetInternal(deltaStartOffset, limit).orNull
-  }
-
-  override protected def latestOffsetInternal(
-    startOffset: Option[DeltaSourceOffset], limit: ReadLimit): Option[DeltaSourceOffset] = {
-    val limits = DeltaSource.AdmissionLimits(options, limit)
-
-    val endOffset = startOffset.map(getNextOffsetFromPreviousOffset(_, limits))
-      .getOrElse(getStartingOffset(limits))
-
-    val startVersion = startOffset.map(_.reservoirVersion).getOrElse(-1L)
-    val endVersion = endOffset.map(_.reservoirVersion).getOrElse(-1L)
-    lazy val offsetRangeInfo = "(latestOffsetInternal)startOffset -> endOffset:" +
-      s" $startOffset -> $endOffset"
-    if (endVersion - startVersion > 1000L) {
-      // Improve the log level if the source is processing a large batch.
-      logInfo(offsetRangeInfo)
-    } else {
-      logDebug(offsetRangeInfo)
-    }
-    if (shouldValidateOffsets && startOffset.isDefined) {
-      endOffset.foreach { endOffset =>
-        DeltaSourceOffset.validateOffsets(startOffset.get, endOffset)
-      }
-    }
-    endOffset
   }
 
   override def getOffset: Option[Offset] = {

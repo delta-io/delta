@@ -16,36 +16,57 @@
 
 package org.apache.spark.sql.delta.amt
 
+import java.io.{InterruptedIOException, IOException}
+import java.net.SocketTimeoutException
+import java.util.UUID
 import java.util.concurrent.TimeUnit.NANOSECONDS
+
+import scala.concurrent.duration.Duration
+import scala.util.Try
+import scala.util.control.NonFatal
 
 // scalastyle:off import.ordering.noEmptyLine
 import org.apache.spark.sql.delta.{Checkpoints, DataFrameUtils, DeltaLog, RowId, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddFile, Checkpoint, ContentRoot, DomainMetadata, Metadata, Protocol, SetTransaction}
 import org.apache.spark.sql.delta.deletionvectors.ManifestBitmap
+import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.util.FileNames
+import org.apache.spark.sql.delta.util.{DeltaEncoder, FileNames}
+import org.apache.spark.sql.delta.util.threads.DeltaThreadPool
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
-import org.apache.hadoop.mapreduce.Job
+import org.apache.hadoop.mapred.{JobConf, TaskAttemptContextImpl, TaskAttemptID}
+import org.apache.hadoop.mapreduce.{Job, TaskType}
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkException, TaskContext}
+import org.apache.spark.internal.MDC
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.encoders.encoderFor
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.execution.datasources.OutputWriter
 import org.apache.spark.sql.functions.{col, hash, struct}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.SerializableConfiguration
 
+private[amt] case class AMTEntryTrackingInput(
+    location: String,
+    record_count: Long,
+    tracking: Tracking)
+
 /** Helpers for emitting an inline AMT checkpoint during a commit. */
 object AMTWriteHelper extends DeltaLogging {
 
+  private val entryTrackingInputEncoder = new DeltaEncoder[AMTEntryTrackingInput]
+
   private[amt] case class WrittenRoot(
       contentRoot: ContentRoot,
-      cachedRows: Option[(StructType, Seq[InternalRow])])
+      cachedRootRows: Option[AMTRows])
 
   /**
    * Writes a new AMT from scratch representing the readSnapshot content metadata. Unlike the
@@ -74,25 +95,37 @@ object AMTWriteHelper extends DeltaLogging {
     // stamped, so writing the leaf does not issue any new row IDs.
     val firstRowIdForNewLeaves =
       firstRowIdAfter(RowId.extractHighWatermark(readSnapshot))
-    val clusteredWrite = writeClusteredManifestTree(
+    // A full rewrite recomputes both non-content kinds from the snapshot, whose state already
+    // includes the entries of any old sidecars, and writes fresh sidecars for a spilled kind. The
+    // sidecar write may overlap the tree write.
+    val (clusteredWrite, nonContentWrite) = withNonContentSidecarWrite(
       spark = spark,
       deltaLog = deltaLog,
-      readSnapshot = readSnapshot,
-      hadoopConf = hadoopConf,
-      metadata = postCommitMetadata,
-      protocol = postCommitProtocol,
-      entriesPerLeaf = entriesPerLeaf,
-      contentTreeVersion = contentTreeVersion,
-      snapshotId = snapshotId,
-      firstRowIdForNewLeaves = firstRowIdForNewLeaves)
+      postCommitProtocol = postCommitProtocol,
+      writeVersion = contentTreeVersion,
+      txns = readSnapshot.setTransactions,
+      domainMetadata = readSnapshot.domainMetadata) {
+      writeClusteredManifestTree(
+        spark = spark,
+        deltaLog = deltaLog,
+        readSnapshot = readSnapshot,
+        hadoopConf = hadoopConf,
+        metadata = postCommitMetadata,
+        protocol = postCommitProtocol,
+        entriesPerLeaf = entriesPerLeaf,
+        contentTreeVersion = contentTreeVersion,
+        snapshotId = snapshotId,
+        firstRowIdForNewLeaves = firstRowIdForNewLeaves)
+    }
+    // Taken after the sidecar write returned, as the incremental writer does, so that it covers
+    // the tree write and the sidecar write (or the wait for it) for both write kinds.
     val materializeDurationMs = NANOSECONDS.toMillis(System.nanoTime() - startNanos)
     buildResult(
       contentTreeVersion = contentTreeVersion,
       clusteredWrite = clusteredWrite,
       postCommitProtocol = postCommitProtocol,
       postCommitMetadata = postCommitMetadata,
-      domainMetadata = readSnapshot.domainMetadata,
-      txns = readSnapshot.setTransactions,
+      nonContentWrite = nonContentWrite,
       trigger = trigger,
       materializeDurationMs = materializeDurationMs)
   }
@@ -107,19 +140,19 @@ object AMTWriteHelper extends DeltaLogging {
       clusteredWrite: AMTClusteredWriteResult,
       postCommitProtocol: Protocol,
       postCommitMetadata: Metadata,
-      domainMetadata: Seq[DomainMetadata],
-      txns: Seq[SetTransaction],
+      nonContentWrite: TimedNonContentWrite,
       trigger: String,
       materializeDurationMs: Long): AMTWriteResult = {
     val contentRoot = clusteredWrite.contentRoot
+    val nonContentWriteResult = nonContentWrite.nonContent
     val checkpoint = Checkpoint(
       version = contentTreeVersion,
       contentRoot = contentRoot,
       protocol = postCommitProtocol,
       metaData = postCommitMetadata,
-      domainMetadata = domainMetadata,
-      txns = txns,
-      sidecars = Seq.empty)
+      domainMetadata = nonContentWriteResult.inlineDomainMetadata,
+      txns = nonContentWriteResult.inlineTxns,
+      sidecars = nonContentWriteResult.sidecars)
     val singleMetric = SingleAMTWriteMetrics(
       trigger = trigger,
       incremental = false,
@@ -128,15 +161,144 @@ object AMTWriteHelper extends DeltaLogging {
       numRootLiveDataEntries = clusteredWrite.numRootLiveDataEntries,
       numRootTombstoneDataEntries = clusteredWrite.numRootTombstoneDataEntries,
       leaves = clusteredWrite.rootInfo.leaves,
-      numSetTransactions = txns.size.toLong,
-      numDomainMetadata = domainMetadata.size.toLong,
+      numSetTransactions = nonContentWriteResult.numSetTransactions,
+      numDomainMetadata = nonContentWriteResult.numDomainMetadata,
       incrementalWriteMetrics = None)
+      .withNonContentSidecarMetrics(nonContentWriteResult, nonContentWrite.writeDurationMs)
     AMTWriteResult(
       contentRootVersion = contentTreeVersion,
       checkpoint = checkpoint,
       rootInfo = clusteredWrite.rootInfo,
       includeActionsInCommitJson = true,
       amtWriteMetrics = singleMetric)
+  }
+
+  /**
+   * Splits the non-content state of a manifest commit at `contentRootVersion` into the entries that
+   * stay inline and the non-content sidecars that carry the rest, for both the full and the
+   * incremental AMT writer. [[AMTNonContentSidecarWriter]] owns the whole write policy, including
+   * that only tables with [[AdaptiveMetadataTableFeature]] write non-content sidecars.
+   *
+   * @param postCommitProtocol               the protocol of the table at `contentRootVersion`.
+   * @param contentRootVersionSetTxns        every live set transaction at `contentRootVersion`.
+   * @param contentRootVersionDomainMetadata every live domain at `contentRootVersion`.
+   */
+  private[amt] def writeNonContentSidecarsIfNeeded(
+      spark: SparkSession,
+      deltaLog: DeltaLog,
+      postCommitProtocol: Protocol,
+      contentRootVersion: Long,
+      contentRootVersionSetTxns: Seq[SetTransaction],
+      contentRootVersionDomainMetadata: Seq[DomainMetadata],
+      reusePlan: AMTNonContentSidecarReusePlan = AMTNonContentSidecarReusePlan.none)
+      : AMTNonContentWriteResult = {
+    AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
+      spark = spark,
+      deltaLog = deltaLog,
+      protocol = postCommitProtocol,
+      writeVersion = contentRootVersion,
+      txns = contentRootVersionSetTxns,
+      domainMetadata = contentRootVersionDomainMetadata,
+      reusePlan = reusePlan)
+  }
+
+  private[amt] case class TimedNonContentWrite(
+      nonContent: AMTNonContentWriteResult, writeDurationMs: Long)
+
+  /**
+   * The threads that read and write the non-content sidecars of AMT manifest commits: they write
+   * the new sidecars while the committing threads write the content manifest trees (see
+   * [[withNonContentSidecarWrite]]), and incremental writes read the old sidecars on them while
+   * the committing threads read the old AMT roots (see `IncrementalAMTWriter`). A commit uses at
+   * most one of them at a time (its sidecar read ends before its sidecar write starts); when all
+   * are busy, a commit reads or writes its sidecars on the committing thread.
+   */
+  private[amt] lazy val nonContentSidecarPool = {
+    DeltaThreadPool("delta-amt-sidecar", 8)
+  }
+
+  /**
+   * Runs `writeContentTree`, which writes the content manifest tree of a manifest commit at
+   * `writeVersion`, and the non-content sidecar write of that commit (see
+   * [[writeNonContentSidecarsIfNeeded]]), and returns both results.
+   *
+   * Based on the Spark confs, both writes are done in parallel. A commit that writes no new
+   * sidecar (every kind stays inline or is reused), or that finds every thread of the sidecar
+   * pool busy, does both on the committing thread.
+   */
+  private[amt] def withNonContentSidecarWrite[T](
+      spark: SparkSession,
+      deltaLog: DeltaLog,
+      postCommitProtocol: Protocol,
+      writeVersion: Long,
+      txns: Seq[SetTransaction],
+      domainMetadata: Seq[DomainMetadata],
+      reusePlan: AMTNonContentSidecarReusePlan = AMTNonContentSidecarReusePlan.none)(
+      writeContentTree: => T): (T, TimedNonContentWrite) = {
+    def writeNonContent(): TimedNonContentWrite = {
+      val startNanos = System.nanoTime()
+      val nonContent = writeNonContentSidecarsIfNeeded(
+        spark = spark,
+        deltaLog = deltaLog,
+        postCommitProtocol = postCommitProtocol,
+        contentRootVersion = writeVersion,
+        contentRootVersionSetTxns = txns,
+        contentRootVersionDomainMetadata = domainMetadata,
+        reusePlan = reusePlan)
+      TimedNonContentWrite(nonContent, NANOSECONDS.toMillis(System.nanoTime() - startNanos))
+    }
+    def writeTree(): T = {
+      writeContentTree
+    }
+    val conf = spark.sessionState.conf
+    // Without a new sidecar to write, the non-content write runs no Spark job, so it does not
+    // need a pool thread.
+    val writeNonContentMetadataInParallel =
+      conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_PARALLEL_WRITE_ENABLED) &&
+      AMTNonContentSidecarWriter.writesAnySidecar(
+        spark, postCommitProtocol, txns, domainMetadata, reusePlan) &&
+      hasFreeNonContentSidecarWriteThread(deltaLog, writeVersion)
+    if (writeNonContentMetadataInParallel) {
+      // The future returns a non-fatal failure instead of throwing it: a failed
+      // NonFateSharingFuture runs its function again on the waiting thread, and a failed sidecar
+      // write must fail the commit with its own error instead of being written a second time.
+      val pendingNonContent = spark.withActive {
+        nonContentSidecarPool.submitNonFateSharing { _ => Try(writeNonContent()) }
+      }
+      def awaitNonContent(): Try[TimedNonContentWrite] =
+        pendingNonContent.get(Duration.Inf)
+      val treeResult = try writeTree() catch {
+        case NonFatal(treeError) =>
+          awaitNonContent().failed.foreach(treeError.addSuppressed)
+          throw treeError
+      }
+      (treeResult, awaitNonContent().get)
+    } else {
+      val treeResult = writeTree()
+      (treeResult, writeNonContent())
+    }
+  }
+
+  /**
+   * Whether the sidecar pool has a free thread for the non-content sidecar write of AMT
+   * version `writeVersion`. When it does not, the write would wait in the queue behind other
+   * commits, so it runs on the committing thread instead, as other Delta thread pool users do
+   * when their pool is full.
+   */
+  private def hasFreeNonContentSidecarWriteThread(
+      deltaLog: DeltaLog, writeVersion: Long): Boolean = {
+    val pool = nonContentSidecarPool
+    val hasFreeThread = pool.getActiveCount < pool.getMaximumPoolSize
+    if (!hasFreeThread) {
+      logInfo(log"The sidecar thread pool is full, so the non-content sidecars of AMT " +
+        log"version ${MDC(DeltaLogKeys.VERSION, writeVersion)} of " +
+        log"${MDC(DeltaLogKeys.PATH, deltaLog.logPath)} are written on the committing thread.")
+      recordDeltaEvent(
+        deltaLog,
+        opType = AMTUsageLogs.NON_CONTENT_SIDECAR_WRITE_POOL_FULL,
+        data = Map("version" -> writeVersion))
+    }
+    hasFreeThread
   }
 
   // The ContentRoot of the AMT tree `snapshot` is already backed by, if any. Used to carry forward
@@ -226,7 +388,7 @@ object AMTWriteHelper extends DeltaLogging {
           numRootEntries = onlyLeaf.record_count)
         AMTClusteredWriteResult(
           contentRoot,
-          rootInfo = new AMTRootInfo(leaves = Seq.empty, cachedRows = None),
+          rootInfo = new AMTRootInfo(leaves = Seq.empty, cachedRootRows = None),
           numRootLiveDataEntries = onlyLeaf.manifest_info.liveFilesCount.toLong,
           numRootTombstoneDataEntries = onlyLeaf.manifest_info.tombstoneFilesCount.toLong)
       case _ =>
@@ -236,7 +398,6 @@ object AMTWriteHelper extends DeltaLogging {
           fs = fs,
           hadoopConf = hadoopConf,
           tableRoot = tableRoot,
-          metadataDir = metadataDir,
           metadata = metadata,
           protocol = protocol,
           rows = leafEntries.map(_.wrap),
@@ -251,7 +412,7 @@ object AMTWriteHelper extends DeltaLogging {
           numRootEntries = leafEntries.size.toLong)
         AMTClusteredWriteResult(
           contentRoot,
-          rootInfo = new AMTRootInfo(leafEntries, writtenRoot.cachedRows),
+          rootInfo = new AMTRootInfo(leafEntries, writtenRoot.cachedRootRows),
           numRootLiveDataEntries = 0L,
           numRootTombstoneDataEntries = 0L)
     }
@@ -401,31 +562,31 @@ object AMTWriteHelper extends DeltaLogging {
     Math.addExact(highWaterMark.getOrElse(RowId.MISSING_HIGH_WATER_MARK), 1L)
 
   /**
-   * Tallies a freshly written leaf's entries into per-status file and row counts in a single pass,
-   * then builds its `(Tracking, ManifestInfo)`. Each entry contributes one file and its physical
-   * `record_count` rows to the count group for its tracking status (ADDED, EXISTING, DELETED,
+   * Tallies a new leaf's typed and encoded entries without decoding partition values or content
+   * statistics, then builds its `(Tracking, ManifestInfo)`. Each entry contributes one
+   * file and its physical `record_count` rows to its status group (ADDED, EXISTING, DELETED,
    * REPLACED, or MODIFIED). It also computes the minimum effective data sequence number over live
    * entries (ADDED, EXISTING, and MODIFIED), starting from the content tree version. A missing
    * sequence number or a leaf with no live entries therefore uses the current snapshot sequence.
    */
   private[amt] def addedTrackingForLeaf(
+      newLeafTracking: NewLeafTracking,
       entries: Seq[DataEntry],
-      newLeafTracking: NewLeafTracking): (Tracking, ManifestInfo) = {
-    // Accumulate per-status file and row counts in a single pass. Plain Long accumulators avoid
-    // allocating an intermediate object per entry.
+      encodedEntries: Option[AMTRows] = None): (Tracking, ManifestInfo) = {
     var addedFiles, existingFiles, deletedFiles, replacedFiles, modifiedFiles = 0
     var addedRows, existingRows, deletedRows, replacedRows, modifiedRows = 0L
     var minSequenceNumber = newLeafTracking.contentTreeVersion
-    entries.foreach { entry =>
-      val rows = entry.record_count
-      require(entry.tracking.first_row_id.isDefined,
-        s"Cannot write AMT leaf entry without a materialized first_row_id: ${entry.location}.")
-      if (Tracking.Status.liveEntryStatuses.contains(entry.tracking.status)) {
-        entry.tracking.sequence_number.foreach { currentEntrySequenceNumber =>
+    def accumulateLeafTracking(location: String, rows: Long, tracking: Tracking): Unit = {
+      if (tracking.first_row_id.isEmpty) {
+        throw SparkException.internalError(
+          s"Cannot write AMT leaf entry without a materialized first_row_id: $location.")
+      }
+      if (Tracking.Status.liveEntryStatuses.contains(tracking.status)) {
+        tracking.sequence_number.foreach { currentEntrySequenceNumber =>
           minSequenceNumber = Math.min(minSequenceNumber, currentEntrySequenceNumber)
         }
       }
-      entry.tracking.status match {
+      tracking.status match {
         case Tracking.Status.Added =>
           addedFiles += 1
           addedRows += rows
@@ -448,6 +609,17 @@ object AMTWriteHelper extends DeltaLogging {
             message = s"Unexpected leaf entry tracking status: $other.",
             data = Map("unknownStatus" -> other))
       }
+    }
+    encodedEntries.foreach { encoded =>
+      val deserialize = encoderFor(entryTrackingInputEncoder.get)
+        .resolveAndBind(toAttributes(encoded.schema)).createDeserializer()
+      encoded.rows.foreach { row =>
+        val entry = deserialize(row)
+        accumulateLeafTracking(entry.location, entry.record_count, entry.tracking)
+      }
+    }
+    entries.foreach { entry =>
+      accumulateLeafTracking(entry.location, entry.record_count, entry.tracking)
     }
     addedTrackingForLeaf(
       addedFileAndRowCount = FileRowCount(addedFiles, addedRows),
@@ -590,50 +762,59 @@ object AMTWriteHelper extends DeltaLogging {
       metadataDir: Path,
       metadata: Metadata,
       protocol: Protocol,
+      newLeafTracking: NewLeafTracking,
       entries: Seq[DataEntry],
-      newLeafTracking: NewLeafTracking): DataManifestEntry = {
+      encodedEntries: Option[AMTRows] = None): DataManifestEntry = {
+    // Validate row IDs and summarize statuses before creating the leaf file.
+    val (tracking, manifestInfo) =
+      addedTrackingForLeaf(newLeafTracking, entries, encodedEntries)
     val leafFile = FileNames.newAMTLeafManifestFile(metadataDir)
-    writeAMTParquet(spark, hadoopConf, leafFile, metadata, protocol, entries.map(_.wrap))
+    writeAMTParquet(
+      spark, hadoopConf, leafFile, metadata, protocol, entries.map(_.wrap),
+      encodedRows = encodedEntries.map { encoded =>
+        DataFrameUtils.ofRows(spark, LocalRelation(toAttributes(encoded.schema), encoded.rows))
+      })
     val fileStatus = fs.getFileStatus(leafFile)
     // A freshly written leaf is always ADDED -- even one holding only tombstones, whose
     // manifest_info still counts the DELETED / REPLACED entries and their rows.
-    val (tracking, manifestInfo) = addedTrackingForLeaf(entries, newLeafTracking)
     DataManifestEntry(
       location = AMTUtils.relativizeLocation(tableRoot.toString, leafFile.toString),
       file_format = AMTSingleAction.FileFormatParquet,
       tracking = tracking,
       // Number of content entries the referenced leaf manifest holds.
-      record_count = entries.size.toLong,
+      record_count = manifestInfo.totalFilesCount,
       file_size_in_bytes = fileStatus.getLen,
       manifest_info = manifestInfo)
   }
 
   /**
    * Writes the root parquet file from a pre-built row set. The rows may be `DATA_MANIFEST` leaf
-   * pointers, root-resident `DATA` entries, or both. Retains the persisted rows when the root is
-   * below the cache threshold, so the post-commit provider can reuse them.
+   * pointers, root-resident `DATA` entries, or both. Below the cache threshold, caches all
+   * persisted root rows for the post-commit provider.
    */
   private[amt] def writeRoot(
       spark: SparkSession,
       fs: FileSystem,
       hadoopConf: Configuration,
       tableRoot: Path,
-      metadataDir: Path,
       metadata: Metadata,
       protocol: Protocol,
       rows: Seq[AMTSingleAction],
-      version: Long): WrittenRoot = {
-    val rootFile = FileNames.newAMTRootManifestFile(metadataDir)
-    val cachedRows = writeAMTParquet(
+      version: Long,
+      encodedRows: Option[DataFrame] = None,
+      numEncodedRows: Int = 0): WrittenRoot = {
+    val rootFile = FileNames.newAMTRootManifestFile(FileNames.amtMetadataDirPath(tableRoot))
+    val cachedRootRows = writeAMTParquet(
       spark, hadoopConf, rootFile, metadata, protocol, rows,
-      cacheRows = AMTUtils.shouldCacheRootRows(spark, rows.size.toLong))
+      encodedRows = encodedRows,
+      cacheRows = AMTUtils.shouldCacheRootRows(spark, rows.size.toLong + numEncodedRows))
     val status = fs.getFileStatus(rootFile)
     WrittenRoot(
       contentRoot = ContentRoot(
         path = AMTUtils.relativizeLocation(tableRoot.toString, rootFile.toString),
         sizeInBytes = status.getLen,
         version = version),
-      cachedRows = cachedRows)
+      cachedRootRows = cachedRootRows)
   }
 
   // Returns a copy of a carried-forward leaf's ManifestInfo with `mdv` recorded as its Manifest
@@ -664,7 +845,9 @@ object AMTWriteHelper extends DeltaLogging {
       dv = None)
 
   /**
-   * Writes a sequence of AMTSingleActions to a Parquet file.
+   * Writes a sequence of AMTSingleActions to a Parquet file. The driver evaluates the persisted
+   * rows and writes them itself, or writes them in a single-task Spark job when
+   * `spark.databricks.delta.amt.writeManifestsOnDriver.enabled` is false.
    */
   private[amt] def writeAMTParquet(
       spark: SparkSession,
@@ -673,37 +856,128 @@ object AMTWriteHelper extends DeltaLogging {
       metadata: Metadata,
       protocol: Protocol,
       rows: Seq[AMTSingleAction],
-      cacheRows: Boolean = false): Option[(StructType, Seq[InternalRow])] = {
+      encodedRows: Option[DataFrame] = None,
+      cacheRows: Boolean = false): Option[AMTRows] = {
     import org.apache.spark.sql.delta.implicits._
     val withPartition = AMTPartitionValues.forWrite(
       spark.createDataset(rows).toDF(), metadata.partitionSchema)
-    val df = AMTContentStats.forWrite(withPartition, metadata, protocol)
+    val encoded = AMTContentStats.forWrite(withPartition, metadata, protocol)
+    val df = encodedRows.map(encoded.unionByName(_)).getOrElse(encoded)
     val persistedSchema = AMTSingleAction.persistedSchema(metadata, protocol)
-    val (dfToWrite, cachedRows) = if (cacheRows) {
-      val converted = AMTUtils.convertToLocalRelationFully(df.queryExecution.analyzed)
-      deltaAssert(
-        converted.isInstanceOf[LocalRelation],
-        name = "amtRootRowsMustFoldToLocalRelation",
-        msg = s"AMT root rows did not fold to a LocalRelation:\n${converted.treeString}")
-      converted match {
-        case local: LocalRelation =>
-          val toUnsafe = UnsafeProjection.create(local.schema)
-          val copiedRows = local.data.map(row => toUnsafe(row).copy())
-          val copiedLocal = LocalRelation(local.output, copiedRows)
-          (DataFrameUtils.ofRows(spark, copiedLocal), Some(persistedSchema -> copiedRows))
-        case _ => (df, None)
-      }
-    } else {
-      (df, None)
+    val onDriver = spark.sessionState.conf.getConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER)
+    // A driver write and the root cache need the persisted rows on the driver.
+    val localOpt =
+      if (onDriver || cacheRows) persistedLocalRelation(df, copyRows = cacheRows) else None
+    localOpt match {
+      case Some(local) if onDriver =>
+        writeParquetOnDriver(
+          spark, hadoopConf, finalPath, persistedSchema, () => local.data.iterator)
+      case _ =>
+        Checkpoints.writeAtomicCheckpointParquetFile(
+          spark = spark,
+          df = localOpt.map(DataFrameUtils.ofRows(spark, _)).getOrElse(df),
+          finalPath = finalPath,
+          hadoopConf = hadoopConf,
+          useRename = false,
+          outputSchema = Some(persistedSchema),
+          format = new AMTParquetFileFormat)
     }
-    Checkpoints.writeAtomicCheckpointParquetFile(
-      spark = spark,
-      df = dfToWrite,
-      finalPath = finalPath,
-      hadoopConf = hadoopConf,
-      useRename = false,
-      outputSchema = Some(persistedSchema),
-      format = new AMTParquetFileFormat)
-    cachedRows
+    if (cacheRows) localOpt.map(local => AMTRows(local.data, persistedSchema)) else None
+  }
+
+  /**
+   * The persisted rows of `df`, evaluated on the driver, or None if its plan does not fold to a
+   * `LocalRelation`. With `copyRows`, each row is an `UnsafeRow` copy, which the root cache keeps.
+   */
+  private def persistedLocalRelation(df: DataFrame, copyRows: Boolean): Option[LocalRelation] = {
+    val converted = AMTUtils.convertToLocalRelationFully(df.queryExecution.analyzed)
+    deltaAssert(
+      converted.isInstanceOf[LocalRelation],
+      name = "amtManifestRowsMustFoldToLocalRelation",
+      msg = s"AMT manifest rows did not fold to a LocalRelation:\n${converted.treeString}")
+    converted match {
+      case local: LocalRelation if copyRows =>
+        val toUnsafe = UnsafeProjection.create(local.schema)
+        Some(LocalRelation(local.output, local.data.map(row => toUnsafe(row).copy())))
+      case local: LocalRelation => Some(local)
+      case _ => None
+    }
+  }
+
+  /** How many times a driver manifest write is attempted when it fails with an I/O error. */
+  private val MAX_DRIVER_WRITE_ATTEMPTS = 3
+
+  /**
+   * Whether `e` is an interrupt, which ends a driver manifest write. A `SocketTimeoutException` is
+   * an `InterruptedIOException`, but not an interrupt.
+   */
+  private def isInterrupt(e: Throwable): Boolean = e match {
+    case _: SocketTimeoutException => false
+    case _: InterruptedIOException | _: InterruptedException => true
+    case _ => false
+  }
+
+  /**
+   * Writes the rows to `path` with the Parquet writer of `AMTParquetFileFormat`. An I/O error is
+   * retried with a new writer and the rows from the start. `path` is unique and no commit refers to
+   * it yet, so a failed attempt closes and deletes its file.
+   */
+  private def writeParquetOnDriver(
+      spark: SparkSession,
+      hadoopConf: Configuration,
+      path: Path,
+      schema: StructType,
+      rows: () => Iterator[InternalRow]): Unit = {
+    val job = Job.getInstance(hadoopConf)
+    val factory = new AMTParquetFileFormat().prepareWrite(spark, job, Map.empty, schema)
+    val jobTrackerId = s"amt-${UUID.randomUUID()}"
+    var attempt = 0
+    var firstFailure: Option[IOException] = None
+    var written = false
+    while (!written) {
+      val attemptId = new TaskAttemptID(jobTrackerId, 0, TaskType.REDUCE, 0, attempt)
+      val conf = new JobConf(job.getConfiguration)
+      conf.set("mapreduce.job.id", attemptId.getJobID.toString)
+      conf.set("mapreduce.task.id", attemptId.getTaskID.toString)
+      conf.set("mapreduce.task.attempt.id", attemptId.toString)
+      conf.setBoolean("mapreduce.task.ismap", false)
+      conf.setInt("mapreduce.task.partition", 0)
+      val context = new TaskAttemptContextImpl(conf, attemptId)
+      var writerOpt: Option[OutputWriter] = None
+      try {
+        // Every storage call, including getting the file system, is inside the attempt.
+        val writer = factory.newInstance(path.toString, schema, context)
+        writerOpt = Some(writer)
+        rows().foreach(writer.write)
+        writer.close()
+        written = true
+      } catch {
+        case t: Throwable =>
+          def cleanUp(step: => Unit): Unit = try step catch {
+            case e: Throwable => if (e ne t) t.addSuppressed(e)
+          }
+          // Parquet's memory manager holds a writer and its buffers until the writer closes. A
+          // writer that Parquet aborted uploads nothing on close; any other uploads a partial file,
+          // which the delete removes.
+          writerOpt.foreach(writer => cleanUp(writer.close()))
+          cleanUp(path.getFileSystem(hadoopConf).delete(path, false))
+          // Hadoop clears the thread's interrupt flag when it throws an `InterruptedIOException`,
+          // so the cleanup's failures are checked for an interrupt too.
+          val interrupted = Thread.currentThread().isInterrupted ||
+            (t +: t.getSuppressed.toSeq).exists(isInterrupt)
+          t match {
+            case e: IOException if !interrupted =>
+              // A failed delete can make later creates fail with a different I/O error.
+              val originalFailure = firstFailure.getOrElse(e)
+              if (originalFailure ne e) originalFailure.addSuppressed(e)
+              firstFailure = Some(originalFailure)
+              if (attempt + 1 >= MAX_DRIVER_WRITE_ATTEMPTS) throw originalFailure
+              logWarning(log"Retrying the write of AMT manifest ${MDC(DeltaLogKeys.PATH, path)} " +
+                log"after attempt ${MDC(DeltaLogKeys.ATTEMPT, attempt)} failed.", t)
+              attempt += 1
+            case _ => throw t
+          }
+      }
+    }
   }
 }

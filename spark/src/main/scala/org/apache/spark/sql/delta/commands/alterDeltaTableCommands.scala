@@ -579,14 +579,17 @@ case class AlterTableDropFeatureDeltaCommand(
   private def dependentFeatureCheck(
       removableFeature: TableFeature,
       protocol: Protocol): Unit = {
-    val dependentFeatures = TableFeature.getDependentFeatures(removableFeature)
-    if (dependentFeatures.nonEmpty) {
-      val dependentFeaturesInProtocol = dependentFeatures.filter(protocol.isFeatureSupported)
-      if (dependentFeaturesInProtocol.nonEmpty) {
-        val dependentFeatureNames = dependentFeaturesInProtocol.map(_.name)
-        throw DeltaErrors.dropTableFeatureFailedBecauseOfDependentFeatures(
-          removableFeature.name, dependentFeatureNames.toSeq)
-      }
+    // Look in the table's protocol. `TableFeature.getDependentFeatures` uses the list of known
+    // features, which depends on the confs set when that list was built, for example the Iceberg
+    // native V4 preview.
+    val dependentFeaturesInProtocol =
+      (protocol.readerAndWriterFeatureNames.flatMap(TableFeature.featureNameToFeature) ++
+        protocol.implicitlySupportedFeatures)
+        .filter(_.requiredFeatures.contains(removableFeature))
+    if (dependentFeaturesInProtocol.nonEmpty) {
+      val dependentFeatureNames = dependentFeaturesInProtocol.map(_.name)
+      throw DeltaErrors.dropTableFeatureFailedBecauseOfDependentFeatures(
+        removableFeature.name, dependentFeatureNames.toSeq)
     }
   }
 }

@@ -28,8 +28,8 @@ import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, ReplaceExpressions, ReplaceUpdateFieldsExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Union}
 
 /**
  * Path helpers for AMT (Adaptive Metadata Tree) manifest files.
@@ -88,6 +88,13 @@ object AMTUtils extends DeltaLogging {
     else if (amtEnabled(metadata, protocol, isPreviewCompatible = true)) AMTEnabled
     else Downgrading
 
+  /** The lastManifestCommit that a commit carries: none once the commit removes AMT. */
+  def carriedLastManifestCommit(
+      snapshot: Snapshot,
+      protocol: Protocol): Option[LastManifestCommit] =
+    if (amtSupported(protocol, isPreviewCompatible = true)) snapshot.lastManifestCommitOpt
+    else None
+
   /**
    * Only CREATE, the upgrade (ALTER TABLE SET TBLPROPERTIES) and DROP FEATURE may change the AMT
    * state. Another commit, for example REPLACE or CLONE, would skip the checks of the upgrade or
@@ -124,6 +131,13 @@ object AMTUtils extends DeltaLogging {
    */
   def amtEnabled(snapshot: SnapshotDescriptor, isPreviewCompatible: Boolean): Boolean =
     amtEnabled(snapshot.metadata, snapshot.protocol, isPreviewCompatible)
+
+  /**
+   * Whether `snapshot` starts from an AMT tree. A snapshot loaded from storage holds a
+   * [[LazyCompleteAMTCheckpointProvider]], so this matches the trait of every tree provider.
+   */
+  def startsFromTree(snapshot: Snapshot): Boolean =
+    snapshot.checkpointProvider.isInstanceOf[AMTCheckpointProviderBase]
 
   /**
    * Whether `amtCheckpointOpt` holds a ROOT-ONLY tree (no leaf manifests). A root-only tree keeps
@@ -397,9 +411,18 @@ object AMTUtils extends DeltaLogging {
    * Applies [[ConvertToLocalRelation]] until the plan stops changing. When the rule visits the plan
    * top-down, one application folds only the `Project` directly above the `LocalRelation`.
    */
+  private[amt] def convertToLocalRelationFully(plan: LogicalPlan): LogicalPlan =
+    // Only the optimizer evaluates `RuntimeReplaceable` expressions such as `to_json`.
+    foldLocally(ReplaceExpressions(ReplaceUpdateFieldsExpression(plan)))
+
   @tailrec
-  private[amt] def convertToLocalRelationFully(plan: LogicalPlan): LogicalPlan = {
-    val converted = ConvertToLocalRelation(plan)
-    if (converted.fastEquals(plan)) plan else convertToLocalRelationFully(converted)
+  private def foldLocally(plan: LogicalPlan): LogicalPlan = {
+    val converted = ConvertToLocalRelation(plan).transformUp {
+      // `ConvertToLocalRelation` does not fold a positional `Union` of `LocalRelation`s.
+      case u: Union if !u.byName && !u.allowMissingCol &&
+          u.children.forall(_.isInstanceOf[LocalRelation]) =>
+        LocalRelation(u.output, u.children.flatMap(_.asInstanceOf[LocalRelation].data))
+    }
+    if (converted.fastEquals(plan)) plan else foldLocally(converted)
   }
 }

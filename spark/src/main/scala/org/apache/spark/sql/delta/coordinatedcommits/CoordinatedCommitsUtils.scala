@@ -22,7 +22,7 @@ import java.util.Optional
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
-import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, CatalogManagedTableFeature, CheckpointPolicy, CoordinatedCommitsTableFeature, DeletionVectorsTableFeature, DeltaConfig, DeltaConfigs, DeltaErrors, DeltaIllegalArgumentException, DeltaLog, NameMapping, OptimisticTransaction, RowTrackingFeature, Snapshot, SnapshotDescriptor, TableFeature, V2CheckpointTableFeature}
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, CatalogManagedTableFeature, CheckpointPolicy, DeletionVectorsTableFeature, DeltaConfig, DeltaConfigs, DeltaErrors, DeltaIllegalArgumentException, DeltaLog, NameMapping, OptimisticTransaction, RowTrackingFeature, Snapshot, SnapshotDescriptor, TableFeature, V2CheckpointTableFeature}
 import org.apache.spark.sql.delta.actions.{Metadata, Protocol, TableFeatureProtocolUtils}
 import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.commands.CloneTableCommand
@@ -261,6 +261,13 @@ object CatalogManagedTableUtils extends DeltaLogging {
    * The main ICT table properties used as dependencies for Catalog-Managed enabled table.
    */
   val ICT_TABLE_PROPERTY_KEYS: Seq[String] = ICT_TABLE_PROPERTY_CONFS.map(_.key)
+
+  /**
+   * Extracts the ICT configurations from the provided properties.
+   */
+  def getExplicitICTConfigurations(properties: Map[String, String]): Map[String, String] = {
+    properties.filter { case (k, _) => ICT_TABLE_PROPERTY_KEYS.contains(k) }
+  }
 
   /**
    * Verifies that the property keys do not contain any ICT dependencies for Catalog-Managed.
@@ -686,11 +693,8 @@ object CoordinatedCommitsUtils extends DeltaLogging {
       spark: SparkSession,
       deltaLog: DeltaLog, // Used for logging
       metadata: Metadata,
-      protocol: Protocol,
       failIfImplUnavailable: Boolean): Option[CommitCoordinatorClient] = {
     metadata.coordinatedCommitsCoordinatorName.flatMap { commitCoordinatorStr =>
-      assert(protocol.isFeatureSupported(CoordinatedCommitsTableFeature),
-        "coordinated commits table feature is not supported")
       val coordinatorConf = metadata.coordinatedCommitsCoordinatorConf
       val coordinatorOpt = CommitCoordinatorProvider.getCommitCoordinatorClientOpt(
         commitCoordinatorStr, coordinatorConf, spark)
@@ -729,7 +733,6 @@ object CoordinatedCommitsUtils extends DeltaLogging {
       spark,
       deltaLog,
       snapshotDescriptor.metadata,
-      snapshotDescriptor.protocol,
       failIfImplUnavailable).map {
       commitCoordinator =>
         TableCommitCoordinatorClient(
@@ -739,13 +742,6 @@ object CoordinatedCommitsUtils extends DeltaLogging {
           snapshotDescriptor.deltaLog.newDeltaHadoopConf(),
           snapshotDescriptor.deltaLog.store
         )
-    }
-  }
-
-  def getCoordinatedCommitsConfs(metadata: Metadata): (Option[String], Map[String, String]) = {
-    metadata.coordinatedCommitsCoordinatorName match {
-      case Some(name) => (Some(name), metadata.coordinatedCommitsCoordinatorConf)
-      case None => (None, Map.empty)
     }
   }
 
@@ -768,13 +764,6 @@ object CoordinatedCommitsUtils extends DeltaLogging {
    * The main ICT table properties used as dependencies for Coordinated Commits.
    */
   val ICT_TABLE_PROPERTY_KEYS: Seq[String] = ICT_TABLE_PROPERTY_CONFS.map(_.key)
-
-  /**
-   * Returns true if any CoordinatedCommits-related table properties is present in the metadata.
-   */
-  def tablePropertiesPresent(metadata: Metadata): Boolean = {
-    TABLE_PROPERTY_KEYS.exists(metadata.configuration.contains)
-  }
 
   /**
    * Returns true if the snapshot is backed by unbackfilled commits.
@@ -857,13 +846,6 @@ object CoordinatedCommitsUtils extends DeltaLogging {
   def getExplicitCCConfigurations(
       properties: Map[String, String]): Map[String, String] = {
     properties.filter { case (k, _) => TABLE_PROPERTY_KEYS.contains(k) }
-  }
-
-  /**
-   * Extracts the ICT configurations from the provided properties.
-   */
-  def getExplicitICTConfigurations(properties: Map[String, String]): Map[String, String] = {
-    properties.filter { case (k, _) => ICT_TABLE_PROPERTY_KEYS.contains(k) }
   }
 
   /**

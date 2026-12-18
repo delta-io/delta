@@ -29,24 +29,23 @@ import com.github.luben.zstd.Zstd
 import org.apache.spark.sql.SparkSession
 
 /**
- * Encodes/decodes AMT bitmap and key-metadata bytes into/from JSON strings with Z85 encoding.
+ * Encodes AMT bitmap and key-metadata bytes as versioned JSON strings and decodes them.
  *
- * The full payload (array of bytes) through the Z85 round-trip is a self-describing envelope.
- * The envelope looks like the following:
- *   [format version][format-specific header][actual payload][padded zeros]
- *    - format version: an unsigned byte that identifies the format version
- *    - format-specific header: a header that describes the metadata of the actual payload, e.g.,
- *                              length, compressed or not, etc. Header's length is format-specific.
- *    - actual payload: the actual bytes of the bitmap/key-metadata, maybe compressed.
- *    - padded zeros: zero bytes (0x00) padded to make the envelope a multiple of 4 bytes.
+ * JSON string: [decimal format version]:[encoded envelope]
+ *  - The text prefix selects the encoding, envelope layout and compression format.
+ *  - The colon separates the version from the envelope and cannot occur in legacy Base64.
+ *  - Readers strip the prefix before decoding the envelope. Missing or unsupported prefixes
+ *    return [[MalformedInput]].
  *
- * The first byte denotes the format version, which determines header layout and compression format.
- * Unsupported versions return [[MalformedInput]].
- *
- * Z85 encodes the entire envelope, plus 0~3 zero bytes padded at the end for alignment, so that the
- * envelope becomes a multiple of 4 bytes. This is required by the Z85 encoding algorithm.
+ * See [[ConstantsForFormatVersion1]] for the version 1 envelope.
  */
 private[delta] object AMTBinaryJsonCodec {
+
+  /** Update this when adding support for a new envelope format version. */
+  val MAX_SUPPORTED_FORMAT_VERSION = 1
+
+  /** Disables compression when serialization has no SparkSession. */
+  val DEFAULT_COMPRESSION_POLICY: String = AMTBinaryJsonCompressionPolicy.DISABLED
 
   /** A payload exceeds its signed length header's capacity under the configured policy. */
   case class PayloadTooLarge(storedLength: Int, maxStoredLength: Int)
@@ -56,59 +55,65 @@ private[delta] object AMTBinaryJsonCodec {
   /** Envelope validation or an underlying decoder rejected the input. */
   case class MalformedInput(reason: String) extends DecodeError
 
-  /** The size of the format version header. */
-  private[amt] val FORMAT_VERSION_HEADER_SIZE = 1
-
   /**
    * Encodes original bytes using the session's format version and compression policy.
    *
-   * @return the Z85-encoded string, or a [[PayloadTooLarge]] signaling an encoding failure due to
+   * @return the versioned string, or a [[PayloadTooLarge]] signaling an encoding failure due to
    *         payload size limits according to the session's configured format.
    */
   def encode(spark: SparkSession, originalBytes: Array[Byte]): Either[PayloadTooLarge, String] = {
-    spark.conf.get(DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION) match {
-      case 1 => encodeFormatVersion1(spark, originalBytes)
+    encode(
+      originalBytes,
+      formatVersion = spark.conf.get(DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION),
+      compressionPolicy = spark.conf.get(DeltaSQLConf.AMT_BINARY_JSON_COMPRESSION_POLICY))
+  }
+
+  /** Encodes without a session, defaulting to the latest format with compression disabled. */
+  def encode(
+      originalBytes: Array[Byte],
+      formatVersion: Int = MAX_SUPPORTED_FORMAT_VERSION,
+      compressionPolicy: String = DEFAULT_COMPRESSION_POLICY): Either[PayloadTooLarge, String] = {
+    require(AMTBinaryJsonCompressionPolicy.VALUES.contains(compressionPolicy),
+      s"Unsupported AMT binary JSON compression policy: $compressionPolicy")
+    val prefix = versionPrefix(formatVersion)
+    val encodedEnvelope = formatVersion match {
+      case 1 => encodeFormatVersion1(originalBytes, compressionPolicy)
       case version =>
         throw new IllegalArgumentException(s"Unsupported AMT binary JSON format version: $version")
     }
+    encodedEnvelope.map(prefix + _)
   }
 
+  private def versionPrefix(formatVersion: Int): String = s"$formatVersion:"
+
   /**
-   * Header layout and stored-payload limits for format version 1.
+   * Format version 1: "1:" + Z85([signed length][stored payload][zero padding]).
    *
-   * Header layout: [payload length]
-   *  - Header size: 2 bytes.
-   *  - Header characteristics: signed, big-endian.
-   *  - Sign: non-negative means the payload is raw; negative means the payload is compressed.
-   *  - Magnitude: the length of the actual payload being stored (raw or compressed), excluding
-   *               headers and padded zeros.
-   *  - Compression format: a single ZSTD frame with Frame Content Size present; the current
-   *                        writer uses level 1.
+   * Envelope before Z85 encoding:
+   *  - Signed length: a two-byte big-endian integer. Its magnitude counts only the stored
+   *    payload bytes, excluding the header and padding.
+   *  - Stored payload: a non-negative length denotes raw bytes. A negative length denotes
+   *    a single ZSTD frame with Frame Content Size present. The writer uses level 1.
+   *  - Zero padding: Z85 requires four-byte blocks, so the writer appends 0 to 3 zero bytes
+   *    to the header and payload. The length lets readers preserve trailing payload zeros.
    *
-   * Payload size limit: raw and compressed payloads can contain at most 32767 stored bytes.
-   * The length header value -32768 is invalid.
-   *
-   * The full envelope looks like the following:
-   *   [0x01: format version][non-negative short: payload length][raw payload][padded zeros]
-   * or
-   *   [0x01: format version][negative short: payload length][compressed payload][padded zeros]
+   * Raw and compressed payloads can contain at most 32767 stored bytes. A length of -32768
+   * is invalid. The text prefix is outside the envelope and does not affect padding.
    */
   private[amt] object ConstantsForFormatVersion1 {
+    val VERSION_PREFIX = versionPrefix(1)
     val PAYLOAD_LENGTH_HEADER_SIZE = java.lang.Short.BYTES // 2 bytes
-    val TOTAL_HEADER_SIZE = FORMAT_VERSION_HEADER_SIZE + PAYLOAD_LENGTH_HEADER_SIZE
     val MAX_PAYLOAD_BYTES = Short.MaxValue.toInt
-    val MAX_ENCODED_LENGTH = encodedLength(MAX_PAYLOAD_BYTES, TOTAL_HEADER_SIZE)
-    // Each five-character Z85 block decodes to four envelope bytes, including padding.
-    val MAX_PADDED_ENVELOPE_BYTES = (MAX_ENCODED_LENGTH / 5) * 4
+    val MAX_ENCODED_LENGTH = encodedLength(MAX_PAYLOAD_BYTES, PAYLOAD_LENGTH_HEADER_SIZE)
   }
 
   /**
-   * Encodes original bytes into a string using format version 1.
+   * Encodes the V1 envelope as Z85 without the version prefix.
    * See details in [[ConstantsForFormatVersion1]].
    */
   private def encodeFormatVersion1(
-      spark: SparkSession,
-      originalBytes: Array[Byte]): Either[PayloadTooLarge, String] = {
+      originalBytes: Array[Byte],
+      compressionPolicy: String): Either[PayloadTooLarge, String] = {
     import ConstantsForFormatVersion1._
 
     /** Frames the selected payload to store with the V1 header envelope and encodes it as Z85. */
@@ -119,11 +124,9 @@ private[delta] object AMTBinaryJsonCodec {
         return Left(PayloadTooLarge(payload.length, MAX_PAYLOAD_BYTES))
       }
       val envelope = ByteBuffer
-        .allocate(TOTAL_HEADER_SIZE + payload.length)
+        .allocate(PAYLOAD_LENGTH_HEADER_SIZE + payload.length)
         .order(ByteOrder.BIG_ENDIAN)
-      val formatVersionHeader = 1
       val signedLengthHeader = if (isCompressed) -payload.length else payload.length
-      envelope.put(formatVersionHeader.toByte)
       envelope.putShort(signedLengthHeader.toShort)
       envelope.put(payload)
       Right(Base85Codec.encodeBytes(envelope.array()))
@@ -133,7 +136,7 @@ private[delta] object AMTBinaryJsonCodec {
       return encodePayload(originalBytes, isCompressed = false)
     }
 
-    spark.conf.get(DeltaSQLConf.AMT_BINARY_JSON_COMPRESSION_POLICY) match {
+    compressionPolicy match {
       case AMTBinaryJsonCompressionPolicy.DISABLED =>
         encodePayload(originalBytes, isCompressed = false)
       case AMTBinaryJsonCompressionPolicy.IF_BENEFICIAL =>
@@ -141,8 +144,9 @@ private[delta] object AMTBinaryJsonCodec {
         // Compression is beneficial if the calculated encoded length of the compressed payload is
         // less than that of the original payload. If not, we store the raw payload instead to avoid
         // the overhead of decompressing during decoding.
-        val isCompressionBeneficial = encodedLength(compressedBytes.length, TOTAL_HEADER_SIZE) <
-          encodedLength(originalBytes.length, TOTAL_HEADER_SIZE)
+        val isCompressionBeneficial =
+          encodedLength(compressedBytes.length, PAYLOAD_LENGTH_HEADER_SIZE) <
+            encodedLength(originalBytes.length, PAYLOAD_LENGTH_HEADER_SIZE)
         if (isCompressionBeneficial) {
           encodePayload(compressedBytes, isCompressed = true)
         } else {
@@ -164,8 +168,7 @@ private[delta] object AMTBinaryJsonCodec {
   }
 
   /**
-   * Decodes the encoded string into an envelope of bytes, and uses the headers' information to
-   * extract the original bytes.
+   * Selects the decoder from the version prefix and passes it the encoded envelope.
    *
    * @return the original bytes, or a [[DecodeError]] signaling any decoding failure.
    */
@@ -174,33 +177,32 @@ private[delta] object AMTBinaryJsonCodec {
       return Left(MalformedInput("Invalid encoded string length"))
     }
 
-    val decodedEnvelope: Array[Byte] = try {
-      Base85Codec.decodeAlignedBytes(encoded)
-    } catch {
-      case NonFatal(_) => return Left(MalformedInput("Z85 decoding failure"))
-    }
-
-    val formatVersion = java.lang.Byte.toUnsignedInt(decodedEnvelope.head)
-    formatVersion match {
-      case 1 => decodeFormatVersion1(decodedEnvelope)
-      case _ => Left(MalformedInput(s"Unsupported envelope format version: $formatVersion"))
+    val version1Prefix = ConstantsForFormatVersion1.VERSION_PREFIX
+    if (encoded.startsWith(version1Prefix)) {
+      decodeFormatVersion1(encoded.substring(version1Prefix.length))
+    } else {
+      Left(MalformedInput("Missing or unsupported format version prefix"))
     }
   }
 
   /**
-   * Decodes the envelope of bytes into the original bytes using format version 1.
+   * Decodes a Z85 envelope without the version prefix.
    * See details in [[ConstantsForFormatVersion1]].
    */
   private def decodeFormatVersion1(
-      decodedEnvelope: Array[Byte]): Either[DecodeError, Array[Byte]] = {
+      encoded: String): Either[DecodeError, Array[Byte]] = {
     import ConstantsForFormatVersion1._
 
-    if (decodedEnvelope.length > MAX_PADDED_ENVELOPE_BYTES) {
-      return Left(MalformedInput("Invalid decoded envelope length"))
+    if (encoded.isEmpty || encoded.length > MAX_ENCODED_LENGTH) {
+      return Left(MalformedInput("Invalid encoded string length"))
     }
 
+    val decodedEnvelope = try {
+      Base85Codec.decodeAlignedBytes(encoded)
+    } catch {
+      case NonFatal(_) => return Left(MalformedInput("Z85 decoding failure"))
+    }
     val buffer = ByteBuffer.wrap(decodedEnvelope).order(ByteOrder.BIG_ENDIAN)
-    buffer.position(FORMAT_VERSION_HEADER_SIZE)
     val signedLengthHeader = buffer.getShort.toInt
     val isCompressed = signedLengthHeader < 0
     val payloadLengthFromHeader = math.abs(signedLengthHeader)
@@ -208,17 +210,17 @@ private[delta] object AMTBinaryJsonCodec {
       return Left(MalformedInput("Invalid stored payload length"))
     }
     val expectedDecodedEnvelopeLength =
-      decodedLength(encodedLength(payloadLengthFromHeader, TOTAL_HEADER_SIZE))
+      decodedLength(encodedLength(payloadLengthFromHeader, PAYLOAD_LENGTH_HEADER_SIZE))
     // [decoded envelope] = [header] + [payload] + [0~3 padded zeros]
-    assert(expectedDecodedEnvelopeLength >= TOTAL_HEADER_SIZE + payloadLengthFromHeader)
+    assert(expectedDecodedEnvelopeLength >= PAYLOAD_LENGTH_HEADER_SIZE + payloadLengthFromHeader)
     if (decodedEnvelope.length != expectedDecodedEnvelopeLength) {
       return Left(MalformedInput("Invalid decoded envelope length"))
     }
 
     val storedPayloadBytes = Arrays.copyOfRange(
       /* original = */ decodedEnvelope,
-      /* from = */ TOTAL_HEADER_SIZE,
-      /* to = */ TOTAL_HEADER_SIZE + payloadLengthFromHeader)
+      /* from = */ PAYLOAD_LENGTH_HEADER_SIZE,
+      /* to = */ PAYLOAD_LENGTH_HEADER_SIZE + payloadLengthFromHeader)
     if (!isCompressed) {
       return Right(storedPayloadBytes)
     }

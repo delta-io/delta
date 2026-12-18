@@ -45,17 +45,34 @@ import org.apache.spark.sql.types.StructType
 
 /**
  * Leaf pointers and optional cached root rows. The cached schema is
- * [[AMTSingleAction.persistedSchema]]. Rows contain DATA and DATA_MANIFEST entries as
- * [[InternalRow]]s, with partition and content_stats kept as typed structs when present.
+ * [[AMTSingleAction.persistedSchema]]. Rows contain DATA and DATA_MANIFEST entries, with partition
+ * and content_stats kept as typed structs when present.
  */
 private[delta] class AMTRootInfo(
     val leaves: Seq[DataManifestEntry],
-    private val cachedRows: Option[(StructType, Seq[InternalRow])]) {
-  def hasCachedRows: Boolean = cachedRows.isDefined
+    private val cachedRootRows: Option[AMTRows]) {
+  def hasCachedRootRows: Boolean = cachedRootRows.isDefined
+
+  def liveDataRows: Option[AMTRows] = cachedRootRows.map { cached =>
+    val contentTypeOrdinal = cached.schema.fieldIndex("content_type")
+    val trackingOrdinal = cached.schema.fieldIndex("tracking")
+    val trackingSchema = cached.schema("tracking").dataType.asInstanceOf[StructType]
+    val statusOrdinal = trackingSchema.fieldIndex("status")
+    val liveRows = cached.rows.filter { row =>
+      !row.isNullAt(contentTypeOrdinal) &&
+        row.getInt(contentTypeOrdinal) == AMTSingleAction.ContentType.Type.Data &&
+        !row.isNullAt(trackingOrdinal) && {
+          val tracking = row.getStruct(trackingOrdinal, trackingSchema.length)
+          !tracking.isNullAt(statusOrdinal) &&
+            Tracking.Status.liveEntryStatuses.contains(tracking.getInt(statusOrdinal))
+        }
+    }
+    cached.copy(rows = liveRows)
+  }
 
   // Build a fresh plan for the caller's session over the collected rows.
-  def toDF(spark: SparkSession): Option[DataFrame] = cachedRows.map { case (schema, rows) =>
-    DataFrameUtils.ofRows(spark, LocalRelation(toAttributes(schema), rows))
+  def toDF(spark: SparkSession): Option[DataFrame] = cachedRootRows.map { rootRows =>
+    DataFrameUtils.ofRows(spark, LocalRelation(toAttributes(rootRows.schema), rootRows.rows))
   }
 }
 
@@ -134,9 +151,15 @@ final class AMTCheckpointProvider(
 
   override protected def rootLiveAddSingleActions(
       spark: SparkSession, deltaLog: DeltaLog): Dataset[SingleAction] =
-    toAddSingleActions(
+    projectRootLiveEntries(spark, deltaLog)(toAddSingleActions)
+
+  private[amt] def projectRootLiveEntries[T](
+      spark: SparkSession,
+      deltaLog: DeltaLog)(
+      project: (DataFrame, Column) => Dataset[T]): Dataset[T] =
+    project(
       manifestReader.withStatuses(rootEntries(spark, deltaLog), Tracking.Status.liveEntryStatuses),
-      baseRowId = col("tracking.first_row_id"))
+      col("tracking.first_row_id"))
 
   /**
    * Like `AMTManifestReaderImpl.rootEntries`, but reuses the prefetched root if possible, with
@@ -144,28 +167,42 @@ final class AMTCheckpointProvider(
    */
   private[amt] def rootEntries(spark: SparkSession, deltaLog: DeltaLog): DataFrame =
     rootInfo.toDF(spark).map { root =>
-      val persistedSchema =
-        AMTSingleAction.persistedSchema(checkpointAction.metaData, checkpointAction.protocol)
-      val columns = persistedSchema.fieldNames.toIndexedSeq.map(col) :+
-        lit(SparkPath.fromPath(rootFile.getPath).urlEncoded).as("leafPath") :+
+      val manifestColumns = Seq(
+        lit(SparkPath.fromPath(rootFile.getPath).urlEncoded).as("leafPath"),
         // The shared back-reference expression requires a non-null pos, unused for root entries.
-        lit(0L).as("pos")
-      manifestReader.withRootEntryContext(manifestReader.dataEntries(root.select(columns: _*)))
+        lit(0L).as("pos"))
+      manifestReader.withRootEntryContext(manifestReader.dataEntries(root), manifestColumns)
     }.getOrElse(manifestReader.rootEntries(deltaLog, Seq(rootFile)))
 
   override protected def leafLiveAddSingleActions(
       spark: SparkSession,
       deltaLog: DeltaLog): Dataset[SingleAction] =
-    toAddSingleActions(
+    projectLeafLiveEntries(spark, deltaLog)(toAddSingleActions)
+
+  private[amt] def projectLeafLiveEntries[T](
+      spark: SparkSession,
+      deltaLog: DeltaLog)(
+      project: (DataFrame, Column) => Dataset[T]): Dataset[T] =
+    project(
       manifestReader.withStatuses(
         manifestReader.leafEntriesWithRowIdPrefix(spark, deltaLog, liveLeavesWithManifestFilters),
         Tracking.Status.liveEntryStatuses),
-      baseRowId = manifestReader.inheritedBaseRowId)
+      manifestReader.inheritedBaseRowId)
 
-  /** Reuses prefetched root for incremental writes as well as snapshot state reconstruction. */
-  override private[amt] def readLiveRootDataEntries(
-      spark: SparkSession, deltaLog: DeltaLog): Seq[AddFile] =
-    rootLiveAddSingleActions(spark, deltaLog).collect().toSeq.map(_.add)
+  /** Reads live root DATA rows without decoding their partition values or content stats. */
+  private[amt] def readLiveRootDataRows(
+      spark: SparkSession, deltaLog: DeltaLog): AMTRows = {
+    rootInfo.liveDataRows.getOrElse {
+    val persistedSchema =
+      AMTSingleAction.persistedSchema(checkpointAction.metaData, checkpointAction.protocol)
+    val liveDataRows = manifestReader
+      .withStatuses(rootEntries(spark, deltaLog), Tracking.Status.liveEntryStatuses)
+      .select(persistedSchema.fieldNames.toIndexedSeq.map(col): _*)
+    val rows =
+        liveDataRows.queryExecution.executedPlan.executeCollect().toSeq
+    AMTRows(rows, persistedSchema)
+    }
+  }
 }
 
 /**
@@ -300,7 +337,7 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
   }
 
   /** The inline, non-content actions carried directly on the [[Checkpoint]] action. */
-  private def nonContentSingleActions: Seq[SingleAction] =
+  protected def nonContentSingleActions: Seq[SingleAction] =
     Seq(
       SingleAction(protocol = checkpointAction.protocol),
       SingleAction(metaData = checkpointAction.metaData)) ++
@@ -312,10 +349,15 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
    */
   private def liveAddSingleActions(
       spark: SparkSession,
-      deltaLog: DeltaLog): Dataset[SingleAction] = {
-    val root = rootLiveAddSingleActions(spark, deltaLog)
-    if (liveLeaves.isEmpty) root else root.union(leafLiveAddSingleActions(spark, deltaLog))
-  }
+      deltaLog: DeltaLog): Dataset[SingleAction] =
+    unionLiveAddActions(
+      rootLiveAddSingleActions(spark, deltaLog),
+      leafLiveAddSingleActions(spark, deltaLog))
+
+  protected def unionLiveAddActions[T](
+      rootActions: Dataset[T],
+      leafActions: => Dataset[T]): Dataset[T] =
+    if (liveLeaves.isEmpty) rootActions else rootActions.union(leafActions)
 
   /**
    * Reconstructs root-resident AddFiles. Root entries have no parent and therefore no inheritance.
@@ -327,10 +369,6 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
   protected def leafLiveAddSingleActions(
       spark: SparkSession,
       deltaLog: DeltaLog): Dataset[SingleAction]
-
-  /** The live AddFiles that the root holds, for the incremental writer. */
-  private[amt] def readLiveRootDataEntries(
-      spark: SparkSession, deltaLog: DeltaLog): Seq[AddFile]
 
   /** The live leaves, each with the row-index filter of its manifest DV, if it has one. */
   // Every read of every snapshot on this checkpoint reuses these filters. A manifest bitmap's
@@ -351,11 +389,15 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
    */
   protected def toAddSingleActions(entries: DataFrame, baseRowId: Column): Dataset[SingleAction] = {
     import org.apache.spark.sql.delta.implicits._
-    val entriesWithAdd = manifestReader.addFileEntries(entries, baseRowId)
-    entriesWithAdd.select(Action.logSchema.fields.toIndexedSeq.map { field =>
-      (if (field.name == "add") col("add") else lit(null).cast(field.dataType)).as(field.name)
-    }: _*).as[SingleAction]
+    manifestReader.selectAddFileEntries(entries, baseRowId) { addFile =>
+      addActionColumns(Action.logSchema, addFile)
+    }.as[SingleAction]
   }
+
+  protected def addActionColumns(schema: StructType, addFile: Column): Seq[Column] =
+    schema.fields.toIndexedSeq.map { field =>
+      (if (field.name == "add") addFile else lit(null).cast(field.dataType)).as(field.name)
+    }
 
   /**
    * Test-only invariant: verify the AMT back references carried by the current proposed commit's
@@ -424,18 +466,15 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
     }
   }
 
-  private def getBackreferencesForFilePaths(
+  /** The live AddFiles of this tree whose path is in `filePaths`. */
+  private def liveAddsForFilePaths(
       spark: SparkSession,
       deltaLog: DeltaLog,
-      filePaths: Set[String]): Map[UniqueFileActionTuple, Option[BackReference]] =
+      filePaths: Set[String]): Seq[AddFile] =
     liveAddSingleActions(spark, deltaLog)
       .where(col("add.path").isin(filePaths.toSeq: _*))
       .collect()
-      .map { singleAction =>
-        singleAction.add.toUniqueFileActionTuple(tableRoot, useObjectIdentity = true) ->
-          singleAction.add.backReference
-      }
-      .toMap
+      .map(_.add).toSeq
 
   /**
    * Re-derives file actions' back references to match this (the latest) tree.
@@ -495,13 +534,28 @@ trait AMTCheckpointProviderImpl extends CheckpointProvider {
       case a: AddFile if needsReStamp(a) => a.path
       case r: RemoveFile if needsReStamp(r) => r.path
     }.toSet
-    val keyToBackRef = getBackreferencesForFilePaths(spark, deltaLog, pathsToReStamp)
+    val treeAdds = liveAddsForFilePaths(spark, deltaLog, pathsToReStamp)
+    val keyToBackRef: Map[UniqueFileActionTuple, Option[BackReference]] = treeAdds.map { add =>
+      add.toUniqueFileActionTuple(tableRoot, useObjectIdentity = true) -> add.backReference
+    }.toMap
+    val pathToTreeAdd: Map[String, AddFile] = treeAdds.map(add => add.path -> add).toMap
     def backRefFor(action: FileAction): Option[BackReference] =
       keyToBackRef.getOrElse(
         action.toUniqueFileActionTuple(tableRoot, useObjectIdentity = true), None)
+    // A writer that read before the first tree has no snapshot IDs on the files it copied, and
+    // the first tree assigned them. Take the IDs that a writer reading this tree would copy: the
+    // data file's `snapshotId` for an AddFile, and the old DV's `modifiedSnapshotId` for a
+    // RemoveFile. `AMTSnapshotId.assignIfMissing` gives the rest the new snapshot ID.
     val restamped = actions.map {
-      case a: AddFile if needsReStamp(a) => a.copy(backReference = backRefFor(a))
-      case r: RemoveFile if needsReStamp(r) => r.copy(backReference = backRefFor(r))
+      case a: AddFile if needsReStamp(a) =>
+        a.copy(
+          backReference = backRefFor(a),
+          snapshotId = a.snapshotId.orElse(pathToTreeAdd.get(a.path).flatMap(_.snapshotId)))
+      case r: RemoveFile if needsReStamp(r) =>
+        r.copy(
+          backReference = backRefFor(r),
+          modifiedSnapshotId = r.modifiedSnapshotId.orElse(
+            pathToTreeAdd.get(r.path).flatMap(_.modifiedSnapshotId)))
       case other => other
     }
     AMTCheckpointProvider.ReStampedBackReferences(
@@ -653,7 +707,7 @@ object AMTCheckpointProvider extends DeltaLogging {
     apply(
       manifestCommitVersion,
       checkpointAction,
-      new AMTRootInfo(leaves, cachedRows = None),
+      new AMTRootInfo(leaves, cachedRootRows = None),
       tableRoot)
 
   def apply(
@@ -706,6 +760,7 @@ object AMTCheckpointProvider extends DeltaLogging {
       val index =
         DeltaLogFileIndex(DeltaLogFileIndex.CHECKPOINT_FILE_FORMAT_PARQUET, Array(rootFile))
       val persisted = deltaLog.loadIndex(index, readSchema)
+        .select(persistedSchema.fieldNames.toIndexedSeq.map(col): _*)
       val collectedRows = if (shouldCacheRoot) {
         Some(persisted.queryExecution.executedPlan.executeCollect().toSeq)
       } else {
@@ -729,7 +784,8 @@ object AMTCheckpointProvider extends DeltaLogging {
       }
       val leaves = pointersToCollect
         .collect().toSeq.map(_.unwrap.asInstanceOf[DataManifestEntry])
-      new AMTRootInfo(leaves, collectedRows.map(persistedSchema -> _))
+      val cachedRootRows = collectedRows.map(rows => AMTRows(rows, persistedSchema))
+      new AMTRootInfo(leaves, cachedRootRows)
     }
     recordDeltaEvent(
       deltaLog,
@@ -757,6 +813,21 @@ object AMTCheckpointProvider extends DeltaLogging {
       checkpointAction = writeResult.checkpoint,
       rootInfo = writeResult.rootInfo,
       tableRoot = deltaLog.dataPath)
+  }
+
+  private[amt] def decodeRootDataRows(
+      spark: SparkSession,
+      rootDataRows: AMTRows,
+      metadata: Metadata,
+      protocol: Protocol): Seq[DataEntry] = {
+    if (rootDataRows.rows.isEmpty) return Seq.empty
+    val persisted = DataFrameUtils.ofRows(
+      spark, LocalRelation(toAttributes(rootDataRows.schema), rootDataRows.rows))
+    val decoded = decodeEntries(persisted, metadata, protocol)
+    val decodedLocally = DataFrameUtils.ofRows(
+      spark, AMTUtils.convertToLocalRelationFully(decoded.queryExecution.analyzed))
+      .as[AMTSingleAction](decoded.encoder)
+      decodedLocally.collect().toSeq.map(_.unwrap.asInstanceOf[DataEntry])
   }
 
   /** Decodes persisted rows after callers have selected the entries they need. */

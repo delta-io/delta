@@ -63,6 +63,18 @@ object AMTUsageLogs {
    */
   val INCREMENTAL_WRITE_MIXED_LEAVES_CARRIED = s"$PREFIX.incrementalWrite.mixedLeavesCarried"
 
+  /**
+   * Usage log emitted when the sidecar thread pool is full, so the non-content sidecars of
+   * an AMT write are written on the committing thread instead of in parallel with the content tree.
+   */
+  val NON_CONTENT_SIDECAR_WRITE_POOL_FULL = s"$PREFIX.nonContentSidecar.writePoolFull"
+
+  /**
+   * Usage log emitted when the sidecar thread pool is full, so an incremental AMT write reads
+   * the old non-content sidecars on the committing thread instead of in parallel with the old root.
+   */
+  val NON_CONTENT_SIDECAR_READ_POOL_FULL = s"$PREFIX.nonContentSidecar.readPoolFull"
+
   // ////////////////////// Invariant check usage log suffixes //////////////////////
 
   /** Usage log emitted when a logging-only invariant check unexpectedly throws in production. */
@@ -162,4 +174,9 @@ object AMTUsageLogs {
   // A txn appId or domain name appears more than once across the inline entries and the
   // non-content sidecars of one checkpoint.
   val ALERT_NON_CONTENT_SIDECAR_DUPLICATE_KEY = "amt.nonContentSidecar.duplicateKey"
+
+  // A domain merged into a written checkpoint after the writer ran is not an always-inline
+  // domain, so it could also be carried by a sidecar.
+  val ALERT_NON_CONTENT_SIDECAR_MERGED_DOMAIN_NOT_INLINE =
+    "amt.nonContentSidecar.mergedDomainNotInline"
 }

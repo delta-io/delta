@@ -94,9 +94,9 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     DeltaV2MicroBatchStream stream =
         createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
 
-    RuntimeException exception =
+    AnalysisException exception =
         assertThrows(
-            RuntimeException.class,
+            AnalysisException.class,
             () -> {
               try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
                   stream.getFileChangesWithRateLimitForCDC(
@@ -108,12 +108,9 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
                 while (iter.hasNext()) iter.next();
               }
             });
-    Throwable cause = exception.getCause() != null ? exception.getCause() : exception;
-    assertInstanceOf(AnalysisException.class, cause);
-    AnalysisException analysisException = (AnalysisException) cause;
     assertEquals(
         "DELTA_MISSING_CHANGE_DATA",
-        analysisException.getErrorClass(),
+        exception.getErrorClass(),
         "Expected DELTA_MISSING_CHANGE_DATA error class");
   }
 
@@ -155,11 +152,9 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
 
     // Init snapshot has CDF=on (v3), but startVersion=0 had CDF=off. The check must use the
     // metadata at startVersion, not at source-init time.
-    RuntimeException exception =
-        assertThrows(RuntimeException.class, () -> stream.validateCDFEnabledOnTable(0L));
-    Throwable cause = exception.getCause() != null ? exception.getCause() : exception;
-    assertInstanceOf(AnalysisException.class, cause);
-    assertEquals("DELTA_MISSING_CHANGE_DATA", ((AnalysisException) cause).getErrorClass());
+    AnalysisException exception =
+        assertThrows(AnalysisException.class, () -> stream.validateCDFEnabledOnTable(0L));
+    assertEquals("DELTA_MISSING_CHANGE_DATA", exception.getErrorClass());
   }
 
   @Test
@@ -220,8 +215,11 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     // Delta Spark rejects a malformed value at write time, so write the commit directly.
     writeCommitWithCDFProperty(tablePath, alterVersion, "yes");
     long malformedVersion = alterVersion + 1;
-    // Loading the snapshot does not parse the property, so the CDF check is what fails below.
-    assertDoesNotThrow(() -> snapshotManager.loadSnapshotAt(malformedVersion));
+    // Like V1, loading the snapshot parses the property for the table-feature check.
+    IllegalArgumentException loadException =
+        assertThrows(
+            IllegalArgumentException.class, () -> snapshotManager.loadSnapshotAt(malformedVersion));
+    assertTrue(loadException.getMessage().contains("yes"), loadException.getMessage());
 
     // Like V1, a value that is not a boolean fails instead of reading as "CDF disabled", both in
     // the start version check and in the check of each commit's metadata action.
@@ -248,6 +246,46 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
               }
             });
     assertTrue(commitException.getMessage().contains("yes"), commitException.getMessage());
+  }
+
+  @Test
+  public void testValidateCDFEnabled_throwsOnMalformedPropertyOnLegacyProtocol(
+      @TempDir File tempDir) throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    // Write version 0 directly: CREATE TABLE can add default table features, which would give
+    // the table a table-features protocol instead of the legacy (1,4) protocol this test needs.
+    java.nio.file.Path logDir = tempDir.toPath().resolve("_delta_log");
+    java.nio.file.Files.createDirectories(logDir);
+    java.nio.file.Files.writeString(
+        logDir.resolve(String.format("%020d.json", 0L)),
+        "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":4}}\n"
+            + "{\"metaData\":{\"id\":\""
+            + java.util.UUID.randomUUID()
+            + "\","
+            + "\"format\":{\"provider\":\"parquet\",\"options\":{}},"
+            + "\"schemaString\":\"{\\\"type\\\":\\\"struct\\\",\\\"fields\\\":[{\\\"name\\\":"
+            + "\\\"id\\\",\\\"type\\\":\\\"integer\\\",\\\"nullable\\\":true,"
+            + "\\\"metadata\\\":{}}]}\",\"partitionColumns\":[],"
+            + "\"configuration\":{\"delta.enableChangeDataFeed\":\"true\"},"
+            + "\"createdTime\":1}}\n");
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(tablePath, createKernelContext(hadoopConf));
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    long alterVersion = snapshotManager.loadLatestSnapshot().version();
+    writeCommitWithCDFProperty(tablePath, alterVersion, "yes");
+    long malformedVersion = alterVersion + 1;
+    // On a legacy protocol the feature-match check returns early, so the snapshot loads and the
+    // start version check reaches CDCReader.isCDCEnabledOnTable.
+    assertDoesNotThrow(() -> snapshotManager.loadSnapshotAt(malformedVersion));
+    IllegalArgumentException startVersionException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> stream.validateCDFEnabledOnTable(malformedVersion));
+    assertTrue(
+        startVersionException.getMessage().contains("yes"), startVersionException.getMessage());
   }
 
   /**
@@ -1056,42 +1094,53 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
    *   <li>Metadata/protocol capture in {@code collectAndBuildCDCIndexedFiles}.
    *   <li>Barrier emission via {@code getMetadataOrProtocolChangeIndexedFileIterator}.
    *   <li>Barrier passthrough in {@code applyPerCommitCDCAdmission}.
-   *   <li>{@code stopIndexedFileIteratorAtSchemaChangeBarrier} truncating across commits.
+   *   <li>{@code stopCDCFileIteratorAtSchemaChangeBarrier} truncating across commits.
    * </ol>
    *
    * <p>Setup: v0=CREATE, v1=ALTER ENABLE CDF, v2=INSERT, v3=ALTER ADD COLUMNS (metadata-only),
-   * v4=INSERT. Tracking log is seeded at v2 (pre-ALTER schema), so v3 diverges from source-init.
+   * v4=DISABLE CDF. The tracking log is seeded at v2, so the scan must finish at the v3 barrier.
+   * Reading v4 would fail CDC validation.
    */
-  @Test
-  public void testGetFileChangesForCDC_emitsBarrierAtSchemaChange(@TempDir File tempDir)
-      throws Exception {
+  @ParameterizedTest(name = "rateLimited={0}")
+  @ValueSource(booleans = {false, true})
+  public void testGetFileChangesForCDC_emitsBarrierAtSchemaChange(
+      boolean rateLimited, @TempDir File tempDir) throws Exception {
     String tablePath = tempDir.getAbsolutePath();
     String tableName = "test_cdc_barrier_" + System.nanoTime();
     createCDFEnabledTable(tablePath, tableName); // v0=CREATE, v1=ALTER ENABLE CDF
     sql("INSERT INTO %s VALUES (1, 'a')", tableName); // v2 data
     sql("ALTER TABLE %s ADD COLUMNS (c3 INT)", tableName); // v3 metadata-only
-    sql("INSERT INTO %s VALUES (2, 'b', 99)", tableName); // v4 post-barrier
+    sql("ALTER TABLE %s SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')", tableName);
 
     String schemaLogPath = new File(tempDir, "schema_log").getAbsolutePath();
     DeltaV2MicroBatchStream stream =
         createStreamWithSeededTrackingLog(tablePath, schemaLogPath, /* seededVersion= */ 2L);
 
-    // Drive the stream from v2 (inclusive). Expected output structure:
-    //   v2: BASE + CDC data + END  (pre-barrier commit, fully emitted)
+    // With admission limits, v3 ends at the barrier. Keep enough budget to reach v4 if the
+    // iterator reads ahead. Without limits, v3 also contains an END sentinel after the barrier.
+    Optional<DeltaSource.AdmissionLimits> limits =
+        createAdmissionLimits(rateLimited ? Optional.of(10) : Optional.empty(), Optional.empty());
+    // Drive the stream from v2. The v2 BASE is the exclusive start offset.
+    //   v2: CDC data + END
     //   v3: barrier at METADATA_CHANGE_INDEX
-    //   v4: nothing — truncated.
+    //   v4: never read
     List<Tuple2<IndexedFile, CDCDataFile>> result = new ArrayList<>();
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
         stream.getFileChangesWithRateLimitForCDC(
             /* fromVersion= */ 2L,
             /* fromIndex= */ DeltaSourceOffset.BASE_INDEX(),
             /* isInitialSnapshot= */ false,
-            /* limits= */ Optional.empty(),
+            limits,
             /* endOffset= */ Optional.empty())) {
       while (iter.hasNext()) result.add(iter.next());
     }
 
-    assertFalse(result.isEmpty(), "Expected at least the barrier in the output");
+    assertTrue(
+        result.stream()
+            .anyMatch(
+                entry ->
+                    entry._1().version() == 2L && entry._1().hasFileAction() && entry._2() != null),
+        () -> "Expected CDC data from v2 (rateLimited=" + rateLimited + "), got " + result);
     Tuple2<IndexedFile, CDCDataFile> last = result.get(result.size() - 1);
     assertEquals(
         DeltaSourceOffset.METADATA_CHANGE_INDEX(),

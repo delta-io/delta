@@ -418,12 +418,8 @@ public class UCDeltaManagedReplaceSemanticsTest extends UCDeltaTableIntegrationB
         });
   }
 
-  // REPLACE that specifies a `LOCATION` on an existing UC-managed Delta table is
-  // rejected by `loadTableAndBuildReplaceProps` before any Delta commit lands. The
-  // REPLACE routes through the Delta-side path even when `PROP_LOCATION` is set so the
-  // validation can fire early (a previous version skipped routing on `PROP_LOCATION`,
-  // which let the REPLACE write a Delta commit before the post-commit catalog-update
-  // hook discovered the inconsistency).
+  // REPLACE with `LOCATION` on a UC-managed table is rejected by the UC Spark connector
+  // before a Delta commit lands.
   @Test
   public void testReplaceManagedTableWithLocationIsRejected() throws Exception {
     withNewTable(
@@ -438,14 +434,10 @@ public class UCDeltaManagedReplaceSemanticsTest extends UCDeltaTableIntegrationB
                                 sql(
                                     "REPLACE TABLE %s (i INT, s STRING) USING DELTA LOCATION '%s'",
                                     fullTableName, externalLocation.toString()))
-                        .hasMessageContaining(
-                            "only catalog-managed Delta tables can be replaced on this path")));
+                        .hasMessageContaining("REPLACE TABLE with LOCATION is not supported")));
   }
 
-  // Same as above for the EXTERNAL->EXTERNAL same-location case: the legacy UC path
-  // would have rejected this with a clear "REPLACE TABLE is only supported for
-  // catalog-managed UC Delta tables" message. With the delegation gate in place, the
-  // Delta-side validation now fires and produces the location-rejection error.
+  // The UC Spark connector also rejects REPLACE with the same external location.
   @Test
   public void testReplaceExternalTableWithSameLocationIsRejected() throws Exception {
     withTempDir(
@@ -463,8 +455,7 @@ public class UCDeltaManagedReplaceSemanticsTest extends UCDeltaTableIntegrationB
                         sql(
                             "REPLACE TABLE %s (i INT, s STRING) USING DELTA LOCATION '%s'",
                             fullTableName, location.toString()))
-                .hasMessageContaining(
-                    "only catalog-managed Delta tables can be replaced on this path");
+                .hasMessageContaining("REPLACE TABLE with LOCATION is not supported");
           } finally {
             sql("DROP TABLE IF EXISTS %s", fullTableName);
           }

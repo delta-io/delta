@@ -20,7 +20,9 @@ package org.apache.spark.sql.delta.coordinatedcommits
 import java.io.File
 
 import org.apache.spark.sql.delta._
-import org.apache.spark.sql.delta.DeltaTestUtils.verifyUnbackfilled
+import org.apache.spark.sql.delta.DeltaTestUtils.{createTestAddFile, verifyUnbackfilled}
+import org.apache.spark.sql.delta.actions.SingleAction
+import org.apache.spark.sql.delta.implicits.singleActionEncoder
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.storage.LogStore.logStoreClassConfKey
@@ -265,6 +267,55 @@ class StagedCommitListingSuite extends QueryTest
         checkAnswer(
           spark.read.format("delta").load(path).orderBy("id"),
           (0 until 20).map(i => org.apache.spark.sql.Row(i.toLong)))
+      }
+    }
+  }
+
+  test("loadChangesDf reads only ratified commits under a recursive listing") {
+    // The staged-commit filter and a catalog-managed table, as the other tests of this suite.
+    withDefaultCCTableFeature {
+      withSQLConf(
+          DeltaSQLConf.DELTA_SNAPSHOT_FILESYSTEM_LISTING_FILTER_STAGED_COMMITS_ENABLED.key ->
+            "true") {
+        withTempDir { tempDir =>
+          val path = tempDir.getCanonicalPath
+          spark.range(0, 10).write.format("delta").save(path)
+          // Overwrite as v1; with batch size 100 it stays staged (un-backfilled).
+          spark.range(10, 20).write.format("delta").mode("overwrite").save(path)
+          assertStagedVersions(path, Seq(1L))
+          val deltaLog = DeltaLog.forTable(spark, path)
+          val snapshot = deltaLog.update()
+          assert(snapshot.version === 1)
+          // A commit attempt at version 1 that the catalog rejected: its staged file stays next to
+          // the accepted one, and a recursive listing of `_delta_log/` surfaces both.
+          val rejectedRemove =
+            createTestAddFile(encodedPath = "rejected-attempt.parquet").removeWithTimestamp(1L)
+          // The recursive listing sorts by filename; put the rejected attempt first.
+          val rejectedCommit = FileNames.unbackfilledDeltaFile(
+            deltaLog.logPath, 1L, Some("00000000-0000-0000-0000-000000000000"))
+          deltaLog.store.write(
+            rejectedCommit,
+            Iterator(rejectedRemove.json),
+            overwrite = false,
+            deltaLog.newDeltaHadoopConf())
+          val stagedFiles = stagedCommitFiles(path)
+          assert(stagedFiles.size === 2)
+          assert(stagedFiles.head.getName == rejectedCommit.getName)
+
+          // Version 1 is read once, from the staged file the snapshot names: the overwrite removed
+          // every file of version 0 and nothing else.
+          val version0Files = deltaLog.getSnapshotAt(0).allFiles.collect().map(_.path)
+          Seq("false", "true").foreach { singleCommitRead =>
+            withSQLConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> singleCommitRead) {
+              val removes = deltaLog.loadChangesDf(
+                0, 1, snapshot, failOnDataLoss = false, skipNoDataChangeFileActions = false,
+                manifestCommitVersionsHintOpt = None)
+                .as[SingleAction].collect().filter(_.remove != null).map(_.remove.path)
+              assert(removes.sorted === version0Files.sorted)
+              assert(!removes.contains(rejectedRemove.path))
+            }
+          }
+        }
       }
     }
   }

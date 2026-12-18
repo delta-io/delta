@@ -39,6 +39,8 @@ import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdatePermissions;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.security.SecurityConfiguration;
+import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -412,6 +414,7 @@ public abstract class UnityCatalogSupport {
     // so a concurrently-starting suite on the same runner can grab it before this server binds.
     // Retry with a fresh port on "address already in use" rather than failing the suite.
     ServerProperties initServerProperties = new ServerProperties(serverProperties());
+    Path configurationFolder = ucServerDir.toPath().resolve("conf");
     // Keep UC authorization enabled, but use the configured fake credentials instead of
     // assuming the test external location's role.
     // TODO(https://github.com/delta-io/delta/issues/7896): Fake only STS to test storage
@@ -437,6 +440,7 @@ public abstract class UnityCatalogSupport {
           UnityCatalogServer.builder()
               .port(ucServerPort)
               .serverProperties(initServerProperties)
+              .configurationFolder(configurationFolder)
               .credentialOperations(fakeCredentialVendor)
               .build();
       try {
@@ -465,7 +469,12 @@ public abstract class UnityCatalogSupport {
     // Use the service token for readiness because the OAuth test user does not exist yet.
     String setupToken =
         mockOAuthBroker != null
-            ? Files.readString(Path.of("etc", "conf", "token.txt")).trim()
+            ? new SecurityContext(
+                    configurationFolder,
+                    SecurityConfiguration.load(initServerProperties, configurationFolder),
+                    "server",
+                    SecurityContext.Issuers.INTERNAL)
+                .createServiceToken()
             : UC_STATIC_TOKEN;
     ApiClient setupClient =
         ApiClientBuilder.create()

@@ -48,6 +48,17 @@ trait DataSkippingAMTBase extends DataSkippingDeltaTestsBase
       // reconstruction path.
       .set(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key, "2")
 
+  // Name prefixes of the two tests `testSkipping` registers per corpus case. They are defs, not
+  // vals: the corpus calls `testSkipping` while its own trait initializes, before this trait's vals
+  // are set.
+  /** Name prefix of the corpus cases run on an AMT checkpoint alone. */
+  protected final def amtCheckpointTestPrefix: String =
+    "data skipping by stats using AMT checkpoint"
+
+  /** Name prefix of the corpus cases run on an AMT checkpoint with delta removes on top. */
+  protected final def amtCheckpointAndDeltaRemovesTestPrefix: String =
+    s"$amtCheckpointTestPrefix and delta removes"
+
   protected def amtExcludedTests: Seq[String] = Seq(
     // Column mapping mode conflict: AMT forces `id`, but these create the table in `name`/`none`
     // mode explicitly and throw DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE at create.
@@ -74,7 +85,7 @@ trait DataSkippingAMTBase extends DataSkippingDeltaTestsBase
    * running (e.g. "... on TimestampType" vs "... on TimestampType with ANSI mode off").
    */
   protected def amtExcludedExactTests: Set[String] = timestampSkippingCases.flatMap { name =>
-    val testName = s"data skipping by stats using AMT checkpoint - $name"
+    val testName = s"$amtCheckpointTestPrefix - $name"
     Seq(testName, s"$testName - old behavior with DataFrame schema")
   }.toSet
 
@@ -155,7 +166,7 @@ trait DataSkippingAMTBase extends DataSkippingDeltaTestsBase
       DeltaLog.forTable(spark, TableIdentifier(t))
     }
 
-    test(s"data skipping by stats using AMT checkpoint - $name") {
+    test(s"$amtCheckpointTestPrefix - $name") {
       withSQLConf(allConfs: _*) {
         val t = "ds_amt_checkpoint"
         withTable(t) {
@@ -167,7 +178,7 @@ trait DataSkippingAMTBase extends DataSkippingDeltaTestsBase
       }
     }
 
-    test(s"data skipping by stats using AMT checkpoint and delta removes - $name") {
+    test(s"$amtCheckpointAndDeltaRemovesTestPrefix - $name") {
       withSQLConf(allConfs: _*) {
         val t = "ds_amt_checkpoint_and_delta_removes"
         withTable(t) {
