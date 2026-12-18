@@ -596,16 +596,20 @@ case class DeltaFormatSharingSource(
     // latestOffset must return null instead of fetching files for v2 from the server.
     //
     // The same applies to a fresh source restarted from a checkpoint whose last committed offset
-    // is a version boundary past the server's latest version: when the initial snapshot ends at
-    // version v, the committed offset is (v + 1, BASE_INDEX) while the server is still at v. The
-    // fresh source has no local delta log yet (latestTableVersionInLocalDeltaLogOpt is empty), and
-    // fetching [v + 1, v] from the server is an invalid range. There is nothing new to read, so
-    // return null as well. A numeric startingVersion past the latest version has no start offset
-    // here, so it is not affected and still reports the invalid range from the server.
-    val restartedPastLatestVersion = startDeltaSourceOffsetOpt.isDefined &&
-      latestTableVersionInLocalDeltaLogOpt.isEmpty
-    if ((wasConvertedFromLegacy || restartedPastLatestVersion) &&
-        deltaSourceOffset.reservoirVersion > latestTableVersion) {
+    // is the exact next-version boundary right after the server's latest version: when the initial
+    // snapshot ends at version v, the committed offset is (v + 1, BASE_INDEX, isInitialSnapshot =
+    // false) while the server is still at v. The fresh source has no local delta log yet
+    // (latestTableVersionInLocalDeltaLogOpt is empty), and fetching [v + 1, v] from the server is
+    // an invalid range. Return null only for this exact boundary so that a checkpoint further ahead
+    // (e.g., after a recreated table or stale server read) and a numeric startingVersion past the
+    // latest version (no start offset) still reach the server and fail loudly.
+    val restartedAtNextVersionBoundary = startDeltaSourceOffsetOpt.isDefined &&
+      latestTableVersionInLocalDeltaLogOpt.isEmpty &&
+      deltaSourceOffset.reservoirVersion == latestTableVersion + 1 &&
+      deltaSourceOffset.index == DeltaSourceOffset.BASE_INDEX &&
+      !deltaSourceOffset.isInitialSnapshot
+    if ((wasConvertedFromLegacy && deltaSourceOffset.reservoirVersion > latestTableVersion) ||
+        restartedAtNextVersionBoundary) {
       return null
     }
     val (endingVersion, fileIdHash) = determineVersionAndHashFromLatestOffset(

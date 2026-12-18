@@ -1473,6 +1473,78 @@ class DeltaFormatSharingSourceSuite
     }
   }
 
+  // Only the exact next-version boundary (latest + 1, BASE_INDEX, !isInitialSnapshot) waits on
+  // restart. A checkpoint two or more versions ahead of the server (e.g., after a table is
+  // recreated under the same share) must still reach the server and fail loudly instead of
+  // silently stalling and skipping intermediate versions.
+  test("checkpoint two or more versions ahead of the latest table version still fails on restart") {
+    withTempDirs { (inputDir, outputDir, checkpointDir) =>
+      val deltaTableName = "delta_table_checkpoint_far_ahead"
+      val resetTableName = "delta_table_checkpoint_far_ahead_reset"
+      withTable(deltaTableName, resetTableName) {
+        createTableForStreaming(deltaTableName)
+        sql(s"INSERT INTO $deltaTableName VALUES ('v1')")
+        sql(s"INSERT INTO $deltaTableName VALUES ('v2')")
+        sql(s"INSERT INTO $deltaTableName VALUES ('v3')")
+
+        createTableForStreaming(resetTableName)
+        sql(s"INSERT INTO $resetTableName VALUES ('reset_v1')")
+
+        val sharedTableName = "shared_streaming_table_checkpoint_far_ahead"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        val profileFile = prepareProfileFile(inputDir)
+        val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+        val checkpoint = checkpointDir.getCanonicalPath
+
+        withSQLConf(getDeltaSharingClassesSQLConf.toSeq: _*) {
+          prepareMockedClientAndFileSystemResult(
+            deltaTableName, sharedTableName, versionAsOf = Some(3L))
+          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+          val memStream = MemoryStream[String]
+          val sharedDf = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .load(tablePath)
+          val df = memStream.toDF().union(sharedDf)
+
+          // Batch 0 reads snapshot at v3 -> offset (4, -1). Batch 1 advances MemoryStream only,
+          // committing start == end == (4, -1).
+          testStream(df)(
+            StartStream(checkpointLocation = checkpoint),
+            AddData(memStream, "m1"),
+            ProcessAllAvailable(),
+            CheckAnswer("v1", "v2", "v3", "m1"),
+            AddData(memStream, "m2"),
+            ProcessAllAvailable(),
+            CheckAnswer("v1", "v2", "v3", "m1", "m2"),
+            StopStream
+          )
+
+          // Server now reports latestTableVersion = 1 while checkpoint is at (4, -1).
+          prepareMockedClientGetTableVersion(resetTableName, sharedTableName)
+          val q = memStream.toDF().union(
+            spark.readStream
+              .format("deltaSharing")
+              .option("responseFormat", "delta")
+              .load(tablePath)
+          ).writeStream
+            .format("delta")
+            .option("checkpointLocation", checkpoint)
+            .start(outputDir.toString)
+          val e = intercept[StreamingQueryException] {
+            try {
+              q.processAllAvailable()
+            } finally {
+              q.stop()
+            }
+          }
+          assert(e.getMessage.contains("startingVersion(4)"), e.getMessage)
+        }
+      }
+    }
+  }
+
   // Mirror of batch auto-resolve test: grid over flag. When ON, getMetadata is used and we send
   // its format (delta or parquet); when OFF, user's responseFormat is used.
   Seq(
