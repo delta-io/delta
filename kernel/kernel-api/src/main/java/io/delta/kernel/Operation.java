@@ -35,6 +35,12 @@ public enum Operation {
   /** Recorded during REPLACE operation (may also be considered an overwrite) */
   REPLACE_TABLE("REPLACE TABLE"),
 
+  /**
+   * Recorded when existing data files are rewritten into new files without changing the table's
+   * data, for example to compact small files.
+   */
+  OPTIMIZE("OPTIMIZE"),
+
   /** For any operation that doesn't fit the above categories. */
   MANUAL_UPDATE("Manual Update");
 
