@@ -2791,7 +2791,8 @@ trait OptimisticTransactionImpl extends TransactionHelper
       case Some(amt) =>
         amt.verifyCommitBackReferences(spark, deltaLog, catalogTable, finalActions)
       case None =>
-        // Not an AMT-backed table: no file action may carry a back reference.
+        // Not an AMT-backed table, or a downgrading one: no file action may carry a back
+        // reference.
         finalActions.foreach {
           case a: AddFile if a.backReference.isDefined =>
             throw new IllegalStateException(
@@ -3034,9 +3035,15 @@ trait OptimisticTransactionImpl extends TransactionHelper
               rebaseResult.currentTransactionInfoBeforePreparedResult
             lastPreparedCommitResult = Some(rebaseResult)
             // Re-check the AMT back references on the rebased actions after conflict resolution.
+            // While the table is downgrading, `prepareCommit` wrote them in Delta form, so they
+            // must carry no back reference.
+            val rebasedInfo = rebaseResult.currentTransactionInfo
+            val rebasedIsDowngrading = AMTUtils.amtState(
+              rebasedInfo.metadata, rebasedInfo.protocol) == AMTUtils.Downgrading
             verifyAmtBackReferences(
-              rebaseResult.currentTransactionInfo.finalActionsToCommit,
-              amtWriterManager.preCommitLatestAMTCheckpointProviderOpt)
+              rebasedInfo.finalActionsToCommit,
+              amtWriterManager.preCommitLatestAMTCheckpointProviderOpt
+                .filterNot(_ => rebasedIsDowngrading))
             doCommit(
               rebaseResult.commitVersion,
               rebaseResult.currentTransactionInfo,

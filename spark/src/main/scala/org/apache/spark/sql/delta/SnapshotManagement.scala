@@ -988,8 +988,11 @@ trait SnapshotManagement { self: DeltaLog =>
       val segment = SnapshotManagement.appendCommitToLogSegment(
         preCommitLogSegment, commit.getFileStatus, committedVersion)
       // The AMT manifest tree is authoritative for state up to its checkpoint version, so install
-      // the provider and trim the segment's deltas to versions after it.
+      // the provider and trim the segment's deltas to versions after it. Only a downgrade writes a
+      // checkpoint newer than the last tree, for example a barrier checkpoint that this commit
+      // rebased across; readers start from that checkpoint, so keep it.
       amtCheckpointProviderForPostCommitSnapshot
+        .filter(_.version >= segment.checkpointProvider.version)
         .map(trimLogSegmentToAMTCheckpoint(segment, _)).getOrElse(segment)
     } else {
       val latestCheckpointProvider =
