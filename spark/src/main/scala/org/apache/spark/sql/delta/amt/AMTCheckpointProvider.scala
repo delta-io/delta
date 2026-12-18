@@ -167,12 +167,17 @@ final class AMTCheckpointProvider(
    */
   private[amt] def rootEntries(spark: SparkSession, deltaLog: DeltaLog): DataFrame =
     rootInfo.toDF(spark).map { root =>
-      val manifestColumns = Seq(
-        lit(SparkPath.fromPath(rootFile.getPath).urlEncoded).as("leafPath"),
-        // The shared back-reference expression requires a non-null pos, unused for root entries.
-        lit(0L).as("pos"))
-      manifestReader.withRootEntryContext(manifestReader.dataEntries(root), manifestColumns)
-    }.getOrElse(manifestReader.rootEntries(deltaLog, Seq(rootFile)))
+      manifestReader.withRootEntryContext(manifestReader.dataEntries(root), Some(rootFile))
+    }.getOrElse {
+      // Unlike `AMTManifestReaderImpl.rootEntries`, read no file scan metadata: nothing uses the
+      // manifest path or position of a root entry, and a scan whose `_metadata` fields are all
+      // pruned keeps an empty `_metadata` struct in the plan.
+      val index = DeltaLogFileIndex(new AMTParquetFileFormat, Array(rootFile))
+      manifestReader.withRootEntryContext(
+        manifestReader.dataEntries(
+          manifestReader.loadPersistedEntries(deltaLog, index, withFileScanMetadata = false)),
+        Some(rootFile))
+    }
 
   override protected def leafLiveAddSingleActions(
       spark: SparkSession,

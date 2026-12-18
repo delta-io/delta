@@ -99,11 +99,15 @@ trait AMTManifestReaderImpl {
    * row-index-filter marker is carried along so callers can apply it after computing any row-ID
    * prefix. Compatible with multiple trees, but a row carries only its manifest path and
    * position, not the tree that lists it.
+   *
+   * @param withFileScanMetadata Whether to read `leafPath` and `pos` from the file scan metadata;
+   *                             if false, the rows carry neither column.
    */
   private[amt] def loadPersistedEntries(
       deltaLog: DeltaLog,
       index: DeltaLogFileIndex,
-      includeRowIndexFilterMarker: Boolean = false): DataFrame = {
+      includeRowIndexFilterMarker: Boolean = false,
+      withFileScanMetadata: Boolean = true): DataFrame = {
     val persistedSchema = AMTSingleAction.persistedSchema(metadata, protocol)
     val readSchema =
       if (includeRowIndexFilterMarker) rowIndexFilterReadSchema(persistedSchema)
@@ -111,11 +115,17 @@ trait AMTManifestReaderImpl {
     val markerColumns =
       if (includeRowIndexFilterMarker) Seq(rowIndexFilterMarkerColumn)
       else Seq.empty
+    val manifestColumns =
+      if (withFileScanMetadata) {
+        Seq(
+          col(s"$METADATA_NAME.$FILE_PATH").as("leafPath"),
+          col(s"$METADATA_NAME.${ParquetFileFormat.ROW_INDEX}").as("pos"))
+      } else {
+        Seq.empty
+      }
     deltaLog.loadIndex(index, readSchema)
       .select(
-        (persistedSchema.fieldNames.toIndexedSeq.map(col) :+
-          col(s"$METADATA_NAME.$FILE_PATH").as("leafPath") :+
-          col(s"$METADATA_NAME.${ParquetFileFormat.ROW_INDEX}").as("pos")) ++ markerColumns: _*)
+        persistedSchema.fieldNames.toIndexedSeq.map(col) ++ manifestColumns ++ markerColumns: _*)
   }
 
   /** The DATA entries of persisted manifest rows. */
@@ -181,18 +191,27 @@ trait AMTManifestReaderImpl {
    * manifest a row was read from: root entries have no parent, so they keep their own tracking and
    * carry no back reference.
    *
-   * @param manifestColumns Manifest path and position columns for prefetched rows, which have no
-   *                        file scan metadata.
+   * @param root The root the rows were read from, for rows read without file scan metadata, such
+   *             as cached root rows: they get literal `leafPath` and `pos` columns, the root's
+   *             path and a zero position. Nothing uses the manifest path or position of a root
+   *             entry.
    */
   private[amt] def withRootEntryContext(
       entries: DataFrame,
-      manifestColumns: Seq[Column] = Seq.empty): DataFrame =
+      root: Option[FileStatus] = None): DataFrame = {
+    val manifestColumns = root.toSeq.flatMap { file =>
+      Seq(
+        lit(SparkPath.fromPath(file.getPath).urlEncoded).as("leafPath"),
+        // The shared back-reference expression requires a non-null pos, unused for root entries.
+        lit(0L).as("pos"))
+    }
     entries.select((Seq(col("*")) ++ manifestColumns ++ Seq(
       lit(true).as(IS_ROOT_ENTRY_COLUMN),
       lit(null).cast(StringType).as(MANIFEST_LOCATION_COLUMN),
       lit(null).cast(LongType).as(PARENT_SNAPSHOT_ID_COLUMN),
       lit(null).cast(LongType).as(PARENT_FILE_SEQUENCE_NUMBER_COLUMN),
       lit(null).cast(LongType).as(PARENT_FIRST_ROW_ID_COLUMN))): _*)
+  }
 
   /**
    * Adds the entry context of entry rows read from `leaves`: the location of the leaf a row was
