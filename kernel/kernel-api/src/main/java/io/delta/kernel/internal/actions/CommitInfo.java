@@ -56,6 +56,11 @@ import org.slf4j.LoggerFactory;
  *       with list of partition columns is added.
  *   <li>isBlindAppend: Boolean - Is this commit a blind append?
  *   <li>txnId: String - a unique transaction id of this commit
+ *   <li>operationMetrics: Map(String, String) - metrics of the operation, such as the number of
+ *       files it removed and added
+ *   <li>tags: Map(String, String) - tags of the commit, written only when there are any
+ *   <li>readVersion: Long - the version of the table that the transaction read, absent when it
+ *       created the table
  * </ul>
  *
  * The Delta-Spark connector adds lot more fields to this action. We can add them as needed.
@@ -79,7 +84,9 @@ public class CommitInfo {
           .add("txnId", StringType.STRING)
           .add(
               "operationMetrics",
-              new MapType(StringType.STRING, StringType.STRING, true /* nullable */));
+              new MapType(StringType.STRING, StringType.STRING, true /* nullable */))
+          .add("tags", new MapType(StringType.STRING, StringType.STRING, true /* nullable */))
+          .add("readVersion", LongType.LONG, true /* nullable */);
 
   private static final StructType READ_SCHEMA =
       new StructType().add("commitInfo", CommitInfo.FULL_SCHEMA);
@@ -96,7 +103,7 @@ public class CommitInfo {
       return null;
     }
 
-    ColumnVector[] children = new ColumnVector[8];
+    ColumnVector[] children = new ColumnVector[FULL_SCHEMA.length()];
     for (int i = 0; i < children.length; i++) {
       children[i] = vector.getChild(i);
     }
@@ -115,7 +122,11 @@ public class CommitInfo {
         Optional.ofNullable(children[6].isNullAt(rowId) ? null : children[6].getString(rowId)),
         children[7].isNullAt(rowId)
             ? Collections.emptyMap()
-            : VectorUtils.toJavaMap(children[7].getMap(rowId)));
+            : VectorUtils.toJavaMap(children[7].getMap(rowId)),
+        children[8].isNullAt(rowId)
+            ? Collections.emptyMap()
+            : VectorUtils.toJavaMap(children[8].getMap(rowId)),
+        Optional.ofNullable(children[9].isNullAt(rowId) ? null : children[9].getLong(rowId)));
   }
 
   /**
@@ -222,6 +233,8 @@ public class CommitInfo {
   private final Optional<String> txnId;
   private Optional<Long> inCommitTimestamp;
   private final Map<String, String> operationMetrics;
+  private final Map<String, String> tags;
+  private final Optional<Long> readVersion;
 
   public CommitInfo(
       Optional<Long> inCommitTimestamp,
@@ -232,6 +245,30 @@ public class CommitInfo {
       Optional<Boolean> isBlindAppend,
       Optional<String> txnId,
       Map<String, String> operationMetrics) {
+    this(
+        inCommitTimestamp,
+        timestamp,
+        engineInfo,
+        operation,
+        operationParameters,
+        isBlindAppend,
+        txnId,
+        operationMetrics,
+        Collections.emptyMap() /* tags */,
+        Optional.empty() /* readVersion */);
+  }
+
+  public CommitInfo(
+      Optional<Long> inCommitTimestamp,
+      long timestamp,
+      Optional<String> engineInfo,
+      Optional<String> operation,
+      Map<String, String> operationParameters,
+      Optional<Boolean> isBlindAppend,
+      Optional<String> txnId,
+      Map<String, String> operationMetrics,
+      Map<String, String> tags,
+      Optional<Long> readVersion) {
     this.inCommitTimestamp = requireNonNull(inCommitTimestamp);
     this.timestamp = timestamp;
     this.engineInfo = requireNonNull(engineInfo);
@@ -240,6 +277,8 @@ public class CommitInfo {
     this.isBlindAppend = requireNonNull(isBlindAppend);
     this.txnId = requireNonNull(txnId);
     this.operationMetrics = Collections.unmodifiableMap(requireNonNull(operationMetrics));
+    this.tags = Collections.unmodifiableMap(requireNonNull(tags));
+    this.readVersion = requireNonNull(readVersion);
   }
 
   public long getTimestamp() {
@@ -274,6 +313,14 @@ public class CommitInfo {
     return operationMetrics;
   }
 
+  public Map<String, String> getTags() {
+    return tags;
+  }
+
+  public Optional<Long> getReadVersion() {
+    return readVersion;
+  }
+
   public void setInCommitTimestamp(Optional<Long> inCommitTimestamp) {
     this.inCommitTimestamp = inCommitTimestamp;
   }
@@ -295,6 +342,10 @@ public class CommitInfo {
     commitInfo.put(COL_NAME_TO_ORDINAL.get("txnId"), txnId.orElse(null));
     commitInfo.put(
         COL_NAME_TO_ORDINAL.get("operationMetrics"), stringStringMapValue(operationMetrics));
+    // Like Delta Spark, a commit without tags has no tags field
+    commitInfo.put(
+        COL_NAME_TO_ORDINAL.get("tags"), tags.isEmpty() ? null : stringStringMapValue(tags));
+    commitInfo.put(COL_NAME_TO_ORDINAL.get("readVersion"), readVersion.orElse(null));
 
     return new GenericRow(CommitInfo.FULL_SCHEMA, commitInfo);
   }

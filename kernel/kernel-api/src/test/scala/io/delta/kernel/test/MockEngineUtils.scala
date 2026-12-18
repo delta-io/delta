@@ -209,7 +209,9 @@ class MockReadICTFileJsonHandler(
             mapTypeVector(Seq(Map("operationParameter" -> ""))), /* operationParameters */
             booleanVector(Seq(false)), /* isBlindAppend */
             stringVector(Seq("txnId")), /* txnId */
-            mapTypeVector(Seq(Map("operationMetrics" -> ""))) /* operationMetrics */
+            mapTypeVector(Seq(Map("operationMetrics" -> ""))), /* operationMetrics */
+            mapTypeVector(Seq(Map.empty[String, String])), /* tags */
+            longVector(Seq(0L)) /* readVersion */
           )
           ordinal match {
             case 0 => new ColumnVector {

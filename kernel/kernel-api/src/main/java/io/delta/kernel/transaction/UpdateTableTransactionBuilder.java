@@ -26,6 +26,7 @@ import io.delta.kernel.utils.CloseableIterable;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Builds a {@link Transaction} to update an existing Delta table.
@@ -140,6 +141,53 @@ public interface UpdateTableTransactionBuilder {
    * <p>By default, a transaction is not a blind append.
    */
   UpdateTableTransactionBuilder withBlindAppend();
+
+  /**
+   * Set the {@code txnId} that this transaction's commit records in its commitInfo, in place of the
+   * random UUID that Kernel generates for each transaction.
+   *
+   * <p>With its own {@code txnId}, a caller can recognize its commit in the table's history. For
+   * example, after a {@link CommitStateUnknownException}, it can look for its {@code txnId} in the
+   * commits after its read version, and build a new transaction with the same {@code txnId} only if
+   * it finds none.
+   *
+   * <p>This {@code txnId} is not the transaction identifier of {@link #withTransactionId(String,
+   * long)}, which records an application's progress in a {@code txn} action.
+   *
+   * @param txnId The {@code txnId} to record. Cannot be null.
+   */
+  UpdateTableTransactionBuilder withCommitInfoTxnId(UUID txnId);
+
+  /**
+   * Set the {@code operationParameters} that the commit records in its commitInfo, such as the
+   * predicate of an OPTIMIZE. Kernel writes the map as given; Delta Spark writes each value as
+   * JSON, for example {@code "zOrderBy" -> "[]"}.
+   *
+   * <p>By default, the commit records an empty map.
+   *
+   * @param operationParameters The parameters of the operation. Cannot be null.
+   */
+  UpdateTableTransactionBuilder withOperationParameters(Map<String, String> operationParameters);
+
+  /**
+   * Set the {@code operationMetrics} that the commit records in its commitInfo, such as the number
+   * of files an OPTIMIZE removed and added. Kernel writes the map as given and computes no metrics:
+   * the commit writes its commitInfo before it reads the data actions.
+   *
+   * <p>By default, the commit records an empty map.
+   *
+   * @param operationMetrics The metrics of the operation. Cannot be null.
+   */
+  UpdateTableTransactionBuilder withOperationMetrics(Map<String, String> operationMetrics);
+
+  /**
+   * Set the {@code tags} that the commit records in its commitInfo. Kernel writes the tags as given
+   * and does not act on them. By default, or when the map is empty, the commit writes no {@code
+   * tags} field, the same as Delta Spark.
+   *
+   * @param tags The tags to record. Cannot be null.
+   */
+  UpdateTableTransactionBuilder withCommitTags(Map<String, String> tags);
 
   /**
    * Set the maximum number of retries for handling concurrent write conflicts.

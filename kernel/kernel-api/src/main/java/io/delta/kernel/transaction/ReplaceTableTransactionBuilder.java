@@ -62,6 +62,15 @@ public interface ReplaceTableTransactionBuilder {
   ReplaceTableTransactionBuilder withMaxRetries(int maxRetries);
 
   /**
+   * Set the {@code tags} that the commit records in its commitInfo. Kernel writes the tags as given
+   * and does not act on them. By default, or when the map is empty, the commit writes no {@code
+   * tags} field, the same as Delta Spark.
+   *
+   * @param tags The tags to record. Cannot be null.
+   */
+  ReplaceTableTransactionBuilder withCommitTags(Map<String, String> tags);
+
+  /**
    * Build the transaction for replacing the Delta table.
    *
    * <p>The transaction must be committed using {@link Transaction#commit(Engine,

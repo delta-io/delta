@@ -588,7 +588,10 @@ class DefaultJsonHandlerSuite extends AnyFunSuite with TestUtils with DefaultVec
       Map("mode" -> "Append", "statsOnLoad" -> "false", "partitionBy" -> "[]"),
       true,
       "cb009f42-5da1-4e7e-b4fa-09de3332f52a",
-      Map("numFiles" -> "1", "serializedAsNumber" -> "2", "serializedAsBoolean" -> "true"))
+      Map("numFiles" -> "1", "serializedAsNumber" -> "2", "serializedAsBoolean" -> "true"),
+      null, // tags are missing from JSON, should be null
+      null // readVersion is missing from JSON, should be null
+    )
 
     checkAnswer(Seq(actResult), Seq(expResult))
   }
@@ -624,7 +627,10 @@ class DefaultJsonHandlerSuite extends AnyFunSuite with TestUtils with DefaultVec
       Map("mode" -> "Append", "partitionBy" -> "[]"),
       null, // isBlindAppend is missing from JSON, should be null
       "cb009f42-5da1-4e7e-b4fa-09de3332f52a",
-      Map("numFiles" -> "1"))
+      Map("numFiles" -> "1"),
+      null, // tags are missing from JSON, should be null
+      null // readVersion is missing from JSON, should be null
+    )
 
     checkAnswer(Seq(actResult), Seq(expResult))
   }
@@ -718,6 +724,8 @@ class DefaultJsonHandlerSuite extends AnyFunSuite with TestUtils with DefaultVec
     assert(commitInfo.getInCommitTimestamp === Optional.empty())
     assert(commitInfo.getOperationParameters.isEmpty)
     assert(commitInfo.getOperationMetrics.isEmpty)
+    assert(commitInfo.getTags.isEmpty)
+    assert(commitInfo.getReadVersion === Optional.empty())
   }
 
   test("CommitInfo round-trips through toRow with nullable fields") {
@@ -729,13 +737,18 @@ class DefaultJsonHandlerSuite extends AnyFunSuite with TestUtils with DefaultVec
       Collections.emptyMap(),
       Optional.empty(), // isBlindAppend
       Optional.empty(), // txnId
-      Collections.emptyMap())
+      Collections.emptyMap(),
+      Collections.emptyMap(), // tags
+      Optional.empty() // readVersion
+    )
 
     val row = commitInfo.toRow()
     assert(row.isNullAt(CommitInfo.FULL_SCHEMA.indexOf("engineInfo")))
     assert(row.isNullAt(CommitInfo.FULL_SCHEMA.indexOf("operation")))
     assert(row.isNullAt(CommitInfo.FULL_SCHEMA.indexOf("txnId")))
     assert(row.isNullAt(CommitInfo.FULL_SCHEMA.indexOf("isBlindAppend")))
+    assert(row.isNullAt(CommitInfo.FULL_SCHEMA.indexOf("tags")))
+    assert(row.isNullAt(CommitInfo.FULL_SCHEMA.indexOf("readVersion")))
     assert(row.getLong(CommitInfo.FULL_SCHEMA.indexOf("inCommitTimestamp")) === 100L)
     assert(row.getLong(CommitInfo.FULL_SCHEMA.indexOf("timestamp")) === 200L)
   }

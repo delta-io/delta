@@ -70,6 +70,7 @@ public class ReplaceTableTransactionBuilderV2Impl implements ReplaceTableTransac
   private Optional<String> description = Optional.empty();
   private Optional<DataLayoutSpec> dataLayoutSpec = Optional.empty();
   private Optional<Integer> userProvidedMaxRetries = Optional.empty();
+  private Map<String, String> commitTags = emptyMap();
 
   public ReplaceTableTransactionBuilderV2Impl(
       SnapshotImpl snapshot, StructType schema, String engineInfo) {
@@ -111,6 +112,13 @@ public class ReplaceTableTransactionBuilderV2Impl implements ReplaceTableTransac
   }
 
   @Override
+  public ReplaceTableTransactionBuilder withCommitTags(Map<String, String> tags) {
+    requireNonNull(tags, "tags cannot be null");
+    this.commitTags = Collections.unmodifiableMap(new HashMap<>(tags));
+    return this;
+  }
+
+  @Override
   public Transaction build(Engine engine) {
     requireNonNull(engine, "engine cannot be null");
 
@@ -141,6 +149,10 @@ public class ReplaceTableTransactionBuilderV2Impl implements ReplaceTableTransac
         engineInfo,
         Operation.REPLACE_TABLE,
         false /* isBlindAppend */,
+        Optional.empty() /* txnId */,
+        emptyMap() /* operationParameters */,
+        emptyMap() /* operationMetrics */,
+        commitTags,
         txnMetadata.newProtocol,
         txnMetadata.newMetadata,
         snapshot.getCommitter(),
