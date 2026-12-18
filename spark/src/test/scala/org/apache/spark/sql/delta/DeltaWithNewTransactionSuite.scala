@@ -322,7 +322,7 @@ trait DeltaWithNewTransactionSuiteBase extends QueryTest
     },
     shouldFail = true)
 
-  def testSnapshotIsolation(): Unit = {
+  def testSnapshotIsolation(skippingEnabled: Boolean): Unit = {
     val txnTablePath = Utils.createTempDir().getCanonicalPath
     val nonTxnTablePath = Utils.createTempDir().getCanonicalPath
 
@@ -337,7 +337,11 @@ trait DeltaWithNewTransactionSuiteBase extends QueryTest
     }
 
     testWithNewTransaction(
-      name = s"snapshot isolation uses first-access snapshots when enabled",
+      name = if (skippingEnabled) {
+        "snapshot isolation uses first-access snapshots when enabled"
+      } else {
+        "snapshot isolation uses first-access snapshots even when data skipping is disabled"
+      },
       partitionTablePath = txnTablePath,
       partitionedTableKeys = Seq(1, 2, 3, 4, 5),  // Prepare txn-table
       preTxnSetup = _ => {
@@ -362,10 +366,11 @@ trait DeltaWithNewTransactionSuiteBase extends QueryTest
         assert(txnTable.count() == 5, "snapshot isolation failed on txn table")
         assert(nonTxnTable.count() == 3, "snapshot isolation failed on non-txn table")
       },
-      shouldFail = false)
+      shouldFail = false,
+      confs = Map(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skippingEnabled.toString))
   }
 
-  testSnapshotIsolation()
+  Seq(true, false).foreach(testSnapshotIsolation)
 }
 
 class DeltaWithNewTransactionSuite extends DeltaWithNewTransactionSuiteBase
