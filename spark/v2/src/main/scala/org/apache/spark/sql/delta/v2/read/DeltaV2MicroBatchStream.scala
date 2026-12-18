@@ -495,21 +495,6 @@ private[read] class DeltaV2MicroBatchStream(
     excludeRegex.exists(_.findFirstIn(path).isDefined)
   }
 
-  ///////////////////////
-  // getStartingVersion //
-  ///////////////////////
-
-  /**
-   * Extracts whether users provided the option to time travel a relation. If a query restarts from
-   * a checkpoint and the checkpoint has recorded the offset, this method should never be called.
-   *
-   * <p>Returns None if no starting version is provided. A lazy val, so that "latest" resolves to
-   * one version.
-   */
-  override protected lazy val getStartingVersion: Option[Long] =
-      DeltaSource.getStartingVersionFromOptions(
-          spark, options, streamingBackend, snapshotAtSourceInit)
-
   ////////////////////
   // getFileChanges //
   ////////////////////

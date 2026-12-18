@@ -98,7 +98,8 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
    * The version that the `startingVersion` or `startingTimestamp` option resolves to, if one is
    * set. Resolved once, so `startingVersion=latest` is the same version on each call.
    */
-  protected def getStartingVersion: Option[Long]
+  protected lazy val getStartingVersion: Option[Long] = DeltaSource.getStartingVersionFromOptions(
+    spark, options, streamingBackend, snapshotAtSourceInit)
 
   /** Whether `latestOffsetInternal` validates the end offset against the start offset. */
   protected def shouldValidateOffsets: Boolean
