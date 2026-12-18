@@ -188,7 +188,7 @@ class StatsCollectionSuite
   statsTest("recompute stats multiple columns and files") {
     withTempDir { tempDir =>
       withSQLConf(DeltaSQLConf.DELTA_COLLECT_STATS.key -> "false") {
-        val df = spark.range(10, 20).withColumn("x", 'id + 10).repartition(3)
+        val df = spark.range(10, 20, 1, numPartitions = 3).withColumn("x", 'id + 10)
 
         df.write.format("delta").save(tempDir.toString())
         val deltaLog = DeltaLog.forTable(spark, new Path(tempDir.getCanonicalPath))
@@ -204,9 +204,10 @@ class StatsCollectionSuite
         )
         val statsDf = statsDF(deltaLog)
         assert(statsDf.where('numRecords.isNotNull).count() > 0)
-        // scalastyle:off line.size.limit
-        val expectedStats = Seq(Row(3, Row(10, 20), Row(19, 29)), Row(4, Row(12, 22), Row(17, 27)), Row(3, Row(11, 21), Row(18, 28)))
-        // scalastyle:on line.size.limit
+        val expectedStats = Seq(
+          Row(3, Row(10, 20), Row(12, 22)),
+          Row(3, Row(13, 23), Row(15, 25)),
+          Row(4, Row(16, 26), Row(19, 29)))
         checkAnswer(statsDf, expectedStats)
       }
     }
