@@ -832,18 +832,23 @@ trait SnapshotManagement { self: DeltaLog =>
         segment, checksumOpt, shouldReconcileAMTCheckpointProvider)
       val checksumOptAfterRead = checksumOpt.orElse(
         readChecksum(segment.version, lastSeenChecksumFileStatusOpt))
-      val finalLogSegment = if (shouldReconcileAMTCheckpointProvider) {
+      val (finalLogSegment, reconcileEventDataOpt) = if (shouldReconcileAMTCheckpointProvider) {
         reconcileAMTCheckpointProvider(segment, checksumOptAfterRead, lastCommitInfoFutureOpt)
       } else {
-        segment
+        (segment, None)
       }
-      new Snapshot(
+      val snapshot = new Snapshot(
         path = logPath,
         version = segment.version,
         logSegment = finalLogSegment,
         deltaLog = this,
         checksumOpt = checksumOptAfterRead
       )
+      // Tag with the new snapshot's table id: cold init has not installed a snapshot yet.
+      reconcileEventDataOpt.foreach { data =>
+        recordDeltaEvent(snapshot, opType = AMTUsageLogs.SNAPSHOT_DISCOVERY_RECONCILE, data = data)
+      }
+      snapshot
     }
   }
 

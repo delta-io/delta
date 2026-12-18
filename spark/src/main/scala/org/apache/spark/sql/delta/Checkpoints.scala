@@ -27,7 +27,7 @@ import scala.util.Try
 import scala.util.control.NonFatal
 
 // scalastyle:off import.ordering.noEmptyLine
-import org.apache.spark.sql.delta.AMTCheckpoint.AMTCheckpointProviderUpdateMetrics
+import org.apache.spark.sql.delta.AMTCheckpoint.{AMTCheckpointProviderUpdateMetrics, AMTReconciliationResult}
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.actions.{Action, Checkpoint, CheckpointMetadata, CommitInfo, LastManifestCommit, Metadata, SidecarFile, SingleAction}
 import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCheckpointProviderBase, AMTDowngrade, AMTTriggerMode, AMTUsageLogs, AMTUtils, AMTWriteResult, AMTWriterManager, DataManifestEntry, UninitializedAMTCheckpointProvider}
@@ -478,12 +478,17 @@ trait Checkpoints extends DeltaLogging {
    * @param lastChecksumOpt optional checksum at the log segment's version.
    * @param lastCommitInfoFuture future of the CommitInfo from the last commit in the log segment.
    *
-   * @return updated log segment with reconciled AMT checkpoint provider and trimmed deltas.
+   * @return updated log segment with reconciled AMT checkpoint provider and trimmed deltas, and the
+   *         reconcile event data, if any I/O is blocked on.
    */
   protected def reconcileAMTCheckpointProvider(
       initSegment: LogSegment,
       lastChecksumOpt: Option[VersionChecksum],
-      lastCommitInfoFutureOpt: Option[Future[Option[CommitInfo]]]): LogSegment = {
+      lastCommitInfoFutureOpt: Option[Future[Option[CommitInfo]]])
+    : (LogSegment, Option[Map[String, Any]]) = {
+    val startTimeNs = System.nanoTime()
+    // Set only when reconciliation blocks on the CommitInfo read to find the reference.
+    var commitInfoWaitDurationMsOpt: Option[Long] = None
     val lastManifestCommitOpt = (lastChecksumOpt, lastCommitInfoFutureOpt) match {
       case (Some(checksum), _) =>
         lastCommitInfoFutureOpt.foreach { lastCommitInfoFuture =>
@@ -501,7 +506,14 @@ trait Checkpoints extends DeltaLogging {
       case (None, Some(lastCommitInfoFuture)) =>
         // No CRC is available, so fall back to the reference from the last commit's CommitInfo.
         // Block on the read that was started in parallel with the CRC read.
-        ThreadUtils.awaitResult(lastCommitInfoFuture, Duration.Inf).flatMap(_.lastManifestCommit)
+        val (lastCommitInfoOpt, waitDurationMs) = Utils.timeTakenMs {
+          ThreadUtils.awaitResult(
+            lastCommitInfoFuture,
+            Duration.Inf
+          )
+        }
+        commitInfoWaitDurationMsOpt = Some(waitDurationMs)
+        lastCommitInfoOpt.flatMap(_.lastManifestCommit)
 
       case (None, None) =>
         // Without either a CRC or a CommitInfo, we cannot differentiate between:
@@ -520,7 +532,8 @@ trait Checkpoints extends DeltaLogging {
       "lastManifestCommitVersion" -> lastManifestCommitOpt.map(_.version),
       "lastManifestCommitContentRootVersion" -> lastManifestCommitOpt.map(_.contentRootVersion))
 
-    (initSegment.checkpointProvider, lastManifestCommitOpt) match {
+    import AMTReconciliationResult._
+    val (finalSegment, result) = (initSegment.checkpointProvider, lastManifestCommitOpt) match {
       case (amtCheckpointProvider: AMTCheckpointProviderBase, lastManifestCommitOpt) if
           amtCheckpointProvider.manifestCommitVersion > initSegment.version =>
         // Exemption: the initial AMT checkpoint provider is introduced by a later manifest commit,
@@ -547,12 +560,12 @@ trait Checkpoints extends DeltaLogging {
           // no less than the content root version described by the current lastManifestCommit.
           assert(amtCheckpointProvider.version >= lastManifestCommit.contentRootVersion)
         }
-        initSegment
+        (initSegment, KeepAMTProviderFromLaterManifest)
 
       case (amtCheckpointProvider: AMTCheckpointProviderBase, Some(lastManifestCommit)) =>
         if (amtCheckpointProvider.lastManifestCommit == lastManifestCommit) {
           // Happy-path: the provider is the tree that the last manifest commit wrote.
-          initSegment
+          (initSegment, KeepCurrentAMTProvider)
         } else if (amtCheckpointProvider.version <= lastManifestCommit.contentRootVersion) {
           // The initial AMT checkpoint provider is stale, which could happen during:
           //  - `deltaLog.createSnapshotAtInit()` when _last_checkpoint is stale;
@@ -565,7 +578,9 @@ trait Checkpoints extends DeltaLogging {
           //    least one newer manifest commit has landed.
           //  - If that newer manifest commit is an inline one, having it in the trailing deltas
           //    would lead to missing file actions.
-          readManifestCommitAndUpdateAMTCheckpointProvider(initSegment, lastManifestCommit)
+          val updatedSegment = readManifestCommitAndUpdateAMTCheckpointProvider(
+            initSegment, lastManifestCommit)
+          (updatedSegment, UpdateStaleAMTProvider)
         } else {
           // amtCheckpointProvider.version > lastManifestCommit.contentRootVersion
           // This can only happen in the exemption case above.
@@ -597,16 +612,28 @@ trait Checkpoints extends DeltaLogging {
         // even when the initial log segment has a non-AMT or empty checkpoint provider.
         if (otherCheckpointProvider.version <= lastManifestCommit.contentRootVersion) {
           // We have all the deltas needed after the accurate content root version, so we update.
-          readManifestCommitAndUpdateAMTCheckpointProvider(initSegment, lastManifestCommit)
+          val updatedSegment = readManifestCommitAndUpdateAMTCheckpointProvider(
+            initSegment, lastManifestCommit)
+          (updatedSegment, ReplaceNonAMTProvider)
         } else {
           // Only a downgrade writes a checkpoint newer than the last tree: it keeps
           // lastManifestCommit until the drop commit. The newer checkpoint is the starting point.
-          initSegment
+          (initSegment, KeepNewerNonAMTProvider)
         }
 
       // A non-AMT / empty provider with no lastManifestCommit: nothing to reconcile.
-      case _ => initSegment
+      case _ => (initSegment, NoReconciliationNeeded)
     }
+
+    val reconcileEventDataOpt =
+      Option.when(commitInfoWaitDurationMsOpt.isDefined || result.readsManifestCommit) {
+        eventData ++ Map(
+          "totalDurationMs" -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTimeNs),
+          "isChecksumAvailable" -> lastChecksumOpt.isDefined,
+          "commitInfoWaitDurationMs" -> commitInfoWaitDurationMsOpt,
+          "reconciliationResult" -> result.name)
+      }
+    (finalSegment, reconcileEventDataOpt)
   }
 
   /** Reads the [[CommitInfo]] from the commit file of the given version. */
@@ -1893,6 +1920,36 @@ object V2Checkpoint {
 
 /** Metrics and outcomes for AMT checkpoint reconciliation. */
 object AMTCheckpoint {
+  /**
+   * How reconciliation resolved the initial checkpoint provider, logged under a stable name.
+   *
+   * @param readsManifestCommit whether this outcome reads the manifest commit to replace the
+   *                            initial checkpoint provider.
+   */
+  sealed abstract class AMTReconciliationResult(val name: String, val readsManifestCommit: Boolean)
+
+  object AMTReconciliationResult {
+    /** A later manifest commit introduced the initial AMT provider; keep it. */
+    case object KeepAMTProviderFromLaterManifest
+      extends AMTReconciliationResult(
+        name = "keepAMTProviderFromLaterManifest", readsManifestCommit = false)
+    /** The initial AMT provider is the tree that the last manifest commit wrote. */
+    case object KeepCurrentAMTProvider
+      extends AMTReconciliationResult(name = "keepCurrentAMTProvider", readsManifestCommit = false)
+    /** The initial AMT provider is stale; replace it with the last manifest commit's tree. */
+    case object UpdateStaleAMTProvider
+      extends AMTReconciliationResult(name = "updateStaleAMTProvider", readsManifestCommit = true)
+    /** Replace a non-AMT or empty provider with the last manifest commit's tree. */
+    case object ReplaceNonAMTProvider
+      extends AMTReconciliationResult(name = "replaceNonAMTProvider", readsManifestCommit = true)
+    /** After a downgrade, keep the non-AMT checkpoint that is newer than the last tree. */
+    case object KeepNewerNonAMTProvider
+      extends AMTReconciliationResult(name = "keepNewerNonAMTProvider", readsManifestCommit = false)
+    /** No AMT provider and no lastManifestCommit. */
+    case object NoReconciliationNeeded
+      extends AMTReconciliationResult(name = "noReconciliationNeeded", readsManifestCommit = false)
+  }
+
   /**
    * Metrics for reading the manifest commit and updating the checkpoint provider of the log
    * segment.

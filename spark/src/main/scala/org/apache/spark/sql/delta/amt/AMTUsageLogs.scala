@@ -39,6 +39,12 @@ object AMTUsageLogs {
   val SNAPSHOT_DISCOVERY_UPDATE_CHECKPOINT_PROVIDER =
     s"$PREFIX.snapshotDiscovery.updateCheckpointProvider"
 
+  /**
+   * Usage log emitted when snapshot discovery reconciliation does I/O on the caller's thread: it
+   * waits for the CommitInfo read without a CRC, or it reads the manifest commit.
+   */
+  val SNAPSHOT_DISCOVERY_RECONCILE = s"$PREFIX.snapshotDiscovery.reconcileCheckpointProvider"
+
   /** Usage log emitted when a losing full AMT OPTIMIZE checkpoint is retried. */
   val CHECKPOINT_FULL_REGENERATE_RETRY = s"$PREFIX.checkpoint.fullRegenerateRetry"
 
