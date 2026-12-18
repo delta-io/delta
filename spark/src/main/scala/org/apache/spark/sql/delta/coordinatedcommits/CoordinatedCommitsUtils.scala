@@ -615,13 +615,9 @@ object CoordinatedCommitsUtils extends DeltaLogging {
     def tailFromSnapshot(): Iterator[(FileStatus, Long)] = {
       val currentSnapshotInDeltaLog = deltaLog.unsafeVolatileSnapshot
       if (currentSnapshotInDeltaLog.version == maxVersionSeen &&
-           (currentSnapshotInDeltaLog.tableCommitCoordinatorClientOpt.isEmpty &&
-           !currentSnapshotInDeltaLog.isCatalogManaged)) {
-        // If the last version in listing is same as the `unsafeVolatileSnapshot` in deltaLog and
-        // if that snapshot doesn't have a commit-coordinator => this table was not a
-        // coordinated-commits table at the time of listing. This is because the commit which
-        // converts the file-system table to a coordinated-commits table must be a file-system
-        // commit as per the spec.
+          !currentSnapshotInDeltaLog.isCatalogManaged) {
+        // The filesystem listing includes the commit that enables catalog-managed commits.
+        // If it reaches the current non-catalog-managed snapshot, there is no coordinator tail.
         return Iterator.empty
       }
 
@@ -689,61 +685,6 @@ object CoordinatedCommitsUtils extends DeltaLogging {
     }
   }
 
-  def getCommitCoordinatorClient(
-      spark: SparkSession,
-      deltaLog: DeltaLog, // Used for logging
-      metadata: Metadata,
-      failIfImplUnavailable: Boolean): Option[CommitCoordinatorClient] = {
-    metadata.coordinatedCommitsCoordinatorName.flatMap { commitCoordinatorStr =>
-      val coordinatorConf = metadata.coordinatedCommitsCoordinatorConf
-      val coordinatorOpt = CommitCoordinatorProvider.getCommitCoordinatorClientOpt(
-        commitCoordinatorStr, coordinatorConf, spark)
-      if (coordinatorOpt.isEmpty) {
-        recordDeltaEvent(
-          deltaLog,
-          CoordinatedCommitsUsageLogs.COMMIT_COORDINATOR_MISSING_IMPLEMENTATION,
-          data = Map(
-            "commitCoordinatorName" -> commitCoordinatorStr,
-            "registeredCommitCoordinators" ->
-              CommitCoordinatorProvider.getRegisteredCoordinatorNames.mkString(", "),
-            "commitCoordinatorConf" -> coordinatorConf,
-            "failIfImplUnavailable" -> failIfImplUnavailable.toString
-          )
-        )
-        if (failIfImplUnavailable) {
-          throw new IllegalArgumentException(
-            s"Unknown commit-coordinator: $commitCoordinatorStr")
-        }
-      }
-      coordinatorOpt
-    }
-  }
-
-  /**
-   * Get the table commit coordinator client from the provided snapshot descriptor.
-   * Returns None if either this is not a coordinated-commits table. Also returns None when
-   * `failIfImplUnavailable` is false and the commit-coordinator implementation is not available.
-   */
-  def getTableCommitCoordinator(
-      spark: SparkSession,
-      deltaLog: DeltaLog, // Used for logging
-      snapshotDescriptor: SnapshotDescriptor,
-      failIfImplUnavailable: Boolean): Option[TableCommitCoordinatorClient] = {
-    getCommitCoordinatorClient(
-      spark,
-      deltaLog,
-      snapshotDescriptor.metadata,
-      failIfImplUnavailable).map {
-      commitCoordinator =>
-        TableCommitCoordinatorClient(
-          commitCoordinator,
-          snapshotDescriptor.logPath,
-          snapshotDescriptor.metadata.coordinatedCommitsTableConf,
-          snapshotDescriptor.deltaLog.newDeltaHadoopConf(),
-          snapshotDescriptor.deltaLog.store
-        )
-    }
-  }
 
   val TABLE_PROPERTY_CONFS = Seq(
     DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME,
@@ -782,9 +723,9 @@ object CoordinatedCommitsUtils extends DeltaLogging {
    * be a gap in the backfilled commit sequence.
    */
   def backfillWhenCoordinatedCommitsDisabled(snapshot: Snapshot): Unit = {
-    if (snapshot.getTableCommitCoordinatorForWrites.nonEmpty || snapshot.isCatalogManaged) {
-      // Coordinated commits or Catalog-managed is enabled on the table. Don't backfill
-      // as backfills are managed by commit-coordinators.
+    if (snapshot.isCatalogManaged) {
+      // Catalog-managed is enabled on the table. Don't backfill as backfills are managed by
+      // commit-coordinators.
       return
     }
     val unbackfilledFilesAndVersions = snapshot.logSegment.unbackfilledDeltas.map {

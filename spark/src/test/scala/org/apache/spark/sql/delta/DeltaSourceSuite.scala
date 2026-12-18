@@ -1603,12 +1603,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         val cause = e.getCause
         val sw = new StringWriter()
         cause.printStackTrace(new PrintWriter(sw))
-        assert(
-          cause.isInstanceOf[InvalidProtocolVersionException] ||
-          // When coordinated commits are enabled, the following assertion error coming from
-          // CoordinatedCommitsUtils.getCommitCoordinatorClient may get hit
-          (cause.isInstanceOf[AssertionError] &&
-           e.getCause.getMessage.contains("coordinated commits table feature is not supported")),
+        assert(cause.isInstanceOf[InvalidProtocolVersionException],
           s"Caused by: ${sw.toString}")
       } finally {
         stream.stop()

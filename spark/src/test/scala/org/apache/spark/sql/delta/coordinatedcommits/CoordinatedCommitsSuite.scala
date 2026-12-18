@@ -180,7 +180,6 @@ abstract class CommitCoordinatorSuiteBase
       val clock = new ManualClock(System.currentTimeMillis())
       val log = DeltaLog.forTable(spark, new Path(tablePath), clock)
       assert(log.unsafeVolatileSnapshot.isInstanceOf[DummySnapshot])
-      assert(log.unsafeVolatileSnapshot.tableCommitCoordinatorClientOpt.isEmpty)
       assert(log.getCapturedSnapshot().updateTimestamp == clock.getTimeMillis())
       clock.advance(500)
       log.update()
@@ -423,7 +422,6 @@ abstract class CommitCoordinatorSuiteBase
       withSQLConf(IN_COMMIT_TIMESTAMPS_ENABLED.defaultTablePropertyKey -> "true") {
         sql(s"REPLACE TABLE delta.`${tempDir.getAbsolutePath}` (id STRING) USING delta")
       }
-      assert(DeltaLog.forTable(spark, tempDir).snapshot.tableCommitCoordinatorClientOpt.isEmpty)
       assert(!DeltaLog.forTable(spark, tempDir).snapshot.isCatalogManaged)
       assert(DeltaLog.forTable(spark, tempDir).snapshot.metadata.configuration.contains(
         IN_COMMIT_TIMESTAMPS_ENABLED.key))
@@ -438,7 +436,6 @@ abstract class CommitCoordinatorSuiteBase
       }
       sql(s"REPLACE TABLE delta.`${tempDir.getAbsolutePath}` (id STRING) USING delta")
       val snapshot = DeltaLog.forTable(spark, tempDir).unsafeVolatileSnapshot
-      assert(snapshot.tableCommitCoordinatorClientOpt.isEmpty)
       assert(!snapshot.isCatalogManaged)
       assert(!snapshot.metadata.configuration.contains(IN_COMMIT_TIMESTAMPS_ENABLED.key))
     }
@@ -469,7 +466,6 @@ abstract class CommitCoordinatorSuiteBase
           // since we don't support upgrade yet.
           assert(snapshot.metadata.configuration.contains(IN_COMMIT_TIMESTAMPS_ENABLED.key))
         } else {
-          assert(snapshot.tableCommitCoordinatorClientOpt.nonEmpty)
           CoordinatedCommitsUtils.ICT_TABLE_PROPERTY_KEYS.foreach { key =>
             assert(snapshot.metadata.configuration.contains(key))
           }
@@ -487,7 +483,6 @@ abstract class CommitCoordinatorSuiteBase
     sql(s"CREATE TABLE $source (id LONG) USING delta TBLPROPERTIES" + propertiesString)
     sql(s"CREATE TABLE $target LIKE $source USING DELTA")
     val snapshot = DeltaLog.forTable(spark, target).unsafeVolatileSnapshot
-    assert(snapshot.tableCommitCoordinatorClientOpt.isEmpty)
     assert(!snapshot.isCatalogManaged)
   }
 

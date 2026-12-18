@@ -1325,21 +1325,13 @@ trait SnapshotManagement { self: DeltaLog =>
       catalogTableOpt,
       isAsync
     )
-    // Identify whether the snapshot was created using a "stale" commit-coordinator. If yes, we need
-    // to again invoke [[updateSnapshot]] so that we could get the latest commits from the updated
-    // commit-coordinator client. We need to do it only once as the delta spec mandates the commit
-    // which changes the commit-coordinator to be backfilled.
-    val usedStaleCommitCoordinator =
-      newSnapshot.tableCommitCoordinatorClientOpt.exists { newStore =>
-        initialTableCommitCoordinatorClient.forall(!_.semanticsEquals(newStore))
-      }
     // If the snapshot is catalog managed and if this call site is invoked from initial snapshot
     // creation, we can only identify that this is CatalogManaged table after reading it from
     // filesystem. In this case, now we know that this is CatalogManaged table, do another read to
     // get the commits from the catalog's commit-coordinator.
     val needToReadSnapshotUsingCatalogCommitCoordinator =
       newSnapshot.isCatalogManaged && initialTableCommitCoordinatorClient.isEmpty
-    if (usedStaleCommitCoordinator || needToReadSnapshotUsingCatalogCommitCoordinator) {
+    if (needToReadSnapshotUsingCatalogCommitCoordinator) {
       val commitCoordinatorOpt =
         populateCommitCoordinator(spark, catalogTableOpt, newSnapshot)
       val segmentOpt = createLogSegment(
@@ -1802,7 +1794,7 @@ trait SnapshotManagement { self: DeltaLog =>
         snapshot
       )
     } else {
-      snapshot.tableCommitCoordinatorClientOpt
+      None
     }
   }
 

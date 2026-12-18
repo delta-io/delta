@@ -173,40 +173,20 @@ trait TransactionHelper extends DeltaLogging {
         spark, catalogTable, snapshot
       )
     } else {
-      // The commit-coordinator of a table shouldn't change. If it is changed by a concurrent
-      // commit, then it will be detected as a conflict and the transaction will anyway fail.
-      snapshot.getTableCommitCoordinatorForWrites
+      None
     }
   }
 
   def createCoordinatedCommitsStats(newProtocol: Option[Protocol]) : CoordinatedCommitsStats = {
-    val (coordinatedCommitsType, metadataToUse) =
-      readSnapshotTableCommitCoordinatorClientOpt match {
-        // TODO: Capture the CO -> FS downgrade case when we start
-        //       supporting downgrade for CO.
-        case Some(_) if snapshot.isCatalogManaged =>                             // CO commit
-          (CoordinatedCommitType.CO_COMMIT, snapshot.metadata)
-        case Some(_) if metadata.coordinatedCommitsCoordinatorName.isEmpty =>  // CC -> FS
-          (CoordinatedCommitType.CC_TO_FS_DOWNGRADE_COMMIT, snapshot.metadata)
-        // Only the 0th commit to a table can be a FS -> CO upgrade for now.
-        // Upgrading an existing FS table to CO through ALTER TABLE is not supported yet.
-        case None if newProtocol.exists(_.readerAndWriterFeatureNames
-            .contains(CatalogManagedTableFeature.name)) =>                       // FS -> CO
-          (CoordinatedCommitType.FS_TO_CO_UPGRADE_COMMIT, metadata)
-        case None if metadata.coordinatedCommitsCoordinatorName.isDefined =>   // FS -> CC
-          (CoordinatedCommitType.FS_TO_CC_UPGRADE_COMMIT, metadata)
-        case Some(_) =>                                                        // CC commit
-          (CoordinatedCommitType.CC_COMMIT, snapshot.metadata)
-        case None =>                                                           // FS commit
-          (CoordinatedCommitType.FS_COMMIT, snapshot.metadata)
-        // Errors out in rest of the cases.
-        case _ =>
-          throw new IllegalStateException(
-            "Unexpected state found when trying " +
-            s"to generate CoordinatedCommitsStats for table ${logPath}. " +
-            s"$readSnapshotTableCommitCoordinatorClientOpt, " +
-            s"$metadata, $snapshot, $catalogTable")
-      }
+    val coordinatedCommitsType = readSnapshotTableCommitCoordinatorClientOpt match {
+      // TODO: Capture the CO -> FS downgrade case when we start
+      //       supporting downgrade for CO.
+      case Some(_) => CoordinatedCommitType.CO_COMMIT
+      case None if newProtocol.exists(_.readerAndWriterFeatureNames
+          .contains(CatalogManagedTableFeature.name)) =>
+        CoordinatedCommitType.FS_TO_CO_UPGRADE_COMMIT
+      case None => CoordinatedCommitType.FS_COMMIT
+    }
     CoordinatedCommitsStats(
       coordinatedCommitsType = coordinatedCommitsType.toString,
       commitCoordinatorName = if (Set(CoordinatedCommitType.CO_COMMIT,
@@ -220,11 +200,9 @@ trait TransactionHelper extends DeltaLogging {
             identifier = ct.identifier)
         }.getOrElse("CATALOG_MISSING")
       } else {
-        metadataToUse.coordinatedCommitsCoordinatorName.getOrElse("NONE")
+        "NONE"
       },
-      // For Catalog-Managed table, the coordinator conf for UC-CC is [[Map.empty]]
-      // so we don't distinguish between CO/CC here.
-      commitCoordinatorConf = metadataToUse.coordinatedCommitsCoordinatorConf)
+      commitCoordinatorConf = Map.empty)
   }
 
   /**
