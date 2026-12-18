@@ -33,9 +33,8 @@ trait DeltaV2TableMarker {
   def getTablePath(): Path
 
   /**
-   * The table id and qualified data path of this table, in the form of `DeltaLog.compositeId`.
-   * Depending on the implementation, the id is the id of the snapshot that the table loaded at
-   * analysis or the current id of the table's log.
+   * The metadata table id and qualified data path of the snapshot loaded at analysis.
+   * This identity remains tied to that snapshot even if the underlying table is replaced.
    */
   def compositeId: (String, Path)
 }

@@ -205,10 +205,11 @@ class DeltaV2Table private (
 
   private val isCDCRead = CDCReader.isCDCRead(new CaseInsensitiveStringMap(options))
   // True when this table is pinned to a time travel version.
-  private val isTimeTravel = timeTravelVersion.isDefined
+  private[delta] val isTimeTravel = timeTravelVersion.isDefined
 
-  // Joins this table to a DSv2 Spark transaction. It ensures there is a single table instance per
-  // identifier for that transaction, records its scans/predicates and stages its actions.
+  // Joins this table to a DSv2 Spark transaction, records its scans/predicates and stages its
+  // actions. The transaction catalog shares one pinned instance per composite ID (table ID and
+  // qualified path).
   //
   // It is always initialized. It maintains transactional state for write targets and read-only
   // source tables. The underlying optimistic transaction is opened only when committing a write.

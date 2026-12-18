@@ -3933,6 +3933,18 @@
     },
     "sqlState" : "XXKDS"
   },
+  "DELTA_V2_TRANSACTION_MIXED_CATALOG_REGISTRATIONS" : {
+    "message" : [
+      "Cannot reference the same Delta table by different names <firstTable> and <secondTable> in one transaction. Use a single name for the table."
+    ],
+    "sqlState" : "0A000"
+  },
+  "DELTA_V2_TRANSACTION_MIXED_TABLE_ACCESS" : {
+    "message" : [
+      "Cannot access Delta table at <tablePath> by both name and path in the same transaction. Reference it only by name or only by path."
+    ],
+    "sqlState" : "0A000"
+  },
   "DELTA_VACUUM_RETENTION_PERIOD_NEGATIVE" : {
     "message" : [
       "Retention period for Vacuum can't be less than 0 hours."
