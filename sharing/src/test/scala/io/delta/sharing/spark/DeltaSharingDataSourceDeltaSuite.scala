@@ -16,19 +16,24 @@
 
 package io.delta.sharing.spark
 
-
 // scalastyle:off import.ordering.noEmptyLine
-
-import scala.concurrent.duration._
+import java.util.UUID
 
 import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, VariantShreddingPreviewTableFeature, VariantShreddingTableFeature, VariantTypePreviewTableFeature, VariantTypeTableFeature}
+import org.apache.spark.sql.delta.{ChangeDataFeedTableFeature, CheckConstraintsTableFeature}
+import org.apache.spark.sql.delta.DeltaUnsupportedOperationException
+import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
+import io.delta.sharing.spark.model.{DeltaSharingFileAction, DeltaSharingMetadata, DeltaSharingProtocol}
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.SyntheticLogTestUtils.withSyntheticLogCoordinatorConf
 import org.apache.spark.sql.delta.sharing.DeltaSharingTestSparkUtils
+import org.apache.spark.sql.delta.test.shims.StreamingTestShims.MemoryStream
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.{
   DateType,
@@ -2047,4 +2052,196 @@ trait DeltaSharingDataSourceDeltaSuiteBase
   }
 }
 
-class DeltaSharingDataSourceDeltaSuite extends DeltaSharingDataSourceDeltaSuiteBase {}
+object DeltaSharingDataSourceDeltaSuite {
+  private val retainedCatalogManagedConfs = Map(
+    DeltaSQLConf.DELTA_SHARING_ENABLE_DELTA_FORMAT_BATCH.key -> "true"
+  )
+}
+
+class DeltaSharingDataSourceDeltaSuite extends DeltaSharingDataSourceDeltaSuiteBase {
+  import DeltaSharingDataSourceDeltaSuite._
+
+  private def withRetainedCatalogManagedShare(
+      prepareResponse: (String, String) => Unit)(f: (String, String) => Unit): Unit = {
+    withTempDir { tempDir =>
+      val source = "retained_cm_source"
+      val shared = "retained_cm_share"
+      withTable(source) {
+        sql(s"""CREATE TABLE $source (c1 INT, c2 STRING) USING DELTA
+               |TBLPROPERTIES (delta.enableChangeDataFeed = true)""".stripMargin)
+        sql(s"INSERT INTO $source VALUES (1, 'one'), (2, 'two')") // v1
+        sql(s"UPDATE $source SET c2 = 'uno' WHERE c1 = 1") // v2
+        sql(s"DELETE FROM $source WHERE c1 = 2") // v3
+        withServedCatalogManagedProtocol {
+          prepareResponse(source, shared)
+        }
+        prepareMockedClientGetTableVersion(source, shared)
+
+        withSyntheticLogCoordinatorConf(spark, enabled = true) {
+          withConf((getDeltaSharingClassesSQLConf ++ retainedCatalogManagedConfs).toSeq: _*) {
+            val profile = prepareProfileFile(tempDir).getCanonicalPath
+            val tablePath = s"$profile#share1.default.$shared"
+            f(source, tablePath)
+          }
+        }
+      }
+    }
+  }
+
+  test("retained catalogManaged shares support classic batch reads") {
+    withRetainedCatalogManagedShare((source, shared) =>
+      prepareMockedClientAndFileSystemResult(source, shared)) {
+      case (source, tablePath) =>
+        val responses = trackGetCommitsResponses {
+          val batch = spark.read.format("deltaSharing").option("responseFormat", "delta")
+            .load(tablePath)
+          assert(batch.schema == spark.table(source).schema)
+          checkAnswer(batch, spark.table(source))
+        }
+        assert(responses.map(r => r.commitsSize -> r.latestTableVersion).distinct ==
+          Seq(0L -> 0L), responses)
+    }
+  }
+
+  test("retained catalogManaged shares support bounded CDF reads") {
+    withRetainedCatalogManagedShare((source, shared) =>
+      prepareMockedClientAndFileSystemResultForCdf(
+        source, shared, startingVersion = 1L, endingVersion = Some(3L))) {
+      case (source, tablePath) =>
+        val sharedCdf = spark.read.format("deltaSharing").option("responseFormat", "delta")
+          .option("readChangeFeed", "true").option("startingVersion", 1)
+          .option("endingVersion", 3).load(tablePath)
+        val localCdf = spark.read.format("delta").option("readChangeFeed", "true")
+          .option("startingVersion", 1).option("endingVersion", 3).table(source)
+        assert(sharedCdf.schema == localCdf.schema)
+        checkAnswer(sharedCdf, localCdf)
+    }
+  }
+
+  private def withDbrSyntheticPathConfs[T](f: => T): T = {
+    f
+  }
+
+  private def withSyntheticPath(
+      protocol: Protocol = retainCatalogManaged(Protocol(1, 2)),
+      configuration: Map[String, String] = Map.empty)(f: Path => Unit): Unit = {
+    val customTablePath = s"synthetic_cm_${UUID.randomUUID()}"
+    val tablePath = DeltaSharingLogFileSystem.encode(customTablePath)
+    DeltaSharingLogFileSystem.constructLocalDeltaLogAtVersionZero(
+      lines = Seq(
+        DeltaSharingProtocol(protocol).json,
+        DeltaSharingMetadata(deltaMetadata = Metadata(
+          schemaString = new StructType().add("c1", IntegerType).json,
+          configuration = configuration)).json),
+      customTablePath = customTablePath)
+    try {
+      withSyntheticLogCoordinatorConf(spark, enabled = true) {
+        withConf("fs.delta-sharing-log.impl" -> classOf[DeltaSharingLogFileSystem].getName) {
+          withDbrSyntheticPathConfs(f(tablePath))
+        }
+      }
+    } finally {
+      DeltaLog.clearCache()
+      DeltaSharingLogFileSystem.tryToCleanUpDeltaLog(new Path(tablePath, "_delta_log").toString)
+    }
+  }
+
+
+  test("synthetic coordinator cleanup preserves metadata in warm and cold snapshots") {
+    withSyntheticPath() { tablePath =>
+      val log = DeltaLog.forTable(spark, tablePath)
+      val initial = log.update()
+      val metadata = initial.metadata.copy(schemaString = initial.schema.add("c2", StringType).json)
+      val protocol = initial.protocol.withFeature(ChangeDataFeedTableFeature)
+      val futureMetadata = metadata.copy(description = "future metadata")
+      val futureProtocol = protocol.withFeature(CheckConstraintsTableFeature)
+      DeltaSharingLogFileSystem.constructLocalDeltaLogAcrossVersions(
+        lines = Seq(
+          DeltaSharingProtocol(initial.protocol, version = 0L).json,
+          DeltaSharingMetadata(deltaMetadata = initial.metadata, version = 0L).json,
+          DeltaSharingMetadata(deltaMetadata = metadata, version = 1L).json,
+          DeltaSharingProtocol(protocol, version = 2L).json,
+          DeltaSharingFileAction(id = "consumed", version = 3L, timestamp = 3L,
+            deltaSingleAction = AddFile("unused.parquet", Map.empty, 1L, 0L,
+              dataChange = true).wrap).json,
+          DeltaSharingProtocol(futureProtocol, version = 5L).json,
+          DeltaSharingMetadata(deltaMetadata = futureMetadata, version = 5L).json),
+        customTablePath = DeltaSharingLogFileSystem.decode(tablePath),
+        startingVersionOpt = Some(0L), endingVersionOpt = Some(5L))
+      val stages = Seq(
+        (0L, initial.protocol, initial.metadata), (3L, protocol, metadata),
+        (3L, protocol, metadata), (5L, futureProtocol, futureMetadata))
+      stages.foreach { case (version, expectedProtocol, expectedMetadata) =>
+        DeltaSharingLogFileSystem.tryToCleanUpPreviousBlocks(
+          new Path(tablePath, "_delta_log").toString, version, preserveProtocolAndMetadata = true)
+        Seq(false, true).foreach { cold =>
+          if (cold) DeltaLog.invalidateCache(spark, tablePath)
+          val currentLog = DeltaLog.forTable(spark, tablePath)
+          currentLog.update()
+          val snapshot = currentLog.getSnapshotAt(version)
+          assert((snapshot.version, snapshot.protocol, snapshot.metadata) ==
+            (version, expectedProtocol, expectedMetadata))
+          if (cold) {
+            assert(snapshot.logSegment.checkpointProvider.version == version - 1)
+            assert(snapshot.logSegment.deltas.map(_.getPath.getName) == Seq(f"$version%020d.json"))
+            assert(snapshot.allFiles.count() == 0)
+          }
+        }
+      }
+    }
+  }
+
+  for (write <- Seq("append", "overwrite", "streaming"); withRows <- Seq(true, false)) {
+    test(s"synthetic catalogManaged logs reject $write writes with rows = $withRows") {
+      import testImplicits._
+      withSyntheticPath() { tablePath =>
+        val initial = DeltaLog.forTable(spark, tablePath).update()
+        val logPath = initial.deltaLog.logPath
+        val fs = logPath.getFileSystem(initial.deltaLog.newDeltaHadoopConf())
+        def listing: Seq[String] = fs.listStatus(logPath).map(_.getPath.getName).toSeq
+        val initialListing = listing
+        val values = if (withRows) Seq(1, 2) else Seq.empty[Int]
+        val error = intercept[Exception] {
+          if (write == "streaming") {
+            withTempDir { checkpoint =>
+              val input = MemoryStream[Int](spark)
+              input.addData(values: _*)
+              val query = input.toDF().toDF("c1").writeStream.format("delta")
+                .option("checkpointLocation", checkpoint.getCanonicalPath)
+                .start(tablePath.toString)
+              try query.processAllAvailable() finally query.stop()
+            }
+          } else {
+            values.toDF("c1").write.format("delta").mode(write).save(tablePath.toString)
+          }
+        }
+        val causes = Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).toSeq
+        // OSS Spark writes an empty data file even without rows, so no write reaches the commit.
+        val reachesCommit = false
+        if (!reachesCommit) {
+          // The synthetic file system refuses the first data file, before any commit is attempted.
+          assert(causes.exists { cause =>
+            cause.isInstanceOf[UnsupportedOperationException] &&
+              String.valueOf(cause.getMessage).startsWith(s"create: $tablePath/")
+          }, error)
+        } else {
+          // Without data files the write reaches the commit, which the coordinator rejects.
+          val rejection = causes.collectFirst {
+            case e: DeltaUnsupportedOperationException => e
+          }.getOrElse(throw error)
+          checkError(
+            rejection,
+            condition = "DELTA_SHARING_SYNTHETIC_LOG_READ_ONLY",
+            sqlState = "0A000",
+            parameters = Map.empty[String, String])
+        }
+        assert(listing == initialListing)
+        DeltaLog.invalidateCache(spark, tablePath)
+        val current = DeltaLog.forTable(spark, tablePath).update()
+        assert((current.version, current.protocol, current.metadata) ==
+          (initial.version, initial.protocol, initial.metadata))
+      }
+    }
+  }
+
+}

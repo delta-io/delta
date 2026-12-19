@@ -22,7 +22,8 @@ import java.nio.charset.StandardCharsets.UTF_8
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import com.databricks.spark.util.Log4jUsageLogger
+import org.apache.spark.sql.delta.{CatalogManagedTableFeature, DeltaConfigs, DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{
   Action,
   AddCDCFile,
@@ -31,6 +32,10 @@ import org.apache.spark.sql.delta.actions.{
   Metadata,
   Protocol,
   RemoveFile
+}
+import org.apache.spark.sql.delta.coordinatedcommits.{
+  CoordinatedCommitsUsageLogs,
+  DeltaSharingSyntheticLogCommitCoordinatorProvider
 }
 import org.apache.spark.sql.delta.deletionvectors.{
   RoaringBitmapArray,
@@ -69,10 +74,46 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
 
   override protected def sparkConf: SparkConf = {
     super.sparkConf
+      .set(DeltaSharingSyntheticLogCommitCoordinatorProvider.ENABLED_CONF_KEY, "false")
       .set("spark.delta.sharing.preSignedUrl.expirationMs", "30000")
       .set("spark.delta.sharing.driver.refreshCheckIntervalMs", "3000")
       .set("spark.delta.sharing.driver.refreshThresholdMs", "10000")
       .set("spark.delta.sharing.driver.accessThresholdToExpireMs", "300000")
+  }
+
+  private var serveCatalogManaged = false
+
+  private def servedProtocol(protocol: Protocol): Protocol =
+    if (serveCatalogManaged) retainCatalogManaged(protocol) else protocol
+
+  private def servedMetadata(metadata: Metadata): Metadata =
+    if (serveCatalogManaged) {
+      metadata.copy(configuration =
+        metadata.configuration - DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key)
+    } else metadata
+
+  /** Builds responses as a server retaining catalogManaged while omitting active ICT. */
+  protected def withServedCatalogManagedProtocol[T](f: => T): T = {
+    val previous = serveCatalogManaged
+    serveCatalogManaged = true
+    try f finally serveCatalogManaged = previous
+  }
+
+  protected def retainCatalogManaged(protocol: Protocol): Protocol =
+    protocol.merge(Protocol(3, 7).withFeature(CatalogManagedTableFeature))
+
+  protected case class GetCommitsObservation(commitsSize: Long, latestTableVersion: Long)
+
+  protected def trackGetCommitsResponses(body: => Unit): Seq[GetCommitsObservation] = {
+    val events = {
+      Log4jUsageLogger.track(body)
+    }
+    events.filter(_.tags.get("opType")
+      .contains(CoordinatedCommitsUsageLogs.COMMIT_COORDINATOR_CLIENT_GET_COMMITS)).map { event =>
+      val data = JsonUtils.fromJson[Map[String, Any]](event.blob)
+      def asLong(key: String): Long = data(key).asInstanceOf[Number].longValue()
+      GetCommitsObservation(asLong("responseCommitsSize"), asLong("responseLatestTableVersion"))
+    }.toSeq
   }
 
   private[spark] def removePartitionPrefix(filePath: String): String = {
@@ -192,9 +233,9 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
       versionAsOf: Option[Long] = None,
       timestampAsOf: Option[String] = None): Unit = {
     val snapshotToUse = getSnapshotToUse(deltaTable, versionAsOf)
-    val dsProtocol: DeltaSharingProtocol = DeltaSharingProtocol(snapshotToUse.protocol)
+    val dsProtocol = DeltaSharingProtocol(servedProtocol(snapshotToUse.protocol))
     val dsMetadata: DeltaSharingMetadata = DeltaSharingMetadata(
-      deltaMetadata = snapshotToUse.metadata
+      deltaMetadata = servedMetadata(snapshotToUse.metadata)
     )
 
     // Put the metadata in blockManager for DeltaSharingClient to return for getMetadata. The block
@@ -442,10 +483,10 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
 
     // This is specifically to set the size of the metadata.
     val dsMetadata = DeltaSharingMetadata(
-      deltaMetadata = snapshotToUse.metadata,
+      deltaMetadata = servedMetadata(snapshotToUse.metadata),
       size = totalSize
     )
-    val dsProtocol = DeltaSharingProtocol(deltaProtocol = snapshotToUse.protocol)
+    val dsProtocol = DeltaSharingProtocol(deltaProtocol = servedProtocol(snapshotToUse.protocol))
     // Put the metadata in blockManager for DeltaSharingClient to return metadata when being asked.
     DeltaSharingUtils.overrideIteratorBlock[String](
       blockId = TestClientForDeltaFormatSharing.getBlockId(
@@ -489,11 +530,11 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
     // The head protocol is stamped with startingVersion, matching the head metadata, mirroring how
     // the server stamps the head Protocol for historical-protocol responses.
     actionLines += DeltaSharingProtocol(
-      deltaProtocol = startingSnapshot.protocol,
+      deltaProtocol = servedProtocol(startingSnapshot.protocol),
       version = startingVersion
     ).json
     actionLines += DeltaSharingMetadata(
-      deltaMetadata = startingSnapshot.metadata,
+      deltaMetadata = servedMetadata(startingSnapshot.metadata),
       version = startingVersion
     ).json
 
@@ -516,12 +557,12 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
                 // A protocol change committed inside the range (e.g. enabling deletionVectors)
                 // is streamed as its own versioned Protocol, mirroring historical metadata.
                 actionLines += DeltaSharingProtocol(
-                  deltaProtocol = p,
+                  deltaProtocol = servedProtocol(p),
                   version = version
                 ).json
               case m: Metadata =>
                 actionLines += DeltaSharingMetadata(
-                  deltaMetadata = m,
+                  deltaMetadata = servedMetadata(m),
                   version = version
                 ).json
               case addFile: AddFile if addFile.dataChange =>
@@ -638,7 +679,7 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
                 // streamed as its own versioned Protocol for delta-format responses, mirroring
                 // historical metadata. Parquet responses never emit historical protocols.
                 actionLines += DeltaSharingProtocol(
-                  deltaProtocol = p,
+                  deltaProtocol = servedProtocol(p),
                   version = version
                 ).json
               case m: Metadata =>
@@ -646,7 +687,7 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
                   actionLines += JsonUtils.toJson(getClientMetadataForParquet(m).wrap)
                 } else {
                   actionLines += DeltaSharingMetadata(
-                    deltaMetadata = m,
+                    deltaMetadata = servedMetadata(m),
                     version = version
                   ).json
                 }
@@ -773,11 +814,11 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
         // The head protocol is stamped with startingVersion, matching the head metadata, mirroring
         // how the server stamps the head Protocol for historical-protocol responses.
         DeltaSharingProtocol(
-          deltaProtocol = startingSnapshot.protocol,
+          deltaProtocol = servedProtocol(startingSnapshot.protocol),
           version = startingVersion
         ).json,
         DeltaSharingMetadata(
-          deltaMetadata = startingSnapshot.metadata,
+          deltaMetadata = servedMetadata(startingSnapshot.metadata),
           version = startingVersion
         ).json
       )
