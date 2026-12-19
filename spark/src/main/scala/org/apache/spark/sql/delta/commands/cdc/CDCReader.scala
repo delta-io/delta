@@ -663,13 +663,77 @@ trait CDCReaderImpl extends CDCReaderBase {
       readSchemaSnapshot.getOrElse(deltaLog.unsafeVolatileSnapshot),
       start,
       end,
-      changesWithinRange,
+      checkBatchChangesContiguous(spark, deltaLog, start, end, catalogTableOpt, changesWithinRange),
       spark,
       catalogTableOpt,
       isStreaming = false,
       useCoarseGrainedCDC = useCoarseGrainedCDC,
       startVersionSnapshot = startVersionSnapshot)
       .fileChangeDf
+  }
+
+  /**
+   * Wraps the commit iterator of a batch CDF read and fails with
+   * `DELTA_VERSIONS_NOT_CONTIGUOUS` if any commit in `[start, min(end, latest table version)]`
+   * is missing from the log, instead of silently returning a partial change feed.
+   *
+   * `DeltaLog.getChanges` with `failOnDataLoss = false` skips missing commits, and a missing
+   * commit at the end of the range is not followed by any later commit that would reveal the
+   * gap, so the versions are checked one by one and, once the iterator is exhausted, the last
+   * version seen is compared with the end of the range. An `end` beyond the latest table
+   * version stays valid, as before.
+   */
+  private def checkBatchChangesContiguous(
+      spark: SparkSession,
+      deltaLog: DeltaLog,
+      start: Long,
+      end: Long,
+      catalogTableOpt: Option[CatalogTable],
+      changes: Iterator[(Long, Seq[Action])]): Iterator[(Long, Seq[Action])] = {
+    // Keep the existing `endBeforeStartVersionInCDC` error for an inverted range.
+    if (end < start) return changes
+
+    new Iterator[(Long, Seq[Action])] {
+      private var expected = start
+      private val seenVersions = ListBuffer[Long]()
+      private var endChecked = false
+
+      private def failNotContiguous(): Nothing = {
+        // [[DeltaLog.unsafeVolatileSnapshot]] may be null, which needs to be filtered out.
+        val snapshot = Option(deltaLog.unsafeVolatileSnapshot)
+        throw DeltaErrors.deltaVersionsNotContiguousException(
+          spark = spark,
+          deltaVersions = seenVersions.toSeq,
+          startVersion = start,
+          endVersion = end,
+          versionToLoad = snapshot.map(_.version).getOrElse(-1L))
+      }
+
+      override def hasNext: Boolean = {
+        val more = changes.hasNext
+        if (!more && !endChecked) {
+          endChecked = true
+          // A missing commit at the end of the range leaves no later commit to compare with.
+          if (expected <= end) {
+            val latestVersion = deltaLog.update(catalogTableOpt = catalogTableOpt).version
+            if (expected <= math.min(end, latestVersion)) {
+              failNotContiguous()
+            }
+          }
+        }
+        more
+      }
+
+      override def next(): (Long, Seq[Action]) = {
+        val change = changes.next()
+        if (change._1 != expected) {
+          failNotContiguous()
+        }
+        seenVersions += change._1
+        expected = change._1 + 1
+        change
+      }
+    }
   }
 
   /**
