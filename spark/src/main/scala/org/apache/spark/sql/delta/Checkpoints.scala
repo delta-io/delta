@@ -809,6 +809,7 @@ trait Checkpoints extends DeltaLogging {
         DeltaSQLConf.SUPPRESS_OPTIONAL_LAST_CHECKPOINT_FIELDS)
       val lastCheckpointInfoToWrite = lastCheckpointInfo
       val json = LastCheckpointInfo.serializeToJson(
+        spark,
         lastCheckpointInfoToWrite,
         addChecksum,
         suppressOptionalFields)
@@ -1149,10 +1150,14 @@ object Checkpoints
       contentRootVersion: Long,
       checkpoint: Checkpoint,
       leaves: Seq[DataManifestEntry]): LastCheckpointInfo = {
+    val isNonPreviewAMTTable =
+      AMTUtils.amtSupported(checkpoint.protocol, isPreviewCompatible = false)
+    // Old readers expect Base64 binary values and discard leaves after deserialization anyway.
+    // Omit Preview leaves to avoid breaking the entire _last_checkpoint read.
     val lastAMTCheckpoint = LastAMTCheckpoint(
       manifestCommitVersion = manifestCommitVersion,
       checkpoint = Some(checkpoint),
-      leaves = Some(leaves))
+      leaves = Option.when(isNonPreviewAMTTable)(leaves))
     LastCheckpointInfo(
       version = contentRootVersion,
       // `size` (total action count) and `numOfAddFiles` are unavailable for AMT: the file actions
