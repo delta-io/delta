@@ -1642,6 +1642,18 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .createWithDefault(10000000)
 
   ////////////////////////
+  // ROW COMMIT TIMESTAMPS
+  ////////////////////////
+
+  val ROW_COMMIT_TIMESTAMPS_ENABLED =
+    buildConf("rowCommitTimestamps.enabled")
+      .internal()
+      .doc("Enables support for the row commit timestamp table feature. When disabled, " +
+        "the feature is not recognized.")
+      .booleanConf
+      .createWithDefault(false)
+
+  ////////////////////////
   // BACKFILL
   ////////////////////////
 

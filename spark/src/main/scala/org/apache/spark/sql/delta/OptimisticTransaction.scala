@@ -1665,6 +1665,11 @@ trait OptimisticTransactionImpl extends TransactionHelper
    */
   protected def performTableFeatureIncompatibilityCheck(op: DeltaOperations.Operation): Unit = {
     val tableName = catalogTable.map(_.qualifiedName).getOrElse(dataPath.toString)
+    if (!spark.conf.get(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED) &&
+        DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(metadata)) {
+      throw DeltaErrors.unsupportedTableFeatureConfigsException(
+        Seq(DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key))
+    }
     AMTUtils.assertFeatureCompatibility(
       spark, snapshot, protocol, metadata, isCreatingNewTable, tableName)
     // Only a commit that changes the metadata can change the AMT state.

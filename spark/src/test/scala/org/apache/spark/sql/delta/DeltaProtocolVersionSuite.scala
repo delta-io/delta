@@ -157,10 +157,12 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
       assert(log.snapshot.protocol === Protocol(1, 1))
       log.upgradeProtocol(Action.supportedProtocolVersion(
         featuresToExclude =
-          Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features))
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features))
       assert(log.snapshot.protocol === Action.supportedProtocolVersion(
         featuresToExclude =
-          Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features))
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features))
     }
   }
 
@@ -1305,6 +1307,76 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
           TestLegacyReaderWriterFeature,
           TestReaderWriterFeature).map(_.name))
       assertPropertiesAndShowTblProperties(deltaLog, tableHasFeatures = true)
+    }
+  }
+
+  for {
+    create <- BOOLEAN_DOMAIN
+    (property, value, defaultProperty) <- Seq(
+      (DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key, "true",
+        DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.defaultTablePropertyKey),
+      (TableFeatureProtocolUtils.propertyKey(RowCommitTimestampsTableFeature), "supported",
+        TableFeatureProtocolUtils.defaultPropertyKey(RowCommitTimestampsTableFeature)))
+    sessionDefault <- BOOLEAN_DOMAIN if create || !sessionDefault
+  } {
+    test(s"row commit timestamp support requires the flag: " +
+        s"create=$create, property=$property, sessionDefault=$sessionDefault") {
+      withTempDir { dir =>
+        val tableProvider = "delta"
+        val table = s"$tableProvider.`${dir.getCanonicalPath}`"
+        def enableFeature(): Unit = {
+          val properties = s"TBLPROPERTIES ('$property' = '$value')"
+          if (sessionDefault) {
+            withSQLConf(defaultProperty -> value) {
+              sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider")
+            }
+          } else if (create) {
+            sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider $properties")
+          } else {
+            sql(s"ALTER TABLE $table SET $properties")
+          }
+        }
+
+        val deltaLog = DeltaLog.forTable(spark, dir)
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "false") {
+          if (!create) {
+            sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider")
+          }
+          assert(TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name).isEmpty)
+          RowCommitTimestampsTableFeature.requiredFeatures.foreach { feature =>
+            assert(!TableFeature.getDependentFeatures(feature)
+              .contains(RowCommitTimestampsTableFeature))
+          }
+          val error = intercept[DeltaTableFeatureException] {
+            enableFeature()
+          }
+          val expectedConfig = if (!sessionDefault && property.startsWith("delta.feature.")) {
+            property.toLowerCase(Locale.ROOT)
+          } else {
+            property
+          }
+          checkError(
+            error,
+            condition = "DELTA_UNSUPPORTED_FEATURES_IN_CONFIG",
+            sqlState = "56038",
+            parameters = Map("configs" -> expectedConfig))
+          assert(!deltaLog.update().protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
+        }
+
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "true") {
+          assert(TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name)
+            .contains(RowCommitTimestampsTableFeature))
+          RowCommitTimestampsTableFeature.requiredFeatures.foreach { feature =>
+            assert(TableFeature.getDependentFeatures(feature)
+              .contains(RowCommitTimestampsTableFeature))
+          }
+          enableFeature()
+          val protocol = deltaLog.update().protocol
+          assert(protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
+          assert(protocol.isFeatureSupported(RowTrackingFeature))
+          assert(protocol.isFeatureSupported(InCommitTimestampTableFeature))
+        }
+      }
     }
   }
 
