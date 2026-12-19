@@ -21,6 +21,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 
 import org.apache.spark.SparkContext
+import org.apache.spark.internal.Logging
 
 /**
  * A Delta Sharing filesystem capability that supplies Delta core with a recipient-local,
@@ -30,7 +31,7 @@ trait DeltaSharingSyntheticLogCommitCoordinatorProvider { self: FileSystem =>
   def readOnlyCommitCoordinator(hadoopConf: Configuration): Option[CommitCoordinatorClient]
 }
 
-object DeltaSharingSyntheticLogCommitCoordinatorProvider {
+object DeltaSharingSyntheticLogCommitCoordinatorProvider extends Logging {
   val ENABLED_CONF_KEY = "spark.databricks.delta.sharing.syntheticLogCommitCoordinator.enabled"
   private val SYNTHETIC_LOG_SCHEME = "delta-sharing-log"
 
@@ -45,7 +46,11 @@ object DeltaSharingSyntheticLogCommitCoordinatorProvider {
       Some(Class.forName(BUILT_IN_FILE_SYSTEM_CLASS_NAME, false, getClass.getClassLoader))
       // scalastyle:on classforname
     } catch {
-      case _: ClassNotFoundException | _: LinkageError => None
+      case _: ClassNotFoundException | _: LinkageError =>
+        // Evaluated only with the flag on, so this warns once per JVM when the jar is not visible.
+        logWarning(log"The Delta Sharing log filesystem is not visible to Delta's class loader, " +
+          log"so synthetic log commit coordinators are disabled.")
+        None
     }
 
   private def isBuiltIn(fileSystem: FileSystem): Boolean =
