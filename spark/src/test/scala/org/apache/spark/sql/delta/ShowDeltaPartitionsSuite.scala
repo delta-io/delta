@@ -16,12 +16,15 @@
 
 package org.apache.spark.sql.delta
 
+import java.io.File
 import java.math.{BigDecimal => JBigDecimal}
 import java.sql.{Date, Timestamp}
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DummyCatalog, DummySessionCatalogInner, DummyV1TableCatalog}
+import org.apache.commons.io.FileUtils
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -649,6 +652,34 @@ class ShowDeltaPartitionsSuite extends QueryTest with SharedSparkSession with De
       val atV1 = sql(s"SHOW PARTITIONS delta.`$path@v1`")
       assert(atV1.schema.fieldNames.toSeq == Seq("p"))
       checkAnswer(atV1, Seq(Row("a")))
+    }
+  }
+
+  test("SHOW PARTITIONS without time travel refreshes a stale cached snapshot") {
+    withTempDir { sourceDir =>
+      withTempDir { dir =>
+        val sourcePath = sourceDir.getCanonicalPath
+        val path = dir.getCanonicalPath
+        sql(s"CREATE TABLE delta.`$sourcePath` (id INT, p STRING) USING delta") // v0
+        sql(s"REPLACE TABLE delta.`$sourcePath` (id INT, p STRING) USING delta " +
+          "PARTITIONED BY (p)") // v1
+        sql(s"INSERT INTO delta.`$sourcePath` VALUES (1, 'a')") // v2
+
+        // Start the table at `path` with only v0, where it is not partitioned, and cache that
+        // snapshot.
+        val logDir = new File(dir, "_delta_log")
+        FileUtils.copyFileToDirectory(
+          new File(sourceDir, "_delta_log/00000000000000000000.json"), logDir)
+        assert(DeltaLog.forTable(spark, path).update().version == 0)
+
+        // Add v1 and v2 without going through the cached DeltaLog, as another writer would.
+        FileUtils.copyDirectory(sourceDir, dir)
+
+        // With a stalenessLimit, a stale-tolerant read returns the cached, unpartitioned snapshot.
+        withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "1h") {
+          checkAnswer(sql(s"SHOW PARTITIONS delta.`$path`"), Seq(Row("a")))
+        }
+      }
     }
   }
 }

@@ -47,9 +47,16 @@ case class ShowDeltaPartitionsCommand(
 
   private lazy val deltaTable: DeltaTableV2 = getDeltaTable(child, "SHOW PARTITIONS")
 
-  // Use the snapshot the table was resolved to, which honors time travel (e.g. `path@v1`),
-  // rather than deltaTable.update(), which always returns the latest version.
-  private lazy val snapshot = deltaTable.initialSnapshot
+  // With time travel (e.g. `path@v1`), use the snapshot of the requested version, which
+  // deltaTable.update() would replace with the latest one. Without time travel, keep
+  // deltaTable.update(): initialSnapshot tolerates staleness, so with a nonzero stalenessLimit it
+  // can return a cached snapshot that is older than the latest commit.
+  private lazy val snapshot =
+    if (deltaTable.timeTravelSpec.isDefined) {
+      deltaTable.initialSnapshot
+    } else {
+      deltaTable.update()
+    }
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     recordDeltaOperation(deltaTable.deltaLog, "delta.ddl.showPartitions") {
