@@ -710,6 +710,54 @@ public class ChecksumUtils {
   }
 
   /**
+   * Returns the setTransactions of the checksum at a commit's version, from those of the checksum
+   * at the version before it, as Delta Spark's {@code incrementallyComputeSetTransactions} computes
+   * them: each SetTransaction of the commit replaces the entry of its appId. Readers answer an
+   * app's latest transaction version from this list, so it is empty, meaning unknown, whenever it
+   * could be wrong:
+   *
+   * <ul>
+   *   <li>the list before the commit is unknown;
+   *   <li>{@code delta.setTransactionRetentionDuration} is set before or after the commit, since
+   *       which transactions have expired depends on when the table is read;
+   *   <li>the commit holds two SetTransactions with the same appId, which the protocol forbids and
+   *       readers may resolve differently;
+   *   <li>the list would hold more than {@link #DEFAULT_SET_TRANSACTIONS_IN_CRC_THRESHOLD} apps.
+   * </ul>
+   *
+   * @param setTransactionsBefore the setTransactions of the checksum before the commit
+   * @param metadataBefore the table's metadata before the commit, or empty for a new table
+   * @param metadataAfter the table's metadata after the commit
+   * @param committed the SetTransactions that the commit writes
+   * @return the setTransactions after the commit, or empty if they are unknown
+   */
+  public static Optional<List<SetTransaction>> setTransactionsAfterCommit(
+      Optional<List<SetTransaction>> setTransactionsBefore,
+      Optional<Metadata> metadataBefore,
+      Metadata metadataAfter,
+      List<SetTransaction> committed) {
+    boolean retentionConfigured =
+        metadataBefore.map(ChecksumUtils::isSetTransactionRetentionConfigured).orElse(false)
+            || isSetTransactionRetentionConfigured(metadataAfter);
+    if (retentionConfigured || !setTransactionsBefore.isPresent()) {
+      return Optional.empty();
+    }
+    Map<String, SetTransaction> byAppId = new LinkedHashMap<>();
+    setTransactionsBefore.get().forEach(txn -> byAppId.put(txn.getAppId(), txn));
+    Set<String> committedAppIds = new HashSet<>();
+    for (SetTransaction txn : committed) {
+      if (!committedAppIds.add(txn.getAppId())) {
+        return Optional.empty();
+      }
+      byAppId.put(txn.getAppId(), txn);
+    }
+    if (byAppId.size() > DEFAULT_SET_TRANSACTIONS_IN_CRC_THRESHOLD) {
+      return Optional.empty();
+    }
+    return Optional.of(new ArrayList<>(byAppId.values()));
+  }
+
+  /**
    * Finalizes the setTransactions gathered by a full log replay: first drops expired transactions
    * per {@code delta.setTransactionRetentionDuration}, then bounds the surviving (live) set by the
    * {@code .crc}-size threshold.
