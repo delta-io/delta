@@ -22,8 +22,8 @@ import java.util.UUID
 // scalastyle:off import.ordering.noEmptyLine
 import com.databricks.spark.util.UsageRecord
 import org.apache.spark.sql.delta.DeltaTestUtils.{collectUsageLogs, createTestAddFile, BOOLEAN_DOMAIN}
-import org.apache.spark.sql.delta.actions.{AddFile, SetTransaction, SingleAction}
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.actions.{AddFile, Metadata, SetTransaction, SingleAction}
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
@@ -33,12 +33,13 @@ import org.apache.spark.sql.{QueryTest, SaveMode}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.util.ManualClock
 
 class DeltaIncrementalSetTransactionsSuite
   extends QueryTest
     with DeltaSQLCommandTest
     with SharedSparkSession
-    with CatalogOwnedTestBaseSuite {
+    with CatalogManagedTestBaseSuite {
 
   protected override def sparkConf = super.sparkConf
     .set(DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key, "true")
@@ -145,21 +146,13 @@ class DeltaIncrementalSetTransactionsSuite
         withSQLConf(DeltaSQLConf.DELTA_WRITE_SET_TRANSACTIONS_IN_CRC.key -> "true") {
           DeltaLog.clearCache()
           commitSetTxn(deltaLog, "app-1", version = 2, lastUpdated = 2) // 2nd commit
-          if (catalogOwnedDefaultCreationEnabledInTests) {
-            // For CatalogOwned tables with Row Tracking enabled (QoL feature), the commit DOES
-            // trigger state reconstruction via RowId.assignFreshRowIds -> extractHighWatermark ->
-            // domainMetadata access. This sets _computedStateTriggered=true, causing
-            // setTransactions to be included in the CRC immediately (not lazily as in the
-            // non-CatalogOwned case).
-            assert(deltaLog.update().checksumOpt.get.setTransactions.nonEmpty) // crc has set-txn
-            assertSetTransactions(deltaLog, expectedTxns = Map("app-1" -> 2), viaCRC = true)
-          } else {
-            // By default, commit doesn't trigger stateReconstruction and so the
-            // incremental CRC won't have setTransactions present until `setTransactions` API is
-            // explicitly invoked before the commit.
-            assert(deltaLog.update().checksumOpt.get.setTransactions.isEmpty) // crc has no set-txn
-            assertSetTransactions(deltaLog, expectedTxns = Map("app-1" -> 2), viaCRC = false)
-          }
+          // Commit doesn't trigger stateReconstruction and so the incremental CRC won't have
+          // setTransactions present until `setTransactions` API is explicitly invoked before the
+          // commit. This also holds for CatalogManaged tables with Row Tracking enabled: the
+          // `domainMetadata` read done by RowId.assignFreshRowIds -> extractHighWatermark is
+          // served from the CRC, so it no longer forces a state reconstruction.
+          assert(deltaLog.update().checksumOpt.get.setTransactions.isEmpty) // crc has no set-txn
+          assertSetTransactions(deltaLog, expectedTxns = Map("app-1" -> 2), viaCRC = false)
           DeltaLog.clearCache()
 
           // Do commit after forcing computeState. Now SetTransaction tracking will start.
@@ -223,18 +216,11 @@ class DeltaIncrementalSetTransactionsSuite
           DeltaLog.clearCache()
           withSQLConf(DeltaSQLConf.DELTA_WRITE_SET_TRANSACTIONS_IN_CRC.key -> "true") {
             commitSetTxn(log, "app-1", version = 1, lastUpdated = 1)
-            if (catalogOwnedDefaultCreationEnabledInTests) {
-              // For CatalogOwned tables with Row Tracking enabled (QoL feature), the commit DOES
-              // trigger state reconstruction via RowId.assignFreshRowIds, which sets
-              // _computedStateTriggered=true, causing setTransactions to be included in CRC.
-              assert(log.update().checksumOpt.flatMap(_.setTransactions).nonEmpty)
-            } else {
-              // During 1st commit, the feature is enabled. But still the new commit crc shouldn't
-              // contain the [[SetTransaction]] actions as we don't have an estimate of how many
-              // [[SetTransaction]] actions might be already part of this table till now.
-              // So incremental computation of [[SetTransaction]] won't trigger.
-              assert(log.update().checksumOpt.flatMap(_.setTransactions).isEmpty)
-            }
+            // During 1st commit, the feature is enabled. But still the new commit crc shouldn't
+            // contain the [[SetTransaction]] actions as we don't have an estimate of how many
+            // [[SetTransaction]] actions might be already part of this table till now.
+            // So incremental computation of [[SetTransaction]] won't trigger.
+            assert(log.update().checksumOpt.flatMap(_.setTransactions).isEmpty)
 
             if (computeStatePreloaded) {
               // Calling `validateChecksum` will pre-load the computeState
@@ -242,22 +228,19 @@ class DeltaIncrementalSetTransactionsSuite
             }
 
             commitSetTxn(log, "app-1", version = 100, lastUpdated = 1)
-            if (catalogOwnedDefaultCreationEnabledInTests) {
-              // For CatalogOwned tables with Row Tracking enabled, state reconstruction is
-              // triggered during every commit (via RowId.assignFreshRowIds), so setTransactions are
-              // always included in CRC regardless of whether computeState was preloaded.
-              assert(log.update().checksumOpt.flatMap(_.setTransactions).nonEmpty)
-            } else {
-              // During 2nd commit, we have following 2 cases:
-              // 1. If `computeStatePreloaded` is set, then the Snapshot has already calculated
-              //    computeState, and so we have estimate of number of SetTransactions till this
-              //    point. So next commit will trigger incremental computation of [[SetTransaction]]
-              // 2. If `computeStatePreloaded` is not set, then Snapshot doesn't have computeState
-              //    pre-computed. So next commit will not trigger incremental computation of
-              //    [[SetTransaction]].
-              assert(log.update().checksumOpt.flatMap(_.setTransactions).nonEmpty ===
-                computeStatePreloaded)
-            }
+            // During 2nd commit, we have following 2 cases:
+            // 1. If `computeStatePreloaded` is set, then the Snapshot has already calculated
+            //    computeState, and so we have estimate of number of SetTransactions till this
+            //    point. So next commit will trigger incremental computation of [[SetTransaction]]
+            // 2. If `computeStatePreloaded` is not set, then Snapshot doesn't have computeState
+            //    pre-computed. So next commit will not trigger incremental computation of
+            //    [[SetTransaction]].
+            // Note that commits themselves never pre-compute the state, not even for CatalogManaged
+            // tables with Row Tracking enabled: the `domainMetadata` read performed by
+            // RowId.assignFreshRowIds is served from the CRC instead of forcing a state
+            // reconstruction.
+            assert(log.update().checksumOpt.flatMap(_.setTransactions).nonEmpty ===
+              computeStatePreloaded)
           }
         }
       }
@@ -432,7 +415,7 @@ class DeltaIncrementalSetTransactionsSuite
 
   /** Drops one [[SetTransaction]] operation from checkpoint - the one with max appId */
   private def dropOneSetTransactionFromCheckpoint(log: DeltaLog): Unit = {
-    import testImplicits._
+    import deltaImplicits._
     val checkpointPath = log.update().checkpointProvider.topLevelFiles.head.getPath
     val checkpointPathStr = checkpointPath.toString
     // Get the checkpoint file format to read and write. Specify format to be compatible
@@ -471,6 +454,22 @@ class DeltaIncrementalSetTransactionsSuite
       assert(newCheckpoint.count() === initialActionCount - 1,
         "Checkpoint file incorrect:\n" + newCheckpoint.collect().mkString("\n"))
     }
+  }
+
+
+  test("minSetTransactionRetentionTimestamp is the clock time minus the txn retention") {
+    val oneDayMillis = 24L * 60 * 60 * 1000
+    val clock = new ManualClock(10 * oneDayMillis)
+    // No txn retention: no txn expires.
+    assert(DeltaLog.minSetTransactionRetentionTimestamp(Metadata(), clock).isEmpty)
+    val metadata = Metadata(configuration =
+      Map(DeltaConfigs.TRANSACTION_ID_RETENTION_DURATION.key -> "interval 1 days"))
+    assert(DeltaLog.minSetTransactionRetentionTimestamp(metadata, clock) ===
+      Some(9 * oneDayMillis))
+    // The cutoff follows the clock.
+    clock.advance(oneDayMillis)
+    assert(DeltaLog.minSetTransactionRetentionTimestamp(metadata, clock) ===
+      Some(10 * oneDayMillis))
   }
 
   private def collectSetTransactionCorruptionReport(f: => Unit): Seq[UsageRecord] = {

@@ -33,10 +33,10 @@ import io.delta.kernel.utils.FileStatus;
 import java.io.IOException;
 import java.util.*;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.conf.ParquetConfiguration;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
-import org.apache.parquet.hadoop.ParquetReader;
 import org.apache.parquet.hadoop.api.InitContext;
 import org.apache.parquet.hadoop.api.ReadSupport;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
@@ -71,7 +71,7 @@ public class ParquetFileReader {
 
     return new CloseableIterator<ColumnarBatch>() {
       private final BatchReadSupport readSupport = new BatchReadSupport(maxBatchSize, schema);
-      private ParquetReader<Object> reader;
+      private ParquetBatchRowReader reader;
       private boolean hasNotConsumedNextElement;
 
       @Override
@@ -87,8 +87,7 @@ public class ParquetFileReader {
             return true;
           }
 
-          Object next = reader.read();
-          hasNotConsumedNextElement = next != null;
+          hasNotConsumedNextElement = reader.next();
           return hasNotConsumedNextElement;
         } catch (IOException ex) {
           throw new KernelEngineException(
@@ -106,7 +105,7 @@ public class ParquetFileReader {
           hasNotConsumedNextElement = false;
           // hasNext reads to row to confirm there is a next element.
           // get the row index only if required by the read schema
-          long rowIndex = hasRowIndexCol ? reader.getCurrentRowIndex() : -1;
+          long rowIndex = hasRowIndexCol ? reader.currentRowIndex() : -1;
           readSupport.finalizeCurrentRow(rowIndex);
           batchSize++;
         } while (batchSize < maxBatchSize && hasNext());
@@ -126,7 +125,7 @@ public class ParquetFileReader {
             org.apache.parquet.io.InputFile parquetInputFile =
                 ParquetIOUtils.createParquetInputFile(inputFile);
 
-            // Pass the configuration explicitly at both `parquet-mr` entry points below, so
+            // Seed both the footer read and the read options below with this configuration, so
             // neither constructs a fresh Hadoop Configuration per file. See
             // ParquetIOUtils#parquetConfiguration.
             //
@@ -138,18 +137,10 @@ public class ParquetFileReader {
 
             MessageType parquetSchema = footer.getFileMetaData().getSchema();
             Optional<FilterPredicate> parquetPredicate =
-                predicate.flatMap(predicate -> toParquetFilter(parquetSchema, predicate));
+                predicate.flatMap(predicate -> toParquetFilter(parquetSchema, schema, predicate));
 
-            // TODO: We can avoid reading the footer again if we can pass the footer, but there is
-            // no API to do that in the current version of parquet-mr which takes InputFile
-            // as input.
-            reader =
-                new ParquetReader.Builder<Object>(parquetInputFile, parquetConf) {
-                  @Override
-                  protected ReadSupport<Object> getReadSupport() {
-                    return readSupport;
-                  }
-                }.withFilter(parquetPredicate.map(FilterCompat::get).orElse(FilterCompat.NOOP))
+            ParquetReadOptions readOptions =
+                ParquetReadOptions.builder(parquetConf)
                     // Disable the record level filtering as the `parquet-mr` evaluates
                     // the filter once the entire record has been materialized. Instead,
                     // we use the predicate to prune the row groups which is more efficient.
@@ -160,12 +151,24 @@ public class ParquetFileReader {
                     .useBloomFilter(false)
                     .useDictionaryFilter(false)
                     .useColumnIndexFilter(false)
+                    .withRecordFilter(
+                        parquetPredicate.map(FilterCompat::get).orElse(FilterCompat.NOOP))
                     .build();
 
+            // Pass the already read footer to the reader to avoid reading it again.
+            fileReader =
+                org.apache.parquet.hadoop.ParquetFileReader.open(
+                    parquetInputFile, footer, readOptions, parquetInputFile.newStream());
+            // Ownership of fileReader transfers to the row reader, which closes it on close().
+            reader = ParquetBatchRowReader.open(fileReader, readOptions, readSupport);
           } catch (IOException e) {
             Utils.closeCloseablesSilently(fileReader, reader);
             throw new KernelEngineException(
                 "Error reading Parquet file: " + fileStatus.getPath(), e);
+          } catch (RuntimeException e) {
+            // Converter construction can fail after the file stream is open.
+            Utils.closeCloseablesSilently(fileReader, reader);
+            throw e;
           }
         }
       }
@@ -197,7 +200,11 @@ public class ParquetFileReader {
         Map<String, String> keyValueMetaData,
         MessageType fileSchema,
         ReadContext readContext) {
-      rowRecordCollector = new RowRecordCollector(maxBatchSize, readSchema, fileSchema);
+      // Use the requested schema, not the full file schema: when none of the read fields of a
+      // struct are stored in the file, it holds the single column retained to read the struct's
+      // null state, which the struct's converter must consume.
+      rowRecordCollector =
+          new RowRecordCollector(maxBatchSize, readSchema, readContext.getRequestedSchema());
       return rowRecordCollector;
     }
 
@@ -222,8 +229,9 @@ public class ParquetFileReader {
     private static final Object FAKE_ROW_RECORD = new Object();
     private final RowColumnReader rowRecordGroupConverter;
 
-    public RowRecordCollector(int maxBatchSize, StructType readSchema, MessageType fileSchema) {
-      this.rowRecordGroupConverter = new RowColumnReader(maxBatchSize, readSchema, fileSchema);
+    public RowRecordCollector(
+        int maxBatchSize, StructType readSchema, MessageType requestedSchema) {
+      this.rowRecordGroupConverter = new RowColumnReader(maxBatchSize, readSchema, requestedSchema);
     }
 
     @Override

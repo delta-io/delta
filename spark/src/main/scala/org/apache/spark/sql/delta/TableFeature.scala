@@ -20,18 +20,18 @@ import java.util.Locale
 
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions._
+import org.apache.spark.sql.delta.amt.{AMTDowngrade, AMTUtils}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.backfill.RowTrackingBackfillCommand
 import org.apache.spark.sql.delta.constraints.{Constraints, Invariants}
-import org.apache.spark.sql.delta.coordinatedcommits.CoordinatedCommitsUtils
 import org.apache.spark.sql.delta.redirect.{RedirectReaderWriter, RedirectWriterOnly}
 import org.apache.spark.sql.delta.schema.SchemaMergingUtils
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
-import org.apache.spark.sql.delta.util.FileNames
 
+import org.apache.spark.internal.config.ConfigEntry
 import org.apache.spark.sql.{Dataset, SparkSession}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.functions.col
@@ -270,14 +270,15 @@ sealed trait RemovableFeature { self: TableFeature =>
     }
 
     // Check if commits between 0 version and toVersion contain any traces of the feature.
-    val allHistoricalDeltaFiles = deltaLog
-      .getChangeLogFiles(startVersion = 0, catalogTableOpt = table.catalogTable)
-      .takeWhile { case (version, _) => version <= toVersion }
-      .map { case (_, file) => file }
-      .filter(FileNames.isDeltaFile)
-      .toSeq
-    DeltaLogFileIndex(DeltaLogFileIndex.COMMIT_FILE_FORMAT, allHistoricalDeltaFiles)
-      .exists(i => containsFeatureTraces(deltaLog.loadIndex(i, Action.logSchema).as[SingleAction]))
+    containsFeatureTraces(deltaLog.loadChangesDf(
+      startVersion = 0,
+      endVersion = toVersion,
+      snapshot = downgradeTxnReadSnapshot,
+      failOnDataLoss = false,
+      skipNoDataChangeFileActions = false,
+      manifestCommitVersionsHintOpt = None)
+      .drop(DeltaLogFileIndex.COMMIT_VERSION_COLUMN)
+      .as[SingleAction])
   }
 
   /** Returns whether a dataset of actions contains any trace of this feature. */
@@ -398,8 +399,8 @@ object TableFeature {
       VariantTypeTableFeature,
       VariantShreddingPreviewTableFeature,
       VariantShreddingTableFeature,
-      CatalogOwnedTableFeature,
-      CoordinatedCommitsTableFeature,
+      FileTypePreviewTableFeature,
+      CatalogManagedTableFeature,
       CheckpointProtectionTableFeature)
     if (isTesting && testingFeaturesEnabled) {
       features ++= Set(
@@ -425,18 +426,9 @@ object TableFeature {
         TestFeatureWithTransitiveDependency,
         TestWriterFeatureWithTransitiveDependency)
     }
-    val adaptiveMetadataFeatureEnabled =
-      try {
-        SparkSession
-          .getActiveSession
-          .map(_.conf.get(DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_PREVIEW_ENABLED))
-          .getOrElse(false)
-      } catch {
-        case _ => false
-      }
-    if (adaptiveMetadataFeatureEnabled) {
-      features += AdaptiveMetadataTableFeature
-    }
+    // Both AMT features are always registered, so every client can read and write their tables;
+    // their SQL confs only gate creating them (see `AdaptiveMetadataTableFeatureBase`).
+    features ++= AdaptiveMetadataTableFeatureBase.features
     val featureMap = features.map(f => f.name.toLowerCase(Locale.ROOT) -> f).toMap
     require(features.size == featureMap.size, "Lowercase feature names must not duplicate.")
     featureMap
@@ -450,7 +442,7 @@ object TableFeature {
       TestUnsupportedWriterFeature)
   }
 
-  private val allDependentFeaturesMap: Map[TableFeature, Set[TableFeature]] = {
+  private def allDependentFeaturesMap: Map[TableFeature, Set[TableFeature]] = {
     val dependentFeatureTuples =
       allSupportedFeaturesMap.values.toSeq.flatMap(f => f.requiredFeatures.map(_ -> f))
     dependentFeatureTuples
@@ -874,6 +866,38 @@ object VariantShreddingTableFeature
   override def requiredFeatures: Set[TableFeature] = Set(VariantTypeTableFeature)
 }
 
+/**
+ * Preview feature for the `file` data type (a reference to a range of bytes, inline or in an
+ * external file; maps to the Parquet `FILE` logical type). See the RFC at
+ * `protocol_rfcs/file-type.md` (discussion issue delta-io/delta#7147).
+ *
+ * This registers the `fileType-preview` table feature so it is recognized and can be gated while
+ * the type is developed behind the preview name (no forward-compatibility guarantee). Automatic
+ * enablement when a `file` column is present in the schema is added together with the type
+ * implementation (schema serialization / read / write / stats).
+ *
+ * The feature is removable so that it can be dropped once a table no longer contains `file`
+ * columns (for example after a `REPLACE` with a schema that has none). There is no `file` type in
+ * the schema yet, so nothing can currently reference the feature: the "feature in use" checks
+ * below return "not used" and must be tightened to detect `file` columns when the type support
+ * lands, otherwise `DROP FEATURE` would be allowed to remove the feature while `file` data exists.
+ */
+object FileTypePreviewTableFeature extends ReaderWriterFeature(name = "fileType-preview")
+  with RemovableFeature {
+
+  // TODO(file-type impl): return false once a `file` column is present in the schema, so the
+  // feature cannot be dropped while it is still in use.
+  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = true
+
+  // TODO(file-type impl): return true for actions that reference a `file` column, so historical
+  // uses of the feature are detected during removal (this is a reader-writer feature, so removal
+  // scans history via this method).
+  override def actionUsesFeature(action: Action): Boolean = false
+
+  override def preDowngradeCommand(table: DeltaTableV2): PreDowngradeTableFeatureCommand =
+    FileTypePreDowngradeCommand(table)
+}
+
 object DeletionVectorsTableFeature
   extends ReaderWriterFeature(name = "deletionVectors")
   with RemovableFeature
@@ -899,7 +923,10 @@ object DeletionVectorsTableFeature
    */
   override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = {
     val dvsWritable = DeletionVectorUtils.deletionVectorsWritable(snapshot)
-    val dvsExist = snapshot.numDeletionVectorsOpt.getOrElse(0L) > 0
+    // Log replay counts DVs only while DVs are writable. After DROP FEATURE turns DVs off, the DV
+    // count is known only from a checksum, and a RESTORE commit can have none.
+    val dvsExist = snapshot.numDeletionVectorsOpt.map(_ > 0)
+      .getOrElse(!DeletionVectorUtils.isTableDVFree(snapshot))
 
     !(dvsWritable || dvsExist)
   }
@@ -919,10 +946,21 @@ object DeletionVectorsTableFeature
     DeletionVectorsPreDowngradeCommand(table)
 }
 
-object AdaptiveMetadataTableFeature
-  extends ReaderWriterFeature(name = "adaptiveMetadata-preview") {
+/**
+ * The AMT (Adaptive Metadata Tree) table features: [[AdaptiveMetadataPreviewTableFeature]] is the
+ * private-preview feature, and [[AdaptiveMetadataTableFeature]] its successor. Both features enable
+ * AMT; a table has at most one of them. Both are always registered, so their tables stay readable
+ * and writable in every client, and a SQL conf per feature gates creating them (`creationConf`).
+ *
+ * [[AdaptiveMetadataTableFeature]] is named `adaptiveMetadata-dev` while what it adds, the
+ * `tightStats` stats flag (see `StatsTightness`), is in development, so that no client claims to
+ * support `adaptiveMetadata` before it is complete. It will be renamed to `adaptiveMetadata` then.
+ */
+sealed abstract class AdaptiveMetadataTableFeatureBase(name: String)
+  extends ReaderWriterFeature(name)
+  with RemovableFeature {
 
-  // The [[AdaptiveMetadataTableFeature]] relies on the following features:
+  // The AMT features rely on the following features:
   //  - catalogManaged: adaptive metadata tables are catalog managed (CCv2) only.
   //  - rowTracking: stable row identity is required by the adaptive metadata layout.
   //  - domainMetadata: listed explicitly even though rowTracking already requires it.
@@ -931,11 +969,78 @@ object AdaptiveMetadataTableFeature
   //    must be present. Note that presence alone is not enough; `id` mode is enforced separately
   //    in [[OptimisticTransaction.scala]].
   override def requiredFeatures: Set[TableFeature] = Set(
-    CatalogOwnedTableFeature,
+    CatalogManagedTableFeature,
     RowTrackingFeature,
     DomainMetadataTableFeature,
     DeletionVectorsTableFeature,
     ColumnMappingTableFeature)
+
+  // AMT stores its checkpoint in the checkpoint action, so none of these may be on the table.
+  def incompatibleFeatures: Set[TableFeature] = Set(V2CheckpointTableFeature)
+
+  override def preDowngradeCommand(table: DeltaTableV2): PreDowngradeTableFeatureCommand =
+    AdaptiveMetadataPreDowngradeCommand(table, this)
+
+  // The pre-downgrade commit sets the property to false; the drop commit removes it.
+  override def tablePropertiesToRemoveAtDowngradeCommit: Seq[String] =
+    Seq(DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key)
+
+  // The drop commit removes AMT only when:
+  // 1. AMT writes are off: the pre-downgrade commit set the AMT property to false.
+  // 2. The latest checkpoint is not a tree, because readers without AMT start from it.
+  //    The slow path does not fail when a barrier checkpoint fails, so the latest checkpoint
+  //    can still be the tree.
+  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean =
+    (AMTUtils.amtState(snapshot.metadata, snapshot.protocol) == AMTUtils.Downgrading) &&
+      !AMTUtils.startsFromTree(snapshot)
+
+  // A drop with history truncation fails while a retained commit has a file action that clients
+  // without AMT read wrong.
+  override def actionUsesFeature(action: Action): Boolean = action match {
+    case f: FileAction with HasNumRecords => AMTDowngrade.unreadableWithoutAMT(f)
+    case _ => false
+  }
+}
+
+object AdaptiveMetadataPreviewTableFeature
+  extends AdaptiveMetadataTableFeatureBase(name = "adaptiveMetadata-preview")
+
+object AdaptiveMetadataTableFeature
+  extends AdaptiveMetadataTableFeatureBase(name = "adaptiveMetadata-dev")
+  with FeatureAutomaticallyEnabledByMetadata {
+
+  // Setting the AMT property to true on an existing table upgrades it to AMT.
+  override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
+
+  override def metadataRequiresFeatureToBeEnabled(
+      protocol: Protocol,
+      metadata: Metadata,
+      spark: SparkSession): Boolean =
+    AMTUtils.amtPropertyValue(metadata.configuration).contains(true)
+
+  // Writers that read before the enablement commit convert their actions to the AMT form on rebase.
+  override def failConcurrentTransactionsAtUpgrade: Boolean = false
+}
+
+object AdaptiveMetadataTableFeatureBase {
+  /** All AMT table features. */
+  val features: Seq[AdaptiveMetadataTableFeatureBase] =
+    Seq(AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature)
+
+  /** The AMT table feature `protocol` supports, if any; a table has at most one. */
+  def supportedBy(protocol: Protocol): Option[AdaptiveMetadataTableFeatureBase] =
+    features.find(protocol.isFeatureSupported)
+
+  /** The SQL conf that gates creating a table with the AMT table feature `feature`. */
+  def creationConf(feature: AdaptiveMetadataTableFeatureBase): ConfigEntry[Boolean] =
+    feature match {
+      case AdaptiveMetadataPreviewTableFeature =>
+        DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_PREVIEW_ENABLED
+      case AdaptiveMetadataTableFeature => DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED
+    }
+
+  /** Whether `protocol` supports either AMT table feature. */
+  def isSupportedBy(protocol: Protocol): Boolean = supportedBy(protocol).isDefined
 }
 
 object RowTrackingFeature extends WriterFeature(name = "rowTracking")
@@ -1252,38 +1357,8 @@ object V2CheckpointTableFeature
     V2CheckpointPreDowngradeCommand(table)
 }
 
-/** Table feature to represent tables whose commits are managed by separate commit-coordinator */
-object CoordinatedCommitsTableFeature
-  extends WriterFeature(name = "coordinatedCommits-preview")
-    with FeatureAutomaticallyEnabledByMetadata
-    with RemovableFeature {
-
-  override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
-
-  override def metadataRequiresFeatureToBeEnabled(
-      protocol: Protocol,
-      metadata: Metadata,
-      spark: SparkSession): Boolean = {
-    DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.fromMetaData(metadata).nonEmpty
-  }
-
-  override def requiredFeatures: Set[TableFeature] =
-    Set(InCommitTimestampTableFeature, VacuumProtocolCheckTableFeature)
-
-  override def preDowngradeCommand(table: DeltaTableV2)
-      : PreDowngradeTableFeatureCommand = CoordinatedCommitsPreDowngradeCommand(table)
-
-  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = {
-    !CoordinatedCommitsUtils.tablePropertiesPresent(snapshot.metadata) &&
-      !CoordinatedCommitsUtils.unbackfilledCommitsPresent(snapshot)
-  }
-
-  // This is a writer feature, so it should directly return false.
-  override def actionUsesFeature(action: Action): Boolean = false
-}
-
 /** Table feature to represent tables that commits are managed by catalog */
-object CatalogOwnedTableFeature
+object CatalogManagedTableFeature
   extends ReaderWriterFeature(name = "catalogManaged")
   with RemovableFeature {
 
@@ -1297,9 +1372,7 @@ object CatalogOwnedTableFeature
     throw DeltaErrors.dropTableFeatureFeatureNotSupportedByClient(name)
   }
 
-  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = {
-    !CoordinatedCommitsUtils.unbackfilledCommitsPresent(snapshot)
-  }
+  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = true
 
   // Before downgrade, we require to backfill all unbackfilled commits, hence time-travel is safe.
   override def actionUsesFeature(action: Action): Boolean = false
@@ -1486,7 +1559,7 @@ object CheckpointProtectionTableFeature
       catalogTableOpt: Option[CatalogTable],
       toVersion: Long): Boolean = {
     deltaLog
-      .getChangesIterator(
+      .getSingleCommitIterator(
         startVersion = 0,
         endVersion = toVersion,
         catalogTableOpt = catalogTableOpt,

@@ -241,15 +241,29 @@ public class DefaultExpressionEvaluator implements ExpressionEvaluator {
         throw unsupportedExpressionException(coalesce, "Coalesce requires at least one expression");
       }
       // TODO support least-common-type resolution
-      long numDistinctTypes = children.stream().map(e -> e.outputType).distinct().count();
-      if (numDistinctTypes > 1) {
+      // VOID arguments are always null, so they take the type of the other arguments.
+      List<DataType> nonVoidTypes =
+          children.stream()
+              .map(e -> e.outputType)
+              .filter(type -> !(type instanceof VoidType))
+              .distinct()
+              .collect(Collectors.toList());
+      if (nonVoidTypes.size() > 1) {
         throw unsupportedExpressionException(
             coalesce, "Coalesce is only supported for arguments of the same type");
       }
+      DataType outputType = nonVoidTypes.isEmpty() ? VoidType.VOID : nonVoidTypes.get(0);
       return new ExpressionTransformResult(
           new ScalarExpression(
-              "COALESCE", children.stream().map(e -> e.expression).collect(Collectors.toList())),
-          children.get(0).outputType);
+              "COALESCE",
+              children.stream()
+                  .map(
+                      e ->
+                          e.outputType.equals(outputType)
+                              ? e.expression
+                              : new ImplicitCastExpression(e.expression, outputType))
+                  .collect(Collectors.toList())),
+          outputType);
     }
 
     @Override
@@ -414,7 +428,18 @@ public class DefaultExpressionEvaluator implements ExpressionEvaluator {
         CollationIdentifier collationIdentifier = predicate.getCollationIdentifier().get();
         checkIsUTF8BinaryCollation(predicate, collationIdentifier);
 
-        for (DataType dataType : Arrays.asList(leftResult.outputType, rightResult.outputType)) {
+        // A VOID operand is a null of the STRING type of the other operand.
+        DataType leftType = leftResult.outputType;
+        DataType rightType = rightResult.outputType;
+        if (leftType instanceof VoidType) {
+          leftType = rightType instanceof StringType ? rightType : StringType.STRING;
+          left = new ImplicitCastExpression(left, leftType);
+        }
+        if (rightType instanceof VoidType) {
+          rightType = leftType instanceof StringType ? leftType : StringType.STRING;
+          right = new ImplicitCastExpression(right, rightType);
+        }
+        for (DataType dataType : Arrays.asList(leftType, rightType)) {
           checkIsStringType(
               dataType,
               predicate,
@@ -588,7 +613,8 @@ public class DefaultExpressionEvaluator implements ExpressionEvaluator {
           || dataType instanceof TimestampType
           || dataType instanceof TimestampNTZType
           || dataType instanceof GeometryType
-          || dataType instanceof GeographyType) {
+          || dataType instanceof GeographyType
+          || dataType instanceof VoidType) {
         return new DefaultConstantVector(dataType, input.getSize(), literal.getValue());
       }
 
@@ -777,8 +803,7 @@ public class DefaultExpressionEvaluator implements ExpressionEvaluator {
 
     @Override
     ColumnVector visitIn(In in) {
-      return InExpressionEvaluator.eval(
-          in.getChildren().stream().map(this::visit).collect(toList()));
+      return InExpressionEvaluator.eval(in, visit(in.getValueExpression()));
     }
 
     @Override

@@ -19,16 +19,29 @@ package org.apache.spark.sql.delta.amt
 import java.util.concurrent.TimeUnit.NANOSECONDS
 
 import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.duration.Duration
+import scala.util.Try
+import scala.util.control.NonFatal
 
-import org.apache.spark.sql.delta.{DeltaFileProviderUtils, DeltaLog, SingleCommit}
-import org.apache.spark.sql.delta.actions.{Action, AddFile, Checkpoint, ContentRoot, InMemoryLogReplay, Metadata, RemoveFile}
-import org.apache.spark.sql.delta.actions.InMemoryLogReplay.UniqueFileActionTuple
-import org.apache.spark.sql.delta.deletionvectors.RoaringBitmapArray
+import org.apache.spark.sql.delta.{DataFrameUtils, DeltaFileProviderUtils, DeltaLog, RangedSingleCommit}
+import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
+import org.apache.spark.sql.delta.actions.{Action, AddFile, AddFileLike, BackReference, Checkpoint, ContentRoot, DomainMetadata, FileAction, InMemoryLogReplayState, Metadata, Protocol, RemoveFile, SetTransaction, SidecarType}
+import org.apache.spark.sql.delta.actions.FileAction.UniqueFileActionTuple
+import org.apache.spark.sql.delta.logging.DeltaLogKeys
+import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.util.FileNames
-import org.apache.hadoop.fs.FileStatus
+import org.apache.spark.sql.delta.util.{DeltaEncoder, FileNames}
+import org.apache.hadoop.fs.{FileStatus, Path}
 
+import org.apache.spark.internal.MDC
+import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.encoders.encoderFor
+import org.apache.spark.sql.catalyst.expressions.{Alias, Literal, UnsafeProjection, UpdateFields, WithField}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.types.{BinaryType, StructType}
 
 /**
  * Writes an *incremental* AMT on top of an existing AMT without rewriting a single existing leaf.
@@ -43,38 +56,49 @@ import org.apache.spark.sql.SparkSession
  *   (part-2) + commitActions that we want to commit (part-3) -- the logReplay of above becomes
  *   [[DataEntry]]s for the new AMT root.
  * - The previous tree's leaves ([[DataManifestEntry]]s) are carried forward by pointer.
- * - The [[RemoveFile]] actions from part-2 / part-3 that have backreferences contribute towards
- *   MDVs for existing leafs.
+ * - Replay retains old root DATA rows in their persisted shape. Only log adds are [[AddFile]]s.
+ *   Surviving root rows are decoded only for a change to the persisted schema.
+ * - The [[AddFile]] / [[RemoveFile]] actions from part-2 / part-3 that have backreferences
+ *   contribute towards MDVs for existing leafs.
  * - Tombstones:
  *   - The RemoveFile from the current proposed commit (part-3) contributes for CDF.
- *   - The one with backreferences contributes to deleted_positions on the [[DataManifestEntry]]
- *     corresponding to existing leafs.
- *   - The one without backreferences contributes to a tombstone [[DataEntry]] in the new root.
- * - If the root crosses the maxEntriesPerLeaf threshold, live [[DataEntry]]s are spilled to a new
- *   leaf.
+ *   - The one with backreferences contributes to deleted_positions / replaced_positions on the
+ *     [[DataManifestEntry]] corresponding to existing leafs.
+ *   - The one without backreferences contributes to a tombstone [[DataEntry]] in the new root /
+ *     spilled leaves.
+ * - If the root crosses the maxEntriesPerLeaf threshold, live [[DataEntry]]s / tombstone
+ *   [[DataEntry]]s are spilled to a new leaf.
+ *
+ * [[DataEntry]] tracking.status is set to reflect THIS commit's CDF: only this commit's own actions
+ * contribute ADDED (inserts), DELETED (deletes), and REPLACED + MODIFIED (updates -- the prior and
+ * new copies of a re-added file). A file carried forward untouched is EXISTING and contributes no
+ * CDF. Window (intermediate) commits already emitted their CDF, so their files carry forward as
+ * EXISTING, not re-attributed to this commit.
  *
  * [[DataManifestEntry]] tracking.status state transitions (re-derived on every carry-forward to a
  * new AMT, from the masking the leaf gains that commit -- prior live status does not matter):
- * - A new leaf is born ADDED (from spilled live [[DataEntry]]s) or DELETED (from spilled
- *   tombstones).
+ * - A new leaf is always born ADDED, whether it holds spilled live [[DataEntry]]s or only spilled
+ *   tombstones (a tombstone-only leaf holds no live file, but is still born ADDED).
  * - ADDED ->
- *   - EXISTING -- the next AMT masks nothing new in the leaf (its MDV is unchanged).
- *   - MODIFIED -- the next AMT masks some, but not all, of its entries.
- *   - DELETED  -- the next AMT masks its last live entry (cumulative MDV cardinality reaches
- *     record_count); the pointer becomes a tombstone.
+ *   - EXISTING -- the leaf still holds a live file and gains no new masking this commit.
+ *   - MODIFIED -- this commit masks some, but not all, of its live entries.
+ *   - DELETED  -- the leaf holds no live file: this commit masks its last live entry, or it only
+ *     ever held tombstones; the pointer becomes a tombstone.
  * - EXISTING ->
  *   - EXISTING / MODIFIED / DELETED -- same rule as ADDED, from this commit's masking.
  * - MODIFIED ->
  *   - MODIFIED / EXISTING / DELETED -- same rule as ADDED, from this commit's masking.
  * - DELETED is terminal: the tombstone pointer is emitted once, then dropped from the next AMT.
  */
-class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) {
+class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends DeltaLogging {
 
   private def entriesPerLeaf: Int =
     spark.sessionState.conf.getConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF)
 
   private val hadoopConf = deltaLog.newDeltaHadoopConf()
   private val tableRoot = deltaLog.dataPath
+  // Always use object identity for AMT tables here.
+  private val useDeletionVectorObjectIdentity = true
   private val fs = tableRoot.getFileSystem(hadoopConf)
   private val metadataDir = FileNames.amtMetadataDirPath(tableRoot)
 
@@ -82,176 +106,453 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) {
    * Materializes the incremental manifest for `attemptVersion` and returns the inline
    * [[Checkpoint]] write result plus its metrics.
    *
-   * @param oldAMTVersion             version the previous AMT checkpoint describes.
-   * @param oldAMTCheckpointProvider  provider for the previous AMT (root, leaves, inline state).
+   * @param oldAMTActionsProvider     provider for the previous AMT (version, root files, leaves,
+   *                                  inline state); loaded once at the start of this write.
    * @param intermediateLogCommits    the commit log files written after the old AMT and up to the
    *                                  last committed version (the window between the old AMT and
    *                                  this commit), in commit order.
    * @param attemptVersion            the version this commit targets.
    * @param actionsToCommit           this commit's actions (empty for a deferred OPTIMIZE
    *                                  CHECKPOINT).
+   * @param snapshotId                random ID of the transaction generating this AMT tree.
    * @param trigger                   trigger name recorded in metrics.
+   * @param minSetTransactionRetentionTimestamp the txn retention cutoff of the metadata at
+   *                                  attemptVersion; set transactions last updated at or before
+   *                                  it, or with no `lastUpdated`, are dropped from the new
+   *                                  checkpoint, as a full rewrite at that version drops them.
+   *                                  None keeps every txn.
    */
   def writeIncremental(
-      oldAMTVersion: Long,
-      oldAMTCheckpointProvider: AMTCheckpointProvider,
+      oldAMTActionsProvider: BaseAMTActionsProvider,
       intermediateLogCommits: Seq[FileStatus],
       attemptVersion: Long,
       actionsToCommit: Seq[Action],
-      trigger: String): (AMTWriteResult, SingleAMTWriteMetrics) = {
+      snapshotId: Long,
+      trigger: String,
+      minSetTransactionRetentionTimestamp: Option[Long] = None): AMTWriteResult = {
     val startNanos = System.nanoTime()
-    val oldCheckpoint = oldAMTCheckpointProvider.checkpointAction
+    // The old AMT's state apart from its live root rows, which are read in step 1.a below.
+    val oldAMTWithoutRootRows = oldAMTActionsProvider.loadWithoutLiveRootDataRows()
+    val oldAMTVersion = oldAMTWithoutRootRows.version
 
     // ---- Step 0: validate the window is contiguous and lines up with our assumptions. ----
     // The intermediate commits after the old AMT must contiguously cover
     // [oldAMTVersion + 1, attemptVersion) with no holes.
     assertWindowCoversRange(intermediateLogCommits, oldAMTVersion, attemptVersion)
 
-    // ---- Step 1: gather the actions of all three parts. ----
-    // 1.a: old AMT root -- its live root-resident files, plus its inline non-content state
-    // (protocol, metadata, setTxns, domainMetadata). Leaf-resident files are NOT read here.
-    val fileActionsFromOldRoot = AMTCheckpointProvider.readLiveRootDataEntries(
-      deltaLog, oldCheckpoint)
-    val nonContentFromOldRoot: Iterator[Action] =
-      Iterator(oldCheckpoint.protocol, oldCheckpoint.metaData) ++
-        oldCheckpoint.txns.iterator ++ oldCheckpoint.domainMetadata.iterator
+    // ---- Step 1: gather the actions of all three parts and process them. ----
     // 1.b: the log commits / minor compactions committed after the old AMT, read in parallel (the
-    // MinorCompactionHook primitive). Each segment delta file becomes a SingleCommit keyed by its
-    // version (a compacted delta's version is its endVersion, via getFileVersion).
-    val windowCommits =
-      intermediateLogCommits.map(f => SingleCommit(deltaLog, FileNames.getFileVersion(f), f))
+    // MinorCompactionHook primitive). Each segment delta file becomes a RangedSingleCommit with its
+    // start and end version, so that compacted deltas can be replayed correctly. They are read
+    // first, as the reuse plan of the old non-content sidecars needs their actions.
+    val windowCommits = intermediateLogCommits.map(RangedSingleCommit(deltaLog, _))
     val actionsFromDeltas =
-      DeltaFileProviderUtils.parallelReadAndParseDeltaFilesAsSeq(spark, windowCommits)
-    // 1.c: this commit attempt's own actions (actionsToCommit).
-
-    // ---- Step 2: log-replay all three parts, keyed by their real commit versions. ----
-    // The version handed to `append` feeds InMemoryLogReplay's monotonic-progress assert: the old
-    // AMT root describes oldAMTVersion, each window delta carries its own commit version
-    // (FileNames.getFileVersion; for a minor compaction that is a good proxy), and this commit
-    // lands at attemptVersion. Because 1.a seeds the old inline non-content state and 1.b/1.c
-    // override it (last-writer-wins), the replay's protocol/metadata/setTxns/domainMetadata equal
-    // the post-commit values.
-    val replay = new InMemoryLogReplay(
-      minFileRetentionTimestamp = None, minSetTransactionRetentionTimestamp = None)
-    replay.append(
-      oldAMTVersion,
-      fileActionsFromOldRoot.iterator ++ nonContentFromOldRoot)
-    windowCommits.zip(actionsFromDeltas).foreach { case (commit, actions) =>
-      replay.append(commit.version, actions.iterator)
+      DeltaFileProviderUtils.parallelReadAndParseDeltaFilesAsSeq(spark, windowCommits.map(_.commit))
+    // 1.a: the old AMT's non-content state (protocol, metadata, setTxns, domainMetadata).
+    // A kind (txn, spillable domain metadata) that no window commit and not this commit touched
+    // may reference the old checkpoint's sidecars again unread (see planReuse); every other kind
+    // seeds the replay with its full old set, the inline entries plus the entries of its
+    // sidecars read here on the driver, and is written afresh.
+    // Note: We are collecting all non-content actions from sidecars on driver. For non-amt
+    // tables, we already do this when a user access any domain metadata or set transaction.
+    val reusePlan = AMTNonContentSidecarWriter.planReuse(
+      spark, oldAMTWithoutRootRows, actionsFromDeltas.iterator.flatten ++ actionsToCommit.iterator)
+    // 1.a (cont.): the old AMT root -- its live root-resident rows, read while the sidecars of the
+    // kinds that are not reused are read. Leaf-resident files are NOT read here.
+    val (oldAMT, oldSidecarEntries) =
+      readOldRootAndSidecars(oldAMTActionsProvider, oldAMTWithoutRootRows, reusePlan)
+    val oldSidecarTxns = oldSidecarEntries.txns
+    val oldSidecarDomainMetadata = oldSidecarEntries.domainMetadata
+    // Each key of the old checkpoint is inline or in exactly one sidecar. A duplicated key makes
+    // the old state ambiguous (the replay would keep whichever entry it sees last, which can be
+    // an older txn version), so the commit fails instead of writing a new checkpoint from it.
+    // Only the kinds read here are checked: a reused kind is not read, and planReuse reuses a kind
+    // only when none of its spillable entries are inline.
+    if (oldAMT.nonContentSidecars.nonEmpty) {
+      assertNoDuplicateKeys(SidecarType.Type.Txn, oldAMTVersion,
+        (oldAMT.inlineSetTransactions ++ oldSidecarTxns).map(_.appId))
+      assertNoDuplicateKeys(SidecarType.Type.DomainMetadata, oldAMTVersion,
+        (oldAMT.inlineDomainMetadatas ++ oldSidecarDomainMetadata).map(_.domain))
     }
-    replay.append(attemptVersion, actionsToCommit.iterator)
+    val nonContentFromOldCheckpoint: Seq[Action] =
+      Seq[Action](oldAMT.protocol, oldAMT.metadata) ++
+        oldAMT.inlineSetTransactions ++ oldSidecarTxns ++
+        oldAMT.inlineDomainMetadatas ++ oldSidecarDomainMetadata
+    // 1.c: this commit attempt's own actions (actionsToCommit).
+    val processedActions = new ProcessedActions(
+      oldAMTVersion = oldAMTVersion,
+      oldRootRows = oldAMT.liveRootDataRows,
+      nonContentFromOldCheckpoint = nonContentFromOldCheckpoint,
+      windowCommits = windowCommits,
+      windowCommitActions = actionsFromDeltas,
+      attemptVersion = attemptVersion,
+      actionsToCommit = actionsToCommit,
+      tableRoot = tableRoot,
+      useDeletionVectorObjectIdentity = useDeletionVectorObjectIdentity,
+      minSetTransactionRetentionTimestamp = minSetTransactionRetentionTimestamp)
 
-    // ---- Step 3: gather the removes that drive MDV masking and CDF, from different scopes. ----
-    val windowActions = actionsFromDeltas.flatten
-    // 3.a: MDV masking -- ALL leaf-resident removes since the old AMT (window + commit). The MDV
-    // must hide every entry deleted since the last full tree, so it accumulates the window's
-    // removes too, regardless of which commit deleted them.
-    // NOTE: this can NOT come from `replay.getActiveRemoveFiles`. Leaf files are not seeded into
-    // the replay, and a leaf file removed then re-added within the window (e.g. RESTORE) has its
-    // remove cancelled by the re-add there, so getActiveRemoveFiles would omit it -- yet its old
-    // leaf entry still needs masking (the re-added copy lives in the root). We must mask by every
-    // backref position deleted since the old AMT, which is exactly this scan.
-    val mdvBackrefRemoves = (windowActions ++ actionsToCommit)
-      .collect { case r: RemoveFile if r.backReference.isDefined => r }
-    // 3.b: CDF -- ONLY this commit's removes. A window remove already emitted its CDF (deleted DV /
-    // root tombstone) in its own commit; re-emitting here would double-count. So this commit's
-    // with-backref removes drive tracking.deleted_positions on the touched leaf pointers, and its
-    // without-backref removes drive the root tombstones.
-    val commitRemoves = actionsToCommit.collect { case r: RemoveFile => r }
-    val (cdfBackrefRemoves, cdfNoBackrefRemoves) =
-      commitRemoves.partition(_.backReference.isDefined)
-
-    // ---- Step 4: carry the old leaf pointers forward, patching MDV + deleted_positions. ----
-    // Also returns the MDV positions this write added per leaf (keyed by relative location), reused
-    // for the shape metrics below rather than recomputed.
-    val (carriedLeafPointers, mdvPositionsByLeaf) =
-      carryForwardLeaves(oldAMTCheckpointProvider, mdvBackrefRemoves, cdfBackrefRemoves)
-
-    // ---- Step 5: build the root DATA entries. ----
-    // 5.a: live files (added/existing) -- the net-new files, held directly in the root.
-    val liveAdds = replay.allFiles
-    // 5.b: removed tombstones (for CDF) -- net-removed no-backref files removed by THIS commit,
-    // built from the matching AddFile (root + window) so CDF gets full stats, never from the sparse
-    // RemoveFile.
-    val rootAndWindowAdds = fileActionsFromOldRoot ++ windowActions.collect { case a: AddFile => a }
-    val tombstoneEntries = buildTombstones(cdfNoBackrefRemoves, liveAdds, rootAndWindowAdds)
-
-    // ---- Step 6: spill live adds into new leaves if the root would exceed the per-leaf cap. ----
-    // The post-commit metadata shapes the persisted manifest schema (the Iceberg partition struct),
-    // so every manifest written below needs it, as does the Checkpoint action in step 8.
-    val postCommitMetadata = replay.getMetadata.getOrElse(
-      throw new IllegalStateException("Replay produced no metadata for the incremental AMT."))
-    val fixedRootCount = carriedLeafPointers.size + tombstoneEntries.size
-    val (rootAdds, spilledLeafPointers) =
-      spillIfNeeded(liveAdds, fixedRootCount, postCommitMetadata)
-
-    // ---- Step 7: write the new root. ----
-    val addedTracking = AMTWriteHelper.addedTracking
-    val rootRows =
-      (carriedLeafPointers ++ spilledLeafPointers).map(_.wrap) ++
-        rootAdds.map(add => DataEntry.fromAddFile(add, addedTracking, tableRoot).wrap) ++
-        tombstoneEntries.map(_.wrap)
-    val contentRootBase = AMTWriteHelper.writeRoot(
-      spark, fs, hadoopConf, tableRoot, metadataDir, postCommitMetadata, rootRows)
-
-    // ---- Step 8: generate the Checkpoint action. ----
     // The version the tree describes: an inline commit describes itself; a deferred OPTIMIZE
     // CHECKPOINT (no user actions) describes the last committed version (attemptVersion - 1).
-    val contentStateVersion =
+    val contentTreeVersion =
       if (actionsToCommit.isEmpty) attemptVersion - 1 else attemptVersion
+    val firstRowIdForNewLeaves = AMTWriteHelper.firstRowIdAfter(
+      processedActions.domainMetadatas.collectFirst {
+        case RowTrackingMetadataDomain(domain) => domain.rowIdHighWaterMark
+      })
+    val newLeafTracking = AMTWriteHelper.NewLeafTracking(
+      contentTreeVersion = contentTreeVersion,
+      snapshotId = snapshotId,
+      firstRowId = firstRowIdForNewLeaves)
+
+    // Split the post-commit non-content state into inline entries and sidecars, overlapping the
+    // tree steps 2 to 5 when the parallel sidecar write is on.
+    val (tree, nonContentWrite) = AMTWriteHelper.withNonContentSidecarWrite(
+      spark = spark,
+      deltaLog = deltaLog,
+      postCommitProtocol = processedActions.postCommitProtocol,
+      writeVersion = contentTreeVersion,
+      txns = processedActions.transactions,
+      domainMetadata = processedActions.domainMetadatas,
+      reusePlan = reusePlan) {
+      writeTree(oldAMT, oldAMTVersion, processedActions, snapshotId, newLeafTracking,
+        contentTreeVersion)
+    }
+    val carriedLeafPointers = tree.carriedLeafPointers
+    val leafPositions = tree.leafPositions
+    val rootLiveEntriesToEncode = tree.rootLiveEntriesToEncode
+    val rootRemoveEntries = tree.rootRemoveEntries
+    val spilledLeafPointers = tree.spilledLeafPointers
+    val numRootRowsCopied = tree.numRootRowsCopied
+    val allLeafPointers = tree.allLeafPointers
+    val nonContent = nonContentWrite.nonContent
+
+    // ---- Step 6: generate the Checkpoint action. ----
     // An incremental rewrite carries forward the previous tree's last-full-rewrite marker.
-    val lastFullRewriteVersion = oldCheckpoint.contentRoot
-      .lastManifestCommitWithFullRewrite.getOrElse(contentStateVersion)
-    val allLeafPointers = carriedLeafPointers ++ spilledLeafPointers
+    val lastFullRewriteVersion =
+      oldAMT.lastManifestCommitWithFullRewrite.getOrElse(contentTreeVersion)
     val contentRoot = ContentRoot(
-      path = contentRootBase.path,
-      sizeInBytes = contentRootBase.sizeInBytes,
+      path = tree.writtenRoot.contentRoot.path,
+      sizeInBytes = tree.writtenRoot.contentRoot.sizeInBytes,
+      version = contentTreeVersion,
       isIncremental = true,
       lastManifestCommitWithFullRewrite = lastFullRewriteVersion,
-      numLeaves = allLeafPointers.size.toLong)
-    val postCommitProtocol = replay.getProtocol.getOrElse(
-      throw new IllegalStateException("Replay produced no protocol for the incremental AMT."))
+      numLeaves = allLeafPointers.size.toLong,
+      numRootEntries = tree.numRootRows.toLong)
     val checkpoint = Checkpoint(
-      version = contentStateVersion,
+      version = contentTreeVersion,
       contentRoot = contentRoot,
-      protocol = postCommitProtocol,
-      metaData = postCommitMetadata,
-      domainMetadata = replay.getDomainMetadatas.toSeq,
-      txns = replay.getTransactions.toSeq,
-      sidecars = Seq.empty)
-    val result = AMTWriteResult(
-      contentRootVersion = contentStateVersion,
-      checkpoint = checkpoint,
-      leaves = allLeafPointers,
-      includeActionsInCommitJson = true)
+      protocol = processedActions.postCommitProtocol,
+      metaData = processedActions.postCommitMetadata,
+      domainMetadata = nonContent.inlineDomainMetadata,
+      txns = nonContent.inlineTxns,
+      sidecars = nonContent.sidecars)
     val numOldLeavesUpdated = carriedLeafPointers.count(p =>
-      mdvPositionsByLeaf.getOrElse(p.location, Set.empty[Long]).nonEmpty)
+      leafPositions.newMDVPositionsByLeaf.getOrElse(p.location, Set.empty[Int]).nonEmpty)
     // Per-status breakdown over every leaf pointer in the new tree (carried + newly spilled).
     val leavesByStatus = allLeafPointers.groupBy(_.tracking.status).map {
       case (status, ps) => status -> ps.size
     }
     val numStaleDeletedLeavesDropped =
-      oldAMTCheckpointProvider.leaves.count(_.tracking.status == Tracking.Status.Deleted)
+      oldAMT.allLeafs.count(_.tracking.status == Tracking.Status.Deleted)
+    def positionCount(byLeaf: Map[String, Set[Int]]): Int = byLeaf.valuesIterator.map(_.size).sum
+    // Per-status breakdown over the new tree's root-resident DATA entries.
+    val rootEntriesToEncodeByStatus = (rootLiveEntriesToEncode ++ rootRemoveEntries)
+      .groupBy(_.tracking.status).map { case (status, es) => status -> es.size }
+    val rootEntriesByStatus = rootEntriesToEncodeByStatus.updated(Tracking.Status.Existing,
+      rootEntriesToEncodeByStatus.getOrElse(Tracking.Status.Existing, 0) + numRootRowsCopied)
     val incrementalWriteMetrics = IncrementalAMTWriteMetrics(
       numIntermediateCommits = intermediateLogCommits.size,
       numOldLeavesUpdated = numOldLeavesUpdated,
       numOldLeavesUntouched = carriedLeafPointers.size - numOldLeavesUpdated,
       numNewLeaves = spilledLeafPointers.size,
-      numRootLiveAdds = rootAdds.size,
-      numRootTombstones = tombstoneEntries.size,
-      numLeafMdvBitsAdded = mdvPositionsByLeaf.valuesIterator.map(_.size).sum,
+      numRootEntriesAddedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Added, 0),
+      numRootEntriesExistingStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Existing, 0),
+      numRootEntriesModifiedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Modified, 0),
+      numRootEntriesReplacedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Replaced, 0),
+      numRootEntriesDeletedStatus = rootEntriesByStatus.getOrElse(Tracking.Status.Deleted, 0),
+      numLeafMdvBitsAdded = positionCount(leafPositions.newMDVPositionsByLeaf),
+      numLeafDeleteCDFBitsAdded = positionCount(leafPositions.deleteCDFPositionByLeaf),
+      numLeafReplaceCDFBitsAdded = positionCount(leafPositions.replaceCDFPositionByLeaf),
       numLeavesAddedStatus = leavesByStatus.getOrElse(Tracking.Status.Added, 0),
       numLeavesExistingStatus = leavesByStatus.getOrElse(Tracking.Status.Existing, 0),
       numLeavesModifiedStatus = leavesByStatus.getOrElse(Tracking.Status.Modified, 0),
       numLeavesDeletedStatus = leavesByStatus.getOrElse(Tracking.Status.Deleted, 0),
-      numStaleDeletedLeavesDropped = numStaleDeletedLeavesDropped)
+      numStaleDeletedLeavesDropped = numStaleDeletedLeavesDropped,
+      numRootEntriesCopiedUndecoded = numRootRowsCopied,
+      numRootEntriesSpilledUndecoded = tree.numRootRowsSpilled)
+    val numRootLiveDataEntries = Tracking.Status.liveEntryStatuses.toSeq
+      .map(status => rootEntriesByStatus.getOrElse(status, 0)).sum.toLong
+    val numRootTombstoneDataEntries = Tracking.Status.tombstoneEntryStatuses.toSeq
+      .map(status => rootEntriesByStatus.getOrElse(status, 0)).sum.toLong
     val metric = SingleAMTWriteMetrics(
       trigger = trigger,
       // This writer only ever produces an incremental tree.
-      incremental = "true",
+      incremental = true,
       materializeDurationMs = NANOSECONDS.toMillis(System.nanoTime() - startNanos),
+      contentRoot = checkpoint.contentRoot,
+      numRootLiveDataEntries = numRootLiveDataEntries,
+      numRootTombstoneDataEntries = numRootTombstoneDataEntries,
+      leaves = allLeafPointers,
+      numSetTransactions = nonContent.numSetTransactions,
+      numDomainMetadata = nonContent.numDomainMetadata,
       incrementalWriteMetrics = Some(incrementalWriteMetrics))
-    (result, metric)
+      .withNonContentSidecarMetrics(nonContent, nonContentWrite.writeDurationMs)
+      .withOldSidecarsWithoutCountTag(oldAMT.nonContentSidecars)
+    AMTWriteResult(
+      contentRootVersion = contentTreeVersion,
+      checkpoint = checkpoint,
+      rootInfo = new AMTRootInfo(allLeafPointers, tree.writtenRoot.cachedRootRows),
+      includeActionsInCommitJson = true,
+      amtWriteMetrics = metric)
+  }
+
+  /**
+   * Steps 2 to 5 of [[writeIncremental]]: writes the content manifest tree of an incremental AMT
+   * write at `contentTreeVersion` on top of `oldAMT`, and returns what the later steps need.
+   */
+  private def writeTree(
+      oldAMT: BaseAMTActionsResult,
+      oldAMTVersion: Long,
+      processedActions: ProcessedActions,
+      snapshotId: Long,
+      newLeafTracking: AMTWriteHelper.NewLeafTracking,
+      contentTreeVersion: Long): IncrementalTreeWrite = {
+    // ---- Step 2: carry the old leaf pointers forward, patching MDV + CDF positions. ----
+    val (carriedLeafPointers, leafPositions) =
+      carryForwardLeaves(
+        oldAMT.allLeafs,
+        oldAMTVersion,
+        processedActions.mdvSupersededBackrefs,
+        processedActions.cdfDeletedBackrefs,
+        processedActions.cdfReplacedBackrefs,
+        snapshotId)
+
+    // ---- Step 3: build the root DATA entries (with per-file status). ----
+    // 3.a: live files -- classify each by whether THIS commit changed it:
+    // - ADDED if inserted by this commit (not live before it).
+    // - MODIFIED if replaced (re-added under a new DV) this commit.
+    // - else EXISTING -- carried from the old root, or a window (intermediate) commit, whose own
+    //   CDF already fired, so this commit proposes no change to it.
+    val liveFiles = processedActions.liveFiles
+    // A re-add of a file already live before this commit (carries a leaf back reference, or its key
+    // is in the pre-commit live set; not a replace) is a metadata-only refresh: it stays EXISTING
+    // and its old leaf slot is MDV-masked (ProcessedActions asserts the re-add invariants).
+    def trackingForLiveAdd(add: AddFile): Tracking = {
+      if (processedActions.replacedPaths.contains(add.path)) {
+        AMTWriteHelper.modifiedTrackingForDataEntry()
+      } else if (add.backReference.isDefined ||
+          processedActions.preCommitLiveKeys.contains(
+            add.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity))) {
+        AMTWriteHelper.existingTrackingForDataEntry()
+      } else {
+        AMTWriteHelper.addedTrackingForDataEntry()
+      }
+    }
+    def buildLiveEntries(files: Seq[AddFileLike]): Seq[DataEntry] = {
+      // Batch decoding avoids a Spark plan per row-backed file.
+      val rootRows = files.collect { case file: InternalRowBackedAddFile => file.row }
+      val rootEntries = decodeRootRows(rootRows, oldAMT).iterator.map(existingDataEntry)
+      files.map {
+        case _: InternalRowBackedAddFile => rootEntries.next()
+        case add: AddFile => DataEntry.fromAddFile(add, trackingForLiveAdd(add), tableRoot)
+      }
+    }
+    // 3.b: CDF removals retain the latest pre-commit metadata, including window stats refreshes.
+    val removeEntries = buildRootRemoveEntries(processedActions, oldAMT)
+
+    val newRootSchema = AMTSingleAction.persistedSchema(
+      processedActions.postCommitMetadata, processedActions.postCommitProtocol)
+    // A new persisted schema requires partition and stats re-encoding.
+    val canCopyRootRows = oldAMT.liveRootDataRows.schema == newRootSchema
+
+    // ---- Step 4: spill entries into new leaves if the root would exceed the per-leaf cap. ----
+    val spillResult =
+      spillIfNeeded(liveFiles, removeEntries, carriedLeafPointers.size,
+        processedActions.postCommitMetadata, processedActions.postCommitProtocol,
+        newLeafTracking, buildLiveEntries, canCopyRootRows, newRootSchema)
+    val allLeafPointers = carriedLeafPointers ++ spillResult.spilledLeafPointers
+
+    // ---- Step 5: write the new root. The post-commit metadata and protocol shape the persisted
+    // manifest schema (the Iceberg partition struct and the typed per-column content stats), so
+    // every manifest write needs them.
+    val (rootRowsToCopy, rootRowsToEncode) =
+      splitEncodedRows(spillResult.rootLiveFiles, canCopyRootRows)
+    val rootLiveEntriesToEncode = buildLiveEntries(rootRowsToEncode)
+    val rootActionsToEncode =
+      allLeafPointers.map(_.wrap) ++
+        rootLiveEntriesToEncode.map(_.wrap) ++
+        spillResult.rootRemoveEntries.map(_.wrap)
+    val writtenRoot = AMTWriteHelper.writeRoot(
+      spark, fs, hadoopConf, tableRoot, processedActions.postCommitMetadata,
+      processedActions.postCommitProtocol, rootActionsToEncode,
+      version = contentTreeVersion,
+      encodedRows = if (rootRowsToCopy.nonEmpty) {
+        Some(DataFrameUtils.ofRows(spark, existingRootRowsPlan(rootRowsToCopy, newRootSchema)))
+      } else {
+        None
+      },
+      numEncodedRows = rootRowsToCopy.size)
+    IncrementalTreeWrite(
+      carriedLeafPointers = carriedLeafPointers,
+      leafPositions = leafPositions,
+      rootLiveEntriesToEncode = rootLiveEntriesToEncode,
+      rootRemoveEntries = spillResult.rootRemoveEntries,
+      spilledLeafPointers = spillResult.spilledLeafPointers,
+      allLeafPointers = allLeafPointers,
+      numRootRowsCopied = rootRowsToCopy.size,
+      numRootRowsSpilled = spillResult.numRootEntriesSpilledUndecoded,
+      numRootRows = rootActionsToEncode.size + rootRowsToCopy.size,
+      writtenRoot = writtenRoot)
+  }
+
+  /**
+   * Reads the live root rows of the old AMT (`oldAMTWithoutRootRows` plus its root rows, the first
+   * result) and the entries of its non-content sidecars of the kinds `reusePlan` does not reuse
+   * (the second result; a reused kind's entries are not read and stay empty).
+   *
+   * Based on the Spark confs, both reads are done in parallel: the sidecars on a thread of the
+   * sidecar pool ([[AMTWriteHelper.nonContentSidecarPool]], shared with the sidecar writes), the
+   * root on the committing thread. A write that reads no sidecar, or that finds every thread of the
+   * pool busy, does both on the committing thread, the root first.
+   */
+  private def readOldRootAndSidecars(
+      oldAMTActionsProvider: BaseAMTActionsProvider,
+      oldAMTWithoutRootRows: BaseAMTActionsResult,
+      reusePlan: AMTNonContentSidecarReusePlan): (BaseAMTActionsResult, OldSidecarEntries) = {
+    val oldSidecars = oldAMTWithoutRootRows.nonContentSidecars
+    val readsTxnSidecars = reusePlan.reusedTxnSidecars.isEmpty
+    val readsDomainMetadataSidecars = reusePlan.reusedDomainMetadataSidecars.isEmpty
+    def readSidecars(): OldSidecarEntries = {
+      OldSidecarEntries(
+        txns = if (readsTxnSidecars) {
+          AMTNonContentSidecarReader.readTxnSidecars(deltaLog, oldSidecars)
+        } else {
+          Seq.empty
+        },
+        domainMetadata = if (readsDomainMetadataSidecars) {
+          AMTNonContentSidecarReader.readDomainMetadataSidecars(deltaLog, oldSidecars)
+        } else {
+          Seq.empty
+        })
+    }
+    def readRoot(): BaseAMTActionsResult = {
+      oldAMTWithoutRootRows.copy(liveRootDataRows = oldAMTActionsProvider.readLiveRootDataRows())
+    }
+    // Without a sidecar to read, the sidecar read runs no Spark job, so it does not need a pool
+    // thread.
+    def hasSidecarsOfType(sidecarType: String): Boolean =
+      AMTNonContentSidecars.sidecarsOfType(oldSidecars, sidecarType).nonEmpty
+    val readsAnySidecar =
+      (readsTxnSidecars && hasSidecarsOfType(SidecarType.Type.Txn)) ||
+        (readsDomainMetadataSidecars && hasSidecarsOfType(SidecarType.Type.DomainMetadata))
+    val readSidecarsInParallel =
+      spark.sessionState.conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_PARALLEL_READ_ENABLED) &&
+        readsAnySidecar &&
+        hasFreeNonContentSidecarReadThread(oldAMTWithoutRootRows.version)
+    if (readSidecarsInParallel) {
+      // The future returns a non-fatal failure instead of throwing it: a failed
+      // NonFateSharingFuture runs its function again on the waiting thread, and a failed sidecar
+      // read must fail the commit with its own error instead of being read a second time.
+      val pendingSidecars = spark.withActive {
+        AMTWriteHelper.nonContentSidecarPool.submitNonFateSharing { _ => Try(readSidecars()) }
+      }
+      def awaitSidecars(): Try[OldSidecarEntries] =
+        pendingSidecars.get(Duration.Inf)
+      // A failed or interrupted root read waits for the sidecar read before it fails the commit,
+      // so the sidecar read does not keep running Spark jobs and holding the credential scope it
+      // captured after the commit ended. Its Spark jobs run in the job group of the committing
+      // thread, so cancelling that job group (as a query cancellation does) also ends them.
+      val oldAMT = try readRoot() catch {
+        case rootError @ (NonFatal(_) | _: InterruptedException) =>
+          try {
+            awaitSidecars().failed.foreach(rootError.addSuppressed)
+          } catch {
+            // As in SnapshotManagementEdge.checkVersionFreshness, an interruption of the wait is
+            // not thrown on its own: it is kept with the root error, which is thrown, and the
+            // interrupt status of the committing thread is restored.
+            case waitError: InterruptedException =>
+              rootError.addSuppressed(waitError)
+              Thread.currentThread().interrupt()
+            case NonFatal(waitError) =>
+              rootError.addSuppressed(waitError)
+          }
+          throw rootError
+      }
+      (oldAMT, awaitSidecars().get)
+    } else {
+      val oldAMT = readRoot()
+      (oldAMT, readSidecars())
+    }
+  }
+
+  /**
+   * Whether the sidecar pool has a free thread for the old sidecar read of an incremental write
+   * on the old AMT at `oldAMTVersion`. When it does not, the read would wait in the queue behind
+   * other commits, so it runs on the committing thread instead.
+   */
+  private def hasFreeNonContentSidecarReadThread(oldAMTVersion: Long): Boolean = {
+    val pool = AMTWriteHelper.nonContentSidecarPool
+    val hasFreeThread = pool.getActiveCount < pool.getMaximumPoolSize
+    if (!hasFreeThread) {
+      logInfo(log"The sidecar thread pool is full, so the non-content sidecars of AMT " +
+        log"version ${MDC(DeltaLogKeys.VERSION, oldAMTVersion)} of " +
+        log"${MDC(DeltaLogKeys.PATH, deltaLog.logPath)} are read on the committing thread.")
+      recordDeltaEvent(
+        deltaLog,
+        opType = AMTUsageLogs.NON_CONTENT_SIDECAR_READ_POOL_FULL,
+        data = Map("version" -> oldAMTVersion))
+    }
+    hasFreeThread
+  }
+
+  private def decodeRootRows(
+      rows: Seq[InternalRow], oldAMT: BaseAMTActionsResult): Seq[DataEntry] = {
+    if (rows.isEmpty) return Seq.empty
+    AMTCheckpointProvider.decodeRootDataRows(
+      spark, oldAMT.liveRootDataRows.copy(rows = rows), oldAMT.metadata, oldAMT.protocol)
+  }
+
+  private def existingDataEntry(entry: DataEntry): DataEntry =
+    entry.copy(tracking = entry.tracking.copy(
+      status = Tracking.Status.Existing,
+      deleted_positions = None,
+      replaced_positions = None))
+
+  // `InternalRowBackedAddFile` already has encoded partition values and content stats.
+  // The writer can reuse its rows while the schema matches; all other files need encoding.
+  private def splitEncodedRows(
+      files: Seq[AddFileLike],
+      copyEncodedRows: Boolean): (Seq[InternalRow], Seq[AddFileLike]) = {
+    val rowsToCopy = ArrayBuffer.empty[InternalRow]
+    val rowsToEncode = ArrayBuffer.empty[AddFileLike]
+    files.foreach {
+      case file: InternalRowBackedAddFile if copyEncodedRows =>
+        rowsToCopy += file.row
+      case file => rowsToEncode += file
+    }
+    (rowsToCopy.toSeq, rowsToEncode.toSeq)
+  }
+
+  // Match existingDataEntry's tracking normalization in the persisted schema.
+  private def existingRootRowsPlan(rows: Seq[InternalRow], schema: StructType): Project = {
+    val attributes = toAttributes(schema)
+    val expressions = attributes.map {
+      case tracking if tracking.name == "tracking" =>
+        // UpdateFields is unevaluable; evalExpr lets this Project fold into a LocalRelation.
+        val existingTracking = UpdateFields(tracking, Seq(
+          WithField("status", Literal(Tracking.Status.Existing)),
+          WithField("deleted_positions", Literal.create(null, BinaryType)),
+          WithField("replaced_positions", Literal.create(null, BinaryType)))).evalExpr
+        Alias(existingTracking, tracking.name)()
+      case attribute => attribute
+    }
+    Project(expressions, LocalRelation(attributes, rows))
+  }
+
+  private def existingRootRows(rows: Seq[InternalRow], schema: StructType): AMTRows = {
+    val plan = existingRootRowsPlan(rows, schema)
+    val projection = UnsafeProjection.create(plan.projectList, plan.child.output)
+    AMTRows(rows.map(row => projection(row).copy()), schema)
   }
 
   /**
@@ -262,102 +563,252 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) {
    *   - `manifest_info.dv` (MDV, masking) accumulates ALL leaf positions removed since the old AMT
    *     (`mdvRemoves` = window + commit), so the reader hides every entry deleted since the last
    *     full tree; and
-   *   - `tracking.deleted_positions` (CDF) is RESET to just THIS commit's removed positions
-   *     (`cdfRemoves`) -- a window remove already emitted its CDF in its own commit, and the old
-   *     pointer's stale positions must not carry forward, so this is cleared on every pointer and
-   *     re-set only for leaves this commit touched.
+   *   - `tracking.{deleted_positions / replaced_positions}` (CDF) is RESET to just THIS commit's
+   *     removed positions -- a window remove already emitted its CDF in its own commit, and the
+   *     old pointer's stale positions must not carry forward, so this is cleared on every pointer
+   *     and re-set only for leaves this commit touched.
    * Leaf parquet files are never re-read or rewritten.
    *
-   * Returns the carried-forward pointers and the MDV positions this write added per leaf (keyed by
-   * relative location), so the caller can derive the shape metrics without recomputing it.
+   * Returns the carried-forward pointers and an [[MDVAndCDFPositions]] that has been set per-leaf.
    */
   private def carryForwardLeaves(
-      provider: AMTCheckpointProvider,
-      mdvRemoves: Seq[RemoveFile],
-      cdfRemoves: Seq[RemoveFile]): (Seq[DataManifestEntry], Map[String, Set[Long]]) = {
-    // A position is a SET member: the MDV and deleted_positions are both bitmaps, so removing
-    // the same (leaf, position) twice -- e.g. a leaf file removed, re-added and removed again --
-    // masks it once. Deduplicating here keeps numLeafMdvBitsAdded equal to the bits the MDV
-    // actually gained.
-    def positionsByLeaf(removes: Seq[RemoveFile]): Map[String, Set[Long]] =
-      removes.flatMap(r => r.backReference.map(br => br.manifest -> br.pos))
+      oldLeaves: Seq[DataManifestEntry],
+      oldAMTVersion: Long,
+      mdvSupersededBackrefs: Seq[BackReference],
+      cdfDeletedBackrefs: Seq[BackReference],
+      cdfReplacedBackrefs: Seq[BackReference],
+      snapshotId: Long)
+      : (Seq[DataManifestEntry], MDVAndCDFPositions) = {
+    // A (leaf, position) can be superseded multiple times, e.g. a leaf file removed, re-added and
+    // removed again. We use a Set to dedupe the positions so the count matches the number of bits
+    // gained by the MDV or CDF bitmap.
+    def positionsByLeaf(backrefs: Seq[BackReference]): Map[String, Set[Int]] =
+      backrefs.map(br => br.manifest -> br.pos)
         .groupBy(_._1).map { case (leaf, pairs) => leaf -> pairs.map(_._2).toSet }
-    val mdvPositionsByLeaf = positionsByLeaf(mdvRemoves)
-    val cdfPositionsByLeaf = positionsByLeaf(cdfRemoves)
-    val pointers = provider.leaves.flatMap { pointer =>
-      if (pointer.tracking.status == Tracking.Status.Deleted) None
-      else {
-        val newMdvPositions = mdvPositionsByLeaf.getOrElse(pointer.location, Set.empty[Long]).toSeq
-        val cdfPositions = cdfPositionsByLeaf.getOrElse(pointer.location, Set.empty[Long]).toSeq
-        Some(carryForwardOneLeaf(pointer, newMdvPositions, cdfPositions))
-      }
+    val newMDVPositionsByLeaf = positionsByLeaf(mdvSupersededBackrefs)
+    val deletedPositionsByLeaf = positionsByLeaf(cdfDeletedBackrefs)
+    val replacedPositionsByLeaf = positionsByLeaf(cdfReplacedBackrefs)
+    val carriedLeaves = oldLeaves.filter(_.tracking.status != Tracking.Status.Deleted)
+    // Leaves from other engines can hold both live files and tombstones. Log how often they
+    // reach this writer.
+    val numMixedLeaves = carriedLeaves.count { leaf =>
+      leaf.manifest_info.liveFilesCount > 0 && leaf.manifest_info.tombstoneFilesCount > 0
     }
-    (pointers, mdvPositionsByLeaf)
+    if (numMixedLeaves > 0) {
+      recordDeltaEvent(
+        deltaLog,
+        opType = AMTUsageLogs.INCREMENTAL_WRITE_MIXED_LEAVES_CARRIED,
+        data = Map(
+          "oldAMTVersion" -> oldAMTVersion,
+          "numMixedLeaves" -> numMixedLeaves,
+          "numCarriedLeaves" -> carriedLeaves.size))
+    }
+    // This writer masks positions only in the live leaves of the base tree. A back reference to
+    // any other leaf manifest masks nothing, so its file stays live in this tree and every later
+    // tree.
+    val leavesNotInBaseTree = newMDVPositionsByLeaf.keySet -- carriedLeaves.map(_.location)
+    if (leavesNotInBaseTree.nonEmpty) {
+      AMTUtils.failWithLogging(
+        opTypeSuffix = AMTUsageLogs.ALERT_BACK_REFERENCE_NOT_IN_BASE_TREE,
+        message = s"Back references name ${leavesNotInBaseTree.size} leaf manifests that are " +
+          s"not live leaves of the base tree with contentRootVersion $oldAMTVersion of table " +
+          s"$tableRoot: ${leavesNotInBaseTree.toSeq.sorted.take(10).mkString(", ")}",
+        deltaLog = deltaLog,
+        data = Map(
+          "oldAMTVersion" -> oldAMTVersion,
+          "numLeavesNotInBaseTree" -> leavesNotInBaseTree.size))
+    }
+    val pointers = carriedLeaves.map { pointer =>
+      val newMdvPositions =
+        newMDVPositionsByLeaf.getOrElse(pointer.location, Set.empty[Int]).toSeq
+      val deletedPositions =
+        deletedPositionsByLeaf.getOrElse(pointer.location, Set.empty[Int]).toSeq
+      val replacedPositions =
+        replacedPositionsByLeaf.getOrElse(pointer.location, Set.empty[Int]).toSeq
+      carryForwardOneLeaf(
+        pointer, newMdvPositions, deletedPositions, replacedPositions, snapshotId)
+    }
+    (pointers,
+      MDVAndCDFPositions(newMDVPositionsByLeaf, deletedPositionsByLeaf, replacedPositionsByLeaf))
   }
 
-  private def carryForwardOneLeaf(
+  // Visible for testing.
+  private[amt] def carryForwardOneLeaf(
       pointer: DataManifestEntry,
-      newMdvPositions: Seq[Long],
-      cdfPositions: Seq[Long]): DataManifestEntry = {
+      newMdvPositions: Seq[Int],
+      deletedPositions: Seq[Int],
+      replacedPositions: Seq[Int],
+      snapshotId: Long): DataManifestEntry = {
+    // The file counts in manifest_info describe the leaf when it was initially created. They are
+    // not updated when the leaf is carried forward; only its manifest deletion vector can grow.
+    // This writer creates each leaf with only live files or only tombstones, but the V4 spec
+    // allows a leaf to hold both, and other engines write such leaves (e.g. Iceberg after a
+    // delete + insert).
+    val liveFileCount = pointer.manifest_info.liveFilesCount
+    val tombstoneFileCount = pointer.manifest_info.tombstoneFilesCount
+    AMTUtils.invariantCheckWithLogging(
+      checkInvariant = newMdvPositions.isEmpty || liveFileCount > 0,
+      opTypeSuffix = AMTUsageLogs.ALERT_MDV_WITHOUT_LIVE_FILES,
+      message = s"Leaf ${pointer.location} holds no live file but gained new MDV positions.",
+      deltaLog = deltaLog,
+      data = Map(
+        "leafLocation" -> pointer.location,
+        "liveFileCount" -> liveFileCount,
+        "tombstoneFileCount" -> tombstoneFileCount,
+        "newMdvPositionCount" -> newMdvPositions.size))
     val (tracking, manifestInfo) =
-      if (newMdvPositions.isEmpty) {
-        AMTWriteHelper.existingTrackingForLeaf(pointer)
+      if (liveFileCount == 0) {
+        // A carried leaf with no live file -- a tombstone-only leaf born ADDED last commit --
+        // decays to DELETED so the next AMT drops it.
+        AMTWriteHelper.deletedTrackingForCarriedLeaf(pointer, snapshotId)
       } else {
-        AMTWriteHelper.modifiedOrDeletedTrackingForLeaf(pointer, newMdvPositions, cdfPositions)
+        // The leaf holds live files, and maybe tombstones from another engine. Its MDV masks only
+        // live files, so the MDV cardinality counts the masked live files.
+        val mdvCardinality = pointer.manifest_info.dvCardinality
+        AMTUtils.invariantCheckWithLogging(
+          checkInvariant = mdvCardinality <= liveFileCount,
+          opTypeSuffix = AMTUsageLogs.ALERT_MDV_EXCEEDS_LIVE_FILES,
+          message = s"Leaf ${pointer.location} has an MDV that masks $mdvCardinality entries " +
+            s"but holds only $liveFileCount live files.",
+          deltaLog = deltaLog,
+          data = Map(
+            "leafLocation" -> pointer.location,
+            "liveFileCount" -> liveFileCount,
+            "tombstoneFileCount" -> tombstoneFileCount,
+            "mdvCardinality" -> mdvCardinality))
+        // Mark the leaf as DELETED if any of below is true:
+        // a) this commit masks its last live files (with newMdvPositions) OR
+        // b) an earlier commit masked every live file but left the leaf live. This writer does
+        //    not do that, but other engines can.
+        if (newMdvPositions.nonEmpty) {
+          // The MDV grew this commit: MODIFIED, or DELETED once every live entry is masked.
+          AMTWriteHelper.modifiedOrDeletedTrackingForLeaf(
+            pointer, newMdvPositions, deletedPositions, replacedPositions, snapshotId)
+        } else if (mdvCardinality == liveFileCount) {
+          AMTWriteHelper.deletedTrackingForCarriedLeaf(pointer, snapshotId)
+        } else {
+          // Untouched leaf (no new MDVs) that still holds live files: carry it forward EXISTING.
+          AMTWriteHelper.existingTrackingForLeaf(pointer)
+        }
       }
     pointer.copy(manifest_info = manifestInfo, tracking = tracking)
   }
 
   /**
-   * Builds root-resident `tracking=removed` tombstones for THIS commit's net-removed no-backref
-   * files, so Change Data Feed can recover them. (Window removes already emitted their CDF in their
-   * own commits, so they are not passed here.) Each tombstone is built from the removed file's
-   * `AddFile` (found among root + window adds, matched by the `(path, dvId)` key) -- NOT from
-   * the sparse `RemoveFile` -- so it carries full stats/DV. A remove is a tombstone only when its
-   * file is net-removed (not present in the replay's live set) and its `AddFile` is found.
+   * Builds CDF entries for this commit's net-removed files with no leaf backreference.
+   * Window commits already emitted their CDF entries. Each entry uses the file's complete
+   * pre-commit metadata, from a native root row or a window AddFile, including stats and DV.
+   * A same-path re-add yields REPLACED; a remove without a same-path re-add yields DELETED.
    */
-  private def buildTombstones(
-      withoutBackrefRemoves: Seq[RemoveFile],
-      liveAdds: Seq[AddFile],
-      rootAndWindowAdds: Seq[AddFile]): Seq[DataEntry] = {
+  private def buildRootRemoveEntries(
+      processedActions: ProcessedActions,
+      oldAMT: BaseAMTActionsResult): Seq[DataEntry] = {
+    val withoutBackrefRemoves = processedActions.cdfNoBackrefRemoves
     if (withoutBackrefRemoves.isEmpty) return Seq.empty
-    // Implicit `toUniqueFileActionTuple` on AddFile / RemoveFile.
-    import InMemoryLogReplay.{UniqueAddFileTuple, UniqueRemoveFileTuple}
-    val liveKeys: Set[UniqueFileActionTuple] =
-      liveAdds.iterator.map(_.toUniqueFileActionTuple).toSet
-    // AddFile lookup from root + window (NOT this commit -- Delta disallows add+remove in one
-    // commit, so a removed file's add always predates the commit).
-    val addByKey: Map[UniqueFileActionTuple, AddFile] =
-      rootAndWindowAdds.map(a => a.toUniqueFileActionTuple -> a).toMap
-    withoutBackrefRemoves.flatMap { r =>
-      val removeKey = r.toUniqueFileActionTuple
-      // Only tombstone a genuinely removed file whose originating add we can find.
-      if (liveKeys.contains(removeKey)) None
-      else addByKey.get(removeKey).map(add =>
-        DataEntry.fromAddFile(add, AMTWriteHelper.removedTracking(), tableRoot))
+    val removedRootRows = processedActions.preCommitRemovedFiles.toSeq.collect {
+      case (key, file: InternalRowBackedAddFile) => key -> file.row
+    }
+    val removedRootEntries = removedRootRows.map(_._1)
+      .zip(decodeRootRows(removedRootRows.map(_._2), oldAMT)).toMap
+    withoutBackrefRemoves.map { r =>
+      val removeKey = r.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity)
+      // Two invariants a no-backref remove must satisfy (it targets a root-resident or
+      // window-added file, never a leaf); violating either means a corrupt tree:
+      //   - it is net-removed, so its (path, dv) is absent from the live set (a still-live key
+      //     means a malformed add + remove of the same key in one commit); and
+      //   - it was live just before this commit, as a native root row or a window AddFile.
+      AMTUtils.invariantCheckWithLogging(
+        checkInvariant = !processedActions.liveFileKeys.contains(removeKey),
+        opTypeSuffix = AMTUsageLogs.ALERT_NO_BACKREF_REMOVE_STILL_LIVE,
+        message =
+          s"Net-removed no-backref file ${r.path} (key $removeKey) is still in the live set; " +
+            "a file cannot be both removed and live in the same commit.",
+        deltaLog = deltaLog,
+        data = Map("filePath" -> r.path, "removeKey" -> removeKey.toString))
+      AMTUtils.invariantCheckWithLogging(
+        checkInvariant = processedActions.preCommitRemovedFiles.contains(removeKey),
+        opTypeSuffix = AMTUsageLogs.ALERT_NO_BACKREF_REMOVE_MISSING_ADD,
+        message = s"No originating live entry for net-removed no-backref file ${r.path} (key " +
+          s"$removeKey); cannot build its CDF root entry.",
+        deltaLog = deltaLog,
+        data = Map("filePath" -> r.path, "removeKey" -> removeKey.toString))
+      val tracking =
+        if (processedActions.commitAddedPaths.contains(r.path)) {
+          AMTWriteHelper.replacedTrackingForDataEntry()
+        } else {
+          AMTWriteHelper.removedTrackingForDataEntry()
+        }
+      processedActions.preCommitRemovedFiles(removeKey) match {
+        case _: InternalRowBackedAddFile =>
+          val prior = existingDataEntry(removedRootEntries(removeKey))
+          prior.copy(tracking = prior.tracking.copy(
+            status = tracking.status,
+            snapshot_id = r.snapshotId,
+            modified_snapshot_id = r.modifiedSnapshotId))
+        case priorAdd: AddFile =>
+          // scalastyle:off removeFile // This calls a DataEntry factory.
+          DataEntry.fromRemoveFile(priorAdd, r, tracking, tableRoot)
+          // scalastyle:on removeFile
+      }
     }
   }
 
+  private case class SpillResult(
+      rootLiveFiles: Seq[AddFileLike],
+      rootRemoveEntries: Seq[DataEntry],
+      spilledLeafPointers: Seq[DataManifestEntry],
+      numRootEntriesSpilledUndecoded: Int)
+
   /**
-   * If the root would exceed `entriesPerLeaf` (carried pointers + tombstones + live adds), moves
-   * whole `entriesPerLeaf`-sized batches of live adds into new leaves until the root's row count
-   * fits. Returns the live adds that remain root-resident and the pointers for any new leaves.
+   * If the root would exceed `entriesPerLeaf` (carried pointers + live entries + remove entries),
+   * moves whole `entriesPerLeaf`-sized batches into new leaves until the root's row count fits --
+   * live entries first, then remove (DELETED / REPLACED) entries. Each spill adds one leaf pointer
+   * to the fixed root count. With matching schemas, copies native root rows without decoding
+   * partition values or stats. Returns the root-resident entries, new leaf pointers, and the
+   * number of root rows spilled without decoding.
    */
   private def spillIfNeeded(
-      liveAdds: Seq[AddFile],
+      liveFiles: Seq[AddFileLike],
+      removeEntries: Seq[DataEntry],
       fixedRootCount: Int,
-      metadata: Metadata): (Seq[AddFile], Seq[DataManifestEntry]) = {
-    var remaining = liveAdds
+      metadata: Metadata,
+      protocol: Protocol,
+      newLeafTracking: AMTWriteHelper.NewLeafTracking,
+      buildLiveEntries: Seq[AddFileLike] => Seq[DataEntry],
+      canCopyRootRows: Boolean,
+      newRootSchema: StructType): SpillResult = {
     val spilled = ArrayBuffer.empty[DataManifestEntry]
-    // Each spill adds one leaf pointer to the fixed root count; keep spilling while the root would
-    // still overflow.
-    while (fixedRootCount + spilled.size + remaining.size > entriesPerLeaf && remaining.nonEmpty) {
-      val (batch, rest) = remaining.splitAt(entriesPerLeaf)
+    var numRootEntriesSpilledUndecoded = 0
+    var remainingLive = liveFiles
+    var remainingRemoves = removeEntries
+    def rootRowCount: Int =
+      fixedRootCount + spilled.size + remainingLive.size + remainingRemoves.size
+    while (rootRowCount > entriesPerLeaf && remainingLive.nonEmpty) {
+      val (batch, rest) = remainingLive.splitAt(entriesPerLeaf)
+      val (rowsToCopy, rowsToEncode) =
+        splitEncodedRows(batch, canCopyRootRows)
+      numRootEntriesSpilledUndecoded += rowsToCopy.size
       spilled += AMTWriteHelper.writeLeaf(
-        spark, fs, hadoopConf, tableRoot, metadataDir, metadata, batch)
-      remaining = rest
+        spark, fs, hadoopConf, tableRoot, metadataDir, metadata, protocol,
+        newLeafTracking, buildLiveEntries(rowsToEncode),
+        encodedEntries = if (rowsToCopy.nonEmpty) {
+          Some(existingRootRows(rowsToCopy, newRootSchema))
+        } else {
+          None
+        })
+      remainingLive = rest
     }
-    (remaining, spilled.toSeq)
+    while (rootRowCount > entriesPerLeaf && remainingRemoves.nonEmpty) {
+      val (batch, rest) = remainingRemoves.splitAt(entriesPerLeaf)
+      spilled += AMTWriteHelper.writeLeaf(
+        spark, fs, hadoopConf, tableRoot, metadataDir, metadata, protocol, newLeafTracking, batch)
+      remainingRemoves = rest
+    }
+    SpillResult(
+      rootLiveFiles = remainingLive,
+      rootRemoveEntries = remainingRemoves,
+      spilledLeafPointers = spilled.toSeq,
+      numRootEntriesSpilledUndecoded = numRootEntriesSpilledUndecoded)
   }
 
   // Asserts the intermediate commit files cover EXACTLY [oldAMTVersion+1, attemptVersion) -- no
@@ -379,4 +830,260 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) {
         s"missing ${(expected -- covered).toList.sorted}, " +
         s"unexpected ${(covered -- expected).toList.sorted}.")
   }
+
+  /**
+   * Fails if a key of one non-content sidecarType (a [[SidecarType]] value) appears more than
+   * once in `keys`, the inline entries and the sidecar entries of the old checkpoint.
+   *
+   * The error and its assertion event carry only the number of duplicated keys, never the keys:
+   * txn appIds and user domain names are set by the customer.
+   */
+  private def assertNoDuplicateKeys(
+      sidecarType: String,
+      oldAMTVersion: Long,
+      keys: Seq[String]): Unit = {
+    val numDuplicates = keys.groupBy(identity).count { case (_, entries) => entries.size > 1 }
+    AMTUtils.invariantCheckWithLogging(
+      checkInvariant = numDuplicates == 0,
+      opTypeSuffix = AMTUsageLogs.ALERT_NON_CONTENT_SIDECAR_DUPLICATE_KEY,
+      message = s"The AMT checkpoint at version $oldAMTVersion carries $numDuplicates " +
+        s"duplicated $sidecarType keys across its inline entries and non-content sidecars.",
+      deltaLog = deltaLog,
+      data = Map(
+        "sidecarType" -> sidecarType,
+        "checkpointVersion" -> oldAMTVersion,
+        "numDuplicates" -> numDuplicates))
+  }
 }
+
+object IncrementalAMTWriter {
+}
+
+/**
+ * The entries of the old AMT checkpoint's non-content sidecars that an incremental write read:
+ * those of the kinds it does not reuse (a reused kind has none here).
+ */
+private case class OldSidecarEntries(
+    txns: Seq[SetTransaction],
+    domainMetadata: Seq[DomainMetadata])
+
+private class ProcessedActions(
+    oldAMTVersion: Long,
+    oldRootRows: AMTRows,
+    nonContentFromOldCheckpoint: Seq[Action],
+    windowCommits: Seq[RangedSingleCommit],
+    windowCommitActions: Seq[Seq[Action]],
+    attemptVersion: Long,
+    actionsToCommit: Seq[Action],
+    tableRoot: Path,
+    useDeletionVectorObjectIdentity: Boolean,
+    minSetTransactionRetentionTimestamp: Option[Long]) {
+  // The txn retention uses InMemoryLogReplay's predicate, which also drops a txn with no
+  // lastUpdated. That matches the default snapshot state reconstruction (Snapshot
+  // stateReconstruction), whose txns readers see and a full rewrite writes. The SQL-based state
+  // reconstruction on the stats / data-skipping path (SnapshotEdge sqlStateReconstruction) keeps
+  // such txns, but it uses only the AddFiles; that pre-existing difference is not changed here.
+  private val replay = new InMemoryLogReplayState(
+    minFileRetentionTimestamp = None,
+    minSetTransactionRetentionTimestamp = minSetTransactionRetentionTimestamp,
+    tableRoot = tableRoot,
+    useDeletionVectorObjectIdentity = useDeletionVectorObjectIdentity,
+    initialFiles = InternalRowBackedAddFile.fromRows(oldRootRows))
+  private val mdvSupersededBuf = ArrayBuffer.empty[BackReference]
+  // This commit's own file actions, split out for CDF and re-add classification.
+  private val commitAddsBuf = ArrayBuffer.empty[AddFile]
+  private val commitRemovesBuf = ArrayBuffer.empty[RemoveFile]
+
+  // Log replay of part-1/2/3.
+  replay.append(oldAMTVersion, nonContentFromOldCheckpoint.iterator)
+  windowCommits.zip(windowCommitActions).foreach { case (commit, actions) =>
+    replay.append(commit.startVersion, commit.endVersion, actions.iterator)
+  }
+  // Keys of files live in the {old root + window}'s replay BEFORE this commit's actions; a
+  // live add already here (or carrying a leaf back reference) is EXISTING, not ADDED.
+  val preCommitLiveKeys: Set[UniqueFileActionTuple] =
+    replay.liveFilesByKey.keySet.toSet
+  // Retain only this commit's root removals, after window stats refreshes and before deletion.
+  val preCommitRemovedFiles: Map[UniqueFileActionTuple, AddFileLike] =
+    actionsToCommit.iterator.collect {
+      case remove: RemoveFile if remove.backReference.isEmpty =>
+        remove.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity)
+    }.flatMap(key => replay.liveFilesByKey.get(key).map(key -> _)).toMap
+  replay.append(attemptVersion, actionsToCommit.iterator)
+
+  // Backreferences refer to leaf slots; the root rows need no auxiliary conversion.
+  windowCommits.zip(windowCommitActions).foreach { case (commit, actions) =>
+    actions.foreach {
+      case a: AddFile =>
+        a.backReference.foreach(mdvSupersededBuf += _)
+      case r: RemoveFile => r.backReference.foreach(mdvSupersededBuf += _)
+      case _ =>
+    }
+  }
+  actionsToCommit.foreach {
+    case a: AddFile =>
+      commitAddsBuf += a
+      a.backReference.foreach(mdvSupersededBuf += _)
+    case r: RemoveFile =>
+      commitRemovesBuf += r
+      r.backReference.foreach(mdvSupersededBuf += _)
+    case _ =>
+  }
+
+  val liveFileKeys: Set[UniqueFileActionTuple] = replay.liveFilesByKey.keySet.toSet
+  val liveFiles: Seq[AddFileLike] = replay.liveFiles
+  /** Post-commit non-content metadata. */
+  val postCommitProtocol: Protocol = replay.getProtocol.getOrElse(
+    throw new IllegalStateException("Replay produced no protocol for the incremental AMT."))
+  val postCommitMetadata: Metadata = replay.getMetadata.getOrElse(
+    throw new IllegalStateException("Replay produced no metadata for the incremental AMT."))
+  val domainMetadatas: Seq[DomainMetadata] = replay.getDomainMetadatas.toSeq
+  val transactions: Seq[SetTransaction] = replay.getTransactions.toSeq
+
+  /**
+   * Leaf positions superseded since the old AMT (window + commit), by a RemoveFile (deleted) or a
+   * back-referenced AddFile (re-added -- the fresh copy lands in the root, so its original leaf
+   * slot is stale). Masking both keeps a stale slot from surfacing.
+   */
+  val mdvSupersededBackrefs: Seq[BackReference] = mdvSupersededBuf.toSeq
+
+  /** Paths this commit adds; a removed path also present here is a same-commit replace. */
+  val commitAddedPaths: Set[String] = commitAddsBuf.iterator.map(_.path).toSet
+  val replacedPaths: Set[String] =
+    commitRemovesBuf.iterator.map(_.path).toSet.intersect(commitAddedPaths)
+
+  /**
+   * The commit's dataChange flag: the first FileAction's (Delta enforces one value per commit),
+   * defaulting to true when the commit carries no file actions.
+   */
+  val dataChange: Boolean =
+    actionsToCommit.collectFirst { case f: FileAction => f.dataChange }.getOrElse(true)
+
+  // CDF is driven ONLY by this commit's removes; a backref remove is REPLACED when its path is
+  // re-added here (under a new DV), else DELETED; a no-backref remove drives a root entry likewise.
+  private def reAddedHere(r: RemoveFile): Boolean = commitAddedPaths.contains(r.path)
+  val cdfReplacedBackrefs: Seq[BackReference] =
+    commitRemovesBuf.iterator.filter(r => r.backReference.isDefined && reAddedHere(r))
+      .map(_.backReference.get).toSeq
+  val cdfDeletedBackrefs: Seq[BackReference] =
+    commitRemovesBuf.iterator.filter(r => r.backReference.isDefined && !reAddedHere(r))
+      .map(_.backReference.get).toSeq
+  val cdfNoBackrefRemoves: Seq[RemoveFile] =
+    commitRemovesBuf.iterator.filter(_.backReference.isEmpty).toSeq
+
+  // ---- Commit-shape invariants, checked once at construction. ----
+  // True if `add` re-commits a file already live before this commit (its key is in the pre-commit
+  // live set, or it carries a back reference to an existing leaf slot) and is not a replace (a
+  // replace changes the DV, a distinct key). Such a re-add is only valid with dataChange=false.
+  private def isReCommittedLiveAdd(add: AddFile): Boolean = {
+    val preCommitLiveKeysContainAddFile = preCommitLiveKeys.contains(
+      add.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity))
+    !replacedPaths.contains(add.path) &&
+      (add.backReference.isDefined || preCommitLiveKeysContainAddFile)
+  }
+  val reCommittedLiveAdd: Option[AddFile] = commitAddsBuf.find(isReCommittedLiveAdd)
+  if (dataChange) {
+    // (1) A data-changing commit must not re-add a file already live before it: a same-key re-add
+    // must carry dataChange=false.
+    reCommittedLiveAdd.foreach { add =>
+      AMTUtils.invariantCheckWithLogging(
+        checkInvariant = false,
+        opTypeSuffix = AMTUsageLogs.ALERT_DATA_CHANGE_READD,
+        message = s"Re-adding already-live file ${add.path} with dataChange=true is not allowed; " +
+          "a same-key re-add must use dataChange=false.",
+        data = Map("filePath" -> add.path, "dataChange" -> dataChange))
+    }
+  } else if (commitRemovesBuf.nonEmpty) {
+    // (2) A dataChange=false commit that also removes files is a compaction (OPTIMIZE/REORG):
+    // Its adds are freshly written files, so none may re-add a file already live before it.
+    reCommittedLiveAdd.foreach { add =>
+      AMTUtils.invariantCheckWithLogging(
+        checkInvariant = false,
+        opTypeSuffix = AMTUsageLogs.ALERT_COMPACTION_READD,
+        message = "A dataChange=false commit with removes must not re-add an already-live file, " +
+          s"but ${add.path} is re-added.",
+        data = Map(
+          "filePath" -> add.path,
+          "dataChange" -> dataChange,
+          "removeCount" -> commitRemovesBuf.size))
+    }
+  } else {
+    // (3) A dataChange=false commit with no removes is a metadata refresh (e.g. stats/tags
+    // update):
+    // every add must re-commit a file already live before it, under the same (path, dv) key.
+    commitAddsBuf.find(a => !isReCommittedLiveAdd(a)).foreach { add =>
+      AMTUtils.invariantCheckWithLogging(
+        checkInvariant = false,
+        opTypeSuffix = AMTUsageLogs.ALERT_METADATA_REFRESH_DATA_CHANGE_FALSE_ADDS_NEW_FILE,
+        message = "A dataChange=false commit with no removes must re-add only already-live " +
+          s"files, but ${add.path} is a new file.",
+        data = Map(
+          "filePath" -> add.path,
+          "dataChange" -> dataChange,
+          "removeCount" -> commitRemovesBuf.size))
+    }
+  }
+}
+
+/** Only these persisted fields are needed to identify a file during replay. */
+private[amt] case class AMTRootFileIdentity(
+    location: String,
+    deletion_vector: Option[DeletionVector]
+)
+
+private[amt] final class InternalRowBackedAddFile(
+    val row: InternalRow,
+    private val identity: AMTRootFileIdentity) extends AddFileLike {
+
+  override def toUniqueFileActionTuple(
+      tableRoot: Path,
+      useObjectIdentity: Boolean): UniqueFileActionTuple =
+    UniqueFileActionTuple(
+      SparkPath.fromPathString(identity.location).toUri,
+      identity.deletion_vector.map(DeletionVector.toDescriptor(_, tableRoot)
+        .uniqueId(tableRoot, useObjectIdentity))
+    )
+}
+
+private[amt] object InternalRowBackedAddFile {
+  private val identityEncoder = new DeltaEncoder[AMTRootFileIdentity]
+
+  def fromRows(rootRows: AMTRows): Iterator[InternalRowBackedAddFile] = {
+    if (rootRows.rows.isEmpty) return Iterator.empty
+    val deserialize = encoderFor(identityEncoder.get)
+      .resolveAndBind(toAttributes(rootRows.schema)).createDeserializer()
+    rootRows.rows.iterator.map(row => new InternalRowBackedAddFile(row, deserialize(row)))
+  }
+}
+
+/**
+ * The content manifest tree an incremental AMT write wrote (steps 2 to 5 of
+ * [[IncrementalAMTWriter.writeIncremental]]).
+ *
+ * @param carriedLeafPointers     the old tree's leaf pointers carried into the new tree.
+ * @param leafPositions           the MDV and CDF positions this write added to the carried leaves.
+ * @param rootLiveEntriesToEncode the live DATA entries the new root encodes (not copied rows).
+ * @param rootRemoveEntries       the tombstone DATA entries the new root holds.
+ * @param spilledLeafPointers     the pointers to the leaves this write spilled.
+ * @param allLeafPointers         the carried and the spilled leaf pointers, in root order.
+ * @param numRootRowsCopied       the number of old root rows the new root copied undecoded.
+ * @param numRootRowsSpilled      the number of old root rows spilled undecoded.
+ * @param numRootRows             the number of rows of the new root.
+ * @param writtenRoot             the new root.
+ */
+private case class IncrementalTreeWrite(
+    carriedLeafPointers: Seq[DataManifestEntry],
+    leafPositions: MDVAndCDFPositions,
+    rootLiveEntriesToEncode: Seq[DataEntry],
+    rootRemoveEntries: Seq[DataEntry],
+    spilledLeafPointers: Seq[DataManifestEntry],
+    allLeafPointers: Seq[DataManifestEntry],
+    numRootRowsCopied: Int,
+    numRootRowsSpilled: Int,
+    numRootRows: Int,
+    writtenRoot: AMTWriteHelper.WrittenRoot)
+
+private case class MDVAndCDFPositions(
+    newMDVPositionsByLeaf: Map[String, Set[Int]],
+    deleteCDFPositionByLeaf: Map[String, Set[Int]],
+    replaceCDFPositionByLeaf: Map[String, Set[Int]])

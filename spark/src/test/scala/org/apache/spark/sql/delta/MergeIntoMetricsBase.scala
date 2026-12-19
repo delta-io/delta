@@ -1177,11 +1177,11 @@ trait MergeIntoMetricsBase
     }
     val expectedOpMetrics = Map[String, Int](
       "numSourceRows" -> 100,
-      "numOutputRows" -> 100,
+      "numOutputRows" -> 20,
       "numTargetRowsUpdated" -> 20,
       "numTargetRowsNotMatchedBySourceUpdated" -> 20,
-      "numTargetRowsCopied" -> 80,
-      "numTargetFilesRemoved" -> 5
+      "numTargetRowsCopied" -> 0,
+      "numTargetFilesRemoved" -> 1
     )
     runMergeCmdAndTestMetrics(
       targetDf = targetDf,
@@ -1337,6 +1337,20 @@ trait MergeIntoMetricsBase
         testConfig = testConfig
       )
    }}
+
+  test("MERGE output metrics schema is not nullable") {
+    withTable("target", "source") {
+      spark.range(10).write.format("delta").saveAsTable("target")
+      spark.range(5, 15).write.format("delta").saveAsTable("source")
+
+      val schema = spark.sql(
+        "MERGE INTO target t USING source s ON t.id = s.id " +
+          "WHEN MATCHED THEN UPDATE SET t.id = s.id " +
+          "WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)").schema
+
+      assert(schema.forall(!_.nullable))
+    }
+  }
 }
 
 object MergeIntoMetricsBase extends QueryTest with SharedSparkSession {

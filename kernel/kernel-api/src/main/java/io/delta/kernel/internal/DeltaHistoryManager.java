@@ -20,7 +20,6 @@ import static io.delta.kernel.internal.TableConfig.*;
 import static io.delta.kernel.internal.fs.Path.getName;
 import static io.delta.kernel.internal.util.Preconditions.checkArgument;
 
-import io.delta.kernel.Snapshot;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.exceptions.KernelException;
 import io.delta.kernel.exceptions.TableNotFoundException;
@@ -73,7 +72,7 @@ public final class DeltaHistoryManager {
       Engine engine,
       Path logPath,
       long millisSinceEpochUTC,
-      Snapshot latestSnapshot,
+      SnapshotImpl latestSnapshot,
       List<ParsedCatalogCommitData> catalogCommits) {
     DeltaHistoryManager.Commit commit =
         DeltaHistoryManager.getActiveCommitAtTimestamp(
@@ -123,7 +122,7 @@ public final class DeltaHistoryManager {
       Engine engine,
       Path logPath,
       long millisSinceEpochUTC,
-      Snapshot latestSnapshot,
+      SnapshotImpl latestSnapshot,
       List<ParsedCatalogCommitData> catalogCommits) {
     return DeltaHistoryManager.getActiveCommitAtTimestamp(
             engine,
@@ -164,7 +163,7 @@ public final class DeltaHistoryManager {
    */
   public static Commit getActiveCommitAtTimestamp(
       Engine engine,
-      Snapshot latestSnapshot,
+      SnapshotImpl latestSnapshot,
       Path logPath,
       long timestamp,
       boolean mustBeRecreatable,
@@ -172,14 +171,18 @@ public final class DeltaHistoryManager {
       boolean canReturnEarliestCommit,
       List<ParsedCatalogCommitData> catalogCommits)
       throws TableNotFoundException {
-    // For now, we only accept *staged* ratified  commits (not inline)
-    LogDataUtils.validateLogDataContainsOnlyRatifiedStagedCommits(catalogCommits);
+    LogDataUtils.validateLogDataContainsOnlyRatifiedCatalogCommits(catalogCommits);
 
     // Create a mapper for delta version -> file status that takes into account ratified commits
     Function<Long, FileStatus> versionToFileStatusFunction =
         getVersionToFileStatusFunction(catalogCommits, logPath);
+    // Published catalog commits may have been removed by metadata cleanup, so only staged commits
+    // bound the earliest available version.
     Optional<Long> earliestRatifiedCommitVersion =
-        catalogCommits.stream().map(ParsedLogData::getVersion).min(Long::compare);
+        catalogCommits.stream()
+            .filter(commit -> !FileNames.isPublishedDeltaFile(commit.getFileStatus().getPath()))
+            .map(ParsedLogData::getVersion)
+            .min(Long::compare);
 
     long earliestVersion =
         (mustBeRecreatable)
@@ -335,7 +338,7 @@ public final class DeltaHistoryManager {
    *     timestamps enabled, this will be the commit after the latest version. If in-commit
    *     timestamps were enabled for the entire history, this will be `earliestCommit`.
    */
-  private static Commit getICTEnablementCommit(Snapshot snapshot, Commit earliestCommit) {
+  private static Commit getICTEnablementCommit(SnapshotImpl snapshot, Commit earliestCommit) {
     Metadata metadata = snapshot.getMetadata();
     if (!IN_COMMIT_TIMESTAMPS_ENABLED.fromMetadata(metadata)) {
       // Pretend ICT will be enabled after the latest version and requested timestamp.
@@ -605,7 +608,7 @@ public final class DeltaHistoryManager {
   }
 
   /**
-   * Returns a function for resolving version-to-file-status given a list of ratified staged
+   * Returns a function for resolving version-to-file-status given a list of ratified catalog
    * commits. We prefer to read a ratified commit over the published file whenever it is present.
    *
    * <p>Note, this assumes that for any version provided to the function, it has already been

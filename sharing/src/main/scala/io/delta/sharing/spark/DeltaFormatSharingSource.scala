@@ -95,6 +95,10 @@ case class DeltaFormatSharingSource(
   private val deltaLogPath =
     s"${DeltaSharingLogFileSystem.encode(customTablePathWithUUIDSuffix).toString}/_delta_log"
 
+  // Read once: switching layouts between cleanups could drop the retained protocol and metadata.
+  private val preserveLogStateOnCleanup =
+    sqlConf.getConf(DeltaSQLConf.DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP)
+
   // The latest metadata of the shared table, fetched at the initialization time of the
   // DeltaFormatSharingSource, used to initialize the wrapped DeltaSource.
   private lazy val deltaSharingTableMetadata =
@@ -402,8 +406,9 @@ case class DeltaFormatSharingSource(
       case o: DeltaSharingSourceOffset =>
         (convertDeltaSharingSourceOffsetToDeltaSourceOffset(o), true)
       case _ =>
-        // For JSON (SerializedOffset): parse as DeltaSourceOffset first,
-        // if that throws or yields empty reservoirId, parse as legacy DeltaSharingSourceOffset.
+        // For JSON (SerializedOffset): parse as DeltaSourceOffset first. If that throws or
+        // yields empty reservoirId, and the JSON has a legacy tableId, parse as legacy
+        // DeltaSharingSourceOffset.
         try {
           val deltaOffset = deltaSource.toDeltaSourceOffset(offset)
           val reservoirIdEmpty =
@@ -420,7 +425,9 @@ case class DeltaFormatSharingSource(
           // yields a null reservoirId, causing an exception
           // since toDeltaSourceOffset expects it to match tableId.
           case e: Exception =>
-            if (!isAutoResolveEnabled) {
+            // Without a tableId the legacy parse fails too, and its error would hide this one,
+            // e.g. DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE for another table's checkpoint.
+            if (!isAutoResolveEnabled || !hasLegacyTableId(offset)) {
               throw e
             }
             logInfo(s"Offset JSON not valid Delta format, parsing as legacy: ${e.getMessage}")
@@ -430,17 +437,13 @@ case class DeltaFormatSharingSource(
   }
 
   /**
-   * Whether the auto-resolve conf is enabled for this stream. CDF streaming
-   * (readChangeFeed=true) is gated by DELTA_SHARING_CDF_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT;
-   * non-CDF streaming is gated by DELTA_SHARING_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT.
+   * Whether auto-resolve is enabled for this stream. CDF streaming (readChangeFeed=true) always
+   * auto-resolves; non-CDF streaming is gated by
+   * DELTA_SHARING_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT.
    */
   private def isAutoResolveEnabled: Boolean = {
-    val confKey = if (options.readChangeFeed) {
-      DeltaSQLConf.DELTA_SHARING_CDF_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT
-    } else {
-      DeltaSQLConf.DELTA_SHARING_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT
-    }
-    sqlConf.getConf(confKey)
+    options.readChangeFeed ||
+      sqlConf.getConf(DeltaSQLConf.DELTA_SHARING_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT)
   }
 
   /** Returns the file ID hash option based on auto-resolve config and whether MD5 is needed. */
@@ -460,6 +463,18 @@ case class DeltaFormatSharingSource(
   private def toDeltaSourceOffsetFromLegacyJson(offset: streaming.Offset): DeltaSourceOffset = {
     val legacy = DeltaSharingSourceOffset(tableId, offset)
     convertDeltaSharingSourceOffsetToDeltaSourceOffset(legacy)
+  }
+
+  /**
+   * Whether the offset JSON has a tableId, the table id field of the legacy
+   * DeltaSharingSourceOffset format. A DeltaSourceOffset has a reservoirId instead.
+   */
+  private def hasLegacyTableId(offset: streaming.Offset): Boolean = {
+    try {
+      JsonUtils.mapper.readTree(offset.json).path("tableId").isTextual
+    } catch {
+      case _: Exception => false
+    }
   }
 
   private def convertDeltaSharingSourceOffsetToDeltaSourceOffset(
@@ -1149,7 +1164,8 @@ case class DeltaFormatSharingSource(
     // of whether endOffset is from legacy format.
     DeltaSharingLogFileSystem.tryToCleanUpPreviousBlocks(
       deltaLogPath,
-      endOffset.reservoirVersion - 1
+      endOffset.reservoirVersion - 1,
+      preserveProtocolAndMetadata = preserveLogStateOnCleanup
     )
   }
 

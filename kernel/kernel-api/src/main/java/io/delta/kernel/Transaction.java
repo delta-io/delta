@@ -23,6 +23,7 @@ import static io.delta.kernel.internal.util.ColumnMapping.blockIfColumnMappingEn
 import static io.delta.kernel.internal.util.PartitionUtils.getTargetDirectory;
 import static io.delta.kernel.internal.util.PartitionUtils.validateAndSanitizePartitionValues;
 import static io.delta.kernel.internal.util.Preconditions.checkArgument;
+import static io.delta.kernel.internal.util.SchemaUtils.blockDataWriteIfVoidTypeInSchema;
 import static io.delta.kernel.internal.util.SchemaUtils.findColIndex;
 
 import io.delta.kernel.annotation.Evolving;
@@ -113,6 +114,9 @@ public interface Transaction {
    * @throws ConcurrentWriteException when the transaction has encountered a non-retryable conflicts
    *     or exceeded the maximum number of retries reached. The connector needs to rerun the query
    *     on top of the latest table state and retry the transaction.
+   * @throws io.delta.kernel.exceptions.KernelException if the table schema set by this transaction
+   *     contains a VOID type (see {@link io.delta.kernel.types.VoidType}) and {@code dataActions}
+   *     contains any {@code add} action, including one with {@code dataChange = false}.
    */
   TransactionCommitResult commit(Engine engine, CloseableIterable<Row> dataActions)
       throws ConcurrentWriteException;
@@ -169,6 +173,9 @@ public interface Transaction {
    * @param partitionValues The partition values for the data. If the table is un-partitioned, the
    *     map should be empty
    * @return Iterator of physical data to write to the data files.
+   * @throws io.delta.kernel.exceptions.KernelException if the table schema contains a VOID type
+   *     (see {@link io.delta.kernel.types.VoidType}); writing data files to such tables is not
+   *     supported yet.
    */
   static CloseableIterator<FilteredColumnarBatch> transformLogicalData(
       Engine engine,
@@ -195,6 +202,7 @@ public interface Transaction {
         protocol.supportsFeature(TableFeatures.MATERIALIZE_PARTITION_COLUMNS_W_FEATURE);
     blockIfColumnMappingEnabled(transactionState);
     blockIfVariantDataTypeIsDefined(tableSchema);
+    blockDataWriteIfVoidTypeInSchema(tableSchema);
     // We recognize the AllowColumnDefaults feature for Iceberg v3
     // but do not support writing with it yet
     ColumnDefaults.blockWriteIfEnabled(transactionState);
@@ -254,10 +262,8 @@ public interface Transaction {
   }
 
   /**
-   * Get the context for writing data into a table. The context tells the connector where the data
-   * should be written. For partitioned table context is generated per partition. So, the connector
-   * should call this API for each partition. For un-partitioned table, the context is same for all
-   * the data.
+   * Equivalent to {@link #getWriteContext(Engine, Row, Map, PartitionKeyType)} with {@link
+   * PartitionKeyType#LOGICAL}; {@code partitionValues} keys are logical partition column names.
    *
    * @param engine {@link Engine} instance to use.
    * @param transactionState The transaction state
@@ -266,25 +272,57 @@ public interface Transaction {
    * @return {@link DataWriteContext} containing metadata about where and how the data for partition
    *     should be written. The target directory and the returned partition-value keys use the
    *     physical partition column names.
+   * @throws io.delta.kernel.exceptions.KernelException if the table schema contains a VOID type
+   *     (see {@link io.delta.kernel.types.VoidType}).
    */
   static DataWriteContext getWriteContext(
       Engine engine, Row transactionState, Map<String, Literal> partitionValues) {
+    return getWriteContext(engine, transactionState, partitionValues, PartitionKeyType.LOGICAL);
+  }
+
+  /**
+   * Get the context for writing data into a table. The context tells the connector where the data
+   * should be written. For partitioned table context is generated per partition. So, the connector
+   * should call this API for each partition. For un-partitioned table, the context is same for all
+   * the data.
+   *
+   * @param engine {@link Engine} instance to use.
+   * @param transactionState The transaction state
+   * @param partitionValues The partition values for the data, keyed per {@code partitionKeyType}.
+   *     If the table is un-partitioned, the map should be empty.
+   * @param partitionKeyType whether {@code partitionValues} keys are logical or physical partition
+   *     column names.
+   * @return {@link DataWriteContext} containing metadata about where and how the data for partition
+   *     should be written. The target directory and the returned partition-value keys use the
+   *     physical partition column names.
+   * @throws io.delta.kernel.exceptions.KernelException if the table schema contains a VOID type
+   *     (see {@link io.delta.kernel.types.VoidType}).
+   */
+  static DataWriteContext getWriteContext(
+      Engine engine,
+      Row transactionState,
+      Map<String, Literal> partitionValues,
+      PartitionKeyType partitionKeyType) {
     // Column mapping check removed from getWriteContext: connectors that handle column
     // name translation themselves (e.g. using Spark's Parquet writer instead of Kernel's)
     // only need the target directory and partition metadata from this method. The column
     // mapping block remains in transformLogicalData() for Kernel's own Parquet path.
     StructType tableSchema = getLogicalSchema(transactionState);
     List<String> partitionColNames = getPartitionColumnsList(transactionState);
+    blockDataWriteIfVoidTypeInSchema(tableSchema);
 
-    partitionValues =
-        validateAndSanitizePartitionValues(tableSchema, partitionColNames, partitionValues);
-
-    // The on-disk partition directory and AddFile partition-value keys use physical names, so
-    // translate the column-name list and the value-map keys to physical.
     ColumnMapping.ColumnMappingMode mode = getColumnMappingMode(transactionState);
+    // The on-disk partition directory and AddFile partition-value keys use physical names.
+    // Validate in the caller's key space, then ensure the values are physically keyed.
+    partitionValues =
+        validateAndSanitizePartitionValues(
+            tableSchema, partitionColNames, partitionValues, partitionKeyType);
+    if (partitionKeyType == PartitionKeyType.LOGICAL) {
+      partitionValues =
+          PartitionUtils.toPhysicalPartitionValues(tableSchema, partitionValues, mode);
+    }
     partitionColNames =
         PartitionUtils.toPhysicalPartitionColNames(tableSchema, partitionColNames, mode);
-    partitionValues = PartitionUtils.toPhysicalPartitionValues(tableSchema, partitionValues, mode);
 
     String targetDirectory =
         getTargetDirectory(getTablePath(transactionState), partitionColNames, partitionValues);

@@ -17,8 +17,10 @@
 package org.apache.spark.sql.delta.commands
 
 // scalastyle:off import.ordering.noEmptyLine
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+import scala.util.control.NonFatal
 import scala.util.Try
 
 import org.apache.spark.sql.delta.skipping.clustering.ClusteredTableUtils
@@ -28,7 +30,7 @@ import org.apache.spark.sql.delta.DeltaColumnMapping.filterColumnMappingProperti
 import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol, TableFeatureProtocolUtils}
 import org.apache.spark.sql.delta.actions.DomainMetadata
 import org.apache.spark.sql.delta.commands.DMLUtils.TaggedCommitData
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogOwnedTableUtils, CoordinatedCommitsUtils}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CoordinatedCommitsUtils}
 import org.apache.spark.sql.delta.hooks.{HudiConverterHook, IcebergConverterHook}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
@@ -48,7 +50,7 @@ import org.apache.spark.sql.execution.command.{LeafRunnableCommand, RunnableComm
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.metric.SQLMetrics.createMetric
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 import org.apache.spark.util.Utils
 
 /**
@@ -129,8 +131,8 @@ case class CreateDeltaTableCommand(
     val tableFeatures = TableFeatureProtocolUtils.
       getSupportedFeaturesFromTableConfigs(table.properties)
     if (!Utils.isTesting && !allowCatalogManaged &&
-      (tableFeatures.contains(CatalogOwnedTableFeature) ||
-      CatalogOwnedTableUtils.defaultCatalogOwnedEnabled(spark = sparkSession))) {
+      (tableFeatures.contains(CatalogManagedTableFeature) ||
+      CatalogManagedTableUtils.defaultCatalogManagedEnabled(spark = sparkSession))) {
       throw DeltaErrors.deltaCannotCreateCatalogManagedTable()
     }
 
@@ -144,9 +146,7 @@ case class CreateDeltaTableCommand(
     }
     val deltaLog = DeltaUtils.getDeltaLogFromTableOrPath(
       sparkSession, existingTableOpt, tableLocation, fileSystemOptions)
-    CoordinatedCommitsUtils.validateConfigurationsForCreateDeltaTableCommand(
-      sparkSession, deltaLog.tableExists, query, tableWithLocation.properties)
-    CatalogOwnedTableUtils.validatePropertiesForCreateDeltaTableCommand(
+    CatalogManagedTableUtils.validatePropertiesForCreateDeltaTableCommand(
       spark = sparkSession,
       tableExists = deltaLog.tableExists,
       query = query,
@@ -359,25 +359,34 @@ case class CreateDeltaTableCommand(
       )
       (taggedCommitData, op)
     }
-    // A V1 saveAsTable overwrite only overwrites data: it skips replaceMetadataIfNecessary, so
-    // table properties are left untouched, the committed config stays the snapshot's, and
-    // deltaWriter.configuration (writer/catalog options only) never persists. We pass
-    // snapshot ++ writer to the enforcement check below only so it sees that committed (snapshot)
-    // config -- which includes properties kept solely in the Delta log (e.g.
-    // delta.enableIcebergCompatV3 set via ALTER TABLE). Without it the check reads
-    // deltaWriter.configuration alone, misses the snapshot's flag, and wrongly fails the write with
-    // "IcebergCompat cannot be disabled". (V2 createOrReplace / SQL REPLACE do redefine properties,
-    // via replaceMetadataIfNecessary.)
-    val writerConfiguration = if (isV1WriterSaveAsTableOverwrite) {
-      txn.snapshot.metadata.configuration ++ deltaWriter.configuration
-    } else deltaWriter.configuration
-    val updatedConfiguration = UniversalFormat.enforceDependenciesInConfiguration(
-      sparkSession,
-      tableWithLocation,
-      writerConfiguration,
-      txn.snapshot
-    )
-    val updatedWriter = deltaWriter.withNewWriterConfiguration(updatedConfiguration)
+    val skipWriterConfigCheck = isV1WriterSaveAsTableOverwrite && txn.readVersion > -1L &&
+      sparkSession.sessionState.conf.getConf(
+        DeltaSQLConf.DELTA_UNIFORM_V1_SAVE_AS_TABLE_OVERWRITE_SKIP_WRITER_CONFIG_CHECK_ENABLED)
+    val writerConfiguration =
+      if (skipWriterConfigCheck) {
+        // A V1 saveAsTable overwrite of an existing table skips replaceMetadataIfNecessary and
+        // never commits the writer's properties, so validating them here only rejects writes
+        // over properties that are not written, e.g. a writer option enabling deletion vectors.
+        // The transaction validates the metadata it commits in prepareInitialActions.
+        txn.snapshot.metadata.configuration ++ deltaWriter.configuration
+      } else {
+        // A V1 saveAsTable overwrite checks the snapshot's properties with the writer's. For a
+        // new table, the snapshot holds the session's default table properties, which the
+        // commit also applies, so the check can set what they need before the write, e.g. the
+        // column mapping mode that a default IcebergCompat requires.
+        val configuration = if (isV1WriterSaveAsTableOverwrite) {
+          txn.snapshot.metadata.configuration ++ deltaWriter.configuration
+        } else {
+          deltaWriter.configuration
+        }
+        UniversalFormat.enforceDependenciesInConfiguration(
+          sparkSession,
+          tableWithLocation,
+          configuration,
+          txn.snapshot
+        )
+      }
+    val updatedWriter = deltaWriter.withNewWriterConfiguration(writerConfiguration)
     var txnToReturn = txn
     // We are either appending/overwriting with saveAsTable or creating a new table with CTAS
     if (!hasBeenExecuted(txn, sparkSession, Some(options))) {
@@ -455,15 +464,15 @@ case class CreateDeltaTableCommand(
           // For commands like CREATE LIKE, the `protocol` here may contain table features
           // from source table. It will override the `newProtocol` being created in the above
           // `txn.updateMetadataForNewTable`.
-          // In order to enable [[CatalogOwnedTableFeature]] for target table w/ default
-          // spark configuration of CatalogOwned enabled, we need to manually append
-          // [[CatalogOwnedTableFeature]] here to the existing source table protocol.
-          val finalizedProtocol = if (CatalogOwnedTableUtils.defaultCatalogOwnedEnabled(
+          // In order to enable [[CatalogManagedTableFeature]] for target table w/ default
+          // spark configuration of CatalogManaged enabled, we need to manually append
+          // [[CatalogManagedTableFeature]] here to the existing source table protocol.
+          val finalizedProtocol = if (CatalogManagedTableUtils.defaultCatalogManagedEnabled(
               spark = sparkSession)) {
-            val minCatalogOwnedProtocol = Protocol(
-              CatalogOwnedTableFeature.minReaderVersion,
-              CatalogOwnedTableFeature.minWriterVersion).withFeature(CatalogOwnedTableFeature)
-            protocol.merge(minCatalogOwnedProtocol)
+            val minCatalogManagedProtocol = Protocol(
+              CatalogManagedTableFeature.minReaderVersion,
+              CatalogManagedTableFeature.minWriterVersion).withFeature(CatalogManagedTableFeature)
+            protocol.merge(minCatalogManagedProtocol)
           } else {
             protocol
           }
@@ -594,28 +603,44 @@ case class CreateDeltaTableCommand(
 
 
   /**
-   * When creating an external table in a location where some table already existed, we make sure
-   * that the specified table properties match the existing table properties. Since Coordinated
-   * Commits is not designed to be overridden, we should not error out if the command omits these
-   * properties. If the existing table has Coordinated Commits enabled, we also do not error out if
-   * the command omits the ICT properties, which are the dependencies for Coordinated Commits.
+   * Schema diffs for CREATE TABLE over an existing location. Always compare field order.
+   * Fail CREATE on an order mismatch only when the flag is on; otherwise log a usage event.
+   * A bug in the check must not fail CREATE. The usage event records the table id,
+   * mismatch counts, and 0-based field indices, not column names.
    */
-  private def filterCoordinatedCommitsProperties(
-      existingProperties: Map[String, String],
-      tableProperties: Map[String, String]): Map[String, String] = {
-    var filteredExistingProperties = existingProperties
-    val overridingCCConfs = CoordinatedCommitsUtils.getExplicitCCConfigurations(tableProperties)
-    val existingCCConfs = CoordinatedCommitsUtils.getExplicitCCConfigurations(existingProperties)
-    if (existingCCConfs.nonEmpty && overridingCCConfs.isEmpty) {
-      filteredExistingProperties --= CoordinatedCommitsUtils.TABLE_PROPERTY_KEYS
-      val overridingICTConfs = CoordinatedCommitsUtils.getExplicitICTConfigurations(tableProperties)
-      val existingICTConfs = CoordinatedCommitsUtils.getExplicitICTConfigurations(
-        existingProperties)
-      if (existingICTConfs.nonEmpty && overridingICTConfs.isEmpty) {
-        filteredExistingProperties --= CoordinatedCommitsUtils.ICT_TABLE_PROPERTY_KEYS
+  private def reportCreateTableSchemaDifferences(
+      sparkSession: SparkSession,
+      txn: OptimisticTransaction,
+      path: Path,
+      existingSchema: StructType,
+      specifiedSchema: StructType): Seq[String] = {
+    val enforceColumnOrder = sparkSession.conf.get(
+      DeltaSQLConf.CREATE_TABLE_VERIFY_COLUMN_ORDER_ENABLED)
+    try {
+      val report = SchemaUtils.reportDifferencesByCategory(
+        existingSchema, specifiedSchema)
+      if (enforceColumnOrder) {
+        report.all
+      } else {
+        if (report.nonOrder.isEmpty && report.fieldOrderMismatches.nonEmpty) {
+          recordDeltaEvent(
+            txn,
+            "delta.createTable.columnOrderMismatch",
+            data = Map(
+              "deltaTableId" -> txn.snapshot.metadata.id,
+              "mismatchedStructCount" -> report.fieldOrderMismatches.size,
+              "firstDivergingFieldIndices" ->
+                report.fieldOrderMismatches.map(_.firstDivergingIndex).mkString(",")))
+        }
+        report.nonOrder
       }
+    } catch {
+      case NonFatal(e) =>
+        logWarning(log"Failed to verify CREATE TABLE column order at " +
+          log"${MDC(DeltaLogKeys.PATH, path)} " +
+          log"tableId=${MDC(DeltaLogKeys.METADATA_ID, txn.snapshot.metadata.id)}", e)
+        SchemaUtils.reportDifferences(existingSchema, specifiedSchema)
     }
-    filteredExistingProperties
   }
 
   /**
@@ -638,9 +663,10 @@ case class CreateDeltaTableCommand(
         // We check exact alignment on create table if everything is provided
         // However, if in column mapping mode, we can safely ignore the related metadata fields in
         // existing metadata because new table desc will not have related metadata assigned yet
-        val differences = SchemaUtils.reportDifferences(
-          DeltaTableUtils.removeInternalDeltaMetadata(sparkSession, existingMetadata.schema),
-          tableDesc.schema)
+        val existingSchema =
+          DeltaTableUtils.removeInternalDeltaMetadata(sparkSession, existingMetadata.schema)
+        val differences = reportCreateTableSchemaDifferences(
+          sparkSession, txn, path, existingSchema, tableDesc.schema)
         if (differences.nonEmpty) {
           throw DeltaErrors.createTableWithDifferentSchemaException(
             path, tableDesc.schema, existingMetadata.schema, differences)
@@ -688,8 +714,6 @@ case class CreateDeltaTableCommand(
           filteredTableProperties =
             ClusteredTableUtils.removeInternalTableProperties(filteredTableProperties)
         }
-        filteredExistingProperties =
-          filterCoordinatedCommitsProperties(filteredExistingProperties, filteredTableProperties)
         if (filteredTableProperties != filteredExistingProperties) {
           throw DeltaErrors.createTableWithDifferentPropertiesException(
             path, filteredTableProperties, filteredExistingProperties)
@@ -829,11 +853,27 @@ case class CreateDeltaTableCommand(
         newMetadata.configuration,
         txn.snapshot)
       newMetadata = newMetadata.copy(configuration = updatedConfig)
-      if (allowCatalogManaged && txn.snapshot.isCatalogOwned) {
+      if (allowCatalogManaged && txn.snapshot.isCatalogManaged) {
         // Preserve the existing Delta metadata id across REPLACE. This is distinct from the
         // Unity Catalog table id stored in `io.unitycatalog.tableId`.
         newMetadata = newMetadata.copy(id = txn.snapshot.metadata.id)
       }
+
+      // Carry over table and column comments from the old table when the new DDL
+      // does not explicitly specify them.
+      if (sparkSession.conf.get(DeltaSQLConf.RETAIN_COMMENTS_DURING_REPLACE_TABLE)) {
+        // Table comments
+        if (newMetadata.description == null) {
+          newMetadata = newMetadata.copy(description = txn.metadata.description)
+        }
+        // Schema / column comments, only when overwriteSchema=true is not set
+        if (!options.canOverwriteSchema) {
+          val updatedSchema = CreateDeltaTableCommand.carryOverStructTypeComments(
+            txn.metadata.schema, newMetadata.schema)
+          newMetadata = newMetadata.copy(schemaString = updatedSchema.json)
+        }
+      }
+
       txn.updateMetadataForNewTableInReplace(newMetadata)
     }
   }
@@ -875,6 +915,61 @@ case class CreateDeltaTableCommand(
     if (table.partitionColumnNames.nonEmpty &&
       ClusteredTableUtils.isSupported(protocol)) {
       throw DeltaErrors.replacingClusteredTableWithPartitionedTableNotAllowed()
+    }
+  }
+}
+
+object CreateDeltaTableCommand {
+  /**
+   * Carries over comments from the old schema to the new schema for all fields matched by name
+   * (case-insensitively), when the new field does not already have an explicit comment. This
+   * applies to every top-level column as well as recursively through nested struct type.
+   */
+  private[delta] def carryOverStructTypeComments(
+      oldStruct: StructType,
+      newStruct: StructType): StructType = {
+    // Match field names case-insensitively.
+    def normalizeName(name: String): String = name.toLowerCase(Locale.ROOT)
+    val oldFieldsByName = oldStruct.fields.map(field => normalizeName(field.name) -> field).toMap
+    StructType(newStruct.fields.map { newField =>
+      val matched = oldFieldsByName.get(normalizeName(newField.name))
+      // Keep the new field's comment when it has one; otherwise carry over the old field's.
+      val fieldWithComment = if (newField.metadata.contains("comment")) {
+        newField
+      } else {
+        matched.flatMap(_.getComment()) match {
+          case Some(c) => newField.withComment(c)
+          case None => newField
+        }
+      }
+      // Recurse into nested types to carry over comments on inner struct fields
+      val newDataType = matched
+        .map(field =>
+          carryOverDataTypeComments(field.dataType, fieldWithComment.dataType)
+        )
+        .getOrElse(fieldWithComment.dataType)
+      fieldWithComment.copy(dataType = newDataType)
+    })
+  }
+
+  /**
+   * Recursively carries over column comments through nested DataTypes.
+   * Handles StructType, ArrayType, and MapType at arbitrary nesting depth.
+   */
+  private[delta] def carryOverDataTypeComments(
+      oldType: DataType,
+      newType: DataType): DataType = {
+    (oldType, newType) match {
+      case (oldStruct: StructType, newStruct: StructType) =>
+        carryOverStructTypeComments(oldStruct, newStruct)
+      case (ArrayType(oldElem, _), ArrayType(newElem, nullable)) =>
+        ArrayType(carryOverDataTypeComments(oldElem, newElem), nullable)
+      case (MapType(oldK, oldV, _), MapType(newK, newV, nullable)) =>
+        MapType(carryOverDataTypeComments(oldK, newK),
+          carryOverDataTypeComments(oldV, newV),
+          nullable
+        )
+      case _ => newType
     }
   }
 }

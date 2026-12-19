@@ -55,7 +55,6 @@ private[amt] object AMTPartitionValues {
       field.copy(
         nullable = true,
         metadata = new MetadataBuilder()
-          .withMetadata(field.metadata)
           .putLong(ParquetUtils.FIELD_ID_METADATA_KEY, PARTITION_FIELD_ID_START + ordinal)
           .build())
     })
@@ -82,14 +81,28 @@ private[amt] object AMTPartitionValues {
         field.dataType,
         ansiEnabled = true)).as(field.name)
     }
-    val partition = when(raw.isNull, lit(null).cast(persistedSchema(partitionSchema)))
+    val persistedPartitionSchema = AMTPartitionValues.persistedSchema(partitionSchema)
+    val partition = when(raw.isNull, lit(null).cast(persistedPartitionSchema))
       .otherwise(struct(typedFields: _*))
     replacePartition(df, partition)
   }
 
   /** Persisted partition struct -> physical-name string map. */
   def forRead(df: DataFrame, partitionSchema: StructType): DataFrame = {
-    val values = if (partitionSchema.isEmpty) {
+    val values = toStringMap(partitionSchema)
+    if (df.columns.contains("partition")) {
+      replacePartition(df, values)
+    } else {
+      df.withColumn("partition", values)
+    }
+  }
+
+  /**
+   * The persisted `partition` column as a physical-name string map, null for an entry without
+   * partition values or an unpartitioned table.
+   */
+  def toStringMap(partitionSchema: StructType): Column = {
+    if (partitionSchema.isEmpty) {
       lit(null).cast(MapType(StringType, StringType, valueContainsNull = true))
     } else {
       val typedPartition = col("partition")
@@ -114,11 +127,6 @@ private[amt] object AMTPartitionValues {
           useUtcNormalizedTimestamp = true))
       }: _*)
       when(typedPartition.isNull, lit(null)).otherwise(map_from_arrays(keys, stringValues))
-    }
-    if (df.columns.contains("partition")) {
-      replacePartition(df, values)
-    } else {
-      df.withColumn("partition", values)
     }
   }
 

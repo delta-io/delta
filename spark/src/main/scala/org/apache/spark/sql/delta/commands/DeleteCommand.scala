@@ -121,7 +121,8 @@ case class DeleteCommand(
 
   override def innerChildren: Seq[QueryPlan[_]] = Seq(target)
 
-  override val output: Seq[Attribute] = Seq(AttributeReference("num_affected_rows", LongType)())
+  override val output: Seq[Attribute] =
+    Seq(AttributeReference("num_affected_rows", LongType, nullable = false)())
 
   override lazy val metrics = createMetrics
 
@@ -477,7 +478,7 @@ case class DeleteCommand(
           .filter(Column(incrTouchedCountExpr))
           .withColumn(
             CDC_TYPE_COLUMN_NAME,
-            Column(If(filterCondition, CDC_TYPE_NOT_CDC, CDC_TYPE_DELETE))
+            Column(If(filterCondition, CDC_TYPE_NOT_CDC, Literal(CDC_TYPE_DELETE)))
           )
       } else {
         baseData

@@ -16,18 +16,24 @@
 
 package org.apache.spark.sql.delta.v2.interop
 
+import scala.collection.JavaConverters._
+import scala.jdk.OptionConverters._
+
 import io.delta.kernel.engine.Engine
 import io.delta.kernel.internal.{SnapshotImpl => KernelSnapshot}
-import io.delta.spark.internal.v2.kernel.KernelEngineFactory
+import org.apache.spark.sql.delta.v2.kernel.KernelContext
 
-import org.apache.spark.sql.delta.{CheckpointProvider, DeltaColumnMappingMode, DeltaLogFileIndex, Snapshot, VersionChecksum}
-import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol, RemoveFile, SingleAction}
-import org.apache.spark.sql.delta.coordinatedcommits.TableCommitCoordinatorClient
-import org.apache.spark.sql.delta.stats.{DeltaStatsColumnSpec, StatisticsCollection}
+import org.apache.spark.sql.delta.{CheckpointProvider, DeltaColumnMappingMode, DeltaErrors, DeltaLog, DeltaLogFileIndex, Snapshot, VersionChecksum}
+import org.apache.spark.sql.delta.actions.{AddFile, DomainMetadata, Metadata, Protocol, RemoveFile, SingleAction}
+import org.apache.spark.sql.delta.stats.{DeltaStatsColumnSpec, FileSizeHistogram, StatisticsCollection}
+import org.apache.spark.sql.delta.v2.kernel.KernelActionUtils
+import org.apache.spark.sql.delta.RowId
+import org.apache.spark.sql.delta.util.JsonUtils
 
 import com.databricks.spark.util.TagDefinition
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
+import org.apache.spark.sql.{DataFrame, Dataset}
+import org.apache.spark.sql.catalyst.catalog.CatalogTable
 
 /**
  * A [[Snapshot]] backed by a Delta Kernel snapshot, for the v2 Connector. It extends the V1
@@ -43,15 +49,8 @@ class DeltaV2Snapshot(
     // `Snapshot` interface: the decoded data path is only exposed on SnapshotImpl in the
     // OSS-published Kernel. The public io.delta.kernel.Snapshot has no `getDataPath`, and its
     // `getPath` is URL-encoded, which breaks Hadoop `Path` for table roots containing spaces.
-    kernelSnapshot: KernelSnapshot,
-    sparkSession: SparkSession,
-    // Kernel engine for reading scan files and the commit timestamp -- owned and passed by the
-    // connector. The secondary constructor below builds a default one for callers without a Kernel
-    // engine of their own.
-    // The separating comma lives inside the edge block: it is only needed when the edge-only
-    // catalogTableOpt parameter follows. Without it, the OSS export would strip catalogTableOpt and
-    // leave a trailing comma that scalac accepts but scalastyle's parser rejects.
-    kernelEngine: Engine)
+    private val kernelSnapshot: KernelSnapshot,
+    private[v2] val kernelContext: KernelContext)
     extends Snapshot(
       // toString keeps this compiling across Kernel versions: getDataPath returns String in the
       // currently pinned Kernel and io.delta.kernel.internal.fs.Path in newer Kernels.
@@ -63,38 +62,38 @@ class DeltaV2Snapshot(
       logSegment = null,
       deltaLog = null,
       checksumOpt = None) {
+  require(kernelContext != null, "kernelContext must not be null")
+  // V1 runs this check in Snapshot.init() when it loads each snapshot. Kernel checks only that it
+  // supports the protocol's features, not that the protocol lists every feature that the metadata
+  // makes active. It runs here rather than in init(), because init() runs inside the super
+  // constructor, before `kernelSnapshot` is assigned.
+  DeltaLog.assertTableFeaturesMatchMetadata(spark, protocol, metadata)
 
-  override protected def spark: SparkSession = sparkSession
 
-  /** Convenience for callers without their own Kernel engine: builds a fresh DefaultEngine. */
-  // scalastyle:off deltahadoopconfiguration
-  // No DeltaLog to source a Hadoop conf from, so use the session Hadoop conf for the engine.
-  def this(kernelSnapshot: KernelSnapshot, sparkSession: SparkSession) =
-    this(
-      kernelSnapshot,
-      sparkSession,
-      KernelEngineFactory.createDefaultEngine(sparkSession.sessionState.newHadoopConf()))
-  // scalastyle:on deltahadoopconfiguration
+  private[this] var resolvedCatalogTableOpt: Option[CatalogTable] = None
+
+  def this(
+      kernelSnapshot: KernelSnapshot,
+      kernelContext: KernelContext,
+      catalogTableOpt: Option[CatalogTable]) = {
+    this(kernelSnapshot, kernelContext)
+    resolvedCatalogTableOpt = catalogTableOpt
+  }
+
+  private def kernelEngine: Engine = kernelContext.getDefaultEngine()
 
   // --- logSegment/deltaLog = null guardrail: construction-path overrides ----------------------
   // These are the members dereferenced while the super `Snapshot` constructor runs (init() and the
-  // "Created snapshot" logInfo at the end of the Snapshot body), plus the eager
-  // tableCommitCoordinatorClientOpt base val. They must have real, V1-storage-free implementations
-  // so a DeltaV2Snapshot can be constructed.
+  // "Created snapshot" logInfo at the end of the Snapshot body). They must have real,
+  // V1-storage-free implementations so a DeltaV2Snapshot can be constructed.
 
   // Opt out of the base Snapshot invariant that requires a non-null logSegment/deltaLog: a
   // DeltaV2Snapshot has neither (see class doc).
   override protected def allowNullLogSegmentAndDeltaLog: Boolean = true
 
-  // Kernel already validated protocol + feature support when it loaded the snapshot, so the V1
-  // init() re-validation (which derefs the null deltaLog) is redundant and skipped.
+  // Kernel validated protocol + feature support when it loaded the snapshot, and the constructor
+  // runs the feature-match check, so the V1 init() (which derefs the null deltaLog) is skipped.
   override protected def init(): Unit = ()
-
-  // A DeltaV2Snapshot has no V1 commit coordinator. Override the compute hook (not the `val`, whose
-  // base initializer still runs during super construction) so the lookup that derefs the null
-  // deltaLog / unimplemented metadata is skipped.
-  override protected def computeTableCommitCoordinatorClientOpt
-      : Option[TableCommitCoordinatorClient] = None
 
   // The base toString references `metadata` and is evaluated eagerly by the "Created snapshot"
   // logInfo during super construction; keep it to the wired-up members only.
@@ -123,13 +122,21 @@ class DeltaV2Snapshot(
   // This snapshot has no DeltaLog from which to derive usage-log tags, so emit none.
   override def getCommonTags: Map[TagDefinition, String] = Map.empty
 
+  // The catalog table this snapshot was resolved from, if the connector supplied one.
+  def catalogTable: Option[CatalogTable] = Option(resolvedCatalogTableOpt).flatten
   // --- SnapshotDescriptor / state surface ----------------------------------------------------
 
   override lazy val metadata: Metadata =
-    DeltaV2SnapshotConversionsUtils.metadataFromKernel(kernelSnapshot.getMetadata)
+    KernelActionUtils.metadataFromKernel(kernelSnapshot.getMetadata)
 
   override lazy val protocol: Protocol =
-    DeltaV2SnapshotConversionsUtils.protocolFromKernel(kernelSnapshot.getProtocol)
+    KernelActionUtils.protocolFromKernel(kernelSnapshot.getProtocol)
+
+  override def getRowTrackingHighWaterMark(): Option[Long] = {
+    kernelSnapshot.getDomainMetadata("delta.rowTracking").toScala.map { configuration =>
+      JsonUtils.fromJson[RowId.RowTrackingMetadataDomain](configuration).rowIdHighWaterMark
+    }
+  }
 
   override def columnMappingMode: DeltaColumnMappingMode = metadata.columnMappingMode
 
@@ -139,15 +146,25 @@ class DeltaV2Snapshot(
     None
   }
 
-  // Kernel does not surface a cheap total table size, so report None; the data-skipping path
-  // derives the scanned size from per-file sizes instead.
-  override protected[delta] def sizeInBytesIfKnown: Option[Long] = None
+  /**
+   * Table size in bytes from CRC when present; None otherwise.
+   */
+  override protected[delta] def sizeInBytesIfKnown: Option[Long] = {
+    kernelSnapshot.getCurrentCrcInfo.toScala.map(_.getTableSizeBytes)
+  }
 
   // No V1 commit-file index; not used by the Kernel scan path.
   override protected[delta] lazy val deltaFileIndexOpt: Option[DeltaLogFileIndex] = unimplemented
 
   // No V1 checkpoint provider; not used by the Kernel scan path.
   override lazy val checkpointProvider: CheckpointProvider = unimplemented
+
+  /**
+   * No V1 commit-file index or checkpoint provider, so these V1 commit-file/checkpoint sizes are
+   * not applicable. -1 is the "did not collect this stat" sentinel.
+   */
+  override def deltaFileSizeInBytes(): Long = -1L
+  override def checkpointSizeInBytes(): Long = -1L
 
   // V1 reads these from logSegment; report zero.
   override def numDeltaFiles: Long = 0L
@@ -159,15 +176,69 @@ class DeltaV2Snapshot(
   // which a DeltaV2Snapshot cannot use directly because it has no V1 LogSegment.
   override def timestamp: Long = kernelSnapshot.getTimestamp(kernelEngine)
 
+  def getLatestTransactionVersion(
+      appId: String): java.util.OptionalLong = {
+    val result = kernelSnapshot
+      .getLatestTransactionVersion(kernelEngine, appId)
+    if (result.isPresent) {
+      java.util.OptionalLong.of(result.get)
+    } else {
+      java.util.OptionalLong.empty()
+    }
+  }
+
   // --- Files surfaced via Kernel scan ---------------------------------------------------------
 
   override lazy val allFiles: Dataset[AddFile] =
-    KernelSnapshotUtils.buildAllFiles(kernelSnapshot, sparkSession, kernelEngine)
+    KernelSnapshotUtils.buildAllFiles(kernelSnapshot, spark, kernelEngine)
+
+  /**
+   * Fails with DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE when this snapshot has more than
+   * `maxFiles` files. A V2 stream calls it before it reads its initial snapshot, because
+   * [[allFiles]] collects every file on the driver.
+   */
+  private[v2] def failIfMoreFilesThan(maxFiles: Int): Unit =
+    KernelSnapshotUtils.failIfMoreFilesThan(kernelSnapshot, kernelEngine, maxFiles)
 
   // --- StatisticsCollection ------------------------------------------------------------------
 
   override lazy val statsColumnSpec: DeltaStatsColumnSpec =
     StatisticsCollection.configuredDeltaStatsColumnSpec(metadata)
+
+  /**
+   * Table size in bytes, served from the Kernel CRC when known. Returns the -1 "did not collect
+   * this stat" sentinel.
+   */
+  override lazy val sizeInBytes: Long = sizeInBytesIfKnown.getOrElse(-1L)
+
+  /**
+   * File-size histogram, served from the Kernel CRC when known and gated by
+   * [[fileSizeHistogramEnabled]]. Returns None when the config is disabled or the CRC has no
+   * histogram.
+   */
+  override lazy val fileSizeHistogram: Option[FileSizeHistogram] =
+    if (fileSizeHistogramEnabled) {
+      kernelSnapshot.getCurrentCrcInfo.toScala
+        .flatMap(_.getFileSizeHistogram.toScala)
+        .map { bins =>
+          val result = bins.captureFileSizeHistogramResult()
+          FileSizeHistogram(
+            sortedBinBoundaries = result.getSortedBinBoundaries.toIndexedSeq,
+            fileCounts = result.getFileCounts,
+            totalBytes = result.getTotalBytes)
+        }
+    } else {
+      None
+    }
+
+  override lazy val domainMetadata: Seq[DomainMetadata] =
+    kernelSnapshot.getActiveDomainMetadataMap.asScala.map { case (domain, kernelDomainMetadata) =>
+      DomainMetadata(domain, kernelDomainMetadata.getConfiguration, kernelDomainMetadata.isRemoved)
+    }.toSeq
+
+  // Kernel serves domain metadata without V1 state reconstruction, so it is always known.
+  override protected[delta] def domainMetadatasIfKnown: Option[Seq[DomainMetadata]] =
+    Some(domainMetadata)
 
   // --- ValidateChecksum: Kernel has no V1 checksum to validate; no-op ------------------------
   override def validateChecksum(contextInfo: Map[String, String]): Boolean = true
@@ -184,5 +255,36 @@ class DeltaV2Snapshot(
 
   private def unimplemented: Nothing =
     throw new UnsupportedOperationException(
-      "This member is not yet supported on a Kernel-backed DeltaV2Snapshot")
+      "DeltaV2 unsupported operation: this member is not yet supported on a Kernel-backed " +
+        "DeltaV2Snapshot")
+}
+
+object DeltaV2Snapshot {
+
+  /**
+   * Compares table identity and version, without implying identical log segments or cached state.
+   */
+  private[v2] def sameTableVersion(left: Snapshot, right: Snapshot): Boolean =
+    left.dataPath.toString == right.dataPath.toString &&
+      left.version == right.version &&
+      left.metadata.id == right.metadata.id
+
+  /**
+   * Returns the Kernel snapshot wrapped by a Kernel-backed V1 snapshot facade.
+   *
+   * Temporary: this accessor exists for code paths that still consume Kernel's SnapshotImpl
+   * directly and will be removed once those consumers are migrated to DSv1-level APIs.
+   */
+  def getKernelSnapshot(snapshot: Snapshot): KernelSnapshot = {
+    if (snapshot == null) {
+      throw DeltaErrors.deltaV2InvalidSnapshot("snapshot is null")
+    }
+    snapshot match {
+      case deltaV2Snapshot: DeltaV2Snapshot => deltaV2Snapshot.kernelSnapshot
+      case other =>
+        throw DeltaErrors.deltaV2InvalidSnapshot(
+          s"Expected a DeltaV2Snapshot, but found ${other.getClass.getName}")
+    }
+  }
+
 }

@@ -15,10 +15,12 @@
  */
 package io.delta.kernel.defaults
 
+import java.util.Optional
+
 import scala.collection.JavaConverters._
 import scala.collection.immutable.Seq
 
-import io.delta.kernel.{Operation, TableManager}
+import io.delta.kernel.{Operation, Table, TableManager}
 import io.delta.kernel.commit.{CommitMetadata, CommitResponse, Committer}
 import io.delta.kernel.data.Row
 import io.delta.kernel.defaults.engine.{DefaultEngine, DefaultJsonHandler}
@@ -27,12 +29,16 @@ import io.delta.kernel.defaults.utils.WriteUtilsWithV2Builders
 import io.delta.kernel.engine.{Engine, JsonHandler}
 import io.delta.kernel.exceptions.{KernelException, MaxCommitRetryLimitReachedException, TableAlreadyExistsException}
 import io.delta.kernel.expressions.Column
+import io.delta.kernel.internal.TableConfig
+import io.delta.kernel.internal.actions.{AddFile, SingleAction}
 import io.delta.kernel.internal.commit.DefaultFileSystemManagedTableOnlyCommitter
 import io.delta.kernel.internal.table.SnapshotBuilderImpl
 import io.delta.kernel.internal.tablefeatures.TableFeatures
 import io.delta.kernel.internal.util.ColumnMapping
+import io.delta.kernel.internal.util.Utils.toCloseableIterator
+import io.delta.kernel.transaction.UpdateTableTransactionBuilder
 import io.delta.kernel.types.IntegerType
-import io.delta.kernel.utils.CloseableIterable.emptyIterable
+import io.delta.kernel.utils.CloseableIterable.{emptyIterable, inMemoryIterable}
 import io.delta.kernel.utils.CloseableIterator
 
 import org.apache.spark.sql.delta.DeltaLog
@@ -137,6 +143,142 @@ class DeltaTableWritesTransactionBuilderV2Suite extends DeltaTableWritesSuite
     }
   }
 
+  test("UpdateTableTransactionBuilder records a declared blind append in the commitInfo") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(engine, tablePath, testSchema)
+      val txn = TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .buildUpdateTableTransaction(testEngineInfo, Operation.WRITE)
+        .withBlindAppend()
+        .build(engine)
+      val version = commitAppendData(engine, txn, seqOfUnpartitionedDataBatch1).getVersion
+
+      // Delta Spark reads the commit as a blind append
+      val deltaLog = DeltaLog.forTable(spark, new Path(tablePath))
+      assert(deltaLog.history.getHistory(version, Some(version)).head.isBlindAppend === Some(true))
+    }
+  }
+
+  /** Returns the AddFile that the append at version 0 committed. */
+  private def readAddFileOfVersion0(engine: Engine, tablePath: String): AddFile = {
+    readCommitFile(
+      engine,
+      tablePath,
+      version = 0,
+      row => {
+        val addOrdinal = row.getSchema.indexOf("add")
+        if (row.isNullAt(addOrdinal)) None else Some(new AddFile(row.getStruct(addOrdinal)))
+      }).get.asInstanceOf[AddFile]
+  }
+
+  private def buildBlindAppend(engine: Engine, tablePath: String) = {
+    TableManager.loadSnapshot(tablePath)
+      .build(engine)
+      .buildUpdateTableTransaction(testEngineInfo, Operation.WRITE)
+      .withBlindAppend()
+  }
+
+  test("UpdateTableTransactionBuilder fails a declared blind append that removes a file") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      appendData(
+        engine,
+        tablePath,
+        isNewTable = true,
+        testSchema,
+        data = seqOfUnpartitionedDataBatch1)
+      val committedFile = readAddFileOfVersion0(engine, tablePath)
+
+      // The commit fails on a remove with either dataChange value
+      Seq(true, false).foreach { dataChange =>
+        val removeAction = SingleAction.createRemoveFileSingleAction(
+          committedFile.toRemoveFileRow(dataChange, Optional.empty()))
+
+        val txn = buildBlindAppend(engine, tablePath).build(engine)
+        val actions = inMemoryIterable(toCloseableIterator(Seq(removeAction).asJava.iterator()))
+        val e = intercept[KernelException] {
+          txn.commit(engine, actions)
+        }
+        assert(e.getMessage.contains("built with withBlindAppend() and tried to remove a file"))
+        assert(TableManager.loadSnapshot(tablePath).build(engine).getVersion === 0)
+
+        // The commit checks the actions as it writes them, so it also fails when a valid add
+        // comes before the remove
+        val addThenRemoveTxn = buildBlindAppend(engine, tablePath).build(engine)
+        val adds = stageData(
+          addThenRemoveTxn.getTransactionState(engine),
+          Map.empty,
+          seqOfUnpartitionedDataBatch1.flatMap(_._2))
+        val addThenRemove =
+          inMemoryIterable(adds.combine(toCloseableIterator(Seq(removeAction).asJava.iterator())))
+        val addThenRemoveError = intercept[KernelException] {
+          addThenRemoveTxn.commit(engine, addThenRemove)
+        }
+        assert(addThenRemoveError.getMessage.contains(
+          "built with withBlindAppend() and tried to remove a file"))
+        assert(TableManager.loadSnapshot(tablePath).build(engine).getVersion === 0)
+      }
+    }
+  }
+
+  test("UpdateTableTransactionBuilder fails a declared blind append that adds a file with " +
+    "dataChange=false") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      appendData(
+        engine,
+        tablePath,
+        isNewTable = true,
+        testSchema,
+        data = seqOfUnpartitionedDataBatch1)
+      val committedFile = readAddFileOfVersion0(engine, tablePath)
+      val addWithoutDataChange = SingleAction.createAddFileSingleAction(
+        AddFile.createAddFileRowWithStatsJson(
+          committedFile.getPath,
+          committedFile.getPartitionValues,
+          committedFile.getSize,
+          committedFile.getModificationTime,
+          false, /* dataChange */
+          Optional.empty(),
+          Optional.empty(),
+          Optional.empty(),
+          Optional.empty(),
+          committedFile.getStatsJson))
+
+      val txn = buildBlindAppend(engine, tablePath).build(engine)
+      val actions =
+        inMemoryIterable(toCloseableIterator(Seq(addWithoutDataChange).asJava.iterator()))
+      val e = intercept[KernelException] {
+        txn.commit(engine, actions)
+      }
+      assert(e.getMessage.contains(
+        "built with withBlindAppend() and tried to add a file with dataChange=false"))
+      assert(TableManager.loadSnapshot(tablePath).build(engine).getVersion === 0)
+    }
+  }
+
+  test("UpdateTableTransactionBuilder rejects a declared blind append that changes the schema or " +
+    "the table properties") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(
+        engine,
+        tablePath,
+        testSchema,
+        tableProperties = Map(ColumnMapping.COLUMN_MAPPING_MODE_KEY -> "id"))
+      val newSchema = getMetadata(engine, tablePath).getSchema.add("newCol", IntegerType.INTEGER)
+
+      Seq[UpdateTableTransactionBuilder => UpdateTableTransactionBuilder](
+        _.withUpdatedSchema(newSchema),
+        _.withTablePropertiesAdded(Map(TableConfig.APPEND_ONLY_ENABLED.getKey -> "true").asJava))
+        .foreach { change =>
+          val e = intercept[IllegalArgumentException] {
+            change(buildBlindAppend(engine, tablePath)).build(engine)
+          }
+          assert(e.getMessage.contains(
+            "withBlindAppend() does not support metadata or protocol changes"))
+        }
+      assert(TableManager.loadSnapshot(tablePath).build(engine).getVersion === 0)
+    }
+  }
+
   test("create table fails when the table already exists (non-catalog-managed)") {
     withTempDirAndEngine { (tablePath, engine) =>
       createEmptyTable(engine, tablePath, testSchema)
@@ -199,6 +341,69 @@ class DeltaTableWritesTransactionBuilderV2Suite extends DeltaTableWritesSuite
       // Update clustering columns and check that they are updated
       updateTableMetadata(engine, tablePath, clusteringColsOpt = Some(List(new Column("part1"))))
       checkClusteringColsWithSpark(Seq(Seq("part1")))
+    }
+  }
+
+  test("CreateTableTransactionBuilder writes the table description") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      TableManager.buildCreateTableTransaction(tablePath, testSchema, testEngineInfo)
+        .withDescription("table description")
+        .build(engine)
+        .commit(engine, emptyIterable())
+
+      assert(getMetadata(engine, tablePath).getDescription === Optional.of("table description"))
+      // Delta Spark reads it as the table description
+      assert(sparkDescription(tablePath) === Some("table description"))
+    }
+
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(engine, tablePath, testSchema)
+
+      assert(!getMetadata(engine, tablePath).getDescription.isPresent)
+      assert(sparkDescription(tablePath) === None)
+    }
+  }
+
+  test("UpdateTableTransactionBuilder changes the table description") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      def updateDescription(description: String): Long = {
+        TableManager.loadSnapshot(tablePath)
+          .build(engine)
+          .buildUpdateTableTransaction(testEngineInfo, Operation.MANUAL_UPDATE)
+          .withDescription(description)
+          .build(engine)
+          .commit(engine, emptyIterable())
+          .getVersion
+      }
+      def commitHasMetadata(version: Long): Boolean = {
+        getMetadataActionFromCommit(engine, Table.forPath(engine, tablePath), version).isDefined
+      }
+
+      createEmptyTable(
+        engine,
+        tablePath,
+        testSchema,
+        tableProperties = Map("key" -> "value"))
+      val metadataBefore = getMetadata(engine, tablePath)
+
+      // A new description commits a metadata action that keeps the rest of the metadata
+      val newDescriptionVersion = updateDescription("new description")
+      assert(commitHasMetadata(newDescriptionVersion))
+      val metadataAfter = getMetadata(engine, tablePath)
+      assert(metadataAfter.getDescription === Optional.of("new description"))
+      assert(metadataAfter.getId === metadataBefore.getId)
+      assert(metadataAfter.getSchema === metadataBefore.getSchema)
+      assert(metadataAfter.getConfiguration === metadataBefore.getConfiguration)
+      assert(sparkDescription(tablePath) === Some("new description"))
+
+      // The same description again does not commit a metadata action
+      val sameDescriptionVersion = updateDescription("new description")
+      assert(!commitHasMetadata(sameDescriptionVersion))
+
+      // Later metadata changes keep the description
+      updateTableMetadata(engine, tablePath, tableProperties = Map("key" -> "newValue"))
+      assert(getMetadata(engine, tablePath).getDescription === Optional.of("new description"))
+      assert(sparkDescription(tablePath) === Some("new description"))
     }
   }
 
@@ -297,5 +502,9 @@ class DeltaTableWritesTransactionBuilderV2Suite extends DeltaTableWritesSuite
       // Check the txn returns the correct committer
       assert(txn.getCommitter == DefaultFileSystemManagedTableOnlyCommitter.INSTANCE)
     }
+  }
+
+  private def sparkDescription(tablePath: String): Option[String] = {
+    Option(DeltaLog.forTable(spark, new Path(tablePath)).update().metadata.description)
   }
 }

@@ -16,8 +16,10 @@
 
 package org.apache.spark.sql.delta.actions
 
-import java.net.URI
+import org.apache.spark.sql.delta.actions.FileAction.UniqueFileActionTuple
+import org.apache.hadoop.fs.Path
 
+import org.apache.spark.SparkException
 
 /**
  * Replays a history of actions, resolving them to produce the current state
@@ -27,7 +29,7 @@ import java.net.URI
  *    tombstone until `minFileRetentionTimestamp` has passed. If `minFileRetentionTimestamp` is
  *    None, all [[RemoveFile]] actions are retained.
  *    A [[RemoveFile]] "corresponds" to the [[AddFile]] that matches both the parquet file URI
- *    *and* the deletion vector's URI (if any).
+ *    *and* the deletion vector id (if any).
  *  - The most recent version for any `appId` in a [[SetTransaction]] wins.
  *  - The most recent [[Metadata]] wins.
  *  - The most recent [[Protocol]] version wins.
@@ -35,30 +37,132 @@ import java.net.URI
  *    (either [[AddFile]] or [[RemoveFile]])
  *
  * This class is not thread safe.
+ *
+ * @param retainFirstBackreference Whether to retain the first non-empty back reference for each
+ *                                 UniqueFileActionTuple or let the last action win.
+ *
  */
 class InMemoryLogReplay(
     minFileRetentionTimestamp: Option[Long],
-    minSetTransactionRetentionTimestamp: Option[Long]) extends LogReplay {
+    minSetTransactionRetentionTimestamp: Option[Long],
+    tableRoot: Path,
+    useDeletionVectorObjectIdentity: Boolean,
+    retainFirstBackreference: Boolean = false) extends LogReplay {
 
-  import InMemoryLogReplay._
+  private val replay = new InMemoryLogReplayState(
+    minFileRetentionTimestamp,
+    minSetTransactionRetentionTimestamp,
+    tableRoot,
+    useDeletionVectorObjectIdentity,
+    retainFirstBackreference = retainFirstBackreference)
+
+
+  override def append(version: Long, actions: Iterator[Action]): Unit =
+    replay.append(version, actions)
+
+  /**
+   * Appends actions representing the inclusive commit range `[startVersion, endVersion]`.
+   * This provides clear semantics when replaying compacted deltas.
+   */
+  def append(startVersion: Long, endVersion: Long, actions: Iterator[Action]): Unit =
+    replay.append(startVersion, endVersion, actions)
+
+  private def requireAddFile(file: AddFileLike): AddFile = file match {
+    case add: AddFile => add
+    case _ => throw SparkException.internalError("Expected AddFile in classic log replay.")
+  }
+
+  private def getLiveFiles: Iterator[AddFile] = {
+    if (retainFirstBackreference) {
+      replay.liveFilesByKey.iterator.map { case (uniquePath, file) =>
+        val add = requireAddFile(file)
+        replay.getFirstBackReference(uniquePath)
+          .map(preservedBackReference => add.copy(backReference = Some(preservedBackReference)))
+          .getOrElse(add)
+      }
+    } else {
+      replay.liveFilesByKey.valuesIterator.map(requireAddFile)
+    }
+  }
+
+  private[delta] def getTransactions: Iterable[SetTransaction] = replay.getTransactions
+  private[delta] def getDomainMetadatas: Iterable[DomainMetadata] = replay.getDomainMetadatas
+
+  /**
+   * Returns the most recent [[Protocol]] seen during replay, or None if no Protocol action was
+   * seen during the replay.
+   */
+  private[delta] def getProtocol: Option[Protocol] = replay.getProtocol
+  /**
+   * Returns the most recent [[Metadata]] seen during replay, or None if no Metadata action was
+   * seen during the replay.
+   */
+  private[delta] def getMetadata: Option[Metadata] = replay.getMetadata
+
+  /** Returns the current state of the Table as an iterator of actions. */
+  override def checkpoint: Iterator[Action] = {
+    val fileActions = (getLiveFiles ++ replay.getTombstones).toSeq.sortBy(_.path)
+
+    getProtocol.toIterator ++
+    getMetadata.toIterator ++
+    getDomainMetadatas ++
+    getTransactions ++
+    fileActions.toIterator
+  }
+
+  /** Returns all [[AddFile]] actions after the Log Replay */
+  private[delta] def allFiles: Seq[AddFile] =
+    replay.liveFilesByKey.valuesIterator.map(requireAddFile).toSeq
+}
+
+/**
+ * Replays log actions over `AddFile` and native AMT root entries through `AddFileLike`.
+ * Classic replay supplies `AddFile`; AMT replay also supplies native root rows.
+ * `initialFiles` holds live root entries with no leaf backreferences.
+ */
+private[delta] class InMemoryLogReplayState(
+    minFileRetentionTimestamp: Option[Long],
+    minSetTransactionRetentionTimestamp: Option[Long],
+    tableRoot: Path,
+    useDeletionVectorObjectIdentity: Boolean,
+    retainFirstBackreference: Boolean = false,
+    initialFiles: Iterator[AddFileLike] = Iterator.empty) {
 
   private var currentProtocolVersion: Protocol = null
   private var currentVersion: Long = -1
   private var currentMetaData: Metadata = null
   private val transactions = new scala.collection.mutable.HashMap[String, SetTransaction]()
   private val domainMetadatas = collection.mutable.Map.empty[String, DomainMetadata]
-  private val activeFiles = new scala.collection.mutable.HashMap[UniqueFileActionTuple, AddFile]()
+  private val activeFiles =
+    new scala.collection.mutable.HashMap[UniqueFileActionTuple, AddFileLike]()
+  initialFiles.foreach { file =>
+    val key = file.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity)
+    activeFiles(key) = file
+  }
   // RemoveFiles that had cancelled AddFile during replay
   private val cancelledRemoveFiles =
     new scala.collection.mutable.HashMap[UniqueFileActionTuple, RemoveFile]()
   // RemoveFiles that had NOT cancelled any AddFile during replay
   private val activeRemoveFiles =
     new scala.collection.mutable.HashMap[UniqueFileActionTuple, RemoveFile]()
+  // The first seen non-empty AMT BackReference for each unique file action.
+  private lazy val firstBackReferences =
+    new scala.collection.mutable.HashMap[UniqueFileActionTuple, BackReference]()
 
-  override def append(version: Long, actions: Iterator[Action]): Unit = {
-    assert(currentVersion == -1 || version == currentVersion + 1,
-      s"Attempted to replay version $version, but state is at $currentVersion")
-    currentVersion = version
+  def append(version: Long, actions: Iterator[Action]): Unit =
+    append(version, version, actions)
+
+  /**
+   * Appends actions representing the inclusive commit range `[startVersion, endVersion]`.
+   * This provides clear semantics when replaying compacted deltas.
+   */
+  def append(startVersion: Long, endVersion: Long, actions: Iterator[Action]): Unit = {
+    val rangeStr = s"[$startVersion, $endVersion]"
+    require(startVersion <= endVersion, s"Attempted to replay invalid version range $rangeStr")
+    assert(currentVersion == -1 || startVersion == currentVersion + 1,
+      s"Attempted to replay version range $rangeStr, but state is at $currentVersion")
+    currentVersion = endVersion
+
     actions.foreach {
       case a: SetTransaction =>
         transactions(a.appId) = a
@@ -72,17 +176,24 @@ class InMemoryLogReplay(
       case a: Protocol =>
         currentProtocolVersion = a
       case add: AddFile =>
-        val uniquePath = UniqueFileActionTuple(add.pathAsUri, add.getDeletionVectorUniqueId)
+        val uniquePath = add.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity)
         activeFiles(uniquePath) = add.copy(dataChange = false)
         // Remove the tombstone to make sure we only output one `FileAction`.
         cancelledRemoveFiles.remove(uniquePath)
         // Remove from activeRemoveFiles to handle commits that add a previously-removed file
         activeRemoveFiles.remove(uniquePath)
+        if (retainFirstBackreference) {
+          add.backReference.foreach(br => firstBackReferences.getOrElseUpdate(uniquePath, br))
+        }
       case remove: RemoveFile =>
-        val uniquePath = UniqueFileActionTuple(remove.pathAsUri, remove.getDeletionVectorUniqueId)
+        val uniquePath =
+          remove.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity)
         activeFiles.remove(uniquePath) match {
           case Some(_) => cancelledRemoveFiles(uniquePath) = remove
           case None => activeRemoveFiles(uniquePath) = remove
+        }
+        if (retainFirstBackreference) {
+          remove.backReference.foreach(br => firstBackReferences.getOrElseUpdate(uniquePath, br))
         }
       case _: CommitInfo => // do nothing
       case _: AddCDCFile => // do nothing
@@ -91,16 +202,30 @@ class InMemoryLogReplay(
     }
   }
 
-  private def getTombstones: Iterable[FileAction] = {
-    val allRemovedFiles = cancelledRemoveFiles.values ++ activeRemoveFiles.values
+  // Callers that retain the live set across appends must take a snapshot.
+  def liveFilesByKey: collection.Map[UniqueFileActionTuple, AddFileLike] = activeFiles
+
+  def liveFiles: Seq[AddFileLike] = activeFiles.values.toSeq
+
+  def getFirstBackReference(key: UniqueFileActionTuple): Option[BackReference] =
+    firstBackReferences.get(key)
+
+  def getTombstones: Iterable[RemoveFile] = {
+    val allRemovedFiles = cancelledRemoveFiles.toSeq ++ activeRemoveFiles.toSeq
     val filteredRemovedFiles = minFileRetentionTimestamp match {
       case None => allRemovedFiles
-      case Some(timestamp) => allRemovedFiles.filter(_.delTimestamp > timestamp)
+      case Some(timestamp) => allRemovedFiles.filter(_._2.delTimestamp > timestamp)
     }
-    filteredRemovedFiles.map(_.copy(dataChange = false))
+    filteredRemovedFiles.map { case (uniquePath, remove) =>
+      if (retainFirstBackreference) {
+        remove.copy(dataChange = false, backReference = firstBackReferences.get(uniquePath))
+      } else {
+        remove.copy(dataChange = false)
+      }
+    }
   }
 
-  private[delta] def getTransactions: Iterable[SetTransaction] = {
+  def getTransactions: Iterable[SetTransaction] = {
     minSetTransactionRetentionTimestamp match {
       case None => transactions.values
       case Some(timestamp) =>
@@ -108,45 +233,9 @@ class InMemoryLogReplay(
     }
   }
 
-  private[delta] def getDomainMetadatas: Iterable[DomainMetadata] = domainMetadatas.values
+  def getDomainMetadatas: Iterable[DomainMetadata] = domainMetadatas.values
 
-  /**
-   * Returns the most recent [[Protocol]] seen during replay, or None if no Protocol action was
-   * seen during the replay.
-   */
-  private[delta] def getProtocol: Option[Protocol] = Option(currentProtocolVersion)
-  /**
-   * Returns the most recent [[Metadata]] seen during replay, or None if no Metadata action was
-   * seen during the replay.
-   */
-  private[delta] def getMetadata: Option[Metadata] = Option(currentMetaData)
+  def getProtocol: Option[Protocol] = Option(currentProtocolVersion)
+  def getMetadata: Option[Metadata] = Option(currentMetaData)
 
-  /** Returns the current state of the Table as an iterator of actions. */
-  override def checkpoint: Iterator[Action] = {
-    val fileActions = (activeFiles.values ++ getTombstones).toSeq.sortBy(_.path)
-
-    Option(currentProtocolVersion).toIterator ++
-    Option(currentMetaData).toIterator ++
-    getDomainMetadatas ++
-    getTransactions ++
-    fileActions.toIterator
-  }
-
-  /** Returns all [[AddFile]] actions after the Log Replay */
-  private[delta] def allFiles: Seq[AddFile] = activeFiles.values.toSeq
-}
-
-object InMemoryLogReplay{
-  /** The unit of path uniqueness in delta log actions is the tuple `(parquet file, dv)`. */
-  final case class UniqueFileActionTuple(fileURI: URI, deletionVectorURI: Option[String])
-
-  implicit class UniqueAddFileTuple(a: AddFile) {
-    def toUniqueFileActionTuple: UniqueFileActionTuple =
-      UniqueFileActionTuple(a.pathAsUri, a.getDeletionVectorUniqueId)
-  }
-
-  implicit class UniqueRemoveFileTuple(r: RemoveFile) {
-    def toUniqueFileActionTuple: UniqueFileActionTuple =
-      UniqueFileActionTuple(r.pathAsUri, r.getDeletionVectorUniqueId)
-  }
 }

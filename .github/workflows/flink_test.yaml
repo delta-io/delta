@@ -1,24 +1,20 @@
+# Path filtering lives in the `changes` job, not in `on:`. A workflow skipped by a trigger path
+# filter never reports its checks, so a required check would block the PR forever, while a job
+# skipped via `if:` counts as passing. This workflow always starts, skips its jobs when no
+# relevant file changed, and "Flink Test Gate" is the only check to mark as required.
 name: "Delta Flink"
 
 on:
   push:
     branches: [master, branch-*]
-    paths:
-      - 'flink/**'
-      - 'kernel/**'
-      - '!**/*.md'
-      - '!**/*.txt'
   pull_request:
     branches: [master, branch-*]
-    paths:
-      - 'flink/**'
-      - 'kernel/**'
-      - '!**/*.md'
-      - '!**/*.txt'
 
-# Cancel previous runs when new commits are pushed
+# Cancel superseded runs on the same PR when new commits are pushed. Non-PR runs fall back to
+# the unique run_id and are never cancelled: a push run only diffs its own commits, so if an
+# unrelated push cancelled an in-flight run, that run's Flink changes would go untested.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -26,9 +22,61 @@ env:
   SBT_OPTS: "-Dsbt.coursier.home-dir=/home/runner/.cache/coursier -Dsbt.ivy.home=/home/runner/.ivy2"
 
 jobs:
-  test:
-    name: "DF"
+  # Reproduces the former trigger-level `paths` filter (see top of file).
+  changes:
+    name: "Detect changes"
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
+        with:
+          fetch-depth: 0
+      - name: Detect changes
+        id: detect
+        uses: ./.github/actions/detect-changes
+        with:
+          paths: |
+            flink/**
+            kernel/**
+            build.sbt
+            project/CrossFlinkVersions.scala
+            .github/workflows/flink_test.yaml
+            !**/*.md
+            !**/*.txt
+
+  generate-matrix:
+    name: "Generate Flink versions matrix"
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    outputs:
+      flink-versions: ${{ steps.versions.outputs.flink-versions }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Install Java
+        uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: "zulu"
+          java-version: "17"
+      - name: Generate matrix
+        id: versions
+        run: |
+          build/sbt exportFlinkVersionsJson
+          versions="$(jq -c '[.[].fullVersion]' target/flink-versions.json)"
+          echo "flink-versions=$versions" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: "DF: Flink ${{ matrix.flink }}"
+    needs: generate-matrix
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        flink: ${{ fromJson(needs.generate-matrix.outputs.flink-versions) }}
     steps:
       - name: Show runner specs
         run: |
@@ -56,7 +104,7 @@ jobs:
             ~/.sbt
             ~/.ivy2
             ~/.cache/coursier
-          key: sbt-flink
+          key: sbt-flink-${{ matrix.flink }}
       - name: Check cache status
         run: |
           if [ "${{ steps.cache-sbt.outputs.cache-hit }}" == "true" ]; then
@@ -70,7 +118,7 @@ jobs:
         uses: ./.github/actions/setup-unitycatalog
       - name: Run unit tests
         run: |
-          build/sbt flinkGroup/test
+          build/sbt -DflinkVersion=${{ matrix.flink }} flinkGroup/test
       - name: Save SBT cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -79,4 +127,24 @@ jobs:
             ~/.sbt
             ~/.ivy2
             ~/.cache/coursier
-          key: sbt-flink
+          key: sbt-flink-${{ matrix.flink }}
+
+  # The single stable check for branch protection: fails if any job failed or was cancelled;
+  # skipped jobs (no relevant changes) pass.
+  gate:
+    name: "Flink Test Gate"
+    runs-on: ubuntu-24.04
+    needs: [changes, generate-matrix, test]
+    if: always()
+    permissions: {}
+    steps:
+      - name: Check job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS"
+          failed="$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key' <<< "$NEEDS")"
+          if [[ -n "$failed" ]]; then
+            echo "::error::Failed or cancelled jobs: ${failed//$'\n'/, }"
+            exit 1
+          fi

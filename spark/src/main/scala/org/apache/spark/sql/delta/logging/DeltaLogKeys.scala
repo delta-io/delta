@@ -106,6 +106,7 @@ trait DeltaLogKeysBase {
   case object NUM_RECORDS extends DeltaLogKey
   case object NUM_RECORDS2 extends DeltaLogKey
   case object NUM_SKIPPED extends DeltaLogKey
+  case object NUM_THREADS extends DeltaLogKey
   case object OFFSET extends DeltaLogKey
   case object OPERATION extends DeltaLogKey
   case object OP_NAME extends DeltaLogKey
@@ -118,6 +119,7 @@ trait DeltaLogKeysBase {
   case object PATHS4 extends DeltaLogKey
   case object PROTOCOL extends DeltaLogKey
   case object QUERY_ID extends DeltaLogKey
+  case object READ_MODE extends DeltaLogKey
   case object SCHEMA extends DeltaLogKey
   case object SCHEMA_DIFF extends DeltaLogKey
   case object SNAPSHOT extends DeltaLogKey

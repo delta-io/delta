@@ -86,7 +86,7 @@ case class DeletionVectorStoredBitmap(
         provider = null,
         opType = "delta.assertions.deletionVectorReadCardinalityMismatch",
         data = Map(
-          "deletionVectorPath" -> onDiskPath,
+          "deletionVectorPath" -> (if (isOnDisk) onDiskPath.map(_.toString) else None),
           "deletionVectorCardinality" -> bitmap.cardinality,
           "deletionVectorDescriptor" -> dvDescriptor),
         path = tableDataPath)

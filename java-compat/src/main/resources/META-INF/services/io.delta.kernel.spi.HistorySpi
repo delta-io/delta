@@ -1,0 +1,2 @@
+io.delta.kernel.internal.ffi.jnr.spi.JnrHistorySpi
+io.delta.kernel.internal.jvm.spi.JvmHistorySpi

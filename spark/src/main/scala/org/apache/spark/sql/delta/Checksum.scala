@@ -28,6 +28,7 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.sql.delta.Relocated._
 import org.apache.spark.sql.delta.actions._
+import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
@@ -169,13 +170,31 @@ trait RecordChecksum extends DeltaLogging {
     eventData("numSetTransactionActions") = checksum.setTransactions.map(_.size).getOrElse(-1)
     val startTimeMs = System.currentTimeMillis()
     try {
+      // A checksum whose setTransactions or domainMetadata hold a key more than once is
+      // ambiguous. Snapshot.setTransactions and Snapshot.domainMetadata check their result for
+      // duplicated keys, but the setTransactionsIfKnown and domainMetadatasIfKnown accessors of
+      // a snapshot served from this checksum return its lists unchecked. So the check runs here,
+      // before the write, and a failed check skips the write.
+      checksum.setTransactions.foreach { txns =>
+        Snapshot.assertNoDuplicateKeys(
+          spark, deltaLog, version, "setTransactions", txns.map(_.appId))
+      }
+      checksum.domainMetadata.foreach { domains =>
+        Snapshot.assertNoDuplicateKeys(
+          spark, deltaLog, version, "domainMetadata", domains.map(_.domain))
+      }
+      // The duplicate key check is timed on its own, so jsonSerializationTimeTakenMs covers only
+      // the serialization.
+      val serializationStartTimeMs = System.currentTimeMillis()
+      eventData("duplicateKeyCheckTimeTakenMs") = serializationStartTimeMs - startTimeMs
       val toWrite = (if (spark.conf.get(
           DeltaSQLConf.DELTA_CHECKSUM_HISTOGRAM_FIELD_FOLLOWS_PROTOCOL)) {
         JsonUtils.toJson(checksum)
       } else {
         JsonUtils.toJson(checksum.toLegacy)
       }) + "\n"
-      eventData("jsonSerializationTimeTakenMs") = System.currentTimeMillis() - startTimeMs
+      eventData("jsonSerializationTimeTakenMs") =
+        System.currentTimeMillis() - serializationStartTimeMs
       eventData("checksumLength") = toWrite.length
       val stream = writer.createAtomic(
         FileNames.checksumFile(deltaLog.logPath, version),
@@ -426,7 +445,7 @@ trait RecordChecksum extends DeltaLogging {
 
       case _: RemoveFile if ignoreRemoveFiles => ()
 
-      // extendedFileMetadata == true implies fields partitionValues, size, and tags are present
+      // extendedFileMetadata == true implies fields partitionValues and size are present
       case r: RemoveFile if r.extendedFileMetadata == Some(true) =>
         val size = r.size.get
         tableSizeBytes -= size
@@ -457,6 +476,37 @@ trait RecordChecksum extends DeltaLogging {
         inCommitTimestamp = ci.inCommitTimestamp
         lastManifestCommit = ci.lastManifestCommit
       case _ =>
+    }
+
+    // A negative value means the old checksum drifted or this commit removed files that were not
+    // live. Persisting it would propagate the corruption to every later incremental checksum.
+    val negativeFields = findNegativeFields(
+      tableSizeBytes = tableSizeBytes,
+      numFiles = numFiles,
+      numDeletedRecordsOpt = numDeletedRecordsOpt,
+      numDeletionVectorsOpt = numDeletionVectorsOpt,
+      fileSizeHistogram = fileSizeHistogram,
+      deletedRecordCountsHistogramOpt = deletedRecordCountsHistogramOpt)
+    if (negativeFields.nonEmpty) {
+      val skipChecksumWrite =
+        conf.getConf(DeltaSQLConf.INCREMENTAL_COMMIT_SKIP_CHECKSUM_ON_NEGATIVE_FIELD)
+      recordDeltaEvent(
+        deltaLog,
+        opType = "delta.checksum.compute.negativeField",
+        data = Map(
+          "attemptVersion" -> attemptVersion,
+          "operationName" -> operationName,
+          "negativeFields" -> negativeFields,
+          "skippedChecksumWrite" -> skipChecksumWrite,
+          "oldTableSizeBytes" -> oldVersionChecksum.tableSizeBytes,
+          "oldNumFiles" -> oldVersionChecksum.numFiles,
+          "numAddFilesInThisCommit" -> actions.count(_.isInstanceOf[AddFile]),
+          "numRemoveFilesInThisCommit" -> actions.count(_.isInstanceOf[RemoveFile]),
+          "ignoreAddFiles" -> ignoreAddFiles,
+          "ignoreRemoveFiles" -> ignoreRemoveFiles))
+      if (skipChecksumWrite) {
+        return Left("NEGATIVE_CHECKSUM_FIELD")
+      }
     }
 
     val setTransactions = incrementallyComputeSetTransactions(
@@ -555,6 +605,34 @@ trait RecordChecksum extends DeltaLogging {
     ))
   }
 
+  /** Returns the incrementally computed checksum fields (or histogram bins) that are negative. */
+  private def findNegativeFields(
+      tableSizeBytes: Long,
+      numFiles: Long,
+      numDeletedRecordsOpt: Option[Long],
+      numDeletionVectorsOpt: Option[Long],
+      fileSizeHistogram: Option[FileSizeHistogram],
+      deletedRecordCountsHistogramOpt: Option[DeletedRecordCountsHistogram]): Map[String, Any] = {
+    def negativeBins(counts: Array[Long]): Map[Int, Long] =
+      counts.zipWithIndex.collect { case (count, bin) if count < 0 => bin -> count }.toMap
+
+    val scalarFields = Seq(
+      "tableSizeBytes" -> Some(tableSizeBytes),
+      "numFiles" -> Some(numFiles),
+      "numDeletedRecords" -> numDeletedRecordsOpt,
+      "numDeletionVectors" -> numDeletionVectorsOpt
+    ).collect { case (name, Some(value)) if value < 0 => name -> value }
+    val histogramFields = Seq(
+      "fileSizeHistogram.fileCounts" -> fileSizeHistogram.map(_.fileCounts),
+      "fileSizeHistogram.totalBytes" -> fileSizeHistogram.map(_.totalBytes),
+      "deletedRecordCountsHistogram.deletedRecordCounts" ->
+        deletedRecordCountsHistogramOpt.map(_.deletedRecordCounts)
+    ).flatMap { case (name, countsOpt) =>
+      countsOpt.map(negativeBins).filter(_.nonEmpty).map(name -> _)
+    }
+    (scalarFields ++ histogramFields).toMap
+  }
+
   /**
    * Incrementally compute [[Snapshot.setTransactions]] for the commit `attemptVersion`.
    *
@@ -604,7 +682,11 @@ trait RecordChecksum extends DeltaLogging {
     // We can also ignore file retention because that only affects [[RemoveFile]] actions.
     val logReplay = new InMemoryLogReplay(
       minFileRetentionTimestamp = None,
-      minSetTransactionRetentionTimestamp = None)
+      minSetTransactionRetentionTimestamp = None,
+      tableRoot = deltaLog.dataPath,
+      // Using object identity or not doesn't matter here for computing SetTransactions.
+      useDeletionVectorObjectIdentity = spark.sessionState.conf.getConf(
+        DeltaSQLConf.DELETION_VECTORS_USE_OBJECT_IDENTITY_FOR_INCREMENTAL_CRC))
 
     logReplay.append(attemptVersion - 1, oldSetTransactions.toIterator)
     logReplay.append(attemptVersion, setTransactionsToCommit.toIterator)
@@ -633,7 +715,11 @@ trait RecordChecksum extends DeltaLogging {
     // We only work with DomainMetadata, so RemoveFile and SetTransaction retention don't matter.
     val logReplay = new InMemoryLogReplay(
       minFileRetentionTimestamp = None,
-      minSetTransactionRetentionTimestamp = None)
+      minSetTransactionRetentionTimestamp = None,
+      tableRoot = deltaLog.dataPath,
+      // Using object identity or not doesn't matter here for computing DomainMetadata.
+      useDeletionVectorObjectIdentity = spark.sessionState.conf.getConf(
+        DeltaSQLConf.DELETION_VECTORS_USE_OBJECT_IDENTITY_FOR_INCREMENTAL_CRC))
 
     val threshold = spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_MAX_DOMAIN_METADATAS_IN_CRC)
 
@@ -701,7 +787,10 @@ trait RecordChecksum extends DeltaLogging {
     // We only work with AddFile, so RemoveFile and SetTransaction retention don't matter.
     val logReplay = new InMemoryLogReplay(
       minFileRetentionTimestamp = None,
-      minSetTransactionRetentionTimestamp = None)
+      minSetTransactionRetentionTimestamp = None,
+      tableRoot = deltaLog.dataPath,
+      useDeletionVectorObjectIdentity = spark.sessionState.conf.getConf(
+        DeltaSQLConf.DELETION_VECTORS_USE_OBJECT_IDENTITY_FOR_INCREMENTAL_CRC))
 
     logReplay.append(attemptVersion - 1, oldAllFiles.map(normalizePath).toIterator)
     logReplay.append(attemptVersion, actionsToCommit.map(normalizePath).toIterator)
@@ -866,9 +955,14 @@ trait ValidateChecksum extends DeltaLogging { self: Snapshot =>
     }
     // AMT manifest trees do not yet round-trip every AddFile field: `DataEntry.toAddFile` zeroes
     // `modificationTime`, forces `dataChange = false`, drops `tags`, and reduces `stats` to
-    // `{"numRecords":n}`. Project both sides through that lossy lens before comparing.
-    if (protocol.isFeatureSupported(AdaptiveMetadataTableFeature)) {
+    // `{"numRecords":n}`. Project those lossy fields before comparing.
+    if (AMTUtils.amtSupported(protocol, isPreviewCompatible = true)) {
       def normalizeForAmtTreeRoundTrip(f: AddFile): AddFile = f.copy(
+        // CRC and AMT reconstruction may use different path encodings for the same on-disk DV,
+        // so normalize both to absolute paths before comparing.
+        deletionVector = Option(f.deletionVector)
+          .map(_.copyWithAbsolutePath(deltaLog.dataPath))
+          .orNull,
         modificationTime = 0L,
         dataChange = false,
         tags = null,

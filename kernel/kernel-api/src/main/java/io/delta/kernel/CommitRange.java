@@ -22,15 +22,13 @@ import io.delta.kernel.engine.Engine;
 import io.delta.kernel.exceptions.KernelException;
 import io.delta.kernel.internal.DeltaLogActionUtils;
 import io.delta.kernel.utils.CloseableIterator;
-import io.delta.kernel.utils.FileStatus;
-import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
 /**
- * Represents a range of contiguous commits in a Delta Lake table with a defined start and end
- * version. Supports operation on the range of commits, such as reading the delta actions committed
- * in each commit in the version range.
+ * Represents a range of commits in a Delta Lake table with a defined start and end version.
+ * Supports operation on the range of commits, such as reading the delta actions committed in each
+ * commit in the version range.
  *
  * <p>Commit ranges are created using a {@link CommitRangeBuilder}, which supports specifying the
  * start and end boundaries of the range. The boundaries can be defined using either versions or
@@ -40,6 +38,21 @@ import java.util.Set;
  */
 @Evolving
 public interface CommitRange {
+
+  /**
+   * Returns an iterator over commit-file metadata in ascending version order.
+   *
+   * <p>The iterator must be closed after use. With {@link
+   * CommitRangeBuilder#withFailOnDataLoss(boolean)} enabled, the iterator throws when a later
+   * commit proves a version is missing, and ends after that error. Otherwise, available files are
+   * yielded across gaps.
+   *
+   * @return a closeable iterator over the commit files in this range
+   */
+  default CloseableIterator<CommitFileStatus> getCommitFiles() {
+    throw new UnsupportedOperationException(
+        "CommitRange.getCommitFiles is not supported by this implementation");
+  }
 
   /**
    * Returns the starting version number (inclusive) of this commit range.
@@ -54,15 +67,6 @@ public interface CommitRange {
    * @return the ending version number of the commit range
    */
   long getEndVersion();
-
-  /**
-   * Returns the delta commit files that make up this commit range, one per version in {@code
-   * [getStartVersion(), getEndVersion()]}, in increasing version order.
-   *
-   * @return the list of {@link FileStatus}es for the delta commit files in this range
-   * @since 4.4.0
-   */
-  List<FileStatus> getDeltaFiles();
 
   /**
    * Returns the original query boundary used to define the start boundary of this commit range.
