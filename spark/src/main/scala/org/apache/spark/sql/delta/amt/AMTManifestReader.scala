@@ -79,7 +79,7 @@ trait AMTManifestReaderImpl {
       leavesWithRowIndexFilters: Seq[(DataManifestEntry, Option[RowIndexFilterProvider])])
       : DataFrame =
     leafEntriesWithRowIdPrefix(
-      deltaLog, leavesWithRowIndexFilters, leafFileIndex(spark, leavesWithRowIndexFilters))
+      deltaLog, leavesWithRowIndexFilters, manifestFileIndex(spark, leavesWithRowIndexFilters))
 
   private def leafEntriesWithRowIdPrefix(
       deltaLog: DeltaLog,
@@ -136,13 +136,17 @@ trait AMTManifestReaderImpl {
   private[amt] def withStatuses(entries: DataFrame, statuses: Set[Int]): DataFrame =
     entries.where(col("tracking.status").isin(statuses.toSeq: _*))
 
-  /** Builds an index over the given leaves that applies each leaf's row-index filter, if any. */
-  private[amt] def leafFileIndex(
+  /**
+   * Builds an index over the given leaves, applying each leaf's row-index filter, if any, and
+   * over `root`, if given, which has none.
+   */
+  private[amt] def manifestFileIndex(
       spark: SparkSession,
-      leavesWithRowIndexFilters: Seq[(DataManifestEntry, Option[RowIndexFilterProvider])])
+      leavesWithRowIndexFilters: Seq[(DataManifestEntry, Option[RowIndexFilterProvider])],
+      root: Option[FileStatus] = None)
       : DeltaLogFileIndex = {
-    val files =
-      leavesWithRowIndexFilters.map { case (leaf, _) => leaf.toFileStatus(tableRoot) }.toArray
+    val files = (root.toSeq ++
+      leavesWithRowIndexFilters.map { case (leaf, _) => leaf.toFileStatus(tableRoot) }).toArray
     val perFileRowIndexFilters: Map[String, RowIndexFilterProvider] =
       leavesWithRowIndexFilters.collect { case (leaf, Some(provider)) =>
         leaf.getAbsolutePath(tableRoot).toString -> provider
@@ -219,13 +223,27 @@ trait AMTManifestReaderImpl {
    */
   private[amt] def withLeafEntryContext(
       entries: DataFrame, leaves: Seq[DataManifestEntry]): DataFrame = {
+    // The leaf scan reads exactly `leaves`, so a miss is a bug. Fail the read rather than leave
+    // the inherited fields null.
+    val context = entryContextByManifestPath(leafEntryContexts(leaves))
+    entries.select(col("*") +: lit(false).as(IS_ROOT_ENTRY_COLUMN) +:
+      entryContextType.fieldNames.toIndexedSeq.map(name => context.getField(name).as(name)): _*)
+  }
+
+  /** The type of an entry context: the columns of [[withLeafEntryContext]] after `is_root`. */
+  private[amt] def entryContextType: StructType = StructType(Seq(
+    StructField(MANIFEST_LOCATION_COLUMN, StringType),
+    StructField(PARENT_SNAPSHOT_ID_COLUMN, LongType),
+    StructField(PARENT_FILE_SEQUENCE_NUMBER_COLUMN, LongType),
+    StructField(PARENT_FIRST_ROW_ID_COLUMN, LongType)))
+
+  /**
+   * The entry context of each of `leaves`, keyed by its URL-encoded path, as entry rows read it:
+   * the leaf's table-relative location and the tracking its entries inherit from its pointer.
+   */
+  private[amt] def leafEntryContexts(leaves: Seq[DataManifestEntry]): Seq[(String, Row)] = {
     val tableRootString = tableRoot.toString
-    val contextType = StructType(Seq(
-      StructField(MANIFEST_LOCATION_COLUMN, StringType),
-      StructField(PARENT_SNAPSHOT_ID_COLUMN, LongType),
-      StructField(PARENT_FILE_SEQUENCE_NUMBER_COLUMN, LongType),
-      StructField(PARENT_FIRST_ROW_ID_COLUMN, LongType)))
-    val contextByManifestPath = leaves.map { leaf =>
+    leaves.map { leaf =>
       val leafPath = leaf.getAbsolutePath(tableRoot)
       val parent = InheritableTracking(leaf)
       SparkPath.fromPath(leafPath).urlEncoded -> Row(
@@ -233,18 +251,20 @@ trait AMTManifestReaderImpl {
         parent.snapshot_id,
         parent.file_sequence_number,
         parent.first_row_id)
-    }.toMap
-    // The leaf scan reads exactly `leaves`, so a miss is a bug. Fail the read rather than leave
-    // the inherited fields null.
-    val context = coalesce(
+    }
+  }
+
+  /**
+   * The context of an entry row in `contexts` by the manifest it was read from (`leafPath`), of
+   * type [[entryContextType]]. The read fails for a manifest without a context.
+   */
+  private[amt] def entryContextByManifestPath(contexts: Seq[(String, Row)]): Column =
+    coalesce(
       element_at(
-        Column(Literal.create(contextByManifestPath, MapType(StringType, contextType))),
+        Column(Literal.create(contexts.toMap, MapType(StringType, entryContextType))),
         col("leafPath")),
       AMTManifestReader.malformedEntry(
         lit("no leaf manifest matches "), col("leafPath"), lit(".")))
-    entries.select(col("*") +: lit(false).as(IS_ROOT_ENTRY_COLUMN) +:
-      contextType.fieldNames.toIndexedSeq.map(name => context.getField(name).as(name)): _*)
-  }
 
   /**
    * Selects `columns` built from each entry's AddFile (see [[addFileStruct]]), failing the read if
