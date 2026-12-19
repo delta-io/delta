@@ -19,15 +19,18 @@ package org.apache.spark.sql.delta
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.delta.actions.{Checkpoint, CheckpointMetadata, SidecarFile, SingleAction}
-import org.apache.spark.sql.delta.amt.DataManifestEntry
+import org.apache.spark.sql.delta.amt.{AMTBinaryJsonCodec, AMTUsageLogs, DataManifestEntry, ManifestInfo, Tracking}
+import org.apache.spark.sql.delta.amt.AMTBinaryJsonCodec.{isAMTLeavesError, EncodeOptions, MalformedInputException, PayloadTooLargeException}
+import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.FileNames.{checkpointVersion, numCheckpointParts}
 import org.apache.spark.sql.delta.util.JsonUtils
 import com.fasterxml.jackson.annotation.{JsonIgnore, JsonPropertyOrder, JsonValue}
 import com.fasterxml.jackson.core.JsonParser
-import com.fasterxml.jackson.databind.{DeserializationContext, DeserializationFeature, JsonDeserializer, JsonNode}
-import com.fasterxml.jackson.databind.annotation.JsonDeserialize
+import com.fasterxml.jackson.databind.{DeserializationContext, DeserializationFeature, JsonDeserializer, JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.annotation.{JsonDeserialize, JsonSerialize}
 import com.fasterxml.jackson.databind.node.ObjectNode
+import com.fasterxml.jackson.module.scala.ScalaObjectMapper
 import org.apache.commons.codec.digest.DigestUtils
 import org.apache.hadoop.fs.FileStatus
 
@@ -82,6 +85,11 @@ object LastCheckpointV2 {
 
 /**
  * Records information about a checkpoint.
+ *
+ * Always use [[LastCheckpointInfo.serializeToJson]] and [[LastCheckpointInfo.deserializeFromJson]]
+ * for JSON serialization and deserialization, including when embedded in another JSON payload.
+ * Direct JsonUtils or Jackson calls use Base64 for AMT binary fields and bypass the Z85 encoding,
+ * optional-leaves fallback, and checksum handling provided by these APIs.
  *
  * This class provides the checksum validation logic, needed to ensure that content of
  * LAST_CHECKPOINT file points to a valid json. The readers might read some part from old file and
@@ -144,7 +152,7 @@ case class LastCheckpointInfo(
   }
 }
 
-object LastCheckpointInfo {
+object LastCheckpointInfo extends DeltaLogging {
   /** The checkpoint type described by a [[LastCheckpointInfo]]. */
   sealed abstract class CheckpointType(val name: String) {
     @JsonValue
@@ -170,6 +178,44 @@ object LastCheckpointInfo {
     def fromName(name: String): CheckpointType = unapply(name).getOrElse(UNKNOWN)
   }
 
+  private abstract class DataManifestEntryMixin {
+    @JsonSerialize(contentUsing = classOf[AMTBinaryJsonCodec.Serializer])
+    @JsonDeserialize(contentUsing = classOf[AMTBinaryJsonCodec.Deserializer])
+    def key_metadata: Option[Array[Byte]]
+  }
+
+  private abstract class TrackingMixin {
+    @JsonSerialize(contentUsing = classOf[AMTBinaryJsonCodec.Serializer])
+    @JsonDeserialize(contentUsing = classOf[AMTBinaryJsonCodec.Deserializer])
+    def deleted_positions: Option[Array[Byte]]
+
+    @JsonSerialize(contentUsing = classOf[AMTBinaryJsonCodec.Serializer])
+    @JsonDeserialize(contentUsing = classOf[AMTBinaryJsonCodec.Deserializer])
+    def replaced_positions: Option[Array[Byte]]
+  }
+
+  private abstract class ManifestInfoMixin {
+    @JsonSerialize(contentUsing = classOf[AMTBinaryJsonCodec.Serializer])
+    @JsonDeserialize(contentUsing = classOf[AMTBinaryJsonCodec.Deserializer])
+    def dv: Option[Array[Byte]]
+  }
+
+  /**
+   * Each of the four AMT binary fields in `_last_checkpoint` JSON has its own version prefix.
+   *
+   * Only [[serializeToJson]] and [[deserializeFromJson]] use this mapper. Default JSON ser/de
+   * keeps shared actions in Base64. Annotations on shared classes such as `Tracking` would also
+   * affect `AMTSingleAction`, mixing its Base64 `key_metadata` with Z85 bitmaps.
+   * Each AMT binary field intended to use Z85 must have a mix-in annotation.
+   */
+  private lazy val checkpointJsonMapper: ObjectMapper with ScalaObjectMapper = {
+    val mapper = JsonUtils.newMapper()
+    mapper.addMixIn(classOf[DataManifestEntry], classOf[DataManifestEntryMixin])
+    mapper.addMixIn(classOf[Tracking], classOf[TrackingMixin])
+    mapper.addMixIn(classOf[ManifestInfo], classOf[ManifestInfoMixin])
+    mapper
+  }
+
   val STORED_CHECKSUM_KEY = "checksum"
 
   /** Whether to store checksum OR do checksum validations around [[LastCheckpointInfo]]  */
@@ -183,11 +229,15 @@ object LastCheckpointInfo {
    * It is calculated using rules mentioned in "JSON checksum" section in PROTOCOL.md.
    */
   def serializeToJson(
+      spark: SparkSession,
       lastCheckpointInfo: LastCheckpointInfo,
       addChecksum: Boolean,
       suppressOptionalFields: Boolean = false): String = {
+    val jsonWriter = checkpointJsonMapper.writer()
+      .withAttribute(classOf[EncodeOptions], AMTBinaryJsonCodec.encodeOptions(spark))
+
     if (suppressOptionalFields) {
-      return JsonUtils.toJson(
+      return jsonWriter.writeValueAsString(
         LastCheckpointInfo(
           lastCheckpointInfo.version,
           lastCheckpointInfo.size,
@@ -200,7 +250,19 @@ object LastCheckpointInfo {
           checkpointSchema = None))
     }
 
-    val jsonStr: String = JsonUtils.toJson(lastCheckpointInfo.copy(checksum = None))
+    val infoWithoutChecksum: LastCheckpointInfo = lastCheckpointInfo.copy(checksum = None)
+    val jsonStr = try {
+      jsonWriter.writeValueAsString(infoWithoutChecksum)
+    } catch {
+      case e: PayloadTooLargeException if isAMTLeavesError(e) =>
+        recordDeltaEvent(
+          provider = null,
+          opType = AMTUsageLogs.LAST_CHECKPOINT_LEAVES_OMITTED_PAYLOAD_TOO_LARGE,
+          data = Map("reason" -> e.getOriginalMessage))
+        val infoWithoutAMTLeaves = infoWithoutChecksum.copy(
+          amtCheckpoint = infoWithoutChecksum.amtCheckpoint.map(_.copy(leaves = None)))
+        jsonWriter.writeValueAsString(infoWithoutAMTLeaves)
+    }
     if (!addChecksum) return jsonStr
     val rootNode = JsonUtils.mapper.readValue(jsonStr, classOf[ObjectNode])
     val checksum = treeNodeToChecksum(rootNode)
@@ -226,7 +288,21 @@ object LastCheckpointInfo {
     // 1) EITHER: Checksum validation is config-disabled
     // 2) OR: The json lacked a checksum (e.g. written by old client). Nothing to validate.
     // 3) OR: The Stored checksum matches the calculated one. Validation succeeded.
-    JsonUtils.fromJson[LastCheckpointInfo](jsonStr)
+    try {
+      checkpointJsonMapper.readValue[LastCheckpointInfo](jsonStr)
+    } catch {
+      case e: MalformedInputException if isAMTLeavesError(e) =>
+        recordDeltaEvent(
+          provider = null,
+          opType = AMTUsageLogs.LAST_CHECKPOINT_LEAVES_DISCARDED_MALFORMED_INPUT,
+          data = Map("reason" -> e.getOriginalMessage))
+        val rootNode = JsonUtils.mapper.readTree(jsonStr)
+        rootNode.path("amtCheckpoint") match {
+          case amtNode: ObjectNode => amtNode.remove("leaves")
+          case _ => throw e
+        }
+        checkpointJsonMapper.readValue[LastCheckpointInfo](rootNode.toString)
+    }
   }
 
   /**
