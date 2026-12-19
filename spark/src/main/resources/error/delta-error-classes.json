@@ -3007,6 +3007,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "DELTA_SHARING_SYNTHETIC_LOG_UNEXPECTED_TABLE" : {
+    "message" : [
+      "A shared table's local log was expected, but a different table was read."
+    ],
+    "sqlState" : "XX000"
+  },
   "DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN" : {
     "message" : [
       "Non-partitioning column(s) <badCols> are specified for SHOW PARTITIONS"

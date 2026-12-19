@@ -279,6 +279,16 @@ class DeltaSharingLogFileSystemSuite extends SparkFunSuite with SharedSparkConte
           condition = "DELTA_SHARING_SYNTHETIC_LOG_NO_COMMIT_FILE",
           sqlState = "XX000",
           parameters = Map.empty[String, String])
+        withTempDir { dir =>
+          val otherLogPath = new Path(dir.getCanonicalPath, "_delta_log")
+          checkError(
+            intercept[DeltaIllegalStateException] {
+              coordinator.getCommits(descriptor(otherLogPath), null, null)
+            },
+            condition = "DELTA_SHARING_SYNTHETIC_LOG_UNEXPECTED_TABLE",
+            sqlState = "XX000",
+            parameters = Map.empty[String, String])
+        }
       } finally {
         tryToCleanUpDeltaLog(logPath.toString)
       }

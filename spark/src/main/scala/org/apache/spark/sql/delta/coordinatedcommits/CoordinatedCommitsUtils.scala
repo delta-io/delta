@@ -92,8 +92,8 @@ object CatalogManagedTableUtils extends DeltaLogging {
     if (!snapshot.isCatalogManaged) {
       return None
     }
-    // Synthetic Sharing logs already contain the fetched commits.
-    // Use their local read-only coordinator instead of looking one up in the catalog.
+    // Presigned-URL Sharing logs copy a snapshot the provider's UC already ratified, with local
+    // versions and no catalog entry, so no catalog coordinator applies; use a read-only one.
     lazy val hadoopConf = snapshot.deltaLog.newDeltaHadoopConf()
     DeltaSharingSyntheticLogCommitCoordinatorProvider.forPath(
       spark.sparkContext, snapshot.logPath, hadoopConf) match {

@@ -64,13 +64,20 @@ class DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf: Configuration)
    * response's latest table version.
    *
    * @throws java.io.FileNotFoundException if the synthetic log has no listing, e.g. after cleanup.
-   * @throws DeltaIllegalStateException if the listing contains no versioned Delta file.
+   * @throws DeltaIllegalStateException if the log is not a synthetic log, or if the listing
+   *         contains no versioned Delta file.
    */
   override def getCommits(
       tableDescriptor: TableDescriptor,
       startVersion: java.lang.Long,
       endVersion: java.lang.Long): GetCommitsResponse = {
     val logPath = tableDescriptor.getLogPath
+    // Only the synthetic log filesystem hands out this client. Reporting a local version for any
+    // other table could hide its unbackfilled commits, so fail closed.
+    if (logPath.toUri.getScheme != DeltaSharingLogFileSystem.SCHEME) {
+      throw new DeltaIllegalStateException(
+        errorClass = "DELTA_SHARING_SYNTHETIC_LOG_UNEXPECTED_TABLE")
+    }
     // DeltaSharingLogFileSystem.listStatus exhausts the BlockManager listing itself, which
     // releases its reader lock, and throws FileNotFoundException when the listing is missing.
     val latestVersionOpt = logPath
