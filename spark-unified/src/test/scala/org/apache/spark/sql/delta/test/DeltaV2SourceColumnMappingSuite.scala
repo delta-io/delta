@@ -73,10 +73,11 @@ trait DeltaV2SourceColumnMappingSuiteBase
       "unsafe flag can unblock drop or rename column"
     )
 
-  override protected def shouldFailTests: Set[String] = DeltaV2SourceSuite.FailingTests ++ Set(
-    // V2 source doesn't use delta log.
-    "deltaLog snapshot should not be updated outside of the stream"
-  )
+  override protected def shouldFailTests: Set[String] =
+    DeltaV2SourceSuite.FailingTests ++ Set(
+      // V2 source doesn't use delta log.
+      "deltaLog snapshot should not be updated outside of the stream"
+    )
 }
 
 class DeltaV2SourceIdColumnMappingSuite

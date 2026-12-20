@@ -41,7 +41,6 @@ import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.commons.io.FileUtils
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.fs.{FileStatus, Path, RawLocalFileSystem}
-import org.scalatest.prop.TableDrivenPropertyChecks.{forEvery, Table}
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.{SparkConf, SparkException, SparkThrowable}
@@ -2733,6 +2732,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
   // After the files are restored, the stream retries uncommitted rows and continues from the
   // last committed offset.
   for {
+    failOnDataLoss <- Seq(true, false)
     retryBatch <- Seq(false, true)
     // Filesystem tables without column mapping. Each pair gives the outcome for failOnDataLoss
     // true / false. A single outcome applies to both settings.
@@ -2748,146 +2748,145 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
     val missing = missingVersions.mkString("[", ", ", "]")
     val later = if (laterCommitExists) "commit 4 exists" else "no later commit"
     val batch = if (retryBatch) "retry uncommitted batch" else "plan new batch"
-    val name = s"failOnDataLoss: $batch, missing commit versions=$missing, $later"
+    val name = s"failOnDataLoss=$failOnDataLoss: $batch, missing commits=$missing, $later"
     test(name) {
       withSQLConf(DeltaSQLConf.STREAMING_TRAILING_COMMIT_VALIDATION.key -> "true") {
-        forEvery(Table("failOnDataLoss", true, false)) { failOnDataLoss =>
-          withTempDirs { (sourceDir, savedFiles, checkpointDir) =>
-            def append(ids: Long*): Unit = {
-              // One file per ID, so a three-file trigger ends inside the last commit.
-              ids.toDF("id").selectExpr("id", "id AS part").write.format(writeFormat)
-                .partitionBy("part").mode("append").save(sourceDir.getCanonicalPath)
-            }
-            append(0)
-            val options = Map(DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> "3") ++
-              (if (failOnDataLoss) None else Some(DeltaOptions.FAIL_ON_DATA_LOSS_OPTION -> "false"))
-            val source = loadStreamWithOptions(sourceDir.getCanonicalPath, options).select("id")
-
-            def run(trigger: Trigger, failBeforeCommit: Boolean = false): Seq[Long] = {
-              val rows = new ConcurrentLinkedQueue[Long]()
-              val sinkFailure = "stop before committing the planned batch"
-              val query = source.writeStream.trigger(trigger)
-                .option("checkpointLocation", checkpointDir.getCanonicalPath)
-                .foreachBatch { (batch: DataFrame, _: Long) =>
-                  batch.collect().foreach(row => rows.add(row.getLong(0)))
-                  if (failBeforeCommit) throw new IllegalStateException(sinkFailure)
-                }.start()
-              try {
-                if (failBeforeCommit) {
-                  val error = intercept[StreamingQueryException] {
-                    query.awaitTermination(streamingTimeout.toMillis)
-                  }
-                  assert(Utils.getRootCause(error).getMessage == sinkFailure)
-                } else {
-                  assert(query.awaitTermination(streamingTimeout.toMillis))
-                  assertReadsWithExpectedSource(query, name)
-                }
-                rows.iterator().asScala.toVector.sorted
-              } finally {
-                query.stop()
-              }
-            }
-
-            assert(run(Trigger.Once()) == Seq(0))
-            append(10)
-            append(20)
-            append(30, 31)
-            val unread = Seq(10L, 20L, 30L, 31L) ++ (if (laterCommitExists) Seq(40L) else Nil)
-            val visibleRows = unread.filterNot(id => missingVersions.contains((id / 10).toInt))
-            val batchRows = if (retryBatch) {
-              // Spark saves the end offset inside version 3 before the sink fails.
-              val rows = run(Trigger.AvailableNow(), failBeforeCommit = true)
-              assert(rows == Seq(10, 20, 30) || rows == Seq(10, 20, 31))
-              rows
-            } else if (laterCommitExists) {
-              unread
-            } else {
-              // The new batch can advance only through the surviving prefix.
-              visibleRows
-            }
-            assert(new File(checkpointDir, "offsets/1").exists() == retryBatch)
-            val batchCommitFile = new File(checkpointDir, "commits/1")
-            assert(!batchCommitFile.exists())
-
-            val log = DeltaLog.forTable(spark, sourceDir)
-            if (laterCommitExists) append(40)
-            val snapshot = log.update()
-            // A checkpoint at the successor keeps the latest snapshot readable across the gap.
-            // Without a successor, backfill so removing the tail leaves only the surviving prefix.
-            if (laterCommitExists) {
-              log.checkpoint(snapshot)
-            } else {
-              snapshot.ensureCommitFilesBackfilled(None)
-            }
-            val removed = missingVersions.flatMap { version =>
-              val json = new File(FileNames.unsafeDeltaFile(log.logPath, version).toUri)
-              // Keep a truncated table's latest checksum at or below its surviving head.
-              val crc = new File(FileNames.checksumFile(log.logPath, version).toUri)
-              if (crc.exists()) Seq(json, crc) else Seq(json)
-            }
-            removed.foreach { file =>
-              Files.move(file.toPath, new File(savedFiles, file.getName).toPath)
-            }
-
-            // Column mapping needs the pending batch's start snapshot to validate its schema.
-            val missingColumnMappingSnapshot = retryBatch && missingVersions.contains(1) &&
-              snapshot.metadata.columnMappingMode != NoMapping
-            val catalogGap = snapshot.isCatalogManaged && !laterCommitExists
-            val missingSavedEnd = retryBatch && missingVersions.contains(3)
-            val strictVersionGap = failOnDataLoss && laterCommitExists
-            val shouldFail =
-              missingColumnMappingSnapshot || catalogGap || missingSavedEnd || strictVersionGap
-            if (shouldFail) {
-              val error = try {
-                val rows = run(Trigger.Once())
-                fail(s"Expected the read to fail, got $rows of $batchRows, " +
-                  s"checkpoint committed=${batchCommitFile.exists()}")
-              } catch {
-                case e: StreamingQueryException => e
-              }
-              val cause = error.getCause
-              if (missingColumnMappingSnapshot) {
-                checkError(cause.asInstanceOf[DeltaAnalysisException],
-                  "DELTA_STREAMING_CHECK_COLUMN_MAPPING_NO_SNAPSHOT", "KD002",
-                  Map("config" -> DeltaSQLConf
-                    .DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES.key))
-              } else if (catalogGap) {
-                // With column mapping off, the four CCv2 "no later commit" cases reach this guard.
-                // The catalog still reports version 3. SnapshotManagement throws only in test mode,
-                // before the source checks for data loss. Production logs the gap and continues.
-                assert(cause.getClass == classOf[IllegalStateException], cause.toString)
-                assert(cause.getMessage.contains(
-                  "unexpectedly still requires additional file-system listing"))
-                assert(cause.getMessage.contains("latestCommitVersion -> 3"))
-                assert(cause.getMessage.contains(
-                  s"maxDeltaVersionSeen -> ${missingVersions.head - 1}"))
-              } else {
-                val (condition, parameters) = if (strictVersionGap) {
-                  ("DELTA_MISSING_FILES_UNEXPECTED_VERSION", Map(
-                    "startVersion" -> missingVersions.head.toString,
-                    "earliestVersion" -> (missingVersions.last + 1).toString,
-                    "option" -> "failOnDataLoss"))
-                } else {
-                  ("DELTA_STREAMING_TRAILING_COMMIT_MISSING", Map(
-                    "expectedVersion" -> "3", "seenVersion" -> (missingVersions.head - 1).toString))
-                }
-                assert(cause.isInstanceOf[SparkThrowable], s"Expected $condition, got $cause")
-                checkError(cause.asInstanceOf[SparkThrowable], condition, "42K03", parameters)
-              }
-              assert(!batchCommitFile.exists())
-            } else {
-              assert(run(Trigger.Once()) == batchRows.intersect(visibleRows))
-              assert(batchCommitFile.exists() == batchRows.nonEmpty)
-            }
-
-            removed.foreach { file =>
-              Files.move(new File(savedFiles, file.getName).toPath, file.toPath)
-            }
-            val next = if (laterCommitExists) 50L else 40L
-            append(next)
-            val remaining = if (shouldFail) unread else unread.diff(batchRows)
-            assert(run(Trigger.AvailableNow()) == (remaining :+ next).sorted)
+        withTempDirs { (sourceDir, savedFiles, checkpointDir) =>
+          def append(ids: Long*): Unit = {
+            // One file per ID, so a three-file trigger ends inside the last commit.
+            ids.toDF("id").selectExpr("id", "id AS part").write.format(writeFormat)
+              .partitionBy("part").mode("append").save(sourceDir.getCanonicalPath)
           }
+          append(0)
+          val options = Map(DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> "3") ++
+            (if (failOnDataLoss) None else Some(DeltaOptions.FAIL_ON_DATA_LOSS_OPTION -> "false"))
+          val source = loadStreamWithOptions(sourceDir.getCanonicalPath, options).select("id")
+
+          def run(trigger: Trigger, failBeforeCommit: Boolean = false): Seq[Long] = {
+            val rows = new ConcurrentLinkedQueue[Long]()
+            val sinkFailure = "stop before committing the planned batch"
+            val query = source.writeStream.trigger(trigger)
+              .option("checkpointLocation", checkpointDir.getCanonicalPath)
+              .foreachBatch { (batch: DataFrame, _: Long) =>
+                batch.collect().foreach(row => rows.add(row.getLong(0)))
+                if (failBeforeCommit) throw new IllegalStateException(sinkFailure)
+              }.start()
+            try {
+              if (failBeforeCommit) {
+                val error = intercept[StreamingQueryException] {
+                  query.awaitTermination(streamingTimeout.toMillis)
+                }
+                assert(Utils.getRootCause(error).getMessage == sinkFailure)
+              } else {
+                assert(query.awaitTermination(streamingTimeout.toMillis))
+                assertReadsWithExpectedSource(query, name)
+              }
+              rows.iterator().asScala.toVector.sorted
+            } finally {
+              query.stop()
+            }
+          }
+
+          assert(run(Trigger.Once()) == Seq(0))
+          append(10)
+          append(20)
+          append(30, 31)
+          val unread = Seq(10L, 20L, 30L, 31L) ++ (if (laterCommitExists) Seq(40L) else Nil)
+          val visibleRows = unread.filterNot(id => missingVersions.contains((id / 10).toInt))
+          val batchRows = if (retryBatch) {
+            // Spark saves the end offset inside version 3 before the sink fails.
+            val rows = run(Trigger.AvailableNow(), failBeforeCommit = true)
+            assert(rows == Seq(10, 20, 30) || rows == Seq(10, 20, 31))
+            rows
+          } else if (laterCommitExists) {
+            unread
+          } else {
+            // The new batch can advance only through the surviving prefix.
+            visibleRows
+          }
+          assert(new File(checkpointDir, "offsets/1").exists() == retryBatch)
+          val batchCommitFile = new File(checkpointDir, "commits/1")
+          assert(!batchCommitFile.exists())
+
+          val log = DeltaLog.forTable(spark, sourceDir)
+          if (laterCommitExists) append(40)
+          val snapshot = log.update()
+          // A checkpoint at the successor keeps the latest snapshot readable across the gap.
+          // Without a successor, backfill so removing the tail leaves only the surviving prefix.
+          if (laterCommitExists) {
+            log.checkpoint(snapshot)
+          } else {
+            snapshot.ensureCommitFilesBackfilled(None)
+          }
+          val removed = missingVersions.flatMap { version =>
+            val json = new File(FileNames.unsafeDeltaFile(log.logPath, version).toUri)
+            // Keep a truncated table's latest checksum at or below its surviving head.
+            val crc = new File(FileNames.checksumFile(log.logPath, version).toUri)
+            if (crc.exists()) Seq(json, crc) else Seq(json)
+          }
+          removed.foreach { file =>
+            Files.move(file.toPath, new File(savedFiles, file.getName).toPath)
+          }
+
+          // Column mapping needs the pending batch's start snapshot to validate its schema.
+          val missingColumnMappingSnapshot = retryBatch && missingVersions.contains(1) &&
+            snapshot.metadata.columnMappingMode != NoMapping
+          val catalogGap = snapshot.isCatalogManaged && !laterCommitExists
+          val missingSavedEnd = retryBatch && missingVersions.contains(3)
+          val strictVersionGap = failOnDataLoss && laterCommitExists
+          val shouldFail =
+            missingColumnMappingSnapshot || catalogGap || missingSavedEnd || strictVersionGap
+          if (shouldFail) {
+            val error = try {
+              val rows = run(Trigger.Once())
+              fail(s"Expected the read to fail, got $rows of $batchRows, " +
+                s"checkpoint committed=${batchCommitFile.exists()}")
+            } catch {
+              case e: StreamingQueryException => e
+            }
+            val cause = error.getCause
+            if (missingColumnMappingSnapshot) {
+              checkError(cause.asInstanceOf[DeltaAnalysisException],
+                "DELTA_STREAMING_CHECK_COLUMN_MAPPING_NO_SNAPSHOT", "KD002",
+                Map("config" -> DeltaSQLConf
+                  .DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES.key))
+            } else if (catalogGap) {
+              // With no later commit, CCv2 reaches this guard unless column mapping already
+              // failed to load the pending batch's start snapshot.
+              // The catalog still reports version 3. SnapshotManagement throws only in test mode,
+              // before the source checks for data loss. Production logs the gap and continues.
+              assert(cause.getClass == classOf[IllegalStateException], cause.toString)
+              assert(cause.getMessage.contains(
+                "unexpectedly still requires additional file-system listing"))
+              assert(cause.getMessage.contains("latestCommitVersion -> 3"))
+              assert(cause.getMessage.contains(
+                s"maxDeltaVersionSeen -> ${missingVersions.head - 1}"))
+            } else {
+              val (condition, parameters) = if (strictVersionGap) {
+                ("DELTA_MISSING_FILES_UNEXPECTED_VERSION", Map(
+                  "startVersion" -> missingVersions.head.toString,
+                  "earliestVersion" -> (missingVersions.last + 1).toString,
+                  "option" -> "failOnDataLoss"))
+              } else {
+                ("DELTA_STREAMING_TRAILING_COMMIT_MISSING", Map(
+                  "expectedVersion" -> "3", "seenVersion" -> (missingVersions.head - 1).toString))
+              }
+              assert(cause.isInstanceOf[SparkThrowable], s"Expected $condition, got $cause")
+              checkError(cause.asInstanceOf[SparkThrowable], condition, "42K03", parameters)
+            }
+            assert(!batchCommitFile.exists())
+          } else {
+            assert(run(Trigger.Once()) == batchRows.intersect(visibleRows))
+            assert(batchCommitFile.exists() == batchRows.nonEmpty)
+          }
+
+          removed.foreach { file =>
+            Files.move(new File(savedFiles, file.getName).toPath, file.toPath)
+          }
+          val next = if (laterCommitExists) 50L else 40L
+          append(next)
+          val remaining = if (shouldFail) unread else unread.diff(batchRows)
+          assert(run(Trigger.AvailableNow()) == (remaining :+ next).sorted)
         }
       }
     }
