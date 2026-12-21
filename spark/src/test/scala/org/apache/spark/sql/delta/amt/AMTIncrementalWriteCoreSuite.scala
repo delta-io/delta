@@ -29,6 +29,7 @@ import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.delta.util.JsonUtils
 import org.apache.hadoop.fs.Path
 
+import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.types.{IntegerType, StructType}
 
@@ -37,6 +38,20 @@ import org.apache.spark.sql.types.{IntegerType, StructType}
  * assembly and replay correctness, and version bookkeeping.
  */
 class AMTIncrementalWriteCoreSuite extends AMTIncrementalWriteTestBase {
+
+  test("root location URI reuse preserves replay keys") {
+    val tableRoot = new Path("s3://bucket/table")
+    Seq("part-1.parquet", "a b.parquet", "a%20b.parquet", "a#b.parquet",
+      "s3://bucket/table/a%2520b.parquet", "/table/./part-1.parquet",
+      "/table/../part-1.parquet").foreach { location =>
+      val identity = AMTRootFileIdentity(
+        location, None
+      )
+      val file = new InternalRowBackedAddFile(InternalRow.empty, identity)
+      assert(file.toUniqueFileActionTuple(tableRoot, false).fileURI ===
+        SparkPath.fromPathString(location).toUri)
+    }
+  }
 
   private def writeUncommittedIncremental(
       deltaLog: DeltaLog, actions: Seq[Action]): AMTWriteResult = {

@@ -34,7 +34,6 @@ import org.apache.spark.sql.delta.util.{DeltaEncoder, FileNames}
 import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.internal.MDC
-import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.encoders.encoderFor
@@ -1039,7 +1038,7 @@ private[amt] final class InternalRowBackedAddFile(
       tableRoot: Path,
       useObjectIdentity: Boolean): UniqueFileActionTuple =
     UniqueFileActionTuple(
-      SparkPath.fromPathString(identity.location).toUri,
+      new Path(identity.location).toUri,
       identity.deletion_vector.map(DeletionVector.toDescriptor(_, tableRoot)
         .uniqueId(tableRoot, useObjectIdentity))
     )
