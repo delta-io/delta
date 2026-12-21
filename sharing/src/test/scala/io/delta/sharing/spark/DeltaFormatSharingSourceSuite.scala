@@ -534,6 +534,69 @@ class DeltaFormatSharingSourceSuite
     }
   }
 
+  // CDF streams check path access from DeltaSourceCDCSupport, a separate call site.
+  test("retained catalogManaged CDF stream reads through the synthetic coordinator") {
+    try {
+      withTempDirs { (inputDir, outputDir, checkpointDir) =>
+        val deltaTableName = "delta_table_retained_cm_cdf"
+        withTable(deltaTableName) {
+          sql(s"""CREATE TABLE $deltaTableName (c1 INT, c2 STRING) USING DELTA
+                 |TBLPROPERTIES (delta.enableChangeDataFeed = true)""".stripMargin)
+          sql(s"""INSERT INTO $deltaTableName VALUES (1, "a"), (2, "b")""") // version 1
+          sql(s"""UPDATE $deltaTableName SET c2 = "updated" WHERE c1 = 1""") // version 2
+          sql(s"""DELETE FROM $deltaTableName WHERE c1 = 2""") // version 3
+          sql(s"""INSERT INTO $deltaTableName VALUES (4, "d")""") // version 4
+          val sharedTableName = "shared_retained_cm_cdf"
+          withServedCatalogManagedProtocol {
+            prepareMockedClientMetadata(deltaTableName, sharedTableName)
+            prepareMockedClientAndFileSystemResult(
+              deltaTableName, sharedTableName, versionAsOf = Some(0L))
+            prepareMockedClientAndFileSystemResultForCdf(deltaTableName, sharedTableName, 1L)
+          }
+          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+          val tablePath = prepareProfileFile(inputDir).getCanonicalPath +
+            s"#share1.default.$sharedTableName"
+          val columns = Seq("c1", "c2", "_change_type", "_commit_version", "_commit_timestamp")
+          withSyntheticLogCoordinatorConf(spark, enabled = true) {
+            withConf((getDeltaSharingClassesSQLConf ++ Map[String, String](
+            )).toSeq: _*) {
+              val responses = trackGetCommitsResponses {
+                val q = spark.readStream
+                  .format("deltaSharing")
+                  .option("responseFormat", "delta")
+                  .option("readChangeFeed", "true")
+                  .option("startingVersion", "1")
+                  .option("maxFilesPerTrigger", "1")
+                  .load(tablePath)
+                  .select(columns.map(col): _*)
+                  .writeStream
+                  .format("delta")
+                  .option("checkpointLocation", checkpointDir.toString)
+                  .start(outputDir.toString)
+                try q.processAllAvailable() finally q.stop()
+                assert(q.recentProgress.count(_.numInputRows > 0) > 2,
+                  "The stream must read the versions across more than two microbatches.")
+              }
+              assert(responses.nonEmpty && responses.forall(_.commitsSize == 0L), responses)
+              assert(responses.map(_.latestTableVersion).max == 4L, responses)
+              val expected = spark.read
+                .format("delta")
+                .option("readChangeFeed", "true")
+                .option("startingVersion", "1")
+                .table(deltaTableName)
+                .select(columns.map(col): _*)
+              checkAnswer(
+                spark.read.format("delta").load(outputDir.getCanonicalPath)
+                  .select(columns.map(col): _*),
+                expected)
+            }
+          }
+        }
+      }
+    } finally cleanUpDeltaSharingBlocks()
+  }
+
   // The source reads the flag from the caller's session, so a dynamic read would see this change
   // and switch the layout for the next cleanup, dropping the retained protocol and metadata.
   test("DeltaFormatSharingSource CDF streaming: cleanup keeps its layout after the flag changes") {
