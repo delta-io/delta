@@ -2122,18 +2122,17 @@ class DeltaSharingDataSourceDeltaSuite extends DeltaSharingDataSourceDeltaSuiteB
     f
   }
 
-  private def withSyntheticPath(
-      protocol: Protocol = retainCatalogManaged(Protocol(1, 2)),
-      configuration: Map[String, String] = Map.empty)(f: Path => Unit): Unit = {
+  private def withSyntheticPath(f: Path => Unit): Unit = {
     val customTablePath = s"synthetic_cm_${UUID.randomUUID()}"
     val tablePath = DeltaSharingLogFileSystem.encode(customTablePath)
     DeltaSharingLogFileSystem.constructLocalDeltaLogAtVersionZero(
       lines = Seq(
-        DeltaSharingProtocol(protocol).json,
+        DeltaSharingProtocol(retainCatalogManaged(Protocol(1, 2))).json,
         DeltaSharingMetadata(deltaMetadata = Metadata(
-          schemaString = new StructType().add("c1", IntegerType).json,
-          configuration = configuration)).json),
+          schemaString = new StructType().add("c1", IntegerType).json)).json),
       customTablePath = customTablePath)
+    // The trust check reads the cluster Hadoop conf, which withConf cannot set.
+    DeltaSharingDataSource.setupFileSystem(spark.sqlContext)
     try {
       withSyntheticLogCoordinatorConf(spark, enabled = true) {
         withConf("fs.delta-sharing-log.impl" -> classOf[DeltaSharingLogFileSystem].getName) {
@@ -2148,7 +2147,7 @@ class DeltaSharingDataSourceDeltaSuite extends DeltaSharingDataSourceDeltaSuiteB
 
 
   test("synthetic coordinator cleanup preserves metadata in warm and cold snapshots") {
-    withSyntheticPath() { tablePath =>
+    withSyntheticPath { tablePath =>
       val log = DeltaLog.forTable(spark, tablePath)
       val initial = log.update()
       val metadata = initial.metadata.copy(schemaString = initial.schema.add("c2", StringType).json)
@@ -2194,7 +2193,7 @@ class DeltaSharingDataSourceDeltaSuite extends DeltaSharingDataSourceDeltaSuiteB
   for (write <- Seq("append", "overwrite", "streaming"); withRows <- Seq(true, false)) {
     test(s"synthetic catalogManaged logs reject $write writes with rows = $withRows") {
       import testImplicits._
-      withSyntheticPath() { tablePath =>
+      withSyntheticPath { tablePath =>
         val initial = DeltaLog.forTable(spark, tablePath).update()
         val logPath = initial.deltaLog.logPath
         val fs = logPath.getFileSystem(initial.deltaLog.newDeltaHadoopConf())

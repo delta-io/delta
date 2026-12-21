@@ -76,15 +76,30 @@ object DeltaSharingSyntheticLogCommitCoordinatorProvider extends Logging {
       hadoopConf: => Configuration): Option[CommitCoordinatorClient] = {
     if (isEnabled(sparkContext) && isSyntheticLogPath(path)) {
       val conf = hadoopConf
-      val clusterFileSystem = path.getFileSystem(sparkContext.hadoopConfiguration)
-      path.getFileSystem(conf) match {
-        case provider: DeltaSharingSyntheticLogCommitCoordinatorProvider
-            if isBuiltIn(clusterFileSystem) && isBuiltIn(provider) =>
-          provider.readOnlyCommitCoordinator(conf)
-        case _ => None
-      }
+      trustedProvider(sparkContext, path, conf).flatMap(_.readOnlyCommitCoordinator(conf))
     } else {
       None
+    }
+  }
+
+  /** Whether forPath would return a coordinator, without building one. */
+  def isTrustedSyntheticLogPath(
+      sparkContext: SparkContext,
+      path: Path,
+      hadoopConf: => Configuration): Boolean =
+    isEnabled(sparkContext) && isSyntheticLogPath(path) &&
+      trustedProvider(sparkContext, path, hadoopConf).nonEmpty
+
+  private def trustedProvider(
+      sparkContext: SparkContext,
+      path: Path,
+      conf: Configuration): Option[DeltaSharingSyntheticLogCommitCoordinatorProvider] = {
+    val clusterFileSystem = path.getFileSystem(sparkContext.hadoopConfiguration)
+    path.getFileSystem(conf) match {
+      case provider: DeltaSharingSyntheticLogCommitCoordinatorProvider
+          if isBuiltIn(clusterFileSystem) && isBuiltIn(provider) =>
+        Some(provider)
+      case _ => None
     }
   }
 }
