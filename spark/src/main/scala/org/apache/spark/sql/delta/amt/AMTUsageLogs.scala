@@ -45,6 +45,14 @@ object AMTUsageLogs {
    */
   val SNAPSHOT_DISCOVERY_RECONCILE = s"$PREFIX.snapshotDiscovery.reconcileCheckpointProvider"
 
+  /** Optional leaves are omitted because a binary payload exceeds the encoding limit. */
+  val LAST_CHECKPOINT_LEAVES_OMITTED_PAYLOAD_TOO_LARGE =
+    s"$PREFIX.lastCheckpoint.leavesOmitted.payloadTooLarge"
+
+  /** Optional leaves are discarded because a binary value is malformed. */
+  val LAST_CHECKPOINT_LEAVES_DISCARDED_MALFORMED_INPUT =
+    s"$PREFIX.lastCheckpoint.leavesDiscarded.malformedInput"
+
   /** Usage log emitted when a losing full AMT OPTIMIZE checkpoint is retried. */
   val CHECKPOINT_FULL_REGENERATE_RETRY = s"$PREFIX.checkpoint.fullRegenerateRetry"
 

@@ -23,7 +23,7 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 
 import com.databricks.spark.util.Log4jUsageLogger
-import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, DeltaTable, DeltaTableProvider, Snapshot}
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, DeltaTable, DeltaTableProvider, Snapshot}
 import org.apache.spark.sql.delta.DeltaTestUtils.countSparkJobs
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, ContentRoot, LastManifestCommit}
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
@@ -124,11 +124,15 @@ class AMTSnapshotDiscoverySuite
     }
   }
 
+  private def devLeafPackingConfs: Seq[(String, String)] =
+    leafPackingConfs :+ (DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true")
+
   test("[cold init] root prefetch handles cache metadata combinations") {
-    withSQLConf(leafPackingConfs: _*) {
+    withSQLConf(devLeafPackingConfs: _*) {
       val name = "amt_cold_root_prefetch_metadata"
       withTable(name) {
-        createAMTTable(name, checkpointInterval = Int.MaxValue)
+        createAMTTable(name, checkpointInterval = Int.MaxValue,
+          amtFeature = AdaptiveMetadataTableFeature)
         appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles)
         val deltaLog = deltaLogForName(name)
         commitCheckpoint(deltaLog, incremental = false)

@@ -24,6 +24,8 @@ import scala.util.control.NonFatal
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.sources.DeltaSQLConf.AMTBinaryJsonCompressionPolicy
 import org.apache.spark.sql.delta.util.Codec.Base85Codec
+import com.fasterxml.jackson.core.{JsonGenerator, JsonParser, JsonToken}
+import com.fasterxml.jackson.databind.{DeserializationContext, JsonDeserializer, JsonMappingException, JsonSerializer, SerializerProvider}
 import com.github.luben.zstd.Zstd
 
 import org.apache.spark.sql.SparkSession
@@ -39,13 +41,20 @@ import org.apache.spark.sql.SparkSession
  *
  * See [[ConstantsForFormatVersion1]] for the version 1 envelope.
  */
-private[delta] object AMTBinaryJsonCodec {
+object AMTBinaryJsonCodec {
 
-  /** Update this when adding support for a new envelope format version. */
   val MAX_SUPPORTED_FORMAT_VERSION = 1
 
-  /** Disables compression when serialization has no SparkSession. */
-  val DEFAULT_COMPRESSION_POLICY: String = AMTBinaryJsonCompressionPolicy.DISABLED
+  case class EncodeOptions(formatVersion: Int, compressionPolicy: String) {
+    require(formatVersion >= 1 && formatVersion <= MAX_SUPPORTED_FORMAT_VERSION,
+      s"Unsupported AMT binary JSON format version: $formatVersion")
+  }
+
+  def encodeOptions(spark: SparkSession): EncodeOptions = {
+    EncodeOptions(
+      formatVersion = spark.conf.get(DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION),
+      compressionPolicy = spark.conf.get(DeltaSQLConf.AMT_BINARY_JSON_COMPRESSION_POLICY))
+  }
 
   /** A payload exceeds its signed length header's capacity under the configured policy. */
   case class PayloadTooLarge(storedLength: Int, maxStoredLength: Int)
@@ -56,23 +65,15 @@ private[delta] object AMTBinaryJsonCodec {
   case class MalformedInput(reason: String) extends DecodeError
 
   /**
-   * Encodes original bytes using the session's format version and compression policy.
+   * Encodes original bytes using the write-option's format version and compression policy.
    *
    * @return the versioned string, or a [[PayloadTooLarge]] signaling an encoding failure due to
    *         payload size limits according to the session's configured format.
    */
-  def encode(spark: SparkSession, originalBytes: Array[Byte]): Either[PayloadTooLarge, String] = {
-    encode(
-      originalBytes,
-      formatVersion = spark.conf.get(DeltaSQLConf.AMT_BINARY_JSON_FORMAT_VERSION),
-      compressionPolicy = spark.conf.get(DeltaSQLConf.AMT_BINARY_JSON_COMPRESSION_POLICY))
-  }
-
-  /** Encodes without a session, defaulting to the latest format with compression disabled. */
   def encode(
-      originalBytes: Array[Byte],
-      formatVersion: Int = MAX_SUPPORTED_FORMAT_VERSION,
-      compressionPolicy: String = DEFAULT_COMPRESSION_POLICY): Either[PayloadTooLarge, String] = {
+      options: EncodeOptions,
+      originalBytes: Array[Byte]): Either[PayloadTooLarge, String] = {
+    val EncodeOptions(formatVersion, compressionPolicy) = options
     require(AMTBinaryJsonCompressionPolicy.VALUES.contains(compressionPolicy),
       s"Unsupported AMT binary JSON compression policy: $compressionPolicy")
     val prefix = versionPrefix(formatVersion)
@@ -82,6 +83,12 @@ private[delta] object AMTBinaryJsonCodec {
         throw new IllegalArgumentException(s"Unsupported AMT binary JSON format version: $version")
     }
     encodedEnvelope.map(prefix + _)
+  }
+
+  private[amt] def encode(
+      spark: SparkSession,
+      originalBytes: Array[Byte]): Either[PayloadTooLarge, String] = {
+    encode(encodeOptions(spark), originalBytes)
   }
 
   private def versionPrefix(formatVersion: Int): String = s"$formatVersion:"
@@ -100,7 +107,7 @@ private[delta] object AMTBinaryJsonCodec {
    * Raw and compressed payloads can contain at most 32767 stored bytes. A length of -32768
    * is invalid. The text prefix is outside the envelope and does not affect padding.
    */
-  private[amt] object ConstantsForFormatVersion1 {
+  private[delta] object ConstantsForFormatVersion1 {
     val VERSION_PREFIX = versionPrefix(1)
     val PAYLOAD_LENGTH_HEADER_SIZE = java.lang.Short.BYTES // 2 bytes
     val MAX_PAYLOAD_BYTES = Short.MaxValue.toInt
@@ -253,6 +260,53 @@ private[delta] object AMTBinaryJsonCodec {
         "ZSTD output length differs from Frame Content Size"
       )
       originalBytes
+    }
+  }
+
+  /** Reports a binary value that exceeds the envelope's stored-payload limit to Jackson callers. */
+  class PayloadTooLargeException(gen: JsonGenerator, error: PayloadTooLarge)
+    extends JsonMappingException(gen,
+      s"AMT binary payload has ${error.storedLength} stored bytes, exceeding " +
+        s"the maximum of ${error.maxStoredLength}")
+
+  /** Reports an invalid binary JSON value to Jackson callers. */
+  class MalformedInputException(p: JsonParser, reason: String)
+    extends JsonMappingException(p, s"Invalid AMT binary JSON value: $reason")
+
+  /** Restricts binary fallback to the optional leaves, preserving failures in other fields. */
+  def isAMTLeavesError(error: JsonMappingException): Boolean = {
+    val path = error.getPath
+    path.size() >= 2 &&
+      path.get(0).getFieldName == "amtCheckpoint" &&
+      path.get(1).getFieldName == "leaves"
+  }
+
+  /** Uses the caller's settings for all binary fields in this checkpoint write. */
+  class Serializer extends JsonSerializer[Array[Byte]] {
+    override def serialize(
+        originalBytes: Array[Byte],
+        gen: JsonGenerator,
+        provider: SerializerProvider): Unit = {
+      val options = provider.getAttribute(classOf[EncodeOptions]).asInstanceOf[EncodeOptions]
+      require(options != null, "AMT binary JSON serialization requires EncodeOptions")
+      encode(options, originalBytes) match {
+        case Right(encodedStr) => gen.writeString(encodedStr)
+        case Left(error) => throw new PayloadTooLargeException(gen, error)
+      }
+    }
+  }
+
+  /** Jackson deserializer for a binary field using this codec's envelope. */
+  class Deserializer extends JsonDeserializer[Array[Byte]] {
+    /** Decodes one binary field using its version prefix, independently of writer settings. */
+    override def deserialize(p: JsonParser, ctxt: DeserializationContext): Array[Byte] = {
+      if (!p.hasToken(JsonToken.VALUE_STRING)) {
+        throw new MalformedInputException(p, "Expected a Z85 string")
+      }
+      decode(p.getText) match {
+        case Right(originalBytes) => originalBytes
+        case Left(MalformedInput(reason)) => throw new MalformedInputException(p, reason)
+      }
     }
   }
 }

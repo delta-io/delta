@@ -23,7 +23,7 @@ import scala.util.Random
 
 import org.apache.spark.sql.delta.amt.AMTBinaryJsonCodec.{
   encodedLength,
-  DEFAULT_COMPRESSION_POLICY,
+  EncodeOptions,
   MalformedInput,
   MAX_SUPPORTED_FORMAT_VERSION,
   PayloadTooLarge
@@ -139,34 +139,35 @@ class AMTBinaryJsonCodecFormatVersion1Suite extends QueryTest with SharedSparkSe
     framedBytes
   }
 
-  test("session-free encoding defaults to raw bytes in the latest supported format") {
+  test("encode options retain the session settings from the start of the write") {
     val originalBytes = new Array[Byte](1024)
-    assert(MAX_SUPPORTED_FORMAT_VERSION == 1)
-    assert(DEFAULT_COMPRESSION_POLICY == DISABLED)
+    val options = withSQLConf(compressionPolicy -> DISABLED) {
+      AMTBinaryJsonCodec.encodeOptions(spark)
+    }
     withSQLConf(compressionPolicy -> IF_BENEFICIAL) {
-      val encodedStr = AMTBinaryJsonCodec.encode(originalBytes).toOption.get
+      val encodedStr = AMTBinaryJsonCodec.encode(options, originalBytes).toOption.get
       assert(encodedStr == envelope(originalBytes.length, originalBytes))
       assertDecoded(encodedStr, originalBytes)
       assert(AMTBinaryJsonCodec.encode(spark, originalBytes).toOption.get != encodedStr)
     }
   }
 
-  test("session-free encoding honors explicit settings and rejects unsupported ones") {
+  test("encoding honors explicit encode options and rejects unsupported ones") {
     val originalBytes = new Array[Byte](1024)
     for (policy <- VALUES) {
-      val encodedStr = AMTBinaryJsonCodec.encode(
-        originalBytes, formatVersion = 1, compressionPolicy = policy).toOption.get
+      val options = EncodeOptions(formatVersion = 1, compressionPolicy = policy)
+      val encodedStr = AMTBinaryJsonCodec.encode(options, originalBytes).toOption.get
       val decodedBytes = decodeEnvelope(encodedStr)
       assert((ByteBuffer.wrap(decodedBytes).getShort() < 0) == (policy == IF_BENEFICIAL))
       assertDecoded(encodedStr, originalBytes)
     }
     for (version <- Seq(0, MAX_SUPPORTED_FORMAT_VERSION + 1)) {
       intercept[IllegalArgumentException] {
-        AMTBinaryJsonCodec.encode(originalBytes, formatVersion = version)
+        EncodeOptions(version, DISABLED)
       }
     }
     intercept[IllegalArgumentException] {
-      AMTBinaryJsonCodec.encode(originalBytes, compressionPolicy = "unsupported")
+      AMTBinaryJsonCodec.encode(EncodeOptions(1, "unsupported"), originalBytes)
     }
   }
 
