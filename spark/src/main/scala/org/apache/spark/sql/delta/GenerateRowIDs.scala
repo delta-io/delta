@@ -66,12 +66,15 @@ object GenerateRowIDs extends Rule[LogicalPlan] {
             scan @ LogicalRelationWithTable(baseRelation: HadoopFsRelation, _), fileFormat)
         if node.resolved &&
           usesRowTrackingFields(scan) &&
-          !fileFormat.nullableRowTrackingGeneratedFields =>
+          !fileFormat.isGenerateRowIDsApplied =>
       // While Row IDs and commit versions are non-nullable, we'll use the Row ID & commit
       // version attributes to read the materialized values from now on, which can be null. We make
-      // the materialized Row ID & commit version attributes nullable in the scan here, which also
-      // guards against re-applying this rule to an already-wrapped scan.
-      val newFileFormat = fileFormat.copy(nullableRowTrackingGeneratedFields = true)
+      // the materialized Row ID & commit version attributes nullable in the scan here, and mark
+      // the file format explicitly so this rule is not re-applied to an already-wrapped scan even
+      // when `nullableRowTrackingGeneratedFields` was already set before optimization.
+      val newFileFormat = fileFormat.copy(
+        nullableRowTrackingGeneratedFields = true,
+        isGenerateRowIDsApplied = true)
       val newBaseRelation = baseRelation.copy(fileFormat = newFileFormat)(baseRelation.sparkSession)
 
       // Update the scan's `_metadata` output with any required fields that may have been pruned

@@ -16,7 +16,14 @@
 
 package org.apache.spark.sql.delta.rowid
 
-import org.apache.spark.sql.delta.{GenerateRowIDs, RowCommitVersion, RowId}
+import org.apache.spark.sql.delta.{
+  DataFrameUtils,
+  DeltaParquetFileFormat,
+  DeltaTableUtils,
+  GenerateRowIDs,
+  RowCommitVersion,
+  RowId
+}
 import org.apache.spark.sql.delta.DeltaTestUtils.BOOLEAN_DOMAIN
 
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
@@ -24,7 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, LogicalPlanIntegrity, Project}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
-import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.storage.StorageLevel
@@ -242,6 +249,73 @@ class GenerateRowIDsSuite extends QueryTest with RowIdTestUtils with AdaptiveSpa
     assert(once.output.map(_.exprId) === analyzed.output.map(_.exprId))
     assert(LogicalPlanIntegrity.validateOptimizedPlan(analyzed, once, lightweight = false).isEmpty)
     assert(twice === once)
+  }
+
+  for (nullableConstantFields <- BOOLEAN_DOMAIN) {
+    test("GenerateRowIDs rewrites scan when nullableRowTrackingGeneratedFields is already true " +
+        s"(nullableConstantFields=$nullableConstantFields)") {
+      val basePlan = spark.read.table(testTable).queryExecution.analyzed
+      val preNullablePlan = DeltaTableUtils.transformFileFormat(basePlan) {
+        case format =>
+          format.copy(
+            nullableRowTrackingConstantFields = nullableConstantFields,
+            nullableRowTrackingGeneratedFields = true)
+      }
+      val rowIdDf = DataFrameUtils.ofRows(spark, preNullablePlan)
+        .select("id", RowId.QUALIFIED_COLUMN_NAME)
+
+      val analyzed = rowIdDf.queryExecution.analyzed
+      val once = GenerateRowIDs.apply(analyzed)
+      val twice = GenerateRowIDs.apply(once)
+
+      assert(once !== analyzed)
+      assert(once.output.map(_.exprId) === analyzed.output.map(_.exprId))
+      assert(
+        LogicalPlanIntegrity.validateOptimizedPlan(analyzed, once, lightweight = false).isEmpty)
+      assert(twice === once)
+
+      val innerScan = once.collectFirst { case lr: LogicalRelation => lr }.get
+      val innerFormat =
+        innerScan.relation.asInstanceOf[HadoopFsRelation].fileFormat
+          .asInstanceOf[DeltaParquetFileFormat]
+      assert(innerFormat.nullableRowTrackingGeneratedFields)
+      assert(innerFormat.nullableRowTrackingConstantFields === nullableConstantFields)
+      assert(innerFormat.isGenerateRowIDsApplied)
+
+      // Plan copies via LogicalRelation.newInstance() preserve the marker so the rule remains
+      // idempotent after relation deduplication or plan cloning.
+      val copiedScan = innerScan.newInstance()
+      assert(GenerateRowIDs.apply(copiedScan) === copiedScan)
+
+      rowIdDf.queryExecution.optimizedPlan match {
+        case Project(Seq(_, rowIdExpr), lr: LogicalRelation) =>
+          checkRowIdExpr(rowIdExpr)
+          checkMetadataFieldsPresent(lr.output, Seq("row_index", "row_id", "base_row_id"))
+        case other =>
+          fail(s"Unexpected optimized plan: $other")
+      }
+      assert(GenerateRowIDs.apply(rowIdDf.queryExecution.optimizedPlan) ===
+        rowIdDf.queryExecution.optimizedPlan)
+
+      val rowCommitVersionDf = DataFrameUtils.ofRows(spark, preNullablePlan)
+        .select("id", RowCommitVersion.QUALIFIED_COLUMN_NAME)
+      rowCommitVersionDf.queryExecution.optimizedPlan match {
+        case Project(Seq(_, rowCommitVersionExpr), lr: LogicalRelation) =>
+          checkRowCommitVersionExpr(rowCommitVersionExpr)
+          checkMetadataFieldsPresent(
+            lr.output, Seq("default_row_commit_version", "row_commit_version"))
+        case other =>
+          fail(s"Unexpected optimized plan: $other")
+      }
+      assert(GenerateRowIDs.apply(rowCommitVersionDf.queryExecution.optimizedPlan) ===
+        rowCommitVersionDf.queryExecution.optimizedPlan)
+
+      val bothDf = DataFrameUtils.ofRows(spark, preNullablePlan)
+        .select("id", RowId.QUALIFIED_COLUMN_NAME, RowCommitVersion.QUALIFIED_COLUMN_NAME)
+      assert(GenerateRowIDs.apply(bothDf.queryExecution.optimizedPlan) ===
+        bothDf.queryExecution.optimizedPlan)
+      checkAnswer(bothDf, (0L until 20L).map(i => Row(i, i, 0L)))
+    }
   }
 
   for (nestedSchemaPruning <- BOOLEAN_DOMAIN) {

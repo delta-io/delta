@@ -237,6 +237,31 @@ class DeltaParquetFileFormatSuite extends DeltaParquetFileFormatSuiteBase {
       assert(fmtTrue != fmtFalse1)
     }
   }
+
+  test("equals compares isGenerateRowIDsApplied") {
+    withTempDir { tempDir =>
+      spark.range(5).write.format("delta").save(tempDir.getAbsolutePath)
+      val snapshot = DeltaLog.forTable(spark, tempDir).update()
+      val fmtUnwrapped = DeltaParquetFileFormat(
+        snapshot.protocol,
+        snapshot.metadata,
+        nullableRowTrackingGeneratedFields = true,
+        isGenerateRowIDsApplied = false)
+      val fmtWrapped1 = DeltaParquetFileFormat(
+        snapshot.protocol,
+        snapshot.metadata,
+        nullableRowTrackingGeneratedFields = true,
+        isGenerateRowIDsApplied = true)
+      val fmtWrapped2 = DeltaParquetFileFormat(
+        snapshot.protocol,
+        snapshot.metadata,
+        nullableRowTrackingGeneratedFields = true,
+        isGenerateRowIDsApplied = true)
+      assert(fmtWrapped1 == fmtWrapped2)
+      assert(fmtUnwrapped != fmtWrapped1)
+      assert(fmtWrapped1 != fmtUnwrapped)
+    }
+  }
 }
 
 class DeltaParquetFileFormatWithPredicatePushdownSuite extends DeltaParquetFileFormatSuiteBase {
