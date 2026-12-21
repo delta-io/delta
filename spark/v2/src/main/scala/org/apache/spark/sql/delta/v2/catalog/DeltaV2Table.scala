@@ -43,8 +43,10 @@ import org.apache.spark.sql.delta.{
   Snapshot,
   TransactionExecutionObserver
 }
+import org.apache.spark.sql.delta.SnapshotManagement
 import org.apache.spark.sql.delta.catalog.DeltaV2TableMarker
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.sources.PersistedMetadata
 import org.apache.spark.sql.delta.util.DeltaFileSystemOptions
 import org.apache.spark.sql.delta.v2.exception.{
@@ -112,6 +114,7 @@ import org.apache.spark.sql.connector.write.{
 import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.types.{DataType, DataTypes, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.util.SystemClock
 
 /** DataSource V2 Table implementation for Delta Lake using the Delta Kernel API. */
 /**
@@ -173,8 +176,11 @@ class DeltaV2Table private (
     if (timeTravelVersion.isDefined) {
       loadSnapshotAtCheckedVersion(tableManager, timeTravelVersion.get)
     } else {
+      // As in V1 DeltaTableV2.initialSnapshot, which calls
+      // deltaLog.update(stalenessAcceptable = true) for a latest read, table resolution may use a
+      // cached latest snapshot within the staleness limit. Time travel never accepts staleness.
       val loadLatestSnapshot: Supplier[Snapshot] =
-        () => tableManager.loadLatestSnapshot(queryContext)
+        () => tableManager.loadLatestSnapshot(queryContext, stalenessAcceptable = true)
       recordFrameProfileValue("snapshot.loadLatest", loadLatestSnapshot)
     }
   } catch {
@@ -198,10 +204,11 @@ class DeltaV2Table private (
 
   private val isCDCRead = CDCReader.isCDCRead(new CaseInsensitiveStringMap(options))
   // True when this table is pinned to a time travel version.
-  private val isTimeTravel = timeTravelVersion.isDefined
+  private[delta] val isTimeTravel = timeTravelVersion.isDefined
 
-  // Joins this table to a DSv2 Spark transaction. It ensures there is a single table instance per
-  // identifier for that transaction, records its scans/predicates and stages its actions.
+  // Joins this table to a DSv2 Spark transaction, records its scans/predicates and stages its
+  // actions. The transaction catalog shares one pinned instance per composite ID (table ID and
+  // qualified path).
   //
   // It is always initialized. It maintains transactional state for write targets and read-only
   // source tables. The underlying optimistic transaction is opened only when committing a write.
@@ -488,6 +495,7 @@ class DeltaV2Table private (
 
   /**
    * Validates that {@code version} exists in the Delta log, then loads the snapshot pinned to it.
+   * Like V1, rejects a version beyond the deleted-file retention of the table.
    */
   private def loadSnapshotAtCheckedVersion(
       manager: DeltaV2TableManager,
@@ -496,7 +504,37 @@ class DeltaV2Table private (
     val allowOutOfRange = false
     manager.checkVersionExists(version, mustBeRecreatable, allowOutOfRange, queryContext)
     val loadSnapshot: Supplier[Snapshot] = () => manager.loadSnapshotAt(version, queryContext)
-    recordFrameProfileValue("snapshot.loadAtVersion", loadSnapshot)
+    val snapshot = recordFrameProfileValue("snapshot.loadAtVersion", loadSnapshot)
+    enforceTimeTravelWithinDeletedFileRetention(manager, snapshot)
+    snapshot
+  }
+
+  /**
+   * Applies the V1 deleted-file retention check to a time travel snapshot.
+   *
+   * <p>V1 skips the check only for internal time travel specs with `enforceRetention = false`.
+   * No such spec reaches this table, so every V2 time travel enforces it, like V1 SQL reads.
+   */
+  private def enforceTimeTravelWithinDeletedFileRetention(
+      manager: DeltaV2TableManager,
+      targetSnapshot: Snapshot): Unit = {
+    // When the conf is off, do not load the latest snapshot below.
+    if (!spark.sessionState.conf.getConf(
+        DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION)) {
+      return
+    }
+    // Like V1's DeltaLog.update in checkVersionExists, load a fresh latest snapshot (the default,
+    // so the stalenessLimit conf does not apply). A stale latest could equal the target and skip
+    // the check as "time travel to latest", or carry an outdated retention duration.
+    val latestSnapshot = manager.loadLatestSnapshot(queryContext)
+    SnapshotManagement.enforceTimeTravelWithinDeletedFileRetentionDuration(
+      spark,
+      targetSnapshot.logPath,
+      // V2 has no DeltaLog clock to inject. Tests set commit timestamps instead of the clock.
+      new SystemClock,
+      loggingProvider = latestSnapshot,
+      targetSnapshot = targetSnapshot,
+      latestSnapshot = latestSnapshot)
   }
 
 
@@ -565,11 +603,7 @@ class DeltaV2Table private (
       Objects.equals(tablePath, that.tablePath) &&
       Objects.equals(options, that.options) &&
       Objects.equals(catalogTableValue, that.catalogTableValue) &&
-      Objects.equals(
-        initialSnapshotValue.dataPath.toString, that.initialSnapshotValue.dataPath.toString) &&
-      initialSnapshotValue.version == that.initialSnapshotValue.version &&
-      Objects.equals(
-        initialSnapshotValue.metadata.getId, that.initialSnapshotValue.metadata.getId)
+      DeltaV2Snapshot.sameTableVersion(initialSnapshotValue, that.initialSnapshotValue)
   }
 
   override def hashCode(): Int =

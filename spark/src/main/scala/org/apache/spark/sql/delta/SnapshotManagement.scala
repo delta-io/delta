@@ -30,10 +30,11 @@ import scala.util.control.NonFatal
 // scalastyle:off import.ordering.noEmptyLine
 import com.databricks.spark.util.TagDefinitions.TAG_ASYNC
 import org.apache.spark.sql.delta.actions.{Checkpoint, Metadata}
-import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTUsageLogs, AMTUtils, UninitializedAMTCheckpointProvider}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCheckpointProviderBase, AMTUsageLogs, AMTUtils, UninitializedAMTCheckpointProvider}
 import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CoordinatedCommitsUsageLogs, CoordinatedCommitsUtils, TableCommitCoordinatorClient}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.metering.DeltaLoggingProvider
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 import org.apache.spark.sql.delta.util.FileNames._
@@ -48,6 +49,7 @@ import org.apache.spark.internal.MDC
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.util.Clock
 import org.apache.spark.util.ThreadUtils
 
 /**
@@ -830,18 +832,23 @@ trait SnapshotManagement { self: DeltaLog =>
         segment, checksumOpt, shouldReconcileAMTCheckpointProvider)
       val checksumOptAfterRead = checksumOpt.orElse(
         readChecksum(segment.version, lastSeenChecksumFileStatusOpt))
-      val finalLogSegment = if (shouldReconcileAMTCheckpointProvider) {
+      val (finalLogSegment, reconcileEventDataOpt) = if (shouldReconcileAMTCheckpointProvider) {
         reconcileAMTCheckpointProvider(segment, checksumOptAfterRead, lastCommitInfoFutureOpt)
       } else {
-        segment
+        (segment, None)
       }
-      new Snapshot(
+      val snapshot = new Snapshot(
         path = logPath,
         version = segment.version,
         logSegment = finalLogSegment,
         deltaLog = this,
         checksumOpt = checksumOptAfterRead
       )
+      // Tag with the new snapshot's table id: cold init has not installed a snapshot yet.
+      reconcileEventDataOpt.foreach { data =>
+        recordDeltaEvent(snapshot, opType = AMTUsageLogs.SNAPSHOT_DISCOVERY_RECONCILE, data = data)
+      }
+      snapshot
     }
   }
 
@@ -986,8 +993,11 @@ trait SnapshotManagement { self: DeltaLog =>
       val segment = SnapshotManagement.appendCommitToLogSegment(
         preCommitLogSegment, commit.getFileStatus, committedVersion)
       // The AMT manifest tree is authoritative for state up to its checkpoint version, so install
-      // the provider and trim the segment's deltas to versions after it.
+      // the provider and trim the segment's deltas to versions after it. Only a downgrade writes a
+      // checkpoint newer than the last tree, for example a barrier checkpoint that this commit
+      // rebased across; readers start from that checkpoint, so keep it.
       amtCheckpointProviderForPostCommitSnapshot
+        .filter(_.version >= segment.checkpointProvider.version)
         .map(trimLogSegmentToAMTCheckpoint(segment, _)).getOrElse(segment)
     } else {
       val latestCheckpointProvider =
@@ -1320,21 +1330,13 @@ trait SnapshotManagement { self: DeltaLog =>
       catalogTableOpt,
       isAsync
     )
-    // Identify whether the snapshot was created using a "stale" commit-coordinator. If yes, we need
-    // to again invoke [[updateSnapshot]] so that we could get the latest commits from the updated
-    // commit-coordinator client. We need to do it only once as the delta spec mandates the commit
-    // which changes the commit-coordinator to be backfilled.
-    val usedStaleCommitCoordinator =
-      newSnapshot.tableCommitCoordinatorClientOpt.exists { newStore =>
-        initialTableCommitCoordinatorClient.forall(!_.semanticsEquals(newStore))
-      }
     // If the snapshot is catalog managed and if this call site is invoked from initial snapshot
     // creation, we can only identify that this is CatalogManaged table after reading it from
     // filesystem. In this case, now we know that this is CatalogManaged table, do another read to
     // get the commits from the catalog's commit-coordinator.
     val needToReadSnapshotUsingCatalogCommitCoordinator =
       newSnapshot.isCatalogManaged && initialTableCommitCoordinatorClient.isEmpty
-    if (usedStaleCommitCoordinator || needToReadSnapshotUsingCatalogCommitCoordinator) {
+    if (needToReadSnapshotUsingCatalogCommitCoordinator) {
       val commitCoordinatorOpt =
         populateCommitCoordinator(spark, catalogTableOpt, newSnapshot)
       val segmentOpt = createLogSegment(
@@ -1773,46 +1775,15 @@ trait SnapshotManagement { self: DeltaLog =>
       checksumOpt = checksumOpt)
 
     if (enforceTimeTravelWithinDeletedFileRetention) {
-      enforceTimeTravelWithinDeletedFileRetentionDuration(ret, currentSnapshot)
+      SnapshotManagement.enforceTimeTravelWithinDeletedFileRetentionDuration(
+        SparkSession.active,
+        logPath,
+        clock,
+        loggingProvider = this,
+        targetSnapshot = ret,
+        latestSnapshot = currentSnapshot)
     }
     ret
-  }
-
-  private def enforceTimeTravelWithinDeletedFileRetentionDuration(
-    targetSnapshot: Snapshot, latestSnapshot: Snapshot): Unit = {
-    if (!SparkSession.active.sessionState.conf.getConf(
-      DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION)) {
-      return
-    }
-
-    // Skip enforcement for delta-sharing tables since they create a faked delta-log
-    // where the version timestamp may be set to 0.
-    val deltasharingLogFileSystemSchema =
-      // Cannot import io.delta.sharing.spark.DeltaSharingLogFileSystemConstants.SCHEME
-      // in the current (spark) module since sharing depends on spark; falling back to
-      // string comparison.
-      "delta-sharing-log"
-    if (logPath.toUri.getScheme == deltasharingLogFileSystemSchema) {
-      return
-    }
-
-    // Time travel to the latest version is always allowed
-    if (targetSnapshot.version == latestSnapshot.version) return
-
-    val deletedFileRetentionDuration = DeltaLog.tombstoneRetentionMillis(latestSnapshot.metadata)
-    val currentTime = clock.getTimeMillis()
-    if (targetSnapshot.timestamp < (currentTime - deletedFileRetentionDuration)) {
-      recordDeltaEvent(this, s"delta.timeTravel.fail", data = Map(
-        // Log the cached version of the table on the cluster
-        "latestVersion" -> latestSnapshot.version,
-        "queriedVersion" -> targetSnapshot.version,
-        "currentTimestamp" -> currentTime,
-        "targetSnapshotTimestamp" -> targetSnapshot.timestamp,
-        "deletedFileRetentionDuration" -> deletedFileRetentionDuration
-      ))
-      throw DeltaErrors.timeTravelBeyondDeletedFileRetentionDurationException(
-        deletedFileRetentionDuration.millis.toHours.toString)
-    }
   }
 
   // Populate commit coordinator using catalogOpt if the snapshot is catalog managed.
@@ -1828,7 +1799,7 @@ trait SnapshotManagement { self: DeltaLog =>
         snapshot
       )
     } else {
-      snapshot.tableCommitCoordinatorClientOpt
+      None
     }
   }
 
@@ -1858,6 +1829,63 @@ object SnapshotManagement extends DeltaLogging {
       .getConf(DeltaSQLConf.COORDINATED_COMMITS_GET_COMMITS_THREAD_POOL_SIZE)
     val tpe = ThreadUtils.newDaemonCachedThreadPool("commit-coordinator-get-commits", numThreads)
     new DeltaThreadPool(tpe)
+  }
+
+  /**
+   * Blocks time travel to a version that is older than the table's
+   * `delta.deletedFileRetentionDuration`, because VACUUM can delete the data files of such a
+   * version. Does nothing when
+   * [[DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION]] is off.
+   *
+   * The V1 [[DeltaLog]] time travel path and the DSv2 connector share this check, so both
+   * connectors accept and reject the same versions with the same error.
+   *
+   * @param logPath the `_delta_log` path of the table. Delta Sharing paths are exempt.
+   * @param clock supplies the current time.
+   * @param loggingProvider supplies the tags of the failure event, such as the table id and path.
+   * @param targetSnapshot the snapshot of the requested version.
+   * @param latestSnapshot the latest known snapshot. It supplies the retention duration.
+   */
+  private[delta] def enforceTimeTravelWithinDeletedFileRetentionDuration(
+      spark: SparkSession,
+      logPath: Path,
+      clock: Clock,
+      loggingProvider: DeltaLoggingProvider,
+      targetSnapshot: Snapshot,
+      latestSnapshot: Snapshot): Unit = {
+    if (!spark.sessionState.conf.getConf(
+      DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION)) {
+      return
+    }
+
+    // Skip enforcement for delta-sharing tables since they create a faked delta-log
+    // where the version timestamp may be set to 0.
+    val deltasharingLogFileSystemSchema =
+      // Cannot import io.delta.sharing.spark.DeltaSharingLogFileSystemConstants.SCHEME
+      // in the current (spark) module since sharing depends on spark; falling back to
+      // string comparison.
+      "delta-sharing-log"
+    if (logPath.toUri.getScheme == deltasharingLogFileSystemSchema) {
+      return
+    }
+
+    // Time travel to the latest version is always allowed
+    if (targetSnapshot.version == latestSnapshot.version) return
+
+    val deletedFileRetentionDuration = DeltaLog.tombstoneRetentionMillis(latestSnapshot.metadata)
+    val currentTime = clock.getTimeMillis()
+    if (targetSnapshot.timestamp < (currentTime - deletedFileRetentionDuration)) {
+      recordDeltaEvent(loggingProvider, s"delta.timeTravel.fail", data = Map(
+        // Log the cached version of the table on the cluster
+        "latestVersion" -> latestSnapshot.version,
+        "queriedVersion" -> targetSnapshot.version,
+        "currentTimestamp" -> currentTime,
+        "targetSnapshotTimestamp" -> targetSnapshot.timestamp,
+        "deletedFileRetentionDuration" -> deletedFileRetentionDuration
+      ))
+      throw DeltaErrors.timeTravelBeyondDeletedFileRetentionDurationException(
+        deletedFileRetentionDuration.millis.toHours.toString)
+    }
   }
 
   /**
@@ -2118,7 +2146,11 @@ case class LogSegment(
               s"${nonCompactedDeltas.map(_.getPath.getName)}.")
         }
         val actualVersions = nonCompactedDeltas.map(deltaVersion).toList
-        val expectedVersions = ((checkpointProvider.version + 1) to version).toList
+        val expectedStartVersion = (checkpointProvider match {
+          case amt: AMTCheckpointProviderBase => amt.checkpointAction.contentRoot.version
+          case other => other.version
+        }) + 1
+        val expectedVersions = (expectedStartVersion to version).toList
         if (actualVersions != expectedVersions) {
           throw new IllegalArgumentException(
             s"Expected nonCompactedDeltasOpt to be $expectedVersions, but got $actualVersions.")

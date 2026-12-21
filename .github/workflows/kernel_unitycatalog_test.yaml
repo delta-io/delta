@@ -1,29 +1,45 @@
+# Path filtering lives in the `changes` job, not in `on:`. A workflow skipped by a trigger path
+# filter never reports its checks, so a required check would block the PR forever, while a job
+# skipped via `if:` counts as passing. This workflow always starts, skips its jobs when no
+# relevant file changed, and "Kernel Unity Catalog Test Gate" is the only check to mark as
+# required.
 name: "Kernel Unity Catalog"
 on:
   push:
     branches: [master, branch-*]
-    paths:
-      - 'build.sbt'
-      - 'version.sbt'
-      - 'kernel/**/*.scala'
-      - 'kernel/**/*.java'
-      - 'storage/**/*.scala'
-      - 'storage/**/*.java'
-      - '.github/workflows/kernel_unitycatalog_test.yaml'
   pull_request:
     branches: [master, branch-*]
-    paths:
-      - 'build.sbt'
-      - 'version.sbt'
-      - 'kernel/**/*.scala'
-      - 'kernel/**/*.java'
-      - 'storage/**/*.scala'
-      - 'storage/**/*.java'
-      - '.github/workflows/kernel_unitycatalog_test.yaml'
 jobs:
+  # Reproduces the former trigger-level `paths` filter (see top of file).
+  changes:
+    name: "Detect changes"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
+        with:
+          fetch-depth: 0
+      - name: Detect changes
+        id: detect
+        uses: ./.github/actions/detect-changes
+        with:
+          paths: |
+            build.sbt
+            version.sbt
+            kernel/**/*.scala
+            kernel/**/*.java
+            storage/**/*.scala
+            storage/**/*.java
+            .github/workflows/kernel_unitycatalog_test.yaml
+
   test:
     name: "Kernel Unity Catalog Tests"
     runs-on: ubuntu-24.04
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     env:
       SCALA_VERSION: 2.13.16
     steps:
@@ -41,3 +57,22 @@ jobs:
         run: |
           ./build/sbt "++ ${{ env.SCALA_VERSION }}" clean coverage kernelUnityCatalog/test coverageAggregate coverageOff -v
 
+  # The single stable check for branch protection: fails if any job failed or was cancelled;
+  # skipped jobs (no relevant changes) pass.
+  gate:
+    name: "Kernel Unity Catalog Test Gate"
+    runs-on: ubuntu-24.04
+    needs: [changes, test]
+    if: always()
+    permissions: {}
+    steps:
+      - name: Check job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS"
+          failed="$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key' <<< "$NEEDS")"
+          if [[ -n "$failed" ]]; then
+            echo "::error::Failed or cancelled jobs: ${failed//$'\n'/, }"
+            exit 1
+          fi

@@ -40,6 +40,7 @@ import org.apache.spark.sql.delta.metering.{DeltaLogging, DeltaLoggingProvider, 
 import org.apache.spark.sql.delta.redirect.RedirectFeature
 import org.apache.spark.sql.delta.schema.{SchemaMergingUtils, SchemaUtils}
 import org.apache.spark.sql.delta.sources._
+import org.apache.spark.sql.delta.storage.ClosableIterator._
 import org.apache.spark.sql.delta.storage.LogStoreProvider
 import org.apache.spark.sql.delta.util.{DeltaFileSystemOptions, FileNames, PathWithFileSystem, Utils => DeltaUtils}
 import com.google.common.cache.{Cache, CacheBuilder, RemovalNotification}
@@ -410,8 +411,9 @@ class DeltaLog private(
    * All actions over [startVersion, endVersion] (both inclusive) as a [[DataFrame]] of
    * [[Action.logSchema]] columns plus [[DeltaLogFileIndex.COMMIT_VERSION_COLUMN]], the distributed
    * counterpart of [[getChanges]]. When [[DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED]] is enabled,
-   * the AddFile and RemoveFile actions of an inline AMT manifest commit come from its tree, not
-   * from its log file.
+   * the AddFile and RemoveFile actions of an inline AMT manifest commit whose log file has none
+   * come from its tree. With [[DeltaSQLConf.AMT_SINGLE_COMMIT_READ_LOG_FILE_ACTIONS_ENABLED]]
+   * disabled, they come from its tree even when the log file has them.
    *
    * @param startVersion the first version to read.
    * @param endVersion the last version to read.
@@ -441,8 +443,9 @@ class DeltaLog private(
    * All actions over [startVersion, endVersion] (both inclusive) as a [[DataFrame]] of
    * [[Action.logSchema]] columns plus [[DeltaLogFileIndex.COMMIT_VERSION_COLUMN]], the distributed
    * counterpart of [[getChanges]]. When [[DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED]] is enabled,
-   * the AddFile and RemoveFile actions of an inline AMT manifest commit come from its tree, not
-   * from its log file.
+   * the AddFile and RemoveFile actions of an inline AMT manifest commit whose log file has none
+   * come from its tree. With [[DeltaSQLConf.AMT_SINGLE_COMMIT_READ_LOG_FILE_ACTIONS_ENABLED]]
+   * disabled, they come from its tree even when the log file has them.
    *
    * Lists backfilled commits from `_delta_log/` and accepted unbackfilled commits from `snapshot`.
    * Requires `endVersion <= snapshot.version` and does not refresh the table.
@@ -507,6 +510,8 @@ class DeltaLog private(
       manifestCommitVersionsHintOpt: Option[Set[Long]]): DataFrame = {
     val singleCommitRead =
       spark.sessionState.conf.getConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED)
+    val preferLogFileActions = spark.sessionState.conf.getConf(
+      DeltaSQLConf.AMT_SINGLE_COMMIT_READ_LOG_FILE_ACTIONS_ENABLED)
     val isFileAction = col("add").isNotNull || col("remove").isNotNull
     val actions = if (singleCommitRead) {
       val commits = commitFiles.map { case (version, file) =>
@@ -519,21 +524,62 @@ class DeltaLog private(
       }
       val manifestCommits =
         DeltaFileProviderUtils.parallelReadDeltaFiles(spark, manifestCommitCandidates) { commit =>
-          commit.asInstanceOf[SingleCommit].toAMTManifestCommit()
+          val singleCommit = commit.asInstanceOf[SingleCommit]
+          if (preferLogFileActions) {
+            // When log file actions are preferred, a preflight pass over the log file returns
+            // (commitInfoOpt, checkpointOpt, logFileHasFileActions):
+            // 1. Not an inline manifest commit: stops after the first action, with
+            //    (its CommitInfo if any, None, false).
+            // 2. An inline manifest commit: stops at the first AddFile or RemoveFile, with
+            //    (CommitInfo, the Checkpoint if it came first, true). Without one, every action
+            //    is read, with (CommitInfo, Checkpoint, false).
+            val (commitInfoOpt, checkpointOpt, logFileHasFileActions) = singleCommit
+              .getJsonActionsIterator(maxInMemoryFileSizeBytes = 0)
+              .processAndClose { commitJsonIter =>
+                val actions = commitJsonIter.buffered
+                val commitInfoOpt =
+                  actions.headOption.collect { case commitInfo: CommitInfo => commitInfo }
+                var checkpointOpt: Option[Checkpoint] = None
+                val logFileHasFileActions =
+                  commitInfoOpt.exists(_.isAMTInlineManifestCommit(singleCommit.version)) &&
+                    actions.exists {
+                      case checkpoint: Checkpoint =>
+                        if (checkpointOpt.isEmpty) checkpointOpt = Some(checkpoint)
+                        false
+                      case action => FileAction.isAddOrRemove(action)
+                    }
+                (commitInfoOpt, checkpointOpt, logFileHasFileActions)
+              }
+            // A commit whose log file has its file actions is read as written, without its tree.
+            if (logFileHasFileActions) {
+              None
+            } else {
+              singleCommit.toAMTManifestCommit(commitInfoOpt, checkpointOpt)
+            }
+          } else {
+            singleCommit.toAMTManifestCommit()
+          }
         }.flatten
-      val manifestCommitVersions = manifestCommits.map(_.provider.manifestCommitVersion)
       val manifestCommitsWithDataChange =
         if (skipNoDataChangeFileActions) manifestCommits.filter(_.dataChange)
         else manifestCommits
-      // Drop the inline manifest commits' file actions from the log files; the trees supply them.
-      val filter =
-        col(DeltaLogFileIndex.COMMIT_VERSION_COLUMN).isin(manifestCommitVersions: _*) &&
-          isFileAction
-      val logActions = commitJsonActions.where(!filter)
-      AMTManifestReader
-        .loadActionsFromAMTManifestCommits(spark, this, manifestCommitsWithDataChange)
-        .map(logActions.unionByName(_))
-        .getOrElse(logActions)
+      if (preferLogFileActions) {
+        AMTManifestReader
+          .loadActionsFromAMTManifestCommits(spark, this, manifestCommitsWithDataChange)
+          .map(commitJsonActions.unionByName(_))
+          .getOrElse(commitJsonActions)
+      } else {
+        // Drop the inline manifest commits' file actions from the log files; the trees supply them.
+        val manifestCommitVersions = manifestCommits.map(_.provider.manifestCommitVersion)
+        val filter =
+          col(DeltaLogFileIndex.COMMIT_VERSION_COLUMN).isin(manifestCommitVersions: _*) &&
+            isFileAction
+        val logActions = commitJsonActions.where(!filter)
+        AMTManifestReader
+          .loadActionsFromAMTManifestCommits(spark, this, manifestCommitsWithDataChange)
+          .map(logActions.unionByName(_))
+          .getOrElse(logActions)
+      }
     } else {
       val logFiles = commitFiles.map(_._2).toArray
       val index = DeltaLogFileIndex(DeltaLogFileIndex.COMMIT_FILE_FORMAT, logFiles)
@@ -692,16 +738,7 @@ class DeltaLog private(
   def assertTableFeaturesMatchMetadata(
       targetProtocol: Protocol,
       targetMetadata: Metadata): Unit = {
-    if (!targetProtocol.supportsReaderFeatures && !targetProtocol.supportsWriterFeatures) return
-
-    val protocolEnabledFeatures = targetProtocol.writerFeatureNames
-      .flatMap(TableFeature.featureNameToFeature)
-    val activeFeatures =
-      Protocol.extractAutomaticallyEnabledFeatures(spark, targetMetadata, targetProtocol)
-    val activeButNotEnabled = activeFeatures.diff(protocolEnabledFeatures)
-    if (activeButNotEnabled.nonEmpty) {
-      throw DeltaErrors.tableFeatureMismatchException(activeButNotEnabled.map(_.name))
-    }
+    DeltaLog.assertTableFeaturesMatchMetadata(spark, targetProtocol, targetMetadata)
   }
 
   def protocolRead(protocol: Protocol): Unit = {
@@ -1376,6 +1413,30 @@ object DeltaLog extends DeltaLogging {
     val metadata = snapshot.metadata
     if (DeltaConfigs.IS_APPEND_ONLY.fromMetaData(metadata)) {
       throw DeltaErrors.modifyAppendOnlyTableException(metadata.name)
+    }
+  }
+
+  /**
+   * Asserts that the protocol lists every table feature that the metadata makes active. It takes
+   * the session instead of a [[DeltaLog]], so that a caller without one, such as a reader of a
+   * V2 snapshot, can run the same check.
+   *
+   * A mismatch shouldn't happen when the table has gone through a proper write process because we
+   * require all active features during writes. However, other clients may void this guarantee.
+   */
+  private[delta] def assertTableFeaturesMatchMetadata(
+      spark: SparkSession,
+      targetProtocol: Protocol,
+      targetMetadata: Metadata): Unit = {
+    if (targetProtocol.supportsReaderFeatures || targetProtocol.supportsWriterFeatures) {
+      val protocolEnabledFeatures = targetProtocol.writerFeatureNames
+        .flatMap(TableFeature.featureNameToFeature)
+      val activeFeatures =
+        Protocol.extractAutomaticallyEnabledFeatures(spark, targetMetadata, targetProtocol)
+      val activeButNotEnabled = activeFeatures.diff(protocolEnabledFeatures)
+      if (activeButNotEnabled.nonEmpty) {
+        throw DeltaErrors.tableFeatureMismatchException(activeButNotEnabled.map(_.name))
+      }
     }
   }
 

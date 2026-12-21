@@ -16,10 +16,12 @@
 
 package org.apache.spark.sql.delta.stats
 
-import org.apache.spark.sql.delta.AdaptiveMetadataTableFeature
+import scala.util.matching.Regex
+
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, DeltaColumnMapping}
 import org.apache.spark.sql.delta.actions.{AddFile, Protocol}
 import org.apache.spark.sql.delta.amt.AMTUtils
-import org.apache.spark.sql.delta.stats.DeltaStatistics.{TIGHT_BOUNDS, TIGHT_STATS}
+import org.apache.spark.sql.delta.stats.DeltaStatistics.{MAX, MIN, TIGHT_BOUNDS, TIGHT_STATS}
 import org.apache.spark.sql.delta.util.JsonUtils
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.JsonNode
@@ -27,6 +29,7 @@ import com.fasterxml.jackson.databind.JsonNode
 import org.apache.spark.SparkException
 import org.apache.spark.sql.Column
 import org.apache.spark.sql.functions.coalesce
+import org.apache.spark.sql.types.{DataType, StructType, TimestampNTZType, TimestampType}
 
 /**
  * Helpers for the two file-level tightness flags of Delta file statistics.
@@ -34,7 +37,9 @@ import org.apache.spark.sql.functions.coalesce
  *  - [[TIGHT_BOUNDS]] (legacy): whether the stats are tight or wide.
  *  - [[TIGHT_STATS]]: the same, for the stats of tables with
  *    [[AdaptiveMetadataTableFeature]] (`adaptiveMetadata`), whose writers emit it instead
- *    of `tightBounds`. Tables with the preview AMT feature keep `tightBounds`.
+ *    of `tightBounds`. Tables with the preview AMT feature keep `tightBounds`. Its presence also
+ *    means that the stats keep timestamp min/max at microsecond precision, where legacy stats
+ *    truncate them to milliseconds.
  *
  * Older files keep `tightBounds`. A `true` flag means the stats are tight and a `false` flag that
  * they may be wide. A file's effective `tightBounds` is `coalesce(tightBounds, tightStats)`.
@@ -44,8 +49,11 @@ import org.apache.spark.sql.functions.coalesce
  * stats schema has it, and `tightBounds` otherwise. A rewrite that only changes the tightness of
  * a file's existing stats (such as deletion-vector widening) changes the flags those stats already
  * have instead, and widening sets all of them to false, so a `true` flag is never stale. Existing
- * stats without `tightStats` must not gain it, because a follow-up change makes `tightStats` also
- * mean that timestamp stats keep microsecond precision, which legacy stats lack.
+ * stats without `tightStats` must not gain it, since their timestamps are truncated.
+ *
+ * Invariant: on a table whose stats schema has `tightStats`, stats JSON keeps timestamps at
+ * microsecond precision. Code that writes such stats JSON must use the `to_json_for_delta_stats`
+ * of `DeltaStatsJsonUtils`.
  */
 object StatsTightness {
 
@@ -55,6 +63,12 @@ object StatsTightness {
   /** Whether the stats schema of a table with `protocol` has a [[TIGHT_STATS]] field. */
   def tightStatsSupported(protocol: Protocol): Boolean =
     AMTUtils.amtSupported(protocol, isPreviewCompatible = false)
+
+  /** Whether the stats schema `statsSchema` has a [[TIGHT_STATS]] field. */
+  def schemaHasTightStats(statsSchema: DataType): Boolean = statsSchema match {
+    case struct: StructType => struct.fieldNames.contains(TIGHT_STATS)
+    case _ => false
+  }
 
   /** A file's effective tight-bounds flag; see the object comment. */
   def effectiveTightBounds(tightBounds: Column, tightStats: Column): Column =
@@ -89,13 +103,14 @@ object StatsTightness {
 
   /**
    * Throws if the stats of `add`, committed to a table with `protocol`, break a rule of the object
-   * comment: only tables whose stats schema has `tightStats` may have files with it, and widening
+   * comment: only tables whose stats schema has `tightStats` may have files with it, widening
    * sets every flag to false, so the writers here never leave `tightStats = true` next to
-   * `tightBounds = false`. Commits run this check in tests. Stats that aren't valid JSON are left
-   * to the checks that read them.
+   * `tightBounds = false`, and the TIMESTAMP and TIMESTAMP_NTZ min/max of a file with `tightStats`
+   * have microsecond precision. `schema` is the table's schema. Commits run this check in tests.
+   * Stats that aren't valid JSON are left to the checks that read them.
    */
-  def checkTightnessFlags(add: AddFile, protocol: Protocol): Unit = {
-    // Stats without a `tightStats` key can't break either rule, so skip parsing them.
+  def checkTightnessFlags(add: AddFile, protocol: Protocol, schema: StructType): Unit = {
+    // Stats without a `tightStats` key can't break any of these rules, so skip parsing them.
     if (add.stats == null || !add.stats.contains(TIGHT_STATS)) return
     val node = try JsonUtils.mapper.readTree(add.stats) catch {
       case _: JsonProcessingException => return
@@ -115,7 +130,44 @@ object StatsTightness {
         s"AddFile '${add.path}' has $TIGHT_STATS = true but $TIGHT_BOUNDS = false: a rewrite " +
           s"that widened its stats must set $TIGHT_STATS to false too: ${add.stats}")
     }
+    Seq(MIN, MAX).foreach(statType =>
+      flag(node, statType).foreach(checkMicrosTimestamps(add, _, schema)))
   }
+
+  /**
+   * The stats JSON of a TIMESTAMP and of a TIMESTAMP_NTZ with microsecond precision; see
+   * `DeltaStatsJsonUtils`. A TIMESTAMP has a zone offset and a TIMESTAMP_NTZ has none.
+   */
+  private val MICROS_TIMESTAMP_JSON = """[^.]*\.\d{6}(Z|[+-]\d{2}:\d{2})""".r
+  private val MICROS_TIMESTAMP_NTZ_JSON = """[^.]*\.\d{6}""".r
+
+  /**
+   * Throws if a TIMESTAMP or TIMESTAMP_NTZ value of the min or max stats `stats` of `add`, whose
+   * columns are those of `schema`, lacks microsecond precision, or has a zone offset that its type
+   * doesn't.
+   */
+  private def checkMicrosTimestamps(add: AddFile, stats: JsonNode, schema: StructType): Unit =
+    schema.fields.foreach { field =>
+      flag(stats, DeltaColumnMapping.getPhysicalName(field)).foreach { value =>
+        field.dataType match {
+          case struct: StructType => checkMicrosTimestamps(add, value, struct)
+          case TimestampType | TimestampNTZType
+              if !microsTimestampJson(field.dataType).pattern.matcher(value.asText()).matches() =>
+            throw SparkException.internalError(
+              s"AddFile '${add.path}' has $TIGHT_STATS, but the stats of its column " +
+                s"'${field.name}' keep a timestamp at less than microsecond precision or with " +
+                s"the wrong zone: ${value.asText()}. Write the stats JSON with " +
+                s"DeltaStatsJsonUtils.to_json_for_delta_stats: ${add.stats}")
+          case _ =>
+        }
+      }
+    }
+
+  private def microsTimestampJson(dataType: DataType): Regex =
+    if (dataType == TimestampType) MICROS_TIMESTAMP_JSON else MICROS_TIMESTAMP_NTZ_JSON
+
+  /** Whether the parsed stats JSON `node` has `tightStats`. */
+  private[stats] def hasTightStats(node: JsonNode): Boolean = flag(node, TIGHT_STATS).isDefined
 
   private def flag(node: JsonNode, name: String): Option[JsonNode] =
     Option(node.get(name)).filterNot(_.isNull)

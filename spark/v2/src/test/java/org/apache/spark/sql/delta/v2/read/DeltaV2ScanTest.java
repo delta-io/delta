@@ -1074,6 +1074,27 @@ public class DeltaV2ScanTest extends DeltaV2PartitionedTableTestBase {
   }
 
   @Test
+  public void testToMicroBatchStreamFailsLikeV1OnFeatureMismatch(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String tblName = "stream_feature_mismatch";
+    withTable(
+        new String[] {tblName},
+        () -> {
+          spark.sql(
+              String.format("CREATE TABLE %s (id INT) USING delta LOCATION '%s'", tblName, path));
+          spark.sql(String.format("INSERT INTO %s VALUES (1)", tblName));
+          DeltaV2Table v2Table =
+              new DeltaV2Table(Identifier.of(new String[] {"default"}, tblName), path);
+          DeltaV2Scan scan = asDeltaV2Scan(v2Table.newScanBuilder(options).build());
+
+          // A stream (re)start loads the latest snapshot, which runs V1's feature-match check.
+          assertFailsLikeV1OnFeatureMismatch(
+              tempDir, () -> scan.toMicroBatchStream(path + "/_checkpoint"));
+        });
+  }
+
+  @Test
   public void testToMicroBatchStreamPassesOriginalQueryContext() throws Exception {
     Map<String, String> streamingOptionsMap = new HashMap<>();
     streamingOptionsMap.put("startingVersion", "0");
@@ -1115,7 +1136,7 @@ public class DeltaV2ScanTest extends DeltaV2PartitionedTableTestBase {
       stream.latestOffset(initialOffset, ReadLimit.allAvailable());
       ArgumentCaptor<DeltaV2QueryContext> contextCaptor =
           ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-      verify(tableManager, atLeastOnce()).loadLatestSnapshot(contextCaptor.capture());
+      verify(tableManager, atLeastOnce()).loadLatestSnapshot(contextCaptor.capture(), anyBoolean());
       for (DeltaV2QueryContext actualContext : contextCaptor.getAllValues()) {
         assertSame(expectedContext, actualContext);
       }

@@ -760,9 +760,20 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .internal()
       .doc("When enabled, DeltaLog.getChanges reads each commit through SingleCommit, which " +
         "reconstructs the AddFile and RemoveFile actions of an inline manifest commit from its " +
-        "AMT. When disabled, it reads each commit's log file as written.")
+        "AMT, unless its log file has them and amt.singleCommitRead.logFileActions.enabled is " +
+        "enabled, in which case they are read as written. When disabled, it reads each commit's " +
+        "log file as written.")
       .booleanConf
       .createWithDefault(false)
+
+  val AMT_SINGLE_COMMIT_READ_LOG_FILE_ACTIONS_ENABLED =
+    buildConf("amt.singleCommitRead.logFileActions.enabled")
+      .internal()
+      .doc("When enabled with amt.singleCommitRead.enabled, an inline manifest commit whose log " +
+        "file has AddFile or RemoveFile actions is read as written, and its tree is not read. " +
+        "When disabled, its file actions always come from its tree.")
+      .booleanConf
+      .createWithDefault(true)
 
   final object AMTBinaryJsonCompressionPolicy {
     final val DISABLED = "disabled"
@@ -783,11 +794,12 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValues(AMTBinaryJsonCompressionPolicy.VALUES)
       .createWithDefault(AMTBinaryJsonCompressionPolicy.IF_BENEFICIAL)
 
-  val AMT_BINARY_JSON_Z85_FORMAT_VERSION =
-    buildConf("amt.binaryJson.z85.formatVersion")
+  val AMT_BINARY_JSON_FORMAT_VERSION =
+    buildConf("amt.binaryJson.formatVersion")
       .internal()
-      .doc("Envelope format version used to write AMT binary payloads as Z85 JSON strings. " +
-        "Readers use the stored version byte, independently of this writer setting.")
+      .doc("Format version used to write AMT binary fields in checkpoint JSON. " +
+        "Readers select the decoder from each string's version prefix, independently of " +
+        "this writer setting.")
       .intConf
       .checkValues(Set(1))
       .createWithDefault(1)
@@ -800,7 +812,7 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "_delta_log/_sidecars/ once a kind exceeds its inline threshold. Readers always read " +
         "such sidecars, whatever the value of this flag.")
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD =
     buildConf("amt.nonContentSidecar.txnThreshold")
@@ -838,6 +850,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "background thread while it writes the content manifest tree, and waits for both " +
         "before it builds the checkpoint. When disabled, the sidecars are written after the " +
         "content manifest tree. The checkpoint is the same either way.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val AMT_NON_CONTENT_SIDECAR_PARALLEL_READ_ENABLED =
+    buildConf("amt.nonContentSidecar.parallelRead.enabled")
+      .internal()
+      .doc("When enabled, an incremental AMT manifest commit reads the non-content sidecars of " +
+        "the previous AMT checkpoint that it does not reuse on a background thread while it " +
+        "reads the root manifest of the previous AMT, and waits for both before it replays " +
+        "them. When disabled, the sidecars are read after the root manifest. The checkpoint is " +
+        "the same either way.")
       .booleanConf
       .createWithDefault(true)
 
@@ -1973,6 +1996,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(true)
 
+  val DELTA_DV_AWARE_FILE_METRICS_ENABLED =
+    buildConf("dvAwareFileMetrics.enabled")
+      .doc("When true, file metrics in Delta commit stats and in the operation metrics of " +
+        "CLONE and RESTORE (table history and command output) do not count an AddFile and a " +
+        "RemoveFile with the same path in one commit, such as a deletion-vector-only update, " +
+        "because no data file is added or removed. When false, every AddFile and RemoveFile is " +
+        "counted, as before.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_FILE_SIZE_HISTOGRAM_ENABLED =
     buildConf("fileSizeHistogramMetrics.enabled")
       .internal()
@@ -2281,6 +2315,29 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .internal()
       .doc("Whether to validate that trailing commits have not gone missing " +
         "when reading data for a streaming micro-batch.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val DELTA_STREAMING_INITIAL_SNAPSHOT_MAX_FILES =
+    buildConf("streaming.initialSnapshotMaxFiles")
+      .internal()
+      .doc("Maximum number of files in the initial snapshot of a V2 streaming source. The V2 " +
+        "source collects these files on the driver, so above this limit the stream fails with " +
+        "DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE.")
+      .intConf
+      .checkValue(_ > 0, "The value of initialSnapshotMaxFiles should be positive.")
+      .createWithDefault(100000)
+
+  val STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY =
+    buildConf("streaming.cdf.admitMixedCommitsAtomically.enabled")
+      .internal()
+      .doc("When true, a rate-limited streaming CDF read puts all files of a commit that has " +
+        "both AddFile and RemoveFile actions and no AddCDCFile actions (for example, " +
+        "INSERT OVERWRITE) into one micro-batch. When false, such a commit can be split " +
+        "across micro-batches, unless another rule already admits it as one unit (for " +
+        "example, when it has deletion vectors), so a sink that applies the batches in order " +
+        "can end with wrong data. A change applies only to micro-batches that are not " +
+        "planned yet.")
       .booleanConf
       .createWithDefault(true)
 
@@ -2728,6 +2785,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
     .intConf
     .createWithDefault(1000000)
 
+  val DELTA_UNIFORM_V1_SAVE_AS_TABLE_OVERWRITE_SKIP_WRITER_CONFIG_CHECK_ENABLED =
+    buildConf("uniform.v1SaveAsTableOverwrite.skipWriterConfigCheck.enabled")
+      .internal()
+      .doc("When true, a DataFrameWriter V1 saveAsTable overwrite of an existing table does " +
+        "not check the writer's table properties for UniForm and IcebergCompat before the " +
+        "write, because the overwrite does not commit them. The commit still checks the " +
+        "metadata it writes. When false, the check runs before the write on the snapshot's " +
+        "properties merged with the writer's.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_OPTIMIZE_MIN_FILE_SIZE =
     buildConf("optimize.minFileSize")
         .internal()
@@ -2883,6 +2951,15 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "finite max could otherwise hide a NaN value and make data skipping wrongly skip files " +
         "that contain one. Stats from parquet-mr (Spark) are kept, since parquet-mr records NaN " +
         "as the max when present.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val DELTA_COLLECT_STATS_UNSIGNED_INT_FOOTER_FIX_ENABLED =
+    buildConf("collectStats.unsignedIntFooterStatsFix.enabled")
+      .internal()
+      .doc("When true, Parquet footer stats collection reads the min/max of unsigned Parquet " +
+        "integers as unsigned. When false, they are read as signed, which can write wrong " +
+        "min/max stats.")
       .booleanConf
       .createWithDefault(true)
 
@@ -3906,6 +3983,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "on the sharing server, passing that version to the wrapped DeltaSource. When false, the " +
         "wrapped DeltaSource resolves the timestamp again on the local delta log, where an empty " +
         "version range fails with DELTA_TIMESTAMP_GREATER_THAN_COMMIT.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
+  val DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP =
+    buildConf("spark.sql.delta.sharing.streamingPreserveLogStateOnCleanup")
+      .doc("When true, a Delta Sharing streaming query that cleans up processed versions of its " +
+        "local delta log keeps the latest protocol and metadata in the first retained commit. " +
+        "When false, cleanup replaces processed commits with an empty checkpoint, so a later " +
+        "batch can rebuild a snapshot without metadata and fail, for example with " +
+        "DELTA_MISSING_CHANGE_DATA. Read once when the streaming source is created.")
       .internal()
       .booleanConf
       .createWithDefault(false)

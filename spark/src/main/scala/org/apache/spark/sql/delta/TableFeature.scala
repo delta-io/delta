@@ -25,7 +25,6 @@ import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.backfill.RowTrackingBackfillCommand
 import org.apache.spark.sql.delta.constraints.{Constraints, Invariants}
-import org.apache.spark.sql.delta.coordinatedcommits.CoordinatedCommitsUtils
 import org.apache.spark.sql.delta.redirect.{RedirectReaderWriter, RedirectWriterOnly}
 import org.apache.spark.sql.delta.schema.SchemaMergingUtils
 import org.apache.spark.sql.delta.schema.SchemaUtils
@@ -402,7 +401,6 @@ object TableFeature {
       VariantShreddingTableFeature,
       FileTypePreviewTableFeature,
       CatalogManagedTableFeature,
-      CoordinatedCommitsTableFeature,
       CheckpointProtectionTableFeature)
     if (isTesting && testingFeaturesEnabled) {
       features ++= Set(
@@ -1359,36 +1357,6 @@ object V2CheckpointTableFeature
     V2CheckpointPreDowngradeCommand(table)
 }
 
-/** Table feature to represent tables whose commits are managed by separate commit-coordinator */
-object CoordinatedCommitsTableFeature
-  extends WriterFeature(name = "coordinatedCommits-preview")
-    with FeatureAutomaticallyEnabledByMetadata
-    with RemovableFeature {
-
-  override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
-
-  override def metadataRequiresFeatureToBeEnabled(
-      protocol: Protocol,
-      metadata: Metadata,
-      spark: SparkSession): Boolean = {
-    DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.fromMetaData(metadata).nonEmpty
-  }
-
-  override def requiredFeatures: Set[TableFeature] =
-    Set(InCommitTimestampTableFeature, VacuumProtocolCheckTableFeature)
-
-  override def preDowngradeCommand(table: DeltaTableV2)
-      : PreDowngradeTableFeatureCommand = CoordinatedCommitsPreDowngradeCommand(table)
-
-  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = {
-    !CoordinatedCommitsUtils.tablePropertiesPresent(snapshot.metadata) &&
-      !CoordinatedCommitsUtils.unbackfilledCommitsPresent(snapshot)
-  }
-
-  // This is a writer feature, so it should directly return false.
-  override def actionUsesFeature(action: Action): Boolean = false
-}
-
 /** Table feature to represent tables that commits are managed by catalog */
 object CatalogManagedTableFeature
   extends ReaderWriterFeature(name = "catalogManaged")
@@ -1404,9 +1372,7 @@ object CatalogManagedTableFeature
     throw DeltaErrors.dropTableFeatureFeatureNotSupportedByClient(name)
   }
 
-  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = {
-    !CoordinatedCommitsUtils.unbackfilledCommitsPresent(snapshot)
-  }
+  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = true
 
   // Before downgrade, we require to backfill all unbackfilled commits, hence time-travel is safe.
   override def actionUsesFeature(action: Action): Boolean = false

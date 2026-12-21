@@ -317,11 +317,28 @@ class CachedSnapshotManagerSuite
         val mgr = createManager(dir)
         try {
           val first = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
-          val second = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
+          val second = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
           assert(first eq second, "Expected same snapshot instance on warm hit")
           val firstFileCount = first.allFiles.count()
           assert(firstFileCount > 0L)
           assert(second.allFiles.count() == firstFileCount)
+        } finally {
+          mgr.retire()
+        }
+      }
+    }
+  }
+
+  test("loadLatestSnapshot ignores the staleness limit by default") {
+    withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "60000") {
+      withTempDir { dir =>
+        createDeltaTable(dir)
+        val mgr = createManager(dir)
+        try {
+          val first = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
+          appendToDeltaTable(dir)
+          // Without an opt-in, the latest load validates the cache within the staleness limit.
+          assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty).version == first.version + 1L)
         } finally {
           mgr.retire()
         }
@@ -484,7 +501,8 @@ class CachedSnapshotManagerSuite
           appendToDeltaTable(dir)
 
           val versioned = mgr.loadSnapshotAt(1L, DeltaV2QueryContext.empty)
-          val latestAgain = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
+          val latestAgain =
+            mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
           assert(versioned.version == 1L)
           assert(versioned eq latestAgain)
           assert(latestAgain ne cachedLatest)
@@ -506,7 +524,8 @@ class CachedSnapshotManagerSuite
           appendToDeltaTable(dir)
 
           val versioned = mgr.loadSnapshotAt(1L, DeltaV2QueryContext.empty)
-          val latestAgain = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
+          val latestAgain =
+            mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
           assert(versioned.version == 1L)
           assert(latestAgain.version == 2L)
           assert(latestAgain ne versioned)
@@ -529,7 +548,8 @@ class CachedSnapshotManagerSuite
           appendToDeltaTable(dir)
 
           val versioned = mgr.loadSnapshotAt(0L, DeltaV2QueryContext.empty)
-          val latestAgain = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
+          val latestAgain =
+            mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
           assert(versioned.version == 0L)
           assert(latestAgain eq cachedLatest)
           assert(latestAgain.version == 1L)
@@ -555,7 +575,8 @@ class CachedSnapshotManagerSuite
         }
         // A refresh would have cached version 2. With staleness allowed, the cache is returned.
         withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "1h") {
-          assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty) eq cachedLatest)
+          assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
+            eq cachedLatest)
         }
       } finally {
         mgr.retire()
@@ -581,7 +602,8 @@ class CachedSnapshotManagerSuite
             assert(beforeRetire.version == 0L)
             assert(afterRetire.version == 1L)
             assert(afterRetire ne beforeRetire)
-            assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty) eq afterRetire)
+            assert(mgr.loadLatestSnapshot(
+              DeltaV2QueryContext.empty, stalenessAcceptable = true) eq afterRetire)
           } finally {
             mgr.retire()
           }
@@ -851,7 +873,8 @@ class CachedSnapshotManagerSuite
             SparkSession.setActiveSession(operationSession)
             try {
               startBarrier.await(30L, TimeUnit.SECONDS)
-              val snapshot = manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
+              val snapshot =
+                manager.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
               snapshots.add(snapshot)
               loadsCompleted.countDown()
               assert(materializeAllFiles.await(30L, TimeUnit.SECONDS))
@@ -932,7 +955,7 @@ class CachedSnapshotManagerSuite
             try {
               startBarrier.await(30L, TimeUnit.SECONDS)
               val result = if (index == 0) {
-                manager.loadLatestSnapshot(DeltaV2QueryContext.empty)
+                manager.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
               } else {
                 manager.loadSnapshotAt(0L, DeltaV2QueryContext.empty)
               }
@@ -1389,14 +1412,16 @@ class CachedSnapshotManagerSuite
           assert(currentResults.size() == 4)
           assert(intermediateResults.size() == 4)
           assert(historicalResults.size() == 4)
-          val cachedLatest = mgr.loadLatestSnapshot(DeltaV2QueryContext.empty)
+          val cachedLatest =
+            mgr.loadLatestSnapshot(DeltaV2QueryContext.empty, stalenessAcceptable = true)
           assert(cachedLatest.version == 2L)
           assert(cachedLatest ne initial)
           assert(cachedLatest.allFiles.count() > 0L)
           while (!currentResults.isEmpty) assert(currentResults.poll() eq cachedLatest)
           while (!intermediateResults.isEmpty) assert(intermediateResults.poll().version == 1L)
           while (!historicalResults.isEmpty) assert(historicalResults.poll().version == 0L)
-          assert(mgr.loadLatestSnapshot(DeltaV2QueryContext.empty) eq cachedLatest)
+          assert(mgr.loadLatestSnapshot(
+            DeltaV2QueryContext.empty, stalenessAcceptable = true) eq cachedLatest)
         } finally {
           mgr.retire()
         }

@@ -1,19 +1,39 @@
+# Path filtering lives in the `changes` job, not in `on:`. A workflow skipped by a trigger path
+# filter never reports its checks, so a required check would block the PR forever, while a job
+# skipped via `if:` counts as passing. This workflow always starts, skips its jobs when no
+# relevant file changed, and "Iceberg Test Gate" is the only check to mark as required.
 name: "Delta Iceberg Latest"
 on:
   push:
     branches: [master, branch-*]
-    paths-ignore:
-      - '**.md'
-      - '**.txt'
   pull_request:
     branches: [master, branch-*]
-    paths-ignore:
-      - '**.md'
-      - '**.txt'
 jobs:
+  # Reproduces the former trigger-level `paths-ignore` filter (see top of file).
+  changes:
+    name: "Detect changes"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
+        with:
+          fetch-depth: 0
+      - name: Detect changes
+        id: detect
+        uses: ./.github/actions/detect-changes
+        with:
+          paths-ignore: |
+            **.md
+            **.txt
+
   test:
     name: "DIL: Spark ${{ matrix.spark_version }}, Scala ${{ matrix.scala }}"
     runs-on: ubuntu-24.04
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     strategy:
       matrix:
         # These Scala versions must match those in the build.sbt
@@ -55,3 +75,23 @@ jobs:
         run: |
           source .venv/bin/activate
           TEST_PARALLELISM_COUNT=4 python run-tests.py --group iceberg --spark-version ${{ matrix.spark_version }}
+
+  # The single stable check for branch protection: fails if any job failed or was cancelled;
+  # skipped jobs (no relevant changes) pass.
+  gate:
+    name: "Iceberg Test Gate"
+    runs-on: ubuntu-24.04
+    needs: [changes, test]
+    if: always()
+    permissions: {}
+    steps:
+      - name: Check job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS"
+          failed="$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key' <<< "$NEEDS")"
+          if [[ -n "$failed" ]]; then
+            echo "::error::Failed or cancelled jobs: ${failed//$'\n'/, }"
+            exit 1
+          fi

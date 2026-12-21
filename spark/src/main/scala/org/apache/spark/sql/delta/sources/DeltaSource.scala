@@ -17,7 +17,6 @@
 package org.apache.spark.sql.delta.sources
 
 // scalastyle:off import.ordering.noEmptyLine
-import java.io.FileNotFoundException
 import java.sql.Timestamp
 
 import scala.util.{Failure, Success, Try}
@@ -113,7 +112,6 @@ private[delta] case class IndexedFile(
 trait DeltaSourceBase extends Source
     with SupportsAdmissionControl
     with SupportsTriggerAvailableNow
-    with DeltaLogging
     with DeltaSourceOffsetLogic { self: DeltaSource =>
 
   /**
@@ -134,27 +132,9 @@ trait DeltaSourceBase extends Source
   }
 
   /**
-   * The persisted schema from the schema log that must be used to read data files in this Delta
-   * streaming source.
-   */
-  protected val persistedMetadataAtSourceInit: Option[PersistedMetadata] =
-    metadataTrackingLog.flatMap(_.getCurrentTrackedMetadata)
-
-  /**
    * The read schema for this source during initialization, taking in account of SchemaLog.
    */
   protected val readSchemaAtSourceInit: StructType = readSnapshotDescriptor.metadata.schema
-
-  protected val readProtocolAtSourceInit: Protocol = readSnapshotDescriptor.protocol
-
-  /**
-   * Create a snapshot descriptor, customizing its metadata using metadata tracking if necessary
-   */
-  protected lazy val readSnapshotDescriptor: SnapshotDescriptor =
-    persistedMetadataAtSourceInit
-      .map(DeltaSourceMetadataEvolutionSupport.buildReadSnapshotDescriptor(
-        snapshotAtSourceInit, _))
-      .getOrElse(snapshotAtSourceInit)
 
   /**
    * A global flag to mark whether we have done a per-stream start check for column mapping
@@ -445,8 +425,7 @@ case class DeltaSource(
     override val metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog] = None,
     filters: Seq[Expression] = Nil)
   extends DeltaSourceBase
-  with DeltaSourceCDCSupport
-  with DeltaSourceMetadataEvolutionSupport {
+  with DeltaSourceCDCSupport {
 
   protected val shouldValidateOffsets =
     spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
@@ -491,7 +470,7 @@ case class DeltaSource(
   protected def getSnapshotAt(version: Long): (Iterator[IndexedFile], Option[Long]) = {
     if (initialState == null || version != initialStateVersion) {
       super[DeltaSourceBase].cleanUpSnapshotResources()
-      val snapshot = getSnapshotFromDeltaLog(version)
+      val snapshot = getSnapshotFromDeltaBackend(version)
 
       initialState = new DeltaSourceSnapshot(spark, snapshot, filters)
       initialStateVersion = version
@@ -527,18 +506,6 @@ case class DeltaSource(
         initialState.snapshot.timestamp
       }
     (addBeginAndEndIndexOffsetsForVersion(version, initialState.iterator()), inCommitTimestampOpt)
-  }
-
-  /**
-   * Narrow-waist for generating snapshot from Delta Log within Delta Source
-   */
-  protected def getSnapshotFromDeltaLog(version: Long): Snapshot = {
-    try {
-      streamingBackend.getSnapshotAt(version)
-    } catch {
-      case e: FileNotFoundException =>
-        throw DeltaErrors.logFileNotFoundExceptionForStreamingSource(e)
-    }
   }
 
   override def getDefaultReadLimit: ReadLimit = {
@@ -707,12 +674,6 @@ case class DeltaSource(
 
   override def toString(): String = s"DeltaSource[${snapshotAtSourceInit.dataPath}]"
 
-  /**
-   * Extracts whether users provided the option to time travel a relation. If a query restarts from
-   * a checkpoint and the checkpoint has recorded the offset, this method should never been called.
-   */
-  protected lazy val getStartingVersion: Option[Long] = DeltaSource.getStartingVersionFromOptions(
-    spark, options, streamingBackend, snapshotAtSourceInit)
 }
 
 object DeltaSource extends DeltaLogging {

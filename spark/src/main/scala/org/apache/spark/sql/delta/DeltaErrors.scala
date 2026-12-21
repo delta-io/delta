@@ -232,6 +232,16 @@ trait DeltaErrorsBase
     )
   }
 
+  def initialSnapshotTooLargeForStreaming(
+      snapshotVersion: Long,
+      maxFiles: Int,
+      tablePath: String): Throwable = {
+    new DeltaUnsupportedOperationException(
+      errorClass = "DELTA_STREAMING_INITIAL_SNAPSHOT_TOO_LARGE",
+      messageParameters = Array(tablePath, snapshotVersion.toString, maxFiles.toString)
+    )
+  }
+
   def deltaSourceIgnoreChangesError(
       version: Long,
       changeInfo: String,
@@ -2334,6 +2344,20 @@ trait DeltaErrorsBase
     new DeltaAnalysisException(
       errorClass = "DELTAV2_TRANSACTIONS_INCONSISTENT_CONFIG.REQUIRES_V2_CONNECTOR",
       messageParameters = Array.empty)
+  }
+
+  def deltaV2TransactionMixedCatalogRegistrations(
+      firstTable: String,
+      secondTable: String): Throwable = {
+    new DeltaUnsupportedOperationException(
+      errorClass = "DELTA_V2_TRANSACTION_MIXED_CATALOG_REGISTRATIONS",
+      messageParameters = Array(firstTable, secondTable))
+  }
+
+  def deltaV2TransactionMixedTableAccess(tablePath: Path): Throwable = {
+    new DeltaUnsupportedOperationException(
+      errorClass = "DELTA_V2_TRANSACTION_MIXED_TABLE_ACCESS",
+      messageParameters = Array(tablePath.toString))
   }
 
   /**

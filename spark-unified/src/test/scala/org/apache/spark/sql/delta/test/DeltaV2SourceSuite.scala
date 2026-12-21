@@ -70,6 +70,8 @@ object DeltaV2SourceSuite {
   val PassingTests: Set[String] = Set(
     // ========== Core streaming tests ==========
     "basic",
+    "protocol-metadata mismatch fails a stream that starts on the table",
+    "protocol-metadata mismatch committed after a batch fails the running stream",
     "session time zone reads timestamp partitions",
     "malformed partition values in commits read as null",
     "new commits arrive after stream initialization - with explicit startingVersion",
@@ -104,10 +106,16 @@ object DeltaV2SourceSuite {
       "equivalent to skipChangeCommits",
 
     // === Commit/Checkpoint file missing detection ===
-    "incremental: first commit file missing, fails",
-    "incremental: commit file gap between versions, fails",
-    "incremental: first commit file missing, failOnDataLoss=false succeeds",
-    "incremental: commit file gap between versions, failOnDataLoss=false succeeds",
+    "failOnDataLoss=true: plan new batch, missing commits=[3], no later commit",
+    "failOnDataLoss=true: plan new batch, missing commits=[1, 2, 3], no later commit",
+    "failOnDataLoss=false: plan new batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[2], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[3], no later commit",
+    "failOnDataLoss=false: plan new batch, missing commits=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[1, 2, 3], no later commit",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[2], commit 4 exists",
     "initial snapshot: commit file missing but checkpoint intact, succeeds",
     "initial snapshot: checkpoint missing but all commit files intact, succeeds",
     "initial snapshot: both checkpoint and commit file missing, fails",
@@ -180,6 +188,26 @@ object DeltaV2SourceSuite {
   )
 
   val FailingTests: Set[String] = Set(
+    // With failOnDataLoss=true, report DELTA_MISSING_FILES_UNEXPECTED_VERSION.
+    "failOnDataLoss=true: plan new batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=true: plan new batch, missing commits=[2], commit 4 exists",
+    "failOnDataLoss=true: plan new batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=true: plan new batch, missing commits=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[2], commit 4 exists",
+    // These two retries request commits through version 3. V1 uses the next surviving
+    // commit (4) as earliestVersion in the gap error.
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1, 2, 3], commit 4 exists",
+
+    // Report DELTA_STREAMING_TRAILING_COMMIT_MISSING when the saved end is gone.
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[3], no later commit",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1, 2, 3], no later commit",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[3], no later commit",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1, 2, 3], no later commit",
+
     // === Null Type Column Handling ===
     "streaming delta source should not drop null columns",
     "streaming delta source should drop null columns without feature flag",

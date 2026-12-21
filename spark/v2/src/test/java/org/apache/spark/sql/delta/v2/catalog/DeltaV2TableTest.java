@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.verify;
@@ -733,7 +734,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
         mockConstruction(
             CachedSnapshotManager.class,
             (mock, context) -> {
-              when(mock.loadLatestSnapshot(any(DeltaV2QueryContext.class)))
+              when(mock.loadLatestSnapshot(any(DeltaV2QueryContext.class), anyBoolean()))
                   .thenReturn(realSnapshot);
             })) {
       ThrowingRunnable checkQuery =
@@ -754,7 +755,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
       CachedSnapshotManager manager = mockedManagers.constructed().get(0);
       ArgumentCaptor<DeltaV2QueryContext> queryContextCaptor =
           ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-      verify(manager, atLeastOnce()).loadLatestSnapshot(queryContextCaptor.capture());
+      verify(manager, atLeastOnce()).loadLatestSnapshot(queryContextCaptor.capture(), anyBoolean());
       DeltaV2QueryContext queryContext = queryContextCaptor.getValue();
       assertTrue(queryContext.catalogTableOpt().isDefined());
       TableIdentifier capturedIdentifier = queryContext.catalogTableOpt().get().identifier();
@@ -789,7 +790,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
   private static void assertLatestSnapshot(
       DeltaV2Table table, SparkSession activeSession, long expectedVersion, long expectedFiles) {
     DeltaV2QueryContext queryContext = DeltaV2QueryContext$.MODULE$.apply(table.getCatalogTable());
-    Snapshot snapshot = table.getTableManager().loadLatestSnapshot(queryContext);
+    Snapshot snapshot = table.getTableManager().loadLatestSnapshot(queryContext, false);
     Dataset<?> allFiles = snapshot.allFiles();
     assertEquals(expectedVersion, snapshot.version());
     assertSame(activeSession, allFiles.sparkSession());

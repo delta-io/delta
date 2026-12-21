@@ -119,7 +119,8 @@ class DeltaV2StreamingWrite implements StreamingWrite {
     // (TransactionBuilder) for the streaming commit, and
     // getLatestTransactionVersion for the epoch-skip check.
     // One reload, so the skip check, guards, and the transaction below all judge the same snapshot.
-    Snapshot latestSnapshot = tableManager.loadLatestSnapshot(queryContext);
+    Snapshot latestSnapshot =
+        tableManager.loadLatestSnapshot(queryContext, /* stalenessAcceptable */ false);
     SnapshotImpl kernelLatestSnapshot = DeltaV2Snapshot$.MODULE$.getKernelSnapshot(latestSnapshot);
 
     // Skip an already-committed epoch before any guard runs. StreamingWrite.commit may be called

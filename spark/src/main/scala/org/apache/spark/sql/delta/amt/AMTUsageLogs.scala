@@ -39,6 +39,20 @@ object AMTUsageLogs {
   val SNAPSHOT_DISCOVERY_UPDATE_CHECKPOINT_PROVIDER =
     s"$PREFIX.snapshotDiscovery.updateCheckpointProvider"
 
+  /**
+   * Usage log emitted when snapshot discovery reconciliation does I/O on the caller's thread: it
+   * waits for the CommitInfo read without a CRC, or it reads the manifest commit.
+   */
+  val SNAPSHOT_DISCOVERY_RECONCILE = s"$PREFIX.snapshotDiscovery.reconcileCheckpointProvider"
+
+  /** Optional leaves are omitted because a binary payload exceeds the encoding limit. */
+  val LAST_CHECKPOINT_LEAVES_OMITTED_PAYLOAD_TOO_LARGE =
+    s"$PREFIX.lastCheckpoint.leavesOmitted.payloadTooLarge"
+
+  /** Optional leaves are discarded because a binary value is malformed. */
+  val LAST_CHECKPOINT_LEAVES_DISCARDED_MALFORMED_INPUT =
+    s"$PREFIX.lastCheckpoint.leavesDiscarded.malformedInput"
+
   /** Usage log emitted when a losing full AMT OPTIMIZE checkpoint is retried. */
   val CHECKPOINT_FULL_REGENERATE_RETRY = s"$PREFIX.checkpoint.fullRegenerateRetry"
 
@@ -64,10 +78,16 @@ object AMTUsageLogs {
   val INCREMENTAL_WRITE_MIXED_LEAVES_CARRIED = s"$PREFIX.incrementalWrite.mixedLeavesCarried"
 
   /**
-   * Usage log emitted when the sidecar write thread pool is full, so the non-content sidecars of
+   * Usage log emitted when the sidecar thread pool is full, so the non-content sidecars of
    * an AMT write are written on the committing thread instead of in parallel with the content tree.
    */
   val NON_CONTENT_SIDECAR_WRITE_POOL_FULL = s"$PREFIX.nonContentSidecar.writePoolFull"
+
+  /**
+   * Usage log emitted when the sidecar thread pool is full, so an incremental AMT write reads
+   * the old non-content sidecars on the committing thread instead of in parallel with the old root.
+   */
+  val NON_CONTENT_SIDECAR_READ_POOL_FULL = s"$PREFIX.nonContentSidecar.readPoolFull"
 
   // ////////////////////// Invariant check usage log suffixes //////////////////////
 

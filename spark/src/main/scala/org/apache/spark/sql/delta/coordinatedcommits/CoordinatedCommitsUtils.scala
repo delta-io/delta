@@ -22,7 +22,7 @@ import java.util.Optional
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
-import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, CatalogManagedTableFeature, CheckpointPolicy, CoordinatedCommitsTableFeature, DeletionVectorsTableFeature, DeltaConfig, DeltaConfigs, DeltaErrors, DeltaIllegalArgumentException, DeltaLog, NameMapping, OptimisticTransaction, RowTrackingFeature, Snapshot, SnapshotDescriptor, TableFeature, V2CheckpointTableFeature}
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, CatalogManagedTableFeature, CheckpointPolicy, DeletionVectorsTableFeature, DeltaConfig, DeltaConfigs, DeltaErrors, DeltaIllegalArgumentException, DeltaLog, NameMapping, OptimisticTransaction, RowTrackingFeature, Snapshot, SnapshotDescriptor, TableFeature, V2CheckpointTableFeature}
 import org.apache.spark.sql.delta.actions.{Metadata, Protocol, TableFeatureProtocolUtils}
 import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.commands.CloneTableCommand
@@ -261,6 +261,13 @@ object CatalogManagedTableUtils extends DeltaLogging {
    * The main ICT table properties used as dependencies for Catalog-Managed enabled table.
    */
   val ICT_TABLE_PROPERTY_KEYS: Seq[String] = ICT_TABLE_PROPERTY_CONFS.map(_.key)
+
+  /**
+   * Extracts the ICT configurations from the provided properties.
+   */
+  def getExplicitICTConfigurations(properties: Map[String, String]): Map[String, String] = {
+    properties.filter { case (k, _) => ICT_TABLE_PROPERTY_KEYS.contains(k) }
+  }
 
   /**
    * Verifies that the property keys do not contain any ICT dependencies for Catalog-Managed.
@@ -608,13 +615,9 @@ object CoordinatedCommitsUtils extends DeltaLogging {
     def tailFromSnapshot(): Iterator[(FileStatus, Long)] = {
       val currentSnapshotInDeltaLog = deltaLog.unsafeVolatileSnapshot
       if (currentSnapshotInDeltaLog.version == maxVersionSeen &&
-           (currentSnapshotInDeltaLog.tableCommitCoordinatorClientOpt.isEmpty &&
-           !currentSnapshotInDeltaLog.isCatalogManaged)) {
-        // If the last version in listing is same as the `unsafeVolatileSnapshot` in deltaLog and
-        // if that snapshot doesn't have a commit-coordinator => this table was not a
-        // coordinated-commits table at the time of listing. This is because the commit which
-        // converts the file-system table to a coordinated-commits table must be a file-system
-        // commit as per the spec.
+          !currentSnapshotInDeltaLog.isCatalogManaged) {
+        // The filesystem listing includes the commit that enables catalog-managed commits.
+        // If it reaches the current non-catalog-managed snapshot, there is no coordinator tail.
         return Iterator.empty
       }
 
@@ -682,72 +685,6 @@ object CoordinatedCommitsUtils extends DeltaLogging {
     }
   }
 
-  def getCommitCoordinatorClient(
-      spark: SparkSession,
-      deltaLog: DeltaLog, // Used for logging
-      metadata: Metadata,
-      protocol: Protocol,
-      failIfImplUnavailable: Boolean): Option[CommitCoordinatorClient] = {
-    metadata.coordinatedCommitsCoordinatorName.flatMap { commitCoordinatorStr =>
-      assert(protocol.isFeatureSupported(CoordinatedCommitsTableFeature),
-        "coordinated commits table feature is not supported")
-      val coordinatorConf = metadata.coordinatedCommitsCoordinatorConf
-      val coordinatorOpt = CommitCoordinatorProvider.getCommitCoordinatorClientOpt(
-        commitCoordinatorStr, coordinatorConf, spark)
-      if (coordinatorOpt.isEmpty) {
-        recordDeltaEvent(
-          deltaLog,
-          CoordinatedCommitsUsageLogs.COMMIT_COORDINATOR_MISSING_IMPLEMENTATION,
-          data = Map(
-            "commitCoordinatorName" -> commitCoordinatorStr,
-            "registeredCommitCoordinators" ->
-              CommitCoordinatorProvider.getRegisteredCoordinatorNames.mkString(", "),
-            "commitCoordinatorConf" -> coordinatorConf,
-            "failIfImplUnavailable" -> failIfImplUnavailable.toString
-          )
-        )
-        if (failIfImplUnavailable) {
-          throw new IllegalArgumentException(
-            s"Unknown commit-coordinator: $commitCoordinatorStr")
-        }
-      }
-      coordinatorOpt
-    }
-  }
-
-  /**
-   * Get the table commit coordinator client from the provided snapshot descriptor.
-   * Returns None if either this is not a coordinated-commits table. Also returns None when
-   * `failIfImplUnavailable` is false and the commit-coordinator implementation is not available.
-   */
-  def getTableCommitCoordinator(
-      spark: SparkSession,
-      deltaLog: DeltaLog, // Used for logging
-      snapshotDescriptor: SnapshotDescriptor,
-      failIfImplUnavailable: Boolean): Option[TableCommitCoordinatorClient] = {
-    getCommitCoordinatorClient(
-      spark,
-      deltaLog,
-      snapshotDescriptor.metadata,
-      snapshotDescriptor.protocol,
-      failIfImplUnavailable).map {
-      commitCoordinator =>
-        TableCommitCoordinatorClient(
-          commitCoordinator,
-          snapshotDescriptor.logPath,
-          snapshotDescriptor.metadata.coordinatedCommitsTableConf,
-          snapshotDescriptor.deltaLog.newDeltaHadoopConf(),
-          snapshotDescriptor.deltaLog.store
-        )
-    }
-  }
-
-  def getCoordinatedCommitsConfs(metadata: Metadata): (Option[String], Map[String, String]) = {
-    metadata.coordinatedCommitsCoordinatorName match {
-      case Some(name) => (Some(name), metadata.coordinatedCommitsCoordinatorConf)
-      case None => (None, Map.empty)
-    }
-  }
 
   val TABLE_PROPERTY_CONFS = Seq(
     DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME,
@@ -770,13 +707,6 @@ object CoordinatedCommitsUtils extends DeltaLogging {
   val ICT_TABLE_PROPERTY_KEYS: Seq[String] = ICT_TABLE_PROPERTY_CONFS.map(_.key)
 
   /**
-   * Returns true if any CoordinatedCommits-related table properties is present in the metadata.
-   */
-  def tablePropertiesPresent(metadata: Metadata): Boolean = {
-    TABLE_PROPERTY_KEYS.exists(metadata.configuration.contains)
-  }
-
-  /**
    * Returns true if the snapshot is backed by unbackfilled commits.
    */
   def unbackfilledCommitsPresent(snapshot: Snapshot): Boolean = {
@@ -793,9 +723,9 @@ object CoordinatedCommitsUtils extends DeltaLogging {
    * be a gap in the backfilled commit sequence.
    */
   def backfillWhenCoordinatedCommitsDisabled(snapshot: Snapshot): Unit = {
-    if (snapshot.getTableCommitCoordinatorForWrites.nonEmpty || snapshot.isCatalogManaged) {
-      // Coordinated commits or Catalog-managed is enabled on the table. Don't backfill
-      // as backfills are managed by commit-coordinators.
+    if (snapshot.isCatalogManaged) {
+      // Catalog-managed is enabled on the table. Don't backfill as backfills are managed by
+      // commit-coordinators.
       return
     }
     val unbackfilledFilesAndVersions = snapshot.logSegment.unbackfilledDeltas.map {
@@ -857,13 +787,6 @@ object CoordinatedCommitsUtils extends DeltaLogging {
   def getExplicitCCConfigurations(
       properties: Map[String, String]): Map[String, String] = {
     properties.filter { case (k, _) => TABLE_PROPERTY_KEYS.contains(k) }
-  }
-
-  /**
-   * Extracts the ICT configurations from the provided properties.
-   */
-  def getExplicitICTConfigurations(properties: Map[String, String]): Map[String, String] = {
-    properties.filter { case (k, _) => ICT_TABLE_PROPERTY_KEYS.contains(k) }
   }
 
   /**

@@ -17,8 +17,10 @@
 package org.apache.spark.sql.delta.util
 
 import org.apache.spark.sql.delta.shims.VariantStatsShims
+import org.apache.spark.sql.delta.stats.StatsTightness
 import org.apache.spark.sql.delta.util.Codec.Base85Codec
 import org.apache.spark.sql.Column
+import org.apache.spark.sql.catalyst.json.JSONOptions
 import org.apache.spark.sql.functions.to_json
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.types.variant.{Variant, VariantUtil}
@@ -31,13 +33,26 @@ import org.apache.spark.unsafe.types.VariantVal
 object DeltaStatsJsonUtils {
 
   /**
-   * `to_json` of the stats `e` of a table whose stats schema is `statsSchema`, with `options`.
-   * Code that writes Delta stats JSON uses it, so that the JSON options a table's stats need are
-   * decided in one place.
+   * `to_json` options that serialize timestamp stats with microsecond precision: TIMESTAMP with the
+   * offset of the session time zone, as the default options write it, and TIMESTAMP_NTZ without a
+   * zone. The default options keep only milliseconds.
+   */
+  private val MICROS_TIMESTAMP_JSON_OPTIONS: Map[String, String] = Map(
+    JSONOptions.TIMESTAMP_FORMAT -> "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX",
+    JSONOptions.TIMESTAMP_NTZ_FORMAT -> "yyyy-MM-dd'T'HH:mm:ss.SSSSSS")
+
+  /**
+   * `to_json` of the stats `e` of a table whose stats schema is `statsSchema`, with `options`,
+   * plus, if the stats schema has `tightStats`, the options that write timestamp stats at
+   * microsecond precision. They apply to every file of such a table: a legacy file's timestamp
+   * bounds are still valid when written more precisely, and it stays legacy, since it has no
+   * `tightStats`.
    */
   def to_json_for_delta_stats(
-      e: Column, statsSchema: DataType, options: Map[String, String] = Map.empty): Column =
-    to_json(e, options)
+      e: Column, statsSchema: DataType, options: Map[String, String] = Map.empty): Column = {
+    val hasTightStats = StatsTightness.schemaHasTightStats(statsSchema)
+    to_json(e, if (hasTightStats) options ++ MICROS_TIMESTAMP_JSON_OPTIONS else options)
+  }
 
   /**
    * Encode a Variant as a Z85 string.

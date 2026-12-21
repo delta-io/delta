@@ -591,7 +591,7 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
       spark.range(10).write.format("delta").save(path)
       val newLogSegment = log.snapshot.logSegment
       assert(log.getLogSegmentAfterCommit(
-        log.snapshot.tableCommitCoordinatorClientOpt,
+        None,
         catalogTableOpt = None,
         oldLogSegment.checkpointProvider) === newLogSegment)
       spark.range(10).write.format("delta").mode("append").save(path)
@@ -618,10 +618,9 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
       // This test appends version 1, and CatalogManaged batch sizes above 1 keep it staged.
       // Without a commit-coordinator client, this path-based refresh lists only filesystem deltas.
       if (!catalogManagedDefaultCreationEnabledInTests ||
-          latestSnapshot.tableCommitCoordinatorClientOpt.nonEmpty ||
           versionOneIsBackfilledByCatalogManagedBatch) {
         assert(log.getLogSegmentAfterCommit(
-          latestSnapshot.tableCommitCoordinatorClientOpt,
+          None,
           catalogTableOpt = None,
           oldLogSegment.checkpointProvider) === latestSnapshot.logSegment)
       }

@@ -359,25 +359,34 @@ case class CreateDeltaTableCommand(
       )
       (taggedCommitData, op)
     }
-    // A V1 saveAsTable overwrite only overwrites data: it skips replaceMetadataIfNecessary, so
-    // table properties are left untouched, the committed config stays the snapshot's, and
-    // deltaWriter.configuration (writer/catalog options only) never persists. We pass
-    // snapshot ++ writer to the enforcement check below only so it sees that committed (snapshot)
-    // config -- which includes properties kept solely in the Delta log (e.g.
-    // delta.enableIcebergCompatV3 set via ALTER TABLE). Without it the check reads
-    // deltaWriter.configuration alone, misses the snapshot's flag, and wrongly fails the write with
-    // "IcebergCompat cannot be disabled". (V2 createOrReplace / SQL REPLACE do redefine properties,
-    // via replaceMetadataIfNecessary.)
-    val writerConfiguration = if (isV1WriterSaveAsTableOverwrite) {
-      txn.snapshot.metadata.configuration ++ deltaWriter.configuration
-    } else deltaWriter.configuration
-    val updatedConfiguration = UniversalFormat.enforceDependenciesInConfiguration(
-      sparkSession,
-      tableWithLocation,
-      writerConfiguration,
-      txn.snapshot
-    )
-    val updatedWriter = deltaWriter.withNewWriterConfiguration(updatedConfiguration)
+    val skipWriterConfigCheck = isV1WriterSaveAsTableOverwrite && txn.readVersion > -1L &&
+      sparkSession.sessionState.conf.getConf(
+        DeltaSQLConf.DELTA_UNIFORM_V1_SAVE_AS_TABLE_OVERWRITE_SKIP_WRITER_CONFIG_CHECK_ENABLED)
+    val writerConfiguration =
+      if (skipWriterConfigCheck) {
+        // A V1 saveAsTable overwrite of an existing table skips replaceMetadataIfNecessary and
+        // never commits the writer's properties, so validating them here only rejects writes
+        // over properties that are not written, e.g. a writer option enabling deletion vectors.
+        // The transaction validates the metadata it commits in prepareInitialActions.
+        txn.snapshot.metadata.configuration ++ deltaWriter.configuration
+      } else {
+        // A V1 saveAsTable overwrite checks the snapshot's properties with the writer's. For a
+        // new table, the snapshot holds the session's default table properties, which the
+        // commit also applies, so the check can set what they need before the write, e.g. the
+        // column mapping mode that a default IcebergCompat requires.
+        val configuration = if (isV1WriterSaveAsTableOverwrite) {
+          txn.snapshot.metadata.configuration ++ deltaWriter.configuration
+        } else {
+          deltaWriter.configuration
+        }
+        UniversalFormat.enforceDependenciesInConfiguration(
+          sparkSession,
+          tableWithLocation,
+          configuration,
+          txn.snapshot
+        )
+      }
+    val updatedWriter = deltaWriter.withNewWriterConfiguration(writerConfiguration)
     var txnToReturn = txn
     // We are either appending/overwriting with saveAsTable or creating a new table with CTAS
     if (!hasBeenExecuted(txn, sparkSession, Some(options))) {
@@ -594,31 +603,6 @@ case class CreateDeltaTableCommand(
 
 
   /**
-   * When creating an external table in a location where some table already existed, we make sure
-   * that the specified table properties match the existing table properties. Since Coordinated
-   * Commits is not designed to be overridden, we should not error out if the command omits these
-   * properties. If the existing table has Coordinated Commits enabled, we also do not error out if
-   * the command omits the ICT properties, which are the dependencies for Coordinated Commits.
-   */
-  private def filterCoordinatedCommitsProperties(
-      existingProperties: Map[String, String],
-      tableProperties: Map[String, String]): Map[String, String] = {
-    var filteredExistingProperties = existingProperties
-    val overridingCCConfs = CoordinatedCommitsUtils.getExplicitCCConfigurations(tableProperties)
-    val existingCCConfs = CoordinatedCommitsUtils.getExplicitCCConfigurations(existingProperties)
-    if (existingCCConfs.nonEmpty && overridingCCConfs.isEmpty) {
-      filteredExistingProperties --= CoordinatedCommitsUtils.TABLE_PROPERTY_KEYS
-      val overridingICTConfs = CoordinatedCommitsUtils.getExplicitICTConfigurations(tableProperties)
-      val existingICTConfs = CoordinatedCommitsUtils.getExplicitICTConfigurations(
-        existingProperties)
-      if (existingICTConfs.nonEmpty && overridingICTConfs.isEmpty) {
-        filteredExistingProperties --= CoordinatedCommitsUtils.ICT_TABLE_PROPERTY_KEYS
-      }
-    }
-    filteredExistingProperties
-  }
-
-  /**
    * Schema diffs for CREATE TABLE over an existing location. Always compare field order.
    * Fail CREATE on an order mismatch only when the flag is on; otherwise log a usage event.
    * A bug in the check must not fail CREATE. The usage event records the table id,
@@ -730,8 +714,6 @@ case class CreateDeltaTableCommand(
           filteredTableProperties =
             ClusteredTableUtils.removeInternalTableProperties(filteredTableProperties)
         }
-        filteredExistingProperties =
-          filterCoordinatedCommitsProperties(filteredExistingProperties, filteredTableProperties)
         if (filteredTableProperties != filteredExistingProperties) {
           throw DeltaErrors.createTableWithDifferentPropertiesException(
             path, filteredTableProperties, filteredExistingProperties)
