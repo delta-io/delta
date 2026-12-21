@@ -65,7 +65,7 @@ public final class RustDiagnosticsAssertions {
             return Boolean.parseBoolean(expected);
         }
 
-        // Maven and IDE runs can use either of Rust's environment settings.
+        // sbt and IDE runs can use either of Rust's environment settings.
         String capture = System.getenv("RUST_LIB_BACKTRACE");
         if (capture == null) {
             capture = System.getenv("RUST_BACKTRACE");
