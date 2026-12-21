@@ -625,7 +625,13 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
         val (props, writeOptions) = if (isUC) {
           val effectiveProperties = maybeStageDeltaCreate(ident, properties)
           val (props, writeOptions) = getTablePropsAndWriteOptions(effectiveProperties)
-          expandTableProps(props, writeOptions, spark.sessionState.conf)
+          // For direct UC creates, keep filesystem options available for the write without
+          // copying them into table properties (even for writer-supplied keys) when the legacy
+          // setting is enabled. writeOptions itself is passed on unchanged below.
+          expandTableProps(
+            props,
+            AbstractDeltaCatalog.withoutFileSystemOptions(writeOptions),
+            spark.sessionState.conf)
           props.remove("test.simulateUC")
           translateUCTableIdProperty(props)
           (props, writeOptions)
