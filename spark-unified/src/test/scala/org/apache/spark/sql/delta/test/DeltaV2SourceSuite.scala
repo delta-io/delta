@@ -106,8 +106,16 @@ object DeltaV2SourceSuite {
       "equivalent to skipChangeCommits",
 
     // === Commit/Checkpoint file missing detection ===
-    "failOnDataLoss: plan new batch, missing commit versions=[3], no later commit",
-    "failOnDataLoss: plan new batch, missing commit versions=[1, 2, 3], no later commit",
+    "failOnDataLoss=true: plan new batch, missing commits=[3], no later commit",
+    "failOnDataLoss=true: plan new batch, missing commits=[1, 2, 3], no later commit",
+    "failOnDataLoss=false: plan new batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[2], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[3], no later commit",
+    "failOnDataLoss=false: plan new batch, missing commits=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[1, 2, 3], no later commit",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[2], commit 4 exists",
     "initial snapshot: commit file missing but checkpoint intact, succeeds",
     "initial snapshot: checkpoint missing but all commit files intact, succeeds",
     "initial snapshot: both checkpoint and commit file missing, fails",
@@ -181,21 +189,24 @@ object DeltaV2SourceSuite {
 
   val FailingTests: Set[String] = Set(
     // With failOnDataLoss=true, report DELTA_MISSING_FILES_UNEXPECTED_VERSION.
-    "failOnDataLoss: plan new batch, missing commit versions=[1], commit 4 exists",
-    "failOnDataLoss: plan new batch, missing commit versions=[2], commit 4 exists",
-    "failOnDataLoss: plan new batch, missing commit versions=[3], commit 4 exists",
-    "failOnDataLoss: plan new batch, missing commit versions=[1, 2, 3], commit 4 exists",
-    "failOnDataLoss: retry uncommitted batch, missing commit versions=[1], commit 4 exists",
-    "failOnDataLoss: retry uncommitted batch, missing commit versions=[2], commit 4 exists",
+    "failOnDataLoss=true: plan new batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=true: plan new batch, missing commits=[2], commit 4 exists",
+    "failOnDataLoss=true: plan new batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=true: plan new batch, missing commits=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[2], commit 4 exists",
+    // These two retries request commits through version 3. V1 uses the next surviving
+    // commit (4) as earliestVersion in the gap error.
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1, 2, 3], commit 4 exists",
 
     // Report DELTA_STREAMING_TRAILING_COMMIT_MISSING when the saved end is gone.
-    "failOnDataLoss: retry uncommitted batch, missing commit versions=[3], no later commit",
-    "failOnDataLoss: retry uncommitted batch, missing commit versions=[1, 2, 3], no later commit",
-
-    // When the next commit is beyond the saved end, report the gap
-    // with failOnDataLoss=true and the missing trailing commit with failOnDataLoss=false.
-    "failOnDataLoss: retry uncommitted batch, missing commit versions=[3], commit 4 exists",
-    "failOnDataLoss: retry uncommitted batch, missing commit versions=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[3], no later commit",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1, 2, 3], no later commit",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[3], no later commit",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1, 2, 3], no later commit",
 
     // === Null Type Column Handling ===
     "streaming delta source should not drop null columns",
