@@ -64,6 +64,10 @@ object AMTWriteHelper extends DeltaLogging {
 
   private val entryTrackingInputEncoder = new DeltaEncoder[AMTEntryTrackingInput]
 
+  private[amt] case class WrittenAMTParquet(
+      cachedRows: Option[AMTRows],
+      sizeInBytes: Option[Long])
+
   private[amt] case class WrittenRoot(
       contentRoot: ContentRoot,
       cachedRootRows: Option[AMTRows])
@@ -769,12 +773,12 @@ object AMTWriteHelper extends DeltaLogging {
     val (tracking, manifestInfo) =
       addedTrackingForLeaf(newLeafTracking, entries, encodedEntries)
     val leafFile = FileNames.newAMTLeafManifestFile(metadataDir)
-    writeAMTParquet(
+    val written = writeAMTParquet(
       spark, hadoopConf, leafFile, metadata, protocol, entries.map(_.wrap),
       encodedRows = encodedEntries.map { encoded =>
         DataFrameUtils.ofRows(spark, LocalRelation(toAttributes(encoded.schema), encoded.rows))
       })
-    val fileStatus = fs.getFileStatus(leafFile)
+    val fileSize = written.sizeInBytes.getOrElse(fs.getFileStatus(leafFile).getLen)
     // A freshly written leaf is always ADDED -- even one holding only tombstones, whose
     // manifest_info still counts the DELETED / REPLACED entries and their rows.
     DataManifestEntry(
@@ -783,7 +787,7 @@ object AMTWriteHelper extends DeltaLogging {
       tracking = tracking,
       // Number of content entries the referenced leaf manifest holds.
       record_count = manifestInfo.totalFilesCount,
-      file_size_in_bytes = fileStatus.getLen,
+      file_size_in_bytes = fileSize,
       manifest_info = manifestInfo)
   }
 
@@ -804,17 +808,17 @@ object AMTWriteHelper extends DeltaLogging {
       encodedRows: Option[DataFrame] = None,
       numEncodedRows: Int = 0): WrittenRoot = {
     val rootFile = FileNames.newAMTRootManifestFile(FileNames.amtMetadataDirPath(tableRoot))
-    val cachedRootRows = writeAMTParquet(
+    val written = writeAMTParquet(
       spark, hadoopConf, rootFile, metadata, protocol, rows,
       encodedRows = encodedRows,
       cacheRows = AMTUtils.shouldCacheRootRows(spark, rows.size.toLong + numEncodedRows))
-    val status = fs.getFileStatus(rootFile)
+    val fileSize = written.sizeInBytes.getOrElse(fs.getFileStatus(rootFile).getLen)
     WrittenRoot(
       contentRoot = ContentRoot(
         path = AMTUtils.relativizeLocation(tableRoot.toString, rootFile.toString),
-        sizeInBytes = status.getLen,
+        sizeInBytes = fileSize,
         version = version),
-      cachedRootRows = cachedRootRows)
+      cachedRootRows = written.cachedRows)
   }
 
   // Returns a copy of a carried-forward leaf's ManifestInfo with `mdv` recorded as its Manifest
@@ -857,7 +861,7 @@ object AMTWriteHelper extends DeltaLogging {
       protocol: Protocol,
       rows: Seq[AMTSingleAction],
       encodedRows: Option[DataFrame] = None,
-      cacheRows: Boolean = false): Option[AMTRows] = {
+      cacheRows: Boolean = false): WrittenAMTParquet = {
     import org.apache.spark.sql.delta.implicits._
     val withPartition = AMTPartitionValues.forWrite(
       spark.createDataset(rows).toDF(), metadata.partitionSchema)
@@ -868,7 +872,7 @@ object AMTWriteHelper extends DeltaLogging {
     // A driver write and the root cache need the persisted rows on the driver.
     val localOpt =
       if (onDriver || cacheRows) persistedLocalRelation(df, copyRows = cacheRows) else None
-    localOpt match {
+    val fileSize = localOpt match {
       case Some(local) if onDriver =>
         writeParquetOnDriver(
           spark, hadoopConf, finalPath, persistedSchema, () => local.data.iterator)
@@ -881,8 +885,15 @@ object AMTWriteHelper extends DeltaLogging {
           useRename = false,
           outputSchema = Some(persistedSchema),
           format = new AMTParquetFileFormat)
+        None
     }
-    if (cacheRows) localOpt.map(local => AMTRows(local.data, persistedSchema)) else None
+    WrittenAMTParquet(
+      cachedRows = if (cacheRows) {
+        localOpt.map(local => AMTRows(local.data, persistedSchema))
+      } else {
+        None
+      },
+      sizeInBytes = fileSize)
   }
 
   /**
@@ -920,14 +931,15 @@ object AMTWriteHelper extends DeltaLogging {
   /**
    * Writes the rows to `path` with the Parquet writer of `AMTParquetFileFormat`. An I/O error is
    * retried with a new writer and the rows from the start. `path` is unique and no commit refers to
-   * it yet, so a failed attempt closes and deletes its file.
+   * it yet, so a failed attempt closes and deletes its file. Returns the size of the written file
+   * if this method looked it up.
    */
   private def writeParquetOnDriver(
       spark: SparkSession,
       hadoopConf: Configuration,
       path: Path,
       schema: StructType,
-      rows: () => Iterator[InternalRow]): Unit = {
+      rows: () => Iterator[InternalRow]): Option[Long] = {
     val job = Job.getInstance(hadoopConf)
     val factory = new AMTParquetFileFormat().prepareWrite(spark, job, Map.empty, schema)
     val jobTrackerId = s"amt-${UUID.randomUUID()}"
@@ -979,5 +991,6 @@ object AMTWriteHelper extends DeltaLogging {
           }
       }
     }
+    None
   }
 }
