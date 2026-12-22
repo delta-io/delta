@@ -1439,8 +1439,8 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
 
   /**
    * Builds a stream where the schema-tracking log has been seeded with the table's metadata at
-   * {@code seededVersion}. Omitting the commit reader keeps later metadata out of the seeded
-   * entry so the test can choose the divergence point.
+   * {@code seededVersion}. Omitting the commit reader keeps later metadata out of the seeded entry
+   * so the test can choose the divergence point.
    */
   private DeltaV2MicroBatchStream createStreamWithSeededTrackingLog(
       String tablePath, String schemaLogPath, long seededVersion) {
