@@ -302,9 +302,11 @@ private[amt] object AMTContentStats extends DeltaLogging {
         col(TIGHT_STATS_FIELD)
       }
     val tightStats = when(rawJson.isNull, col(TIGHT_STATS_FIELD)).otherwise(fileTightStats)
-    // `tightStats` reads the raw stats JSON in `content_stats`, so set it before replacing them.
-    val withTightStats = withParsedStats.withColumn(TIGHT_STATS_FIELD, tightStats)
-    replaceContentStats(withTightStats, contentStats).drop(PARSED_STATS_COLUMN)
+    withParsedStats.select(withParsedStats.columns.filterNot(_ == PARSED_STATS_COLUMN).map {
+      case CONTENT_STATS_FIELD => contentStats.as(CONTENT_STATS_FIELD)
+      case TIGHT_STATS_FIELD => tightStats.as(TIGHT_STATS_FIELD)
+      case name => col(name)
+    }: _*)
   }
 
   /**
