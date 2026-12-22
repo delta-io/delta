@@ -16,8 +16,11 @@
 
 package org.apache.spark.sql.delta.sources
 
-import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaColumnMappingMode, DeltaOptions, TableFeature}
+import java.io.IOException
+
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaColumnMappingMode, DeltaOptions, DeltaSingleCommit, TableFeature}
 import org.apache.spark.sql.delta.{DeltaTestUtilsBase, DeltaThrowable, NoMapping}
+import org.apache.spark.sql.delta.storage.ClosableIterator._
 import org.apache.spark.sql.delta.v2.interop.{AbstractMetadata, AbstractProtocol}
 
 import org.apache.spark.{SparkConf, SparkFunSuite}
@@ -36,6 +39,7 @@ class DeltaSourceMetadataEvolutionSupportSuite
 
   protected override def sparkConf: SparkConf =
     super.sparkConf
+      .set(DeltaSQLConf.DELTA_STREAMING_ENABLE_SCHEMA_TRACKING.key, "true")
       .set(DeltaSQLConf.DELTA_ALLOW_TYPE_WIDENING_STREAMING_SOURCE.key, "true")
       .set(DeltaSQLConf.DELTA_TYPE_WIDENING_BYPASS_STREAMING_TYPE_CHANGE_CHECK.key, "false")
 
@@ -58,6 +62,25 @@ class DeltaSourceMetadataEvolutionSupportSuite
       partitionSchemaJson = "",
       sourceMetadataPath = "sourceMetadataPath"
     )
+  }
+
+
+  test("schema merger propagates I/O errors from reading commits and actions") {
+    val failure = new IOException("commit read failed")
+    val failingCommit = new DeltaSingleCommit {
+      override val version: Long = 1L
+      override val timestamp: Long = 0L
+      override def getActionsIterator(maxInMemoryFileSizeBytes: Long): Nothing = throw failure
+    }
+    val tracked = persistedMetadata("id INT", Map(Seq("id") -> "col-id"))
+    for (commits <- Seq(Iterator.continually[DeltaSingleCommit](throw failure),
+        Iterator.single[DeltaSingleCommit](failingCommit))) {
+      val error = intercept[IOException] {
+        DeltaSourceMetadataEvolutionSupport.getMergedConsecutiveMetadataChanges(
+          spark, tracked, commits.toClosable)
+      }
+      assert(error eq failure)
+    }
   }
 
   private def expectColumnMappingChangeBlocked(opType: String): ExpectedResult[Nothing] =

@@ -46,8 +46,10 @@ import org.apache.spark.sql.delta.{
 import org.apache.spark.sql.delta.SnapshotManagement
 import org.apache.spark.sql.delta.catalog.DeltaV2TableMarker
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
-import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.sources.PersistedMetadata
+import org.apache.spark.sql.delta.sources.{
+  DeltaSourceMetadataEvolutionSupport,
+  DeltaSQLConf
+}
 import org.apache.spark.sql.delta.util.DeltaFileSystemOptions
 import org.apache.spark.sql.delta.v2.exception.{
   NoRecreatableHistoryException,
@@ -62,7 +64,7 @@ import org.apache.spark.sql.delta.v2.interop.{
   DeltaV2Snapshot,
   DeltaV2SnapshotManager
 }
-import org.apache.spark.sql.delta.v2.read.{DeltaV2ScanUtils, MetadataEvolutionHandler}
+import org.apache.spark.sql.delta.v2.read.DeltaV2ScanUtils
 import org.apache.spark.sql.delta.v2.read.cdc.CDCSchemaContext
 import org.apache.spark.sql.delta.v2.tablemanager.{
   DeltaV2TableManager,
@@ -222,18 +224,19 @@ class DeltaV2Table private (
       })
 
   private val schemaProvider = {
-    val persistedMetadata: Optional[PersistedMetadata] =
-      MetadataEvolutionHandler.getPersistedMetadataForMicroBatchStream(
-        SparkSession.active,
-        initialSnapshotValue,
-        options,
-        tableManager,
-        queryContext)
+    val persistedMetadata = DeltaSourceMetadataEvolutionSupport.getMetadataTrackingLog(
+      spark,
+      initialSnapshotValue,
+      toScalaMap(options),
+      commitsReader = Some(version => tableManager.getSingleCommitIterator(
+        version, None,
+        queryContext,
+        failOnDataLoss = false)))
+      .flatMap(_.getCurrentTrackedMetadata)
 
-    val (rawSchema, partitionColumnNames) = if (persistedMetadata.isPresent) {
-      val persisted = persistedMetadata.get()
+    val (rawSchema, partitionColumnNames) = persistedMetadata.map { persisted =>
       (persisted.dataSchema, Arrays.asList(persisted.partitionSchema.fieldNames: _*))
-    } else {
+    }.getOrElse {
       val rawSchema = initialSnapshotValue.schema
       val partitionColumnNames =
         new ArrayList[String](initialSnapshotValue.metadata.getPartitionColumns)
