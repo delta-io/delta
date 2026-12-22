@@ -484,6 +484,25 @@ class CheckConstraintsSuite extends QueryTest
     }
   }
 
+  testQuietly("constraint with a name given by an IDENTIFIER clause") {
+    Seq(
+      // A function named by a string literal, and by an expression that analysis evaluates.
+      "IDENTIFIER('length')(text) < 10",
+      "IDENTIFIER(concat('len', 'gth'))(text) < 10",
+      // A column.
+      "length(IDENTIFIER('text')) < 10").foreach { check =>
+      withTestTable { table =>
+        sql(s"ALTER TABLE $table ADD CONSTRAINT textSize CHECK ($check)")
+        sql(s"INSERT INTO $table VALUES (11, 'abcdefg')")
+        val e = intercept[SparkThrowable] {
+          sql(s"INSERT INTO $table VALUES (12, 'abcdefghijklmnop')")
+        }
+        assert(e.getCondition == "DELTA_VIOLATE_CONSTRAINT_WITH_VALUES", s"$check: $e")
+        assert(e.getMessageParameters.get("expression") == "(length(text) < 10)", check)
+      }
+    }
+  }
+
   testQuietly("constraint with implicit casts") {
     withTestTable { table =>
       sql(s"ALTER TABLE $table ADD CONSTRAINT maxWithImplicitCast CHECK (num < '10')")
