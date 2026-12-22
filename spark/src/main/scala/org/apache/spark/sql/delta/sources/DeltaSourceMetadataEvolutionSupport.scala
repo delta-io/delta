@@ -28,7 +28,6 @@ import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.{c
 import org.apache.spark.sql.delta.storage.ClosableIterator
 import org.apache.spark.sql.delta.storage.ClosableIterator._
 import org.apache.spark.sql.delta.v2.interop.{AbstractMetadata, AbstractProtocol}
-import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.{Logging, MDC}
 import org.apache.spark.sql.SparkSession
@@ -427,36 +426,25 @@ object DeltaSourceMetadataEvolutionSupport extends Logging {
   def buildReadSnapshotDescriptor(
       snapshotAtSourceInit: SnapshotDescriptor,
       customMetadata: PersistedMetadata): SnapshotDescriptor = {
-    new SnapshotDescriptor {
-      // TODO: Move the metadata overlay into SnapshotDescriptor to remove this DeltaLog dependency.
-      val deltaLog: DeltaLog = snapshotAtSourceInit.deltaLog
-      override val dataPath: Path = snapshotAtSourceInit.dataPath
-      val logPath: Path = snapshotAtSourceInit.logPath
-      val metadata: Metadata =
-        snapshotAtSourceInit.metadata.copy(
-          schemaString = customMetadata.dataSchemaJson,
-          partitionColumns = customMetadata.partitionSchema.fieldNames,
-          // Copy the configurations so the correct file format can be constructed
-          configuration = customMetadata.tableConfigurations
-            // Fallback for backward compat only, this should technically not be triggered
-            .getOrElse {
-              val config = snapshotAtSourceInit.metadata.configuration
-              logWarning(log"Using snapshot's table configuration: " +
-                log"${MDC(DeltaLogKeys.CONFIG, config)}")
-              config
-            }
-        )
-      val protocol: Protocol = customMetadata.protocol.getOrElse {
-        val protocol = snapshotAtSourceInit.protocol
-        logWarning(log"Using snapshot's protocol: ${MDC(DeltaLogKeys.PROTOCOL, protocol)}")
-        protocol
-      }
-      // The following are not important in stream reading
-      val version: Long = customMetadata.deltaCommitVersion
-      val numOfFilesIfKnown = snapshotAtSourceInit.numOfFilesIfKnown
-      val sizeInBytesIfKnown = snapshotAtSourceInit.sizeInBytesIfKnown
-      override def getCommonTags = snapshotAtSourceInit.getCommonTags
+    val metadata = snapshotAtSourceInit.metadata.copy(
+      schemaString = customMetadata.dataSchemaJson,
+      partitionColumns = customMetadata.partitionSchema.fieldNames,
+      // Copy the configurations so the correct file format can be constructed
+      configuration = customMetadata.tableConfigurations
+        // Fallback for backward compat only, this should technically not be triggered
+        .getOrElse {
+          val config = snapshotAtSourceInit.metadata.configuration
+          logWarning(log"Using snapshot's table configuration: " +
+            log"${MDC(DeltaLogKeys.CONFIG, config)}")
+          config
+        })
+    val protocol = customMetadata.protocol.getOrElse {
+      val protocol = snapshotAtSourceInit.protocol
+      logWarning(log"Using snapshot's protocol: ${MDC(DeltaLogKeys.PROTOCOL, protocol)}")
+      protocol
     }
+    SnapshotDescriptor.withReadMetadata(
+      snapshotAtSourceInit, metadata, protocol, customMetadata.deltaCommitVersion)
   }
 
   /** SQL configs that allow unblocking each type of schema changes. */
