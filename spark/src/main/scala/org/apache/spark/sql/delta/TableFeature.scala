@@ -20,7 +20,7 @@ import java.util.Locale
 
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions._
-import org.apache.spark.sql.delta.amt.{AMTDowngrade, AMTUtils}
+import org.apache.spark.sql.delta.amt.{AMTDowngrade, AMTFileMetadata, AMTUtils}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.backfill.RowTrackingBackfillCommand
@@ -1011,6 +1011,10 @@ object AdaptiveMetadataTableFeature
 
   // Setting the AMT property to true on an existing table upgrades it to AMT.
   override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
+
+  override def actionsToIncludeAtDowngradeCommit(snapshot: Snapshot): Seq[Action] =
+    snapshot.domainMetadata.filter(_.domain == AMTFileMetadata.domainName)
+      .map(_.copy(removed = true))
 
   override def metadataRequiresFeatureToBeEnabled(
       protocol: Protocol,

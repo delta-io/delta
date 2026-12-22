@@ -27,6 +27,7 @@ import org.apache.spark.sql.delta.{
   DeletionVectorsTableFeature,
   DeltaAnalysisException,
   DeltaConfigs,
+  DeltaIllegalStateException,
   DeltaLog,
   DeltaOperations,
   DeltaTableFeatureException,
@@ -547,6 +548,23 @@ class AdaptiveMetadataTableFeatureSuite
           },
           condition = "DELTA_ADAPTIVE_METADATA_NOT_ENABLED",
           parameters = Map("feature" -> AdaptiveMetadataTableFeature.name))
+      }
+    }
+  }
+
+  test("an initial commit with an AMT session default requires Metadata") {
+    withSQLConf(
+        defaultPropertyKey(AdaptiveMetadataTableFeature) -> FEATURE_PROP_SUPPORTED,
+        DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_COMMIT_VALIDATION_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val txn = DeltaLog.forTable(spark, dir.getCanonicalPath).startTransaction()
+        checkError(
+          intercept[DeltaIllegalStateException] {
+            txn.commit(Nil, DeltaOperations.ManualUpdate)
+          },
+          condition = "DELTA_METADATA_ABSENT",
+          parameters = Map.empty)
       }
     }
   }
