@@ -22,9 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import java.io.File;
@@ -167,7 +167,7 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
 
     ArgumentCaptor<DeltaV2QueryContext> contexts =
         ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-    verify(tableManager, atLeastOnce()).loadLatestSnapshot(contexts.capture(), eq(false));
+    verify(tableManager, times(2)).loadLatestSnapshot(contexts.capture(), eq(false));
     for (DeltaV2QueryContext context : contexts.getAllValues()) {
       assertSame(catalogTable, context.catalogTableOpt().get());
     }
