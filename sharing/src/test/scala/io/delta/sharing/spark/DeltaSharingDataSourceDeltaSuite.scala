@@ -2203,7 +2203,7 @@ class DeltaSharingDataSourceDeltaSuite extends DeltaSharingDataSourceDeltaSuiteB
         val error = intercept[Exception] {
           if (write == "streaming") {
             withTempDir { checkpoint =>
-              val input = MemoryStream[Int](spark)
+              val input = MemoryStream[Int]
               input.addData(values: _*)
               val query = input.toDF().toDF("c1").writeStream.format("delta")
                 .option("checkpointLocation", checkpoint.getCanonicalPath)
