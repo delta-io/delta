@@ -1311,6 +1311,7 @@ trait DeltaAlterTableTests extends DeltaAlterTableTestBase {
     }
   }
 
+
   ddlTest("RENAME COLUMN - (unsupported) rename key/value of a MapType") {
     val df = Seq((1, 1), (2, 2)).toDF("v1", "v2")
       .withColumn("a", map('v1, 'v2))
