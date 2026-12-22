@@ -108,6 +108,8 @@ object DeltaV2SourceSuite {
     // === Commit/Checkpoint file missing detection ===
     "failOnDataLoss=true: plan new batch, missing commits=[3], no later commit",
     "failOnDataLoss=true: plan new batch, missing commits=[1, 2, 3], no later commit",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[3], no later commit",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1, 2, 3], no later commit",
     "failOnDataLoss=false: plan new batch, missing commits=[1], commit 4 exists",
     "failOnDataLoss=false: plan new batch, missing commits=[2], commit 4 exists",
     "failOnDataLoss=false: plan new batch, missing commits=[3], commit 4 exists",
@@ -116,6 +118,10 @@ object DeltaV2SourceSuite {
     "failOnDataLoss=false: plan new batch, missing commits=[1, 2, 3], no later commit",
     "failOnDataLoss=false: retry uncommitted batch, missing commits=[1], commit 4 exists",
     "failOnDataLoss=false: retry uncommitted batch, missing commits=[2], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[3], no later commit",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1, 2, 3], no later commit",
     "initial snapshot: commit file missing but checkpoint intact, succeeds",
     "initial snapshot: checkpoint missing but all commit files intact, succeeds",
     "initial snapshot: both checkpoint and commit file missing, fails",
@@ -199,14 +205,6 @@ object DeltaV2SourceSuite {
     // commit (4) as earliestVersion in the gap error.
     "failOnDataLoss=true: retry uncommitted batch, missing commits=[3], commit 4 exists",
     "failOnDataLoss=true: retry uncommitted batch, missing commits=[1, 2, 3], commit 4 exists",
-
-    // Report DELTA_STREAMING_TRAILING_COMMIT_MISSING when the saved end is gone.
-    "failOnDataLoss=true: retry uncommitted batch, missing commits=[3], no later commit",
-    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1, 2, 3], no later commit",
-    "failOnDataLoss=false: retry uncommitted batch, missing commits=[3], commit 4 exists",
-    "failOnDataLoss=false: retry uncommitted batch, missing commits=[3], no later commit",
-    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1, 2, 3], commit 4 exists",
-    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1, 2, 3], no later commit",
 
     // === Null Type Column Handling ===
     "streaming delta source should not drop null columns",

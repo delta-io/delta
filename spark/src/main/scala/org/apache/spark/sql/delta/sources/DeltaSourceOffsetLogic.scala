@@ -516,6 +516,46 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
   // ---------------------------------------------------------------------------------------------
 
   /**
+   * Check that a planned batch reached its last required commit. Call this after exhausting the
+   * iterator for the full batch, from the exclusive start offset through the inclusive end offset.
+   * Count commit markers as well as data files, and pass startVersion - 1 for an empty iterator.
+   * Within one version, a start index at or beyond the end index describes an empty range.
+   */
+  protected def validateTrailingCommit(
+      startVersion: Long,
+      startIndex: Long,
+      isInitialSnapshot: Boolean,
+      endOffset: DeltaSourceOffset,
+      maxVersionSeen: Long): Unit = {
+    // A negative end index or an empty range within a version requires no files from that version.
+    val lastExpectedVersion = if (endOffset.index >= 0 &&
+        (startVersion < endOffset.reservoirVersion || startIndex < endOffset.index)) {
+      endOffset.reservoirVersion
+    } else {
+      endOffset.reservoirVersion - 1
+    }
+    val conf = spark.sessionState.conf
+    if (maxVersionSeen < lastExpectedVersion &&
+        conf.getConf(DeltaSQLConf.STREAMING_TRAILING_COMMIT_VALIDATION)) {
+      recordDeltaEvent(
+        snapshotAtSourceInit,
+        opType = "delta.exceptions.streamingTrailingCommitMissing",
+        data = Map(
+          "stackTrace" -> Thread.currentThread().getStackTrace.tail.mkString("\n\t"),
+          "startVersion" -> startVersion,
+          "startIndex" -> startIndex,
+          "isInitialSnapshot" -> isInitialSnapshot,
+          "endOffsetReservoirVersion" -> endOffset.reservoirVersion,
+          "endOffsetIndex" -> endOffset.index,
+          "lastExpectedVersion" -> lastExpectedVersion,
+          "maxVersionSeen" -> maxVersionSeen,
+          "isStreamingCDC" -> options.readChangeFeed
+        ))
+      throw DeltaErrors.streamingTrailingCommitMissing(lastExpectedVersion, maxVersionSeen)
+    }
+  }
+
+  /**
    * Get the changes starting from (startVersion, startIndex). The start point should not be
    * included in the result.
    *

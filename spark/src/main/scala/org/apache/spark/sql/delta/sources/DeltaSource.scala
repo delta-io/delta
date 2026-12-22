@@ -197,16 +197,6 @@ trait DeltaSourceBase extends Source
         // Versions before startVersion have already been processed, so we treat
         // startVersion - 1 as already "seen".
         var maxVersionSeen = startVersion - 1
-        // The last commit version we expect the iterator to cover.
-        // If endOffset.index < 0, we don't need to read any file from
-        // endOffset.reservoirVersion, so the last version we must see is one before it.
-        // Similarly if start >= end (no data to read from that version), subtract 1.
-        val lastExpectedVersion = if (endOffset.index >= 0 &&
-          (startVersion < endOffset.reservoirVersion || startIndex < endOffset.index)) {
-          endOffset.reservoirVersion
-        } else {
-          endOffset.reservoirVersion - 1
-        }
         // iterator will be materialized during createDataFrame
         val filteredIndexedFiles = fileActionsIter.filter { indexedFile =>
           maxVersionSeen = indexedFile.version
@@ -218,14 +208,8 @@ trait DeltaSourceBase extends Source
           createDataFrame(filteredIndexedFiles)
         }
 
-        if (spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_TRAILING_COMMIT_VALIDATION) &&
-            maxVersionSeen < lastExpectedVersion) {
-          recordTrailingCommitMissingEvent(
-            startVersion, startIndex, isInitialSnapshot, endOffset,
-            lastExpectedVersion, maxVersionSeen, isStreamingCDC = false)
-          throw DeltaErrors.streamingTrailingCommitMissing(
-            lastExpectedVersion, maxVersionSeen)
-        }
+        validateTrailingCommit(
+          startVersion, startIndex, isInitialSnapshot, endOffset, maxVersionSeen)
         logInfo(log"Getting dataFrame for delta_log_path=" +
           log"${MDC(DeltaLogKeys.PATH, snapshotAtSourceInit.logPath)} with " +
           log"startVersion=${MDC(DeltaLogKeys.START_VERSION, startVersion)}, " +
@@ -238,32 +222,6 @@ trait DeltaSourceBase extends Source
         fileActionsIter.close()
       }
     }
-  }
-
-  /** Records a Delta event when a trailing commit goes missing, for fleet visibility before we
-   * throw, mirroring [[DeltaFileProviderUtils.getCommitsInVersionRange]]'s contiguity check. */
-  protected def recordTrailingCommitMissingEvent(
-      startVersion: Long,
-      startIndex: Long,
-      isInitialSnapshot: Boolean,
-      endOffset: DeltaSourceOffset,
-      lastExpectedVersion: Long,
-      maxVersionSeen: Long,
-      isStreamingCDC: Boolean): Unit = {
-    recordDeltaEvent(
-      snapshotAtSourceInit,
-      opType = "delta.exceptions.streamingTrailingCommitMissing",
-      data = Map(
-        "stackTrace" -> Thread.currentThread().getStackTrace.tail.mkString("\n\t"),
-        "startVersion" -> startVersion,
-        "startIndex" -> startIndex,
-        "isInitialSnapshot" -> isInitialSnapshot,
-        "endOffsetReservoirVersion" -> endOffset.reservoirVersion,
-        "endOffsetIndex" -> endOffset.index,
-        "lastExpectedVersion" -> lastExpectedVersion,
-        "maxVersionSeen" -> maxVersionSeen,
-        "isStreamingCDC" -> isStreamingCDC
-      ))
   }
 
   /**
