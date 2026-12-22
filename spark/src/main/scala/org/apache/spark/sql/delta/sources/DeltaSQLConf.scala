@@ -3055,6 +3055,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
+  val DELTA_ALTER_TABLE_DROP_COLUMN_COMMENT_ENABLED =
+    buildConf("alterTable.dropColumnComment.enabled")
+      .internal()
+      .doc(
+        """Kill switch for removing a column comment with COMMENT ON COLUMN ... IS NULL.
+          |When true, a null column comment removes the comment. When false, ALTER TABLE keeps
+          |the existing comment, which is the behavior before the fix.
+          |""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_GET_CHANGE_LOG_FILES_LOG_GAPS =
     buildConf("deltaLog.getChangeLogFiles.logGaps")
       .internal()
