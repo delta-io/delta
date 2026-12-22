@@ -334,8 +334,6 @@ private[read] class DeltaV2MicroBatchStream(
     } else {
       startVersionForMetadataLogInit = previousOffset.reservoirVersion
     }
-    // getMetadataTrackingLogForMicroBatchStream creates V2 logs with initMetadataLogEagerly set
-    // to true, so an empty V2 log can be initialized here on restart.
     if (readyToInitializeMetadataTrackingEagerly) {
       initializeMetadataTrackingAndExitStream(startVersionForMetadataLogInit)
     }

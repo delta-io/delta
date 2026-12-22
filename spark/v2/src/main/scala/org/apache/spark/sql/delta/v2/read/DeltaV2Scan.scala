@@ -24,7 +24,7 @@ import scala.jdk.OptionConverters._
 
 import org.apache.spark.sql.delta.{DeltaOptions, Snapshot}
 import org.apache.spark.sql.delta.actions.AddFile
-import org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog
+import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport
 import org.apache.spark.sql.delta.stats.{DataSize, DeltaScan}
 import org.apache.spark.sql.delta.v2.DeltaV2Logging
 import org.apache.spark.sql.delta.v2.interop.{DeltaV2QueryContext, DeltaV2Snapshot, DeltaV2SnapshotManager}
@@ -242,19 +242,9 @@ private[read] class DeltaV2Scan(
     // Matches V1's DeltaDataSource.createSource() behavior.
     val latestSnapshot = loadLatestSnapshotForStream()
     val spark = SparkSession.active
-    // Create metadata tracking log for non-additive schema evolution support.
-    // Mirrors V1's DeltaDataSource.getMetadataTrackingLogForDeltaSource(). At execution time the
-    // merger is gated off (mergeConsecutiveSchemaChanges=false) -- that fold only runs at analysis.
-    val metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog] =
-      MetadataEvolutionHandler.getMetadataTrackingLogForMicroBatchStream(
-        spark,
-        latestSnapshot,
-        options,
-        streamTableManager,
-        Option(checkpointLocation),
-        /* mergeConsecutiveSchemaChanges= */ false,
-        originalQueryContext
-      )
+    val metadataTrackingLog = DeltaSourceMetadataEvolutionSupport.getMetadataTrackingLog(
+      spark, latestSnapshot, scalaOptions,
+      sourceMetadataPathOpt = Option(checkpointLocation))
     new DeltaV2MicroBatchStream(
       streamTableManager,
       latestSnapshot,
