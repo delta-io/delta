@@ -66,7 +66,6 @@ import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
 import org.apache.spark.sql.delta.v2.utils.PartitionUtils
 import org.apache.spark.sql.delta.v2.utils.PartitionValueCaster
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils
-import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.internal.MDC
@@ -305,8 +304,7 @@ private[read] class DeltaV2MicroBatchStream(
       endOffset
     } catch { case e: Exception =>
       throwIfKernelWrappedInterrupt(e)
-      // Translate Kernel's protocol-version error into Delta's InvalidProtocolVersionException.
-      throw StreamingHelper.toInvalidProtocolVersionError(e).orElse(e)
+      throw e
     }
   }
 
@@ -678,6 +676,8 @@ private[read] class DeltaV2MicroBatchStream(
         startSnapshot = streamingBackend.getSnapshotAt(startVersion)
       } catch { case e: io.delta.kernel.exceptions.KernelException =>
         // startVersion may not yet exist (e.g. startingVersion=latest resolves to latest+1).
+        // An unsupported protocol version is not caught here: the backend throws V1's
+        // InvalidProtocolVersionException for it, which fails the stream as in V1.
         // TODO(#6745): narrow this catch once kernel exposes a specific exception subclass
         // for "version not yet materialized".
         return

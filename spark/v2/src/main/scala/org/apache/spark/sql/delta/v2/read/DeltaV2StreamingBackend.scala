@@ -29,6 +29,7 @@ import org.apache.spark.sql.delta.v2.exception.{VersionNotFoundException => V2Ve
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext
 import org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamUtils.wrapIteratorWithCommitIteratorClose
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
+import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import io.delta.kernel.exceptions.UnsupportedTableFeatureException
 
 import org.apache.spark.sql.SparkSession
@@ -36,8 +37,9 @@ import org.apache.spark.sql.SparkSession
 /**
  * The [[DeltaStreamingBackend]] backend that reads the table through Kernel. `checkVersionExists`,
  * `getSnapshotToValidateProtocol` and `protocolRead` throw the same Delta errors as
- * [[org.apache.spark.sql.delta.sources.DeltaLogStreamingBackend]]. The other methods can
- * throw Kernel errors.
+ * [[org.apache.spark.sql.delta.sources.DeltaLogStreamingBackend]]. Each method that loads
+ * a snapshot fails with V1's `InvalidProtocolVersionException` when Kernel does not support the
+ * table's protocol version. The other methods can throw Kernel errors.
  *
  * @param tableManager provides snapshot, history, and commit access for the source table.
  * @param queryContext request-scoped inputs for every snapshot load. The stream reuses it across
@@ -55,7 +57,7 @@ private[read] class DeltaV2StreamingBackend(
   @volatile private var latestSnapshot: Snapshot = _
 
   override def update(): Snapshot = {
-    latestSnapshot = tableManager.loadLatestSnapshot(queryContext)
+    latestSnapshot = withV1ProtocolError(tableManager.loadLatestSnapshot(queryContext))
     latestSnapshot
   }
 
@@ -66,15 +68,24 @@ private[read] class DeltaV2StreamingBackend(
   override def unsafeVolatileTableId: String = unsafeVolatileSnapshot.metadata.id
 
   override def getSnapshotAt(version: Long): Snapshot =
-    tableManager.loadSnapshotAt(version, queryContext)
+    withV1ProtocolError(tableManager.loadSnapshotAt(version, queryContext))
+
+  /**
+   * Runs a snapshot load. A protocol version that Kernel does not support fails with V1's
+   * `InvalidProtocolVersionException`, so each streaming call that loads a snapshot fails like V1.
+   */
+  private def withV1ProtocolError[T](load: => T): T =
+    try load catch {
+      case e: Exception => throw StreamingHelper.toInvalidProtocolVersionError(e).orElse(e)
+    }
 
   override def checkVersionExists(
       version: Long,
       mustBeRecreatable: Boolean,
       allowOutOfRange: Boolean): Unit = {
     try {
-      tableManager.checkVersionExists(
-        version, mustBeRecreatable, allowOutOfRange, queryContext)
+      withV1ProtocolError(tableManager.checkVersionExists(
+        version, mustBeRecreatable, allowOutOfRange, queryContext))
     } catch {
       case e: V2VersionNotFoundException =>
         throw VersionNotFoundException(e.getUserVersion, e.getEarliest, e.getLatest)
@@ -86,12 +97,12 @@ private[read] class DeltaV2StreamingBackend(
       canReturnLastCommit: Boolean,
       mustBeRecreatable: Boolean,
       canReturnEarliestCommit: Boolean): DeltaHistoryManager.Commit = {
-    val commit = tableManager.getActiveCommitAtTime(
+    val commit = withV1ProtocolError(tableManager.getActiveCommitAtTime(
       timestamp.getTime,
       canReturnLastCommit,
       mustBeRecreatable,
       canReturnEarliestCommit,
-      queryContext)
+      queryContext))
     // Refresh after the lookup, so the latest snapshot is at least as new as the commit.
     // TODO(#5999): optimize duplicate loadLatestSnapshot calls
     update()
