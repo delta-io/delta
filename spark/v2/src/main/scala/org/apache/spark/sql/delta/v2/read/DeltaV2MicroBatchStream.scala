@@ -360,6 +360,7 @@ private[read] class DeltaV2MicroBatchStream(
 
     val partitionedFiles: List[PartitionedFile] = new ArrayList[PartitionedFile]()
     var totalBytesToRead: Long = 0
+    var maxVersionSeen = fromVersion - 1
     val isCDC: Boolean = options.readChangeFeed
     val zoneId: ZoneId = DateTimeUtils.getZoneId(sqlConf.sessionLocalTimeZone)
     val caster: PartitionValueCaster = new PartitionValueCaster(partitionSchema, zoneId)
@@ -380,6 +381,7 @@ private[read] class DeltaV2MicroBatchStream(
         fileChanges =>
         while (fileChanges.hasNext) {
           val (indexedFile, cdcFile) = fileChanges.next()
+          maxVersionSeen = indexedFile.version
           buildPartitionedFile(indexedFile, isCDC, cdcFile, caster).foreach { pf =>
             // Also check replay of an already planned batch, which skips latestOffset validation.
             checkDeletionVectorsReadable(indexedFile, cdcFile)
@@ -389,6 +391,7 @@ private[read] class DeltaV2MicroBatchStream(
         }
       }
     }
+    validateTrailingCommit(fromVersion, fromIndex, isInitialSnapshot, endOffset, maxVersionSeen)
 
     PartitionUtils.planInputPartitions(
         spark, partitionedFiles, totalBytesToRead, hadoopConf, sqlConf)
