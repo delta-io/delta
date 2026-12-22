@@ -22,7 +22,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit.NANOSECONDS
 
 import scala.concurrent.duration.Duration
-import scala.util.Try
+import scala.util.{Failure, Try}
 import scala.util.control.NonFatal
 
 // scalastyle:off import.ordering.noEmptyLine
@@ -40,7 +40,7 @@ import org.apache.hadoop.mapred.{JobConf, TaskAttemptContextImpl, TaskAttemptID}
 import org.apache.hadoop.mapreduce.{Job, TaskType}
 
 import org.apache.spark.{SparkException, TaskContext}
-import org.apache.spark.internal.MDC
+import org.apache.spark.internal.{MDC, MessageWithContext}
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -228,7 +228,10 @@ object AMTWriteHelper extends DeltaLogging {
    *
    * Based on the Spark confs, both writes are done in parallel. A commit that writes no new
    * sidecar (every kind stays inline or is reused), or that finds every thread of the sidecar
-   * pool busy, does both on the committing thread.
+   * pool busy, does both on the committing thread (see [[runWithNonContentSidecarTask]]). A failed
+   * content tree write cancels the sidecar write and waits for it to end before it fails the
+   * commit. An interrupted content tree write fails the commit at once and cancels a running
+   * sidecar write.
    */
   private[amt] def withNonContentSidecarWrite[T](
       spark: SparkSession,
@@ -261,46 +264,149 @@ object AMTWriteHelper extends DeltaLogging {
       conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_PARALLEL_WRITE_ENABLED) &&
       AMTNonContentSidecarWriter.writesAnySidecar(
         spark, postCommitProtocol, txns, domainMetadata, reusePlan) &&
-      hasFreeNonContentSidecarWriteThread(deltaLog, writeVersion)
-    if (writeNonContentMetadataInParallel) {
-      // The future returns a non-fatal failure instead of throwing it: a failed
-      // NonFateSharingFuture runs its function again on the waiting thread, and a failed sidecar
-      // write must fail the commit with its own error instead of being written a second time.
-      val pendingNonContent = spark.withActive {
-        nonContentSidecarPool.submitNonFateSharing { _ => Try(writeNonContent()) }
+      hasFreeNonContentSidecarThread(
+        deltaLog,
+        poolFullOpType = AMTUsageLogs.NON_CONTENT_SIDECAR_WRITE_POOL_FULL,
+        version = writeVersion,
+        sidecarTaskVerb = log"written")
+    runWithNonContentSidecarTask(
+      spark,
+      inParallel = writeNonContentMetadataInParallel)(
+      sidecarTask = writeNonContent())(
+      committingThreadTask = writeTree())
+  }
+
+  /**
+   * Runs `sidecarTask`, a read or write of the non-content sidecars of an AMT manifest commit, and
+   * `committingThreadTask`, the content tree work of the same commit, and returns both results.
+   */
+  private[amt] def runWithNonContentSidecarTask[T, S](
+      spark: SparkSession,
+      inParallel: Boolean)(
+      sidecarTask: => S)(
+      committingThreadTask: => T): (T, S) = {
+    if (inParallel) {
+      // The future returns a non-fatal failure or an interruption in a Try instead of throwing
+      // it: a failed NonFateSharingFuture runs its function again on the waiting thread (or
+      // rethrows a fatal error there), and a failed sidecar task must fail the commit with its
+      // own error instead of being run a second time.
+      val cancellableSidecarTask = new CancellableSidecarTask(sidecarTask)
+      // The pool forwards the Spark local properties of the committing thread, so the Spark jobs
+      // of the sidecar task run in the job group of the committing thread, and cancelling that
+      // job group (as a query cancellation does) also ends them.
+      val pendingSidecarTask = spark.withActive {
+        nonContentSidecarPool.submitNonFateSharing { _ => cancellableSidecarTask.run() }
       }
-      def awaitNonContent(): Try[TimedNonContentWrite] =
-        pendingNonContent.get(Duration.Inf)
-      val treeResult = try writeTree() catch {
-        case NonFatal(treeError) =>
-          awaitNonContent().failed.foreach(treeError.addSuppressed)
-          throw treeError
+      // An interrupted wait cancels the sidecar task before it throws the interruption, so that
+      // the sidecar task does not keep running after the commit ended. Only an interrupt of the
+      // committing thread itself ends the wait with an InterruptedException: an interruption of
+      // the sidecar task is returned in its Try (see CancellableSidecarTask.run).
+      def awaitSidecarTask(): Try[S] = try {
+        pendingSidecarTask.get(Duration.Inf)
+      } catch {
+        case interruption: InterruptedException =>
+          cancellableSidecarTask.cancel()
+          throw interruption
       }
-      (treeResult, awaitNonContent().get)
+      val committingThreadResult = try committingThreadTask catch {
+        case interruption: InterruptedException =>
+          // Fails fast: the interruption is thrown at once, and the sidecar task is cancelled so
+          // that it does not keep running after the commit ended.
+          cancellableSidecarTask.cancel()
+          throw interruption
+        case NonFatal(committingThreadError) =>
+          // The commit fails anyway, so the sidecar task is cancelled. The committing thread
+          // still waits for it to end, so that it does not keep running Spark jobs and holding
+          // the credential scope it captured after the commit ended; its failure (its own error,
+          // or the interruption of the cancel) is kept as suppressed by the committing thread's
+          // error.
+          cancellableSidecarTask.cancel()
+          try {
+            awaitSidecarTask().failed.foreach(committingThreadError.addSuppressed)
+          } catch {
+            // As in SnapshotManagementEdge.checkVersionFreshness, an interrupt of the committing
+            // thread during the wait is not thrown on its own: it is kept with the committing
+            // thread's error, which is thrown, and the interrupt status of the committing thread,
+            // which the InterruptedException cleared, is restored.
+            case waitError: InterruptedException =>
+              committingThreadError.addSuppressed(waitError)
+              Thread.currentThread().interrupt()
+            case NonFatal(waitError) =>
+              committingThreadError.addSuppressed(waitError)
+          }
+          throw committingThreadError
+      }
+      (committingThreadResult, awaitSidecarTask().get)
     } else {
-      val treeResult = writeTree()
-      (treeResult, writeNonContent())
+      val committingThreadResult = committingThreadTask
+      (committingThreadResult, sidecarTask)
     }
   }
 
   /**
-   * Whether the sidecar pool has a free thread for the non-content sidecar write of AMT
-   * version `writeVersion`. When it does not, the write would wait in the queue behind other
-   * commits, so it runs on the committing thread instead, as other Delta thread pool users do
-   * when their pool is full.
+   * The sidecar task of [[runWithNonContentSidecarTask]], which the committing thread can cancel.
+   * A task cancelled before it starts does not run `body` and returns a failure; a task cancelled
+   * while it runs has its thread interrupted, and returns the interruption of `body` as a failure
+   * instead of throwing it, so that a wait for the task throws an InterruptedException only when
+   * the waiting thread itself is interrupted. A cancelled task still runs on its pool thread
+   * (instead of being removed from the pool queue), so the per-task cleanup of the pool runs.
    */
-  private def hasFreeNonContentSidecarWriteThread(
-      deltaLog: DeltaLog, writeVersion: Long): Boolean = {
+  private[amt] class CancellableSidecarTask[S](body: => S) {
+    private var cancelled = false
+    private var runningThread: Option[Thread] = None
+
+    /** Runs `body` on the calling thread unless the task was cancelled before. */
+    def run(): Try[S] = {
+      val started = synchronized {
+        if (!cancelled) runningThread = Some(Thread.currentThread())
+        !cancelled
+      }
+      if (!started) {
+        Failure(new InterruptedException(
+          "The non-content sidecar task was cancelled before it started."))
+      } else {
+        // Try does not catch an InterruptedException, which is not non-fatal.
+        try {
+          try Try(body) catch {
+            case interruption: InterruptedException => Failure(interruption)
+          }
+        } finally {
+          val wasCancelled = synchronized {
+            runningThread = None
+            cancelled
+          }
+          // Clears an interrupt of cancel(), so that it does not reach the next task of the pool
+          // thread; no cancel() can interrupt this thread after `runningThread` was cleared.
+          if (wasCancelled) Thread.interrupted()
+        }
+      }
+    }
+
+    /** Cancels the task: it does not start if it has not started yet, else it is interrupted. */
+    def cancel(): Unit = synchronized {
+      cancelled = true
+      runningThread.foreach(_.interrupt())
+    }
+  }
+  /**
+   * Whether [[nonContentSidecarPool]] has a free thread for a non-content sidecar read or write of
+   * AMT version `version` of `deltaLog`. When it does not, the task would wait in the queue behind
+   * other commits, so it runs on the committing thread instead, as other Delta thread pool users
+   * do when their pool is full: this logs that the sidecars are `sidecarTaskVerb` (`read` or
+   * `written`) on the committing thread and records a `poolFullOpType` event.
+   */
+  private[amt] def hasFreeNonContentSidecarThread(
+      deltaLog: DeltaLog,
+      poolFullOpType: String,
+      version: Long,
+      sidecarTaskVerb: MessageWithContext): Boolean = {
     val pool = nonContentSidecarPool
     val hasFreeThread = pool.getActiveCount < pool.getMaximumPoolSize
     if (!hasFreeThread) {
-      logInfo(log"The sidecar thread pool is full, so the non-content sidecars of AMT " +
-        log"version ${MDC(DeltaLogKeys.VERSION, writeVersion)} of " +
-        log"${MDC(DeltaLogKeys.PATH, deltaLog.logPath)} are written on the committing thread.")
-      recordDeltaEvent(
-        deltaLog,
-        opType = AMTUsageLogs.NON_CONTENT_SIDECAR_WRITE_POOL_FULL,
-        data = Map("version" -> writeVersion))
+      logInfo(log"The sidecar thread pool is full, so the non-content sidecars of AMT version " +
+        log"${MDC(DeltaLogKeys.VERSION, version)} of ${MDC(DeltaLogKeys.PATH, deltaLog.logPath)} " +
+        log"are " + sidecarTaskVerb + log" on the committing thread.")
+      recordDeltaEvent(deltaLog, opType = poolFullOpType, data = Map("version" -> version))
     }
     hasFreeThread
   }
