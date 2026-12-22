@@ -68,10 +68,11 @@ Requirements](#reader-requirements-for-expression-statistics).
   implement the feature could drop entries that other writers collected.
 - Minimum protocol versions: writer version 7, and the reader version that `columnMapping` needs.
 - Required features: `domainMetadata`, and `columnMapping` in mode `id` or `name`. Registration IDs
-  are field IDs from `delta.columnMapping.maxColumnId`, and column arguments are ID references.
-  `columnMapping` is a reader-writer feature, so adding this feature to a table without column
-  mapping also adds `columnMapping`, and readers that don't support column mapping can't read the
-  table from then on.
+  are field IDs from `delta.columnMapping.maxColumnId`, and column arguments are ID references. As
+  with other features that depend on column mapping, such as [Iceberg Compatibility
+  V1][iceberg-compat-v1], a table without column mapping in mode `id` or `name` can't support this
+  feature. The feature itself locks out no reader, but a table that enables column mapping to use it
+  locks out readers that don't support column mapping.
 - Features it can't be used with: `icebergWriterCompatV1`, `icebergWriterCompatV3` and the proposed
   `icebergNativeV4` ([delta-io/delta#7374][iceberg-native-v4]), whose allowlists don't include this
   feature.
@@ -88,7 +89,7 @@ Requirements](#reader-requirements-for-expression-statistics).
 | Old reader, table with this feature | Works correctly for a reader that supports the rest of the table's protocol, including `columnMapping`, because it ignores the domain and the entries. Typed checkpoint fields use only result types that the table's protocol allows, so a reader without, for example, `timestampNtz` already fails cleanly at the protocol check. |
 | Old writer, table with this feature | Fails cleanly: the writer feature check rejects it. |
 | New reader, table without this feature | Works correctly. Readers use entries only on tables that support the feature. |
-| New writer, table without this feature | Works correctly. It may add the feature in any commit, unless the table uses a feature listed in the Feature summary as one it can't be used with. On a table without column mapping, it also adds `columnMapping` in mode `id` or `name`, which readers that don't support column mapping can't read. |
+| New writer, table without this feature | Works correctly. It may add the feature in any commit after which the table has column mapping in mode `id` or `name`, unless the table uses a feature listed in the Feature summary as one it can't be used with. |
 | Existing table that enables the feature (mix of old and new files) | Works correctly. Files without entries are read as before, and readers ignore any content of a `stats.expressionStats` member that doesn't have the form Per-file Entries defines. |
 | Checkpoint writer that doesn't know the feature | For the latest version, fails cleanly: the writer feature keeps it from writing the table. A checkpoint that it writes for an earlier version may lack entries, which loses skipping but gives no wrong result. The proposed [Checkpoint Protection][checkpoint-protection] feature forbids such checkpoints for versions before `delta.requireCheckpointProtectionBeforeVersion`. |
 | Reader that doesn't implement this feature, table that also supports `adaptiveMetadata` | Works correctly: it ignores the stats structs in `content_stats` for field IDs that no column has, as [Protocol Evolution][protocol-evolution] requires clients to ignore unrecognized fields. |
@@ -266,8 +267,8 @@ registration.
 - Tables without column mapping, with name references to columns. Registration IDs come from
   `delta.columnMapping.maxColumnId`, which only column mapping keeps, and name references would need
   rules of their own for renames and for enabling column mapping. Requiring column mapping has a
-  cost: adding this feature to a table without column mapping also adds `columnMapping`, which
-  readers that don't support column mapping can't read.
+  cost: a table without column mapping can't support this feature unless it enables column mapping,
+  which readers that don't support column mapping can't read.
 - Forbidding a table to support both Expression Statistics and `adaptiveMetadata`. No table that
   adopts `adaptiveMetadata` could keep expression statistics.
 - Leaving the fold of entries into `content_stats` to `adaptiveMetadata`. Only this feature knows
@@ -328,9 +329,9 @@ To support this feature:
   `delta.columnMapping.mode` MUST be `id` or `name`.
 
 The feature has no table property: when it is supported, it is active. A writer MAY add the feature
-in any commit, including the commit that adds the first registration, unless [Compatibility with
-other features](#compatibility-with-other-features) forbids it. The commit that adds the feature
-MUST:
+in any commit after which the table meets these requirements, including the commit that adds the
+first registration, unless [Compatibility with other features](#compatibility-with-other-features)
+forbids it. The commit that adds the feature MUST:
 
 - include a `domainMetadata` action for the `delta.expressionStats` domain whose `removed` field is
   `false`, even if its registry has no registrations; and
