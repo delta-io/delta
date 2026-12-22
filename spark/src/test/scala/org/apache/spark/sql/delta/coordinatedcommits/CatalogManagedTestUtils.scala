@@ -27,7 +27,6 @@ import org.apache.spark.sql.delta.DeltaOperations._
 import org.apache.spark.sql.delta.actions.{CommitInfo, Metadata, Protocol, TableFeatureProtocolUtils}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
-import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, JsonUtils}
 import io.delta.storage.LogStore
 import io.delta.storage.commit.{CommitCoordinatorClient, CommitResponse, TableDescriptor, TableIdentifier, UpdatedActions, GetCommitsResponse => JGetCommitsResponse}
 import io.delta.storage.commit.actions.{AbstractMetadata, AbstractProtocol}
@@ -39,7 +38,6 @@ import org.scalatest.Tag
 import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.sql.{QueryTest, Row, SparkSession}
 import org.apache.spark.sql.catalyst.{TableIdentifier => CatalystTableIdentifier}
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -495,94 +493,14 @@ trait CatalogManagedTestBaseSuite
 /** Old name of [[CatalogManagedTestBaseSuite]], for suites that still extend it. */
 trait CatalogOwnedTestBaseSuite extends CatalogManagedTestBaseSuite
 
-trait CoordinatedCommitsTestUtils
+trait CatalogManagedTestUtils
   extends DeltaTestUtilsBase
-  with CommitCoordinatorUtilBase { self: SparkFunSuite with SharedSparkSession =>
-
-  protected val defaultCommitsCoordinatorName = "tracking-in-memory"
-  protected val defaultCommitsCoordinatorConf = Map("randomConf" -> "randomConfValue")
-
-  override def testWithDefaultCommitCoordinatorUnset(testName: String)(f: => Unit): Unit = {
-    test(testName) {
-      withoutDefaultCCTableFeature {
-        f
-      }
-    }
-  }
-
-  override def withDefaultCCTableFeature(f: => Unit): Unit = {
-    val confJson = JsonUtils.toJson(defaultCommitsCoordinatorConf)
-    withSQLConf(
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.defaultTablePropertyKey ->
-        defaultCommitsCoordinatorName,
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.defaultTablePropertyKey -> confJson) {
-      f
-    }
-  }
-
-  override def withoutDefaultCCTableFeature(f: => Unit): Unit = {
-    val defaultCoordinatedCommitsConfs = CoordinatedCommitsUtils
-      .getDefaultCCConfigurations(spark, withDefaultKey = true)
-    defaultCoordinatedCommitsConfs.foreach { case (defaultKey, _) =>
-      spark.conf.unset(defaultKey)
-    }
-    try { f } finally {
-      defaultCoordinatedCommitsConfs.foreach { case (defaultKey, oldValue) =>
-        spark.conf.set(defaultKey, oldValue)
-      }
-    }
-  }
-
-  def withCustomCoordinatedCommitsTableProperties(
-      commitCoordinatorName: String,
-      conf: Map[String, String] = Map("randomConf" -> "randomConfValue"))(f: => Unit): Unit = {
-    withSQLConf(
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.defaultTablePropertyKey ->
-        commitCoordinatorName,
-      DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.defaultTablePropertyKey ->
-        JsonUtils.toJson(conf)) {
-      f
-    }
-  }
-
-  override def testWithDifferentBackfillInterval(testName: String)(f: Int => Unit): Unit = {
-    Seq(1, 2, 10).foreach { backfillBatchSize =>
-      test(s"$testName [Backfill batch size: $backfillBatchSize]") {
-        CommitCoordinatorProvider.clearNonDefaultBuilders()
-        CommitCoordinatorProvider.registerBuilder(
-          TrackingInMemoryCommitCoordinatorBuilder(backfillBatchSize))
-        CommitCoordinatorProvider.registerBuilder(
-          InMemoryCommitCoordinatorBuilder(backfillBatchSize))
-        f(backfillBatchSize)
-      }
-    }
-  }
-
-  override def registerBuilder(builder: CommitCoordinatorBuilder): Unit = {
-    CommitCoordinatorProvider.registerBuilder(builder)
-  }
-
-  override def clearBuilders(): Unit = {
-    CommitCoordinatorProvider.clearNonDefaultBuilders()
-  }
-
-  override def propertiesString: String = {
-    val coordinatedCommitsConfJson = JsonUtils.toJson(defaultCommitsCoordinatorConf)
-    s"('${DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.key}' =" +
-      s"'$defaultCommitsCoordinatorName', " +
-      s"'${DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.key}' = '$coordinatedCommitsConfJson')"
-  }
-
-  override def isCatalogManagedTest: Boolean = false
+  { self: SparkFunSuite with SharedSparkSession =>
 
   def getUpdatedActionsForZerothCommit(
       commitInfo: CommitInfo,
       oldMetadata: Metadata = Metadata()): UpdatedActions = {
-    val newMetadataConfiguration =
-      oldMetadata.configuration +
-        (DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.key -> defaultCommitsCoordinatorName)
-    val newMetadata = oldMetadata.copy(configuration = newMetadataConfiguration)
-    new UpdatedActions(commitInfo, newMetadata, Protocol(), oldMetadata, Protocol())
+    new UpdatedActions(commitInfo, oldMetadata, Protocol(), oldMetadata, Protocol())
   }
 
   def getUpdatedActionsForNonZerothCommit(commitInfo: CommitInfo): UpdatedActions = {
