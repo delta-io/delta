@@ -210,10 +210,22 @@ trait DeltaConfigsBase extends DeltaLogging {
         // This is a CHECK constraint, we should allow it.
         kv
       case lKey if lKey.startsWith(TableFeatureProtocolUtils.FEATURE_PROP_PREFIX) =>
+        if (lKey == TableFeatureProtocolUtils.propertyKey(RowCommitTimestampsTableFeature)
+              .toLowerCase(Locale.ROOT) &&
+            TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name).isEmpty) {
+          throw DeltaErrors.unsupportedTableFeatureConfigsException(Seq(lKey))
+        }
         // This is a table feature, we should allow it.
         lKey -> value
       case lKey if lKey.startsWith("delta.") =>
         Option(entries.get(lKey.stripPrefix("delta."))) match {
+          case Some(deltaConfig) if deltaConfig == ROW_COMMIT_TIMESTAMPS_ENABLED =>
+            val validated = deltaConfig(value)
+            if (value.toBoolean &&
+                TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name).isEmpty) {
+              throw DeltaErrors.unsupportedTableFeatureConfigsException(Seq(deltaConfig.key))
+            }
+            validated
           case Some(deltaConfig) if (
             lKey == DeltaConfigs.TOMBSTONE_RETENTION.key.toLowerCase(Locale.ROOT) ||
             lKey == DeltaConfigs.LOG_RETENTION.key.toLowerCase(Locale.ROOT)) =>

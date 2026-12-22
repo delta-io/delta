@@ -18,6 +18,8 @@ package org.apache.spark.sql.delta
 
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.amt.{AMTDowngrade, AMTUtils}
@@ -435,9 +437,10 @@ object TableFeature {
           .map(_.conf.get(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED))
           .getOrElse(false)
       } catch {
-        case _ => false
+        case NonFatal(_) => false
       }
-    if (rowCommitTimestampsEnabled) {
+    // Timestamp assignment and preservation must land before production enablement.
+    if (isTesting && rowCommitTimestampsEnabled) {
       features += RowCommitTimestampsTableFeature
     }
     // Both AMT features are always registered, so every client can read and write their tables;
