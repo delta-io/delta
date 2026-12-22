@@ -257,8 +257,12 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   private val smallThreshold = 3
   private val smallMaxPerSidecar = 2
 
-  /** Both thresholds at 3 and the per-sidecar cap at 2. */
+  /**
+   * Both thresholds at 3 and the per-sidecar cap at 2, with sidecar writes on (the tests that
+   * turn them off do so inside [[withSmallSidecarTable]]).
+   */
   private val smallSidecarConfs: Seq[(String, String)] = Seq(
+    DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key -> "true",
     DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD.key -> smallThreshold.toString,
     DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_DOMAIN_METADATA_THRESHOLD.key -> smallThreshold.toString,
     DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_MAX_ENTRIES_PER_SIDECAR.key -> smallMaxPerSidecar.toString)
