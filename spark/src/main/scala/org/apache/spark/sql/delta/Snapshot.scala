@@ -98,6 +98,32 @@ trait SnapshotDescriptor extends DeltaLoggingProvider {
     deltaLog.getCommonTags(Try(metadata.id).getOrElse(null))
 }
 
+object SnapshotDescriptor {
+  /**
+   * Overlay the read metadata, protocol, and version on `base`. Copy its `dataPath`, `logPath`,
+   * `numOfFilesIfKnown`, and `sizeInBytesIfKnown`. Delegate the parameterless `getCommonTags`
+   * and `deltaLog` to `base` when called.
+   * `readMetadata` must describe the same table as `base`, possibly at a different version.
+   */
+  private[delta] def withReadMetadata(
+      base: SnapshotDescriptor,
+      readMetadata: Metadata,
+      readProtocol: Protocol,
+      readVersion: Long): SnapshotDescriptor = new SnapshotDescriptor {
+    override val metadata: Metadata = readMetadata
+    override val protocol: Protocol = readProtocol
+    override val version: Long = readVersion
+    override val dataPath: Path = base.dataPath
+    override val logPath: Path = base.logPath
+    override val numOfFilesIfKnown: Option[Long] = base.numOfFilesIfKnown
+    override val sizeInBytesIfKnown: Option[Long] = base.sizeInBytesIfKnown
+    override def getCommonTags: Map[TagDefinition, String] = base.getCommonTags
+    // TODO: Remove deltaLog from SnapshotDescriptor. V1 CDC still uses this getter.
+    override def deltaLog: DeltaLog = base.deltaLog
+  }
+}
+
+
 /**
  * An immutable snapshot of the state of the log at some delta version. Internally
  * this class manages the replay of actions stored in checkpoint or delta files.
