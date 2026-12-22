@@ -31,7 +31,6 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.DeltaScan
 import org.apache.spark.sql.delta.v2.DeltaV2Logging
 import org.apache.spark.sql.delta.v2.interop.{DeltaV2QueryContext, DeltaV2Snapshot}
-import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils
 import org.apache.hadoop.fs.Path
@@ -63,7 +62,6 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  * @param initialSnapshot Kernel snapshot created during connector setup
  * @param kernelEngine the Kernel engine used to read scan files
  * @param catalogTable the catalog table this scan resolved from, if any
- * @param snapshotManager the snapshot manager for this table
  * @param tableManager optional table manager used for streaming commit reads
  * @param dataSchema the data schema (non-partition columns)
  * @param partitionSchema the partition schema
@@ -79,7 +77,6 @@ private[read] class DeltaV2ScanBuilder(
     initialSnapshot: Snapshot,
     kernelEngine: Engine,
     catalogTable: Option[CatalogTable],
-    snapshotManager: DeltaV2SnapshotManager,
     tableManager: Option[DeltaV2TableManager],
     dataSchema: StructType,
     partitionSchema: StructType,
@@ -100,7 +97,6 @@ private[read] class DeltaV2ScanBuilder(
   Objects.requireNonNull(initialSnapshot, "initialSnapshot is null")
   Objects.requireNonNull(kernelEngine, "kernelEngine is null")
   Objects.requireNonNull(catalogTable, "catalogTable is null")
-  Objects.requireNonNull(snapshotManager, "snapshotManager is null")
   Objects.requireNonNull(tableManager, "tableManager is null")
   Objects.requireNonNull(dataSchema, "dataSchema is null")
   Objects.requireNonNull(partitionSchema, "partitionSchema is null")
@@ -315,7 +311,6 @@ private[read] class DeltaV2ScanBuilder(
     }
 
     new DeltaV2Scan(
-      snapshotManager = snapshotManager,
       tableManager = tableManager,
       initialSnapshot = initialSnapshot,
       tableSchema = tableSchema,
@@ -412,7 +407,7 @@ private[read] object DeltaV2ScanBuilder {
    * @param tableName the table name (used only for identification)
    * @param snapshot the Kernel snapshot to read
    * @param kernelEngine the Kernel engine
-   * @param snapshotManager the snapshot manager for this table
+   * @param tableManager optional table manager used for streaming commit reads
    * @param dataSchema the data schema (non-partition columns)
    * @param partitionSchema the partition schema
    * @param tableSchema the full table schema
@@ -424,7 +419,7 @@ private[read] object DeltaV2ScanBuilder {
       tableName: String,
       snapshot: Snapshot,
       kernelEngine: Engine,
-      snapshotManager: DeltaV2SnapshotManager,
+      tableManager: Option[DeltaV2TableManager],
       dataSchema: StructType,
       partitionSchema: StructType,
       tableSchema: StructType,
@@ -436,8 +431,7 @@ private[read] object DeltaV2ScanBuilder {
       initialSnapshot = snapshot,
       kernelEngine = kernelEngine,
       catalogTable = None,
-      snapshotManager = snapshotManager,
-      tableManager = None,
+      tableManager = tableManager,
       dataSchema = dataSchema,
       partitionSchema = partitionSchema,
       tableSchema = tableSchema,
