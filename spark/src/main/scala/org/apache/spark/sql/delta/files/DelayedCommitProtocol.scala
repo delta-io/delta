@@ -32,7 +32,7 @@ import org.apache.hadoop.mapreduce.{JobContext, TaskAttemptContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.internal.io.FileCommitProtocol.TaskCommitMessage
-import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.expressions.{Cast, Literal}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.files.DeltaFileFormatWriter.PartitionedTaskAttemptContextImpl
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -167,15 +167,25 @@ class DelayedCommitProtocol(
           useUtcNormalizedTimestamps)
         ._1
         .get
+    // The directory name is ambiguous when clocks are set back: two instants an hour apart have the
+    // same local time. Prefer the actual values if the writer provided them.
+    val timestampPartitionValues = if (useUtcNormalizedTimestamps) {
+      taskContext.asInstanceOf[PartitionedTaskAttemptContextImpl].timestampPartitionValues
+    } else {
+      Map.empty[String, Long]
+    }
     parsedPartition
         .columnNames
-        .zip(
-          parsedPartition
-            .literals
-            .map(PartitionUtils.literalToNormalizedString(
-              _,
-              Some(timezone.getID),
-              useUtcNormalizedTimestamps)))
+        .zip(parsedPartition.literals)
+        .map { case (name, parsedLiteral) =>
+          val literal = timestampPartitionValues.get(name)
+            .map(Literal(_, TimestampType))
+            .getOrElse(parsedLiteral)
+          name -> PartitionUtils.literalToNormalizedString(
+            literal,
+            Some(timezone.getID),
+            useUtcNormalizedTimestamps)
+        }
         .toMap
   }
 

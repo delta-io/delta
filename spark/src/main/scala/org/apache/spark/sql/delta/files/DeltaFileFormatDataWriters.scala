@@ -20,12 +20,15 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.mapreduce.TaskAttemptContext
 
 import org.apache.spark.internal.io.FileCommitProtocol
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.delta.DeltaConfigs
+import org.apache.spark.sql.delta.files.DeltaFileFormatWriter.PartitionedTaskAttemptContextImpl
 import org.apache.spark.sql.delta.shims.VariantShreddingShims
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.execution.datasources.{DynamicPartitionDataConcurrentWriter, DynamicPartitionDataSingleWriter, EmptyDirectoryDataWriter, FileFormatDataWriter, FileFormatWriter, SingleDirectoryDataWriter, WriteJobDescription}
+import org.apache.spark.sql.execution.datasources.{BaseDynamicPartitionDataWriter, DynamicPartitionDataConcurrentWriter, DynamicPartitionDataSingleWriter, EmptyDirectoryDataWriter, FileFormatDataWriter, FileFormatWriter, SingleDirectoryDataWriter, WriteJobDescription}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.TimestampType
 
 trait VariantStatsReleaseCurrentWriter { self: FileFormatDataWriter =>
   protected def deltaHadoopConf: Configuration
@@ -56,6 +59,32 @@ trait VariantStatsReleaseCurrentWriter { self: FileFormatDataWriter =>
   }
 }
 
+/**
+ * Passes the timestamp partition values of each new file to [[DelayedCommitProtocol]] through the
+ * task context, because the commit protocol API only carries the partition directory name.
+ */
+trait TimestampPartitionValuesInTaskContext extends BaseDynamicPartitionDataWriter {
+  protected def writeJobDescription: WriteJobDescription
+  protected def deltaTaskAttemptContext: TaskAttemptContext
+
+  override protected def renewCurrentWriter(
+      partitionValues: Option[InternalRow],
+      bucketId: Option[Int],
+      closeCurrentWriter: Boolean): Unit = {
+    deltaTaskAttemptContext match {
+      case context: PartitionedTaskAttemptContextImpl =>
+        context.timestampPartitionValues = partitionValues.map { row =>
+          writeJobDescription.partitionColumns.zipWithIndex.collect {
+            case (column, i) if column.dataType == TimestampType && !row.isNullAt(i) =>
+              column.name -> row.getLong(i)
+          }.toMap
+        }.getOrElse(Map.empty)
+      case _ =>
+    }
+    super.renewCurrentWriter(partitionValues, bucketId, closeCurrentWriter)
+  }
+}
+
 class DeltaEmptyDirectoryDataWriter(
     description: WriteJobDescription,
     taskAttemptContext: TaskAttemptContext,
@@ -83,8 +112,11 @@ class DeltaDynamicPartitionDataSingleWriter(
     customMetrics: Map[String, SQLMetric] = Map.empty)
   extends DynamicPartitionDataSingleWriter(
     description, taskAttemptContext, committer, customMetrics)
-  with VariantStatsReleaseCurrentWriter {
+  with VariantStatsReleaseCurrentWriter
+  with TimestampPartitionValuesInTaskContext {
   override protected val deltaHadoopConf: Configuration = taskAttemptContext.getConfiguration
+  override protected def writeJobDescription: WriteJobDescription = description
+  override protected def deltaTaskAttemptContext: TaskAttemptContext = taskAttemptContext
 }
 
 class DeltaDynamicPartitionDataConcurrentWriter(
@@ -95,6 +127,9 @@ class DeltaDynamicPartitionDataConcurrentWriter(
     customMetrics: Map[String, SQLMetric] = Map.empty)
   extends DynamicPartitionDataConcurrentWriter(
     description, taskAttemptContext, committer, concurrentOutputWriterSpec, customMetrics)
-  with VariantStatsReleaseCurrentWriter {
+  with VariantStatsReleaseCurrentWriter
+  with TimestampPartitionValuesInTaskContext {
   override protected val deltaHadoopConf: Configuration = taskAttemptContext.getConfiguration
+  override protected def writeJobDescription: WriteJobDescription = description
+  override protected def deltaTaskAttemptContext: TaskAttemptContext = taskAttemptContext
 }
