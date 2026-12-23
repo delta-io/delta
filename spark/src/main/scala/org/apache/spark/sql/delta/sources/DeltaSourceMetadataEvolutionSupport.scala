@@ -855,6 +855,7 @@ object DeltaSourceMetadataEvolutionSupport extends Logging {
       }
       lastVersion.flatMap { version =>
         if (version == currentMetadataVersion) {
+          log.info(s"Keeping Delta stream metadata at version $version after schema look-ahead.")
           None
         } else {
           log.info(s"Looked ahead from version $currentMetadataVersion and " +

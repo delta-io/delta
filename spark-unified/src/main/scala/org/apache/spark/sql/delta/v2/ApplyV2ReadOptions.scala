@@ -38,10 +38,15 @@ class ApplyV2ReadOptions extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperators {
     case s @ StreamingRelationV2Shim(_, _, table: DeltaV2Table, extraOptions, _, _, _, _)
-        if (CDCReader.isCDCRead(extraOptions) &&
-              !s.output.exists(a => CDCSchemaContext.isCDCColumn(a.name))) ||
-           ApplyV2ReadOptions.shouldPropagateSchemaTrackingToTable(
-             extraOptions, table.getOptions) =>
+        if {
+          val addCDCColumns = CDCReader.isCDCRead(extraOptions) &&
+            !s.output.exists(a => CDCSchemaContext.isCDCColumn(a.name))
+          lazy val propagateSchemaTracking =
+            ApplyV2ReadOptions.shouldPropagateSchemaTrackingToTable(extraOptions, table.getOptions)
+          logDebug(s"Delta V2 streaming table rebuild decision: addCDCColumns=$addCDCColumns, " +
+            s"propagateSchemaTracking=$propagateSchemaTracking")
+          addCDCColumns || propagateSchemaTracking
+        } =>
       val merged = new java.util.HashMap[String, String]()
       merged.putAll(table.getOptions)
       merged.putAll(extraOptions.asCaseSensitiveMap())
