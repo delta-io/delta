@@ -22,6 +22,7 @@ import io.delta.kernel.expressions.Literal;
 import io.delta.kernel.types.StructType;
 import java.io.IOException;
 import java.util.*;
+import java.util.stream.Collectors;
 import org.apache.flink.api.common.eventtime.Watermark;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.api.connector.sink2.CommittingSinkWriter;
@@ -216,7 +217,14 @@ public class DeltaSinkWriter implements CommittingSinkWriter<RowData, DeltaWrite
     try {
       Collection<DeltaWriterResult> results = mergeStrategy.merge();
       metricGroup.counter("numFilesWritten").inc(results.size());
-      return results;
+      // File actions contain paths relative to the table that produced them.
+      String targetTableId = DeltaCommittable.targetTableId(deltaTable);
+      return results.stream()
+          .map(
+              result ->
+                  new DeltaWriterResult(
+                      result.getDeltaActions(), result.getContext(), targetTableId))
+          .collect(Collectors.toList());
     } catch (IOException e) {
       throw new RuntimeException("merge failed for checkpoint", e);
     }
