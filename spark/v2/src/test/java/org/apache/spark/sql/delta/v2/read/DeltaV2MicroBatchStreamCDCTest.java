@@ -45,6 +45,7 @@ import org.apache.spark.sql.delta.actions.Protocol;
 import org.apache.spark.sql.delta.actions.Protocol$;
 import org.apache.spark.sql.delta.commands.cdc.CDCReader;
 import org.apache.spark.sql.delta.sources.DeltaSource;
+import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport$;
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset;
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset$;
 import org.apache.spark.sql.delta.sources.IndexedFile;
@@ -1436,8 +1437,8 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
 
   /**
    * Builds a stream where the schema-tracking log has been seeded with the table's metadata at
-   * {@code seededVersion}. {@code mergeConsecutiveSchemaChanges=false} so the merger doesn't fold
-   * later metadata into the seeded entry — useful when the test wants a specific divergence point.
+   * {@code seededVersion}. Omitting the commit reader keeps later metadata out of the seeded entry
+   * so the test can choose the divergence point.
    */
   private DeltaV2MicroBatchStream createStreamWithSeededTrackingLog(
       String tablePath, String schemaLogPath, long seededVersion) {
@@ -1458,14 +1459,13 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
         DeltaV2TableManagerCache$.MODULE$.forTable(spark, tablePath, javaOptions, Option.empty());
 
     org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog trackingLog =
-        MetadataEvolutionHandler.getMetadataTrackingLogForMicroBatchStream(
+        DeltaSourceMetadataEvolutionSupport$.MODULE$
+            .getMetadataTrackingLog(
                 spark,
                 latestSnapshot,
-                javaOptions,
-                tableManager,
+                scalaOptions,
                 Option.empty(),
-                /* mergeConsecutiveSchemaChanges= */ false,
-                DeltaV2QueryContext$.MODULE$.empty())
+                /* commitsReader= */ Option.empty())
             .get();
     org.apache.spark.sql.delta.sources.PersistedMetadata seeded =
         org.apache.spark.sql.delta.sources.PersistedMetadata.apply(

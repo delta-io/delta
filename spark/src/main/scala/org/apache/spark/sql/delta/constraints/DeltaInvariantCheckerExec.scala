@@ -171,7 +171,7 @@ object DeltaInvariantCheckerExec extends DeltaLogging {
       output: Seq[Attribute],
       constraints: Seq[Constraint],
       spark: SparkSession): Seq[CheckDeltaInvariant] = {
-    constraints.map { constraint =>
+    constraints.map(withIdentifierClausesApplied(_, spark)).map { constraint =>
       val columnExtractors = mutable.Map[String, Expression]()
       val executableExpr = constraint match {
         case n @ NotNull(column) =>
@@ -251,6 +251,31 @@ object DeltaInvariantCheckerExec extends DeltaLogging {
 
       CheckDeltaInvariant(executableExpr, columnExtractors.toSeq, constraint)
     }
+  }
+
+  /**
+   * Replaces each IDENTIFIER clause of a CHECK constraint with the expression that it names.
+   * The columns of the constraint are bound before it is analyzed, so a column named by the
+   * clause would stay unbound. The clause also holds a closure of the parser, which is not
+   * always serializable, and the write tasks receive the constraint to report a violation.
+   */
+  private def withIdentifierClausesApplied(
+      constraint: Constraint,
+      spark: SparkSession): Constraint = constraint match {
+    case check @ Check(_, expr)
+        if expr.exists(_.isInstanceOf[ExpressionWithUnresolvedIdentifier]) =>
+      check.copy(expression = expr.transformUp {
+        case clause: ExpressionWithUnresolvedIdentifier =>
+          // The name can be any constant string expression, so it is analyzed before it is read.
+          val analyzed =
+            spark.sessionState.analyzer.execute(ExpressionLogicalPlanWrapper(clause.identifierExpr))
+          val name = analyzed match {
+            case ExpressionLogicalPlanWrapper(resolved) => resolved
+            case _ => clause.identifierExpr
+          }
+          clause.exprBuilder(IdentifierResolution.evalIdentifierExpr(name), clause.otherExprs)
+      })
+    case other => other
   }
 
   private def isAllowedInCheckConstraint(function: Expression): Boolean =

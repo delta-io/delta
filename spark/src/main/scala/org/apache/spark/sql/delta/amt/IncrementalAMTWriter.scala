@@ -19,22 +19,16 @@ package org.apache.spark.sql.delta.amt
 import java.util.concurrent.TimeUnit.NANOSECONDS
 
 import scala.collection.mutable.ArrayBuffer
-import scala.concurrent.duration.Duration
-import scala.util.Try
-import scala.util.control.NonFatal
 
 import org.apache.spark.sql.delta.{DataFrameUtils, DeltaFileProviderUtils, DeltaLog, RangedSingleCommit}
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions.{Action, AddFile, AddFileLike, BackReference, Checkpoint, ContentRoot, DomainMetadata, FileAction, InMemoryLogReplayState, Metadata, Protocol, RemoveFile, SetTransaction, SidecarType}
 import org.apache.spark.sql.delta.actions.FileAction.UniqueFileActionTuple
-import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{DeltaEncoder, FileNames}
 import org.apache.hadoop.fs.{FileStatus, Path}
 
-import org.apache.spark.internal.MDC
-import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.encoders.encoderFor
@@ -413,7 +407,11 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
    * Based on the Spark confs, both reads are done in parallel: the sidecars on a thread of the
    * sidecar pool ([[AMTWriteHelper.nonContentSidecarPool]], shared with the sidecar writes), the
    * root on the committing thread. A write that reads no sidecar, or that finds every thread of the
-   * pool busy, does both on the committing thread, the root first.
+   * pool busy, does both on the committing thread, the root first (see
+   * [[AMTWriteHelper.runWithNonContentSidecarTask]]). A failed root read cancels the sidecar read
+   * and waits for it to end before it fails the commit. An interrupted root read, or an
+   * interrupted wait for the sidecar read, fails the commit at once and cancels a running sidecar
+   * read.
    */
   private def readOldRootAndSidecars(
       oldAMTActionsProvider: BaseAMTActionsProvider,
@@ -448,61 +446,16 @@ class IncrementalAMTWriter(spark: SparkSession, deltaLog: DeltaLog) extends Delt
     val readSidecarsInParallel =
       spark.sessionState.conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_PARALLEL_READ_ENABLED) &&
         readsAnySidecar &&
-        hasFreeNonContentSidecarReadThread(oldAMTWithoutRootRows.version)
-    if (readSidecarsInParallel) {
-      // The future returns a non-fatal failure instead of throwing it: a failed
-      // NonFateSharingFuture runs its function again on the waiting thread, and a failed sidecar
-      // read must fail the commit with its own error instead of being read a second time.
-      val pendingSidecars = spark.withActive {
-        AMTWriteHelper.nonContentSidecarPool.submitNonFateSharing { _ => Try(readSidecars()) }
-      }
-      def awaitSidecars(): Try[OldSidecarEntries] =
-        pendingSidecars.get(Duration.Inf)
-      // A failed or interrupted root read waits for the sidecar read before it fails the commit,
-      // so the sidecar read does not keep running Spark jobs and holding the credential scope it
-      // captured after the commit ended. Its Spark jobs run in the job group of the committing
-      // thread, so cancelling that job group (as a query cancellation does) also ends them.
-      val oldAMT = try readRoot() catch {
-        case rootError @ (NonFatal(_) | _: InterruptedException) =>
-          try {
-            awaitSidecars().failed.foreach(rootError.addSuppressed)
-          } catch {
-            // As in SnapshotManagementEdge.checkVersionFreshness, an interruption of the wait is
-            // not thrown on its own: it is kept with the root error, which is thrown, and the
-            // interrupt status of the committing thread is restored.
-            case waitError: InterruptedException =>
-              rootError.addSuppressed(waitError)
-              Thread.currentThread().interrupt()
-            case NonFatal(waitError) =>
-              rootError.addSuppressed(waitError)
-          }
-          throw rootError
-      }
-      (oldAMT, awaitSidecars().get)
-    } else {
-      val oldAMT = readRoot()
-      (oldAMT, readSidecars())
-    }
-  }
-
-  /**
-   * Whether the sidecar pool has a free thread for the old sidecar read of an incremental write
-   * on the old AMT at `oldAMTVersion`. When it does not, the read would wait in the queue behind
-   * other commits, so it runs on the committing thread instead.
-   */
-  private def hasFreeNonContentSidecarReadThread(oldAMTVersion: Long): Boolean = {
-    val pool = AMTWriteHelper.nonContentSidecarPool
-    val hasFreeThread = pool.getActiveCount < pool.getMaximumPoolSize
-    if (!hasFreeThread) {
-      logInfo(log"The sidecar thread pool is full, so the non-content sidecars of AMT " +
-        log"version ${MDC(DeltaLogKeys.VERSION, oldAMTVersion)} of " +
-        log"${MDC(DeltaLogKeys.PATH, deltaLog.logPath)} are read on the committing thread.")
-      recordDeltaEvent(
-        deltaLog,
-        opType = AMTUsageLogs.NON_CONTENT_SIDECAR_READ_POOL_FULL,
-        data = Map("version" -> oldAMTVersion))
-    }
-    hasFreeThread
+        AMTWriteHelper.hasFreeNonContentSidecarThread(
+          deltaLog,
+          poolFullOpType = AMTUsageLogs.NON_CONTENT_SIDECAR_READ_POOL_FULL,
+          version = oldAMTWithoutRootRows.version,
+          sidecarTaskVerb = log"read")
+    AMTWriteHelper.runWithNonContentSidecarTask(
+      spark,
+      inParallel = readSidecarsInParallel)(
+      sidecarTask = readSidecars())(
+      committingThreadTask = readRoot())
   }
 
   private def decodeRootRows(
@@ -1039,7 +992,7 @@ private[amt] final class InternalRowBackedAddFile(
       tableRoot: Path,
       useObjectIdentity: Boolean): UniqueFileActionTuple =
     UniqueFileActionTuple(
-      SparkPath.fromPathString(identity.location).toUri,
+      new Path(identity.location).toUri,
       identity.deletion_vector.map(DeletionVector.toDescriptor(_, tableRoot)
         .uniqueId(tableRoot, useObjectIdentity))
     )

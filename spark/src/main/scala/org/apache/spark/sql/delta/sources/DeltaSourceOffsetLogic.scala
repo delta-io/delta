@@ -18,11 +18,14 @@ package org.apache.spark.sql.delta.sources
 
 import java.io.FileNotFoundException
 
+import scala.util.{Failure, Success, Try}
+
 import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaErrors, DeltaOptions, DeltaSingleCommit, Snapshot, SnapshotDescriptor, TypeWidening}
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, Metadata, Protocol, RemoveFile}
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.collectMetadataActions
 import org.apache.spark.sql.delta.storage.ClosableIterator
 import org.apache.spark.sql.delta.storage.ClosableIterator._
 
@@ -76,12 +79,88 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
   protected def getSnapshotAt(version: Long): (Iterator[IndexedFile], Option[Long])
 
   /**
-   * Checks read-incompatible schema changes once at stream (re)start, see
-   * [[DeltaSourceBase.checkReadIncompatibleSchemaChangeOnStreamStartOnce]].
+   * A global flag to mark whether we have done a per-stream start check for column mapping
+   * schema changes (rename / drop).
+   */
+  @volatile protected var hasCheckedReadIncompatibleSchemaChangesOnStreamStart: Boolean = false
+
+  /**
+   * Check read-incompatible schema changes during stream (re)start so we could fail fast.
+   *
+   * This only needs to be called ONCE in the life cycle of a stream, either at the very first
+   * latestOffset, or the very first getBatch to make sure we have detected an incompatible
+   * schema change.
+   * In `DeltaV2MicroBatchStream`, getBatch is planInputPartitions.
+   * Typically, the verifyStreamHygiene that was called maybe good enough to detect these
+   * schema changes, there may be cases that wouldn't work, e.g. consider this sequence:
+   * 1. User starts a new stream @ startingVersion 1
+   * 2. latestOffset is called before getBatch() because there was no previous commits so
+   * getBatch won't be called as a recovery mechanism.
+   * Suppose there's a single rename/drop/nullability change S during computing next offset, S
+   * would look exactly the same as the latest schema so verifyStreamHygiene would not work.
+   * 3. latestOffset would return this new offset cross the schema boundary.
+   *
+   * If a schema log is already initialized, we don't have to run the initialization nor schema
+   * checks any more.
+   *
+   * @param batchStartVersion Start version we want to verify read compatibility against
+   * @param batchEndVersionOpt Optionally, if we are checking against an existing constructed batch
+   *                           during streaming initialization, we would also like to verify all
+   *                           schema changes in between as well before we can lazily initialize the
+   *                           schema log if needed.
    */
   protected def checkReadIncompatibleSchemaChangeOnStreamStartOnce(
       batchStartVersion: Long,
-      batchEndVersionOpt: Option[Long]): Unit
+      batchEndVersionOpt: Option[Long]): Unit = {
+    if (trackingMetadataChange) return
+    if (hasCheckedReadIncompatibleSchemaChangesOnStreamStart) return
+
+    lazy val (startVersionSnapshotOpt, errOpt) =
+      Try(streamingBackend.getSnapshotAt(batchStartVersion)) match {
+        case Success(snapshot) => (Some(snapshot), None)
+        case Failure(exception) => (None, Some(exception))
+      }
+
+    // Cannot perfectly verify column mapping schema changes if we cannot compute a start snapshot.
+    if (!schemaReadOptions.allowUnsafeStreamingReadOnColumnMappingSchemaChanges &&
+        schemaReadOptions.isStreamingFromColumnMappingTable && errOpt.isDefined) {
+      throw DeltaErrors.failedToGetSnapshotDuringColumnMappingStreamingReadCheck(errOpt.get)
+    }
+
+    // Perform schema check if we need to, considering all escape flags.
+    if (!schemaReadOptions.allowUnsafeStreamingReadOnColumnMappingSchemaChanges ||
+        schemaReadOptions.typeWideningEnabled ||
+        !schemaReadOptions.
+            forceEnableStreamingReadOnReadIncompatibleSchemaChangesDuringStreamStart) {
+      startVersionSnapshotOpt.foreach { snapshot =>
+        checkReadIncompatibleSchemaChanges(
+          snapshot.metadata,
+          snapshot.version,
+          batchStartVersion,
+          batchEndVersionOpt,
+          validatedDuringStreamStart = true
+        )
+        // If end version is defined (i.e. we have a pending batch), let's also eagerly check all
+        // intermediate schema changes against the stream read schema to capture corners cases such
+        // as rename and rename back.
+        for {
+          endVersion <- batchEndVersionOpt
+          (version, metadata) <- collectMetadataActions(
+            streamingBackend, batchStartVersion, Some(endVersion))
+        } {
+          checkReadIncompatibleSchemaChanges(
+            metadata,
+            version,
+            batchStartVersion,
+            Some(endVersion),
+            validatedDuringStreamStart = true)
+        }
+      }
+    }
+
+    // Mark as checked
+    hasCheckedReadIncompatibleSchemaChangesOnStreamStart = true
+  }
 
   /**
    * Returns the file changes after (`fromVersion`, `fromIndex`), cut by the admission `limits` and
@@ -514,6 +593,46 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
   // ---------------------------------------------------------------------------------------------
   // File changes
   // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Check that a planned batch reached its last required commit. Call this after exhausting the
+   * iterator for the full batch, from the exclusive start offset through the inclusive end offset.
+   * Count commit markers as well as data files, and pass startVersion - 1 for an empty iterator.
+   * Within one version, a start index at or beyond the end index describes an empty range.
+   */
+  protected def validateTrailingCommit(
+      startVersion: Long,
+      startIndex: Long,
+      isInitialSnapshot: Boolean,
+      endOffset: DeltaSourceOffset,
+      maxVersionSeen: Long): Unit = {
+    // A negative end index or an empty range within a version requires no files from that version.
+    val lastExpectedVersion = if (endOffset.index >= 0 &&
+        (startVersion < endOffset.reservoirVersion || startIndex < endOffset.index)) {
+      endOffset.reservoirVersion
+    } else {
+      endOffset.reservoirVersion - 1
+    }
+    val conf = spark.sessionState.conf
+    if (maxVersionSeen < lastExpectedVersion &&
+        conf.getConf(DeltaSQLConf.STREAMING_TRAILING_COMMIT_VALIDATION)) {
+      recordDeltaEvent(
+        snapshotAtSourceInit,
+        opType = "delta.exceptions.streamingTrailingCommitMissing",
+        data = Map(
+          "stackTrace" -> Thread.currentThread().getStackTrace.tail.mkString("\n\t"),
+          "startVersion" -> startVersion,
+          "startIndex" -> startIndex,
+          "isInitialSnapshot" -> isInitialSnapshot,
+          "endOffsetReservoirVersion" -> endOffset.reservoirVersion,
+          "endOffsetIndex" -> endOffset.index,
+          "lastExpectedVersion" -> lastExpectedVersion,
+          "maxVersionSeen" -> maxVersionSeen,
+          "isStreamingCDC" -> options.readChangeFeed
+        ))
+      throw DeltaErrors.streamingTrailingCommitMissing(lastExpectedVersion, maxVersionSeen)
+    }
+  }
 
   /**
    * Get the changes starting from (startVersion, startIndex). The start point should not be

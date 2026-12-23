@@ -1642,6 +1642,19 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .createWithDefault(10000000)
 
   ////////////////////////
+  // ROW COMMIT TIMESTAMPS
+  ////////////////////////
+
+  val ROW_COMMIT_TIMESTAMPS_ENABLED =
+    buildConf("rowCommitTimestamps.enabled")
+      .internal()
+      .doc("Enables support for the row commit timestamp table feature in test runs only. " +
+        "The feature is not recognized outside tests or when this flag is disabled. " +
+        "Production enablement is deferred until timestamp assignment and preservation land.")
+      .booleanConf
+      .createWithDefault(false)
+
+  ////////////////////////
   // BACKFILL
   ////////////////////////
 
@@ -3054,6 +3067,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
           |""".stripMargin)
       .booleanConf
       .createWithDefault(false)
+
+  val DELTA_ALTER_TABLE_DROP_COLUMN_COMMENT_ENABLED =
+    buildConf("alterTable.dropColumnComment.enabled")
+      .internal()
+      .doc(
+        """Kill switch for removing a column comment with COMMENT ON COLUMN ... IS NULL.
+          |When true, a null column comment removes the comment. When false, ALTER TABLE keeps
+          |the existing comment, which is the behavior before the fix.
+          |""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
 
   val DELTA_GET_CHANGE_LOG_FILES_LOG_GAPS =
     buildConf("deltaLog.getChangeLogFiles.logGaps")

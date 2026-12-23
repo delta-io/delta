@@ -37,7 +37,7 @@ import org.apache.spark.sql.delta.DeltaGeoSpatial
 import org.apache.spark.sql.delta.DeltaOperations.{ChangeColumn, ChangeColumns, CreateTable, Operation, ReplaceColumns, ReplaceTable, UpdateSchema}
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions._
-import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCommitStats, AMTDowngrade, AMTFileMetadata, AMTSnapshotId, AMTUsageLogs, AMTUtils, AMTWriteResult, AMTWriterManager, LazyCompleteAMTCheckpointProvider}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCommitStats, AMTDowngrade, AMTFileMetadata, AMTSnapshotId, AMTTags, AMTUsageLogs, AMTUtils, AMTWriteResult, AMTWriterManager, LazyCompleteAMTCheckpointProvider}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
@@ -803,8 +803,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
 
     if (AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)) {
       // Hidden IDs share the column-ID space. Check them after column mapping assigns schema IDs.
-      newMetadataTmp =
-        AMTFileMetadata.verifyAndUpdateMetadata(snapshot.domainMetadata, newMetadataTmp)
+      AMTFileMetadata.verifyFieldIds(snapshot.domainMetadata, newMetadataTmp)
     }
 
     if (newMetadataTmp.schemaString != null) {
@@ -1094,6 +1093,15 @@ trait OptimisticTransactionImpl extends TransactionHelper
   }
 
   protected def assertMetadata(metadata: Metadata): Unit = {
+    // Session defaults and cloned metadata do not pass through property validation.
+    if (!protocol.isFeatureSupported(RowCommitTimestampsTableFeature) &&
+        DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(metadata) &&
+        (snapshot.version < 0 ||
+          !DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(snapshot.metadata)) &&
+        TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name).isEmpty) {
+      throw DeltaErrors.unsupportedTableFeatureConfigsException(
+        Seq(DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key))
+    }
     assert(!CharVarcharUtils.hasCharVarchar(metadata.schema),
       "The schema in Delta log should not contain char/varchar type.")
     SchemaMergingUtils.checkColumnNameDuplication(metadata.schema, "METADATA_UPDATE")
@@ -2073,8 +2081,9 @@ trait OptimisticTransactionImpl extends TransactionHelper
 
       // Check for duplicated [[MetadataAction]] with the same domain names and validate the table
       // feature is enabled if [[MetadataAction]] is submitted.
+      // prepareInitialActions can append the AMT domain during initialization.
       val domainMetadata =
-        DomainMetadataUtils.validateDomainMetadataSupportedAndNoDuplicate(finalActions, protocol)
+        DomainMetadataUtils.validateDomainMetadataSupportedAndNoDuplicate(preparedActions, protocol)
 
       isBlindAppend = {
         val dependsOnFiles = !readPredicates.isEmpty || !readFiles.isEmpty
@@ -2260,6 +2269,13 @@ trait OptimisticTransactionImpl extends TransactionHelper
     // e.g. Coordinated Commits requires ICT and VacuumProtocolCheck to be enabled.
     updateMetadataAndProtocolWithRequiredFeatures(newMetadata, newProtocol.toSeq)
     performTableFeatureIncompatibilityCheck(op)
+    val amtDomain = if (readVersion == -1 &&
+        AMTUtils.amtSupported(protocol, isPreviewCompatible = false)) {
+      val (domain, updatedMetadata) =
+        AMTFileMetadata.allocateFieldIds(Set(AMTTags.FIELD_NAME), Nil, metadata)
+      newMetadata = Some(updatedMetadata)
+      Some(domain)
+    } else None
 
     def recordCommitLargeFailure(ex: Throwable, op: DeltaOperations.Operation): Unit = {
       val coordinatedCommitsExceptionOpt = ex match {
@@ -2312,6 +2328,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
           nonProtocolMetadataActions.map { action =>
             if (isDowngrading) AMTDowngrade.toNonAMTForm(action, deltaLog.dataPath) else action
           } ++
+          amtDomain.iterator ++
           newProtocol.toIterator
       allActions = allActions.map { action =>
         action match {
@@ -2675,7 +2692,18 @@ trait OptimisticTransactionImpl extends TransactionHelper
     newMetadata = metadataUpdate1.orElse(newMetadata)
     performTableFeatureIncompatibilityCheck(op)
 
-    var finalActions = newMetadata.toSeq ++ newProtocol.toSeq ++ otherActions
+    val initializesAMT = (readVersion == -1
+    )
+    // Without pending Metadata, `metadata` returns `snapshot.metadata`.
+    // Creating a Metadata action here would bypass the first-commit missing-Metadata check.
+    val amtDomain = if (initializesAMT && newMetadata.nonEmpty &&
+        AMTUtils.amtSupported(protocol, isPreviewCompatible = false)) {
+      val (domain, updatedMetadata) =
+        AMTFileMetadata.allocateFieldIds(Set(AMTTags.FIELD_NAME), Nil, metadata)
+      newMetadata = Some(updatedMetadata)
+      Some(domain)
+    } else None
+    var finalActions = newMetadata.toSeq ++ newProtocol.toSeq ++ otherActions ++ amtDomain
 
     DeltaGeoSpatial.validateCommitActions(spark, protocol, finalActions)
 

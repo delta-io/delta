@@ -79,9 +79,12 @@ class DeltaTableFeatureSuite
     }
     collect(ru.typeOf[TableFeature].typeSymbol)
 
-    val registeredFeatures = TableFeature.allSupportedFeaturesMap.values
-      .map(_.getClass.getSimpleName.stripSuffix("$")) // remove '$' from object names
-      .toSet
+    val registeredFeatures = withSQLConf(
+        DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "true") {
+      TableFeature.allSupportedFeaturesMap.values
+        .map(_.getClass.getSimpleName.stripSuffix("$")) // remove '$' from object names
+        .toSet
+    }
     val notRegisteredFeatures = subClassNames.diff(registeredFeatures)
 
     assert(

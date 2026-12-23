@@ -1080,7 +1080,7 @@ class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
     withSQLConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER.key -> onDriver.toString) {
       val file = FileNames.newAMTRootManifestFile(FileNames.amtMetadataDirPath(deltaLog.dataPath))
       file -> AMTWriteHelper.writeAMTParquet(spark, deltaLog.newDeltaHadoopConf(), file,
-        snapshot.metadata, snapshot.protocol, rows, cacheRows = cacheRows)
+        snapshot.metadata, snapshot.protocol, rows, cacheRows = cacheRows).cachedRows
     }
 
   /** The rows of a manifest file, in file order: an entry's position is part of the manifest. */

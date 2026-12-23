@@ -28,10 +28,11 @@ import org.apache.spark.sql.delta.{
 }
 import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
+import org.apache.spark.sql.delta.coordinatedcommits.DeltaSharingSyntheticLogCommitCoordinatorProvider
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.{
-  DeltaDataSource,
   DeltaSource,
+  DeltaSourceMetadataEvolutionSupport,
   DeltaSourceOffset
 }
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -96,8 +97,10 @@ case class DeltaFormatSharingSource(
     s"${DeltaSharingLogFileSystem.encode(customTablePathWithUUIDSuffix).toString}/_delta_log"
 
   // Read once: switching layouts between cleanups could drop the retained protocol and metadata.
+  // The synthetic coordinator reports the retained boundary JSON, so it requires this layout.
   private val preserveLogStateOnCleanup =
-    sqlConf.getConf(DeltaSQLConf.DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP)
+    DeltaSharingSyntheticLogCommitCoordinatorProvider.isEnabled(spark.sparkContext) ||
+      sqlConf.getConf(DeltaSQLConf.DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP)
 
   // The latest metadata of the shared table, fetched at the initialization time of the
   // DeltaFormatSharingSource, used to initialize the wrapped DeltaSource.
@@ -112,13 +115,10 @@ case class DeltaFormatSharingSource(
       deltaSharingTableMetadata,
       customTablePathWithUUIDSuffix
     )
-    // Delta sharing delta log doesn't have catalog table and `localDeltaLog` is not binded to
-    // catalog table.
     val schemaTrackingLogOpt =
-      DeltaDataSource.getMetadataTrackingLogForDeltaSource(
+      DeltaSourceMetadataEvolutionSupport.getMetadataTrackingLog(
         spark,
         snapshotDescriptor,
-        catalogTableOpt = None,
         parameters,
         // Pass in the metadata path opt so we can use it for validation
         sourceMetadataPathOpt = Some(metadataPath)

@@ -257,8 +257,12 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   private val smallThreshold = 3
   private val smallMaxPerSidecar = 2
 
-  /** Both thresholds at 3 and the per-sidecar cap at 2. */
+  /**
+   * Both thresholds at 3 and the per-sidecar cap at 2, with sidecar writes on (the tests that
+   * turn them off do so inside [[withSmallSidecarTable]]).
+   */
   private val smallSidecarConfs: Seq[(String, String)] = Seq(
+    DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key -> "true",
     DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD.key -> smallThreshold.toString,
     DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_DOMAIN_METADATA_THRESHOLD.key -> smallThreshold.toString,
     DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_MAX_ENTRIES_PER_SIDECAR.key -> smallMaxPerSidecar.toString)
@@ -343,6 +347,11 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
    */
   private val rowTrackingDomain = "delta.rowTracking"
 
+  // CREATE and the first INSERT populate these system domains on dev AMT tables.
+  private val defaultAlwaysInlineDomains = Set(rowTrackingDomain, AMTFileMetadata.domainName)
+  private val userDomainsAtSmallThreshold =
+    (1 to (smallThreshold - defaultAlwaysInlineDomains.size)).map(userDomain(_))
+
   /** The always-inline domains of `snapshot`. */
   private def alwaysInlineDomains(snapshot: Snapshot): Set[String] =
     snapshot.domainMetadata.map(_.domain).filter(AMTNonContentSidecars.isAlwaysInlineDomain).toSet
@@ -351,18 +360,18 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     "a kind exactly at its threshold stays inline",
     "amt_sidecar_at_threshold",
     sqlConfs = smallSidecarConfs)(
-    // The insert writes the row tracking domain, which counts towards the domain metadata
-    // threshold, so the user domains fill the threshold minus one.
+    // The insert adds the row tracking domain alongside the AMT domain; both count towards
+    // the domain metadata threshold.
     setup = name => sql(s"INSERT INTO $name VALUES (1)"),
     inlineCheckpointTriggerActionsOrSQL = Some { _ =>
-      Left(((1 to smallThreshold).map(txn(_)) ++ (1 until smallThreshold).map(userDomain(_)),
+      Left(((1 to smallThreshold).map(txn(_)) ++ userDomainsAtSmallThreshold,
         DeltaOperations.ManualUpdate))
     }) { context =>
     val cp = context.checkpoint
-    assert(alwaysInlineDomains(context.postCheckpointSnapshot) == Set(rowTrackingDomain))
+    assert(alwaysInlineDomains(context.postCheckpointSnapshot) == defaultAlwaysInlineDomains)
     assert(cp.sidecars.isEmpty)
     assert(cp.txns.toSet == (1 to smallThreshold).map(txn(_)).toSet)
-    assert(userDomains(cp.domainMetadata) == (1 until smallThreshold).map(userDomain(_)).toSet)
+    assert(userDomains(cp.domainMetadata) == userDomainsAtSmallThreshold.toSet)
     assert(cp.domainMetadata.size == smallThreshold)
   }
 
@@ -681,23 +690,22 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   test("removing domains down to the threshold moves the kind back inline") {
     withSmallSidecarTable("amt_sidecar_shrink") {
       val name = "amt_sidecar_shrink"
-      commit(name, txns = Nil, domains = (1 to 4).map(userDomain(_)))
+      commit(name, txns = Nil, domains = (1 to 3).map(userDomain(_)))
       assert(dmSidecars(checkpoint(name, incremental = false)).nonEmpty)
-      // The insert of withTestTable wrote the row tracking domain, which counts towards the
-      // threshold: 3 user domains plus it are still above the threshold of 3.
-      assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
-      commit(name, txns = Nil, domains = Seq(userDomain(4, removed = true)))
-      val stillSpilled = checkpoint(name, incremental = true)
-      assertSidecarLayout(name, dmSidecars(stillSpilled), SidecarType.Type.DomainMetadata, 3)
-      assert(stillSpilled.domainMetadata.map(_.domain).toSet == Set(rowTrackingDomain))
-      // 2 user domains plus the row tracking domain are at the threshold.
+      // 2 user domains plus both system domains are above the threshold of 3.
+      assert(alwaysInlineDomains(freshSnapshot(name)) == defaultAlwaysInlineDomains)
       commit(name, txns = Nil, domains = Seq(userDomain(3, removed = true)))
+      val stillSpilled = checkpoint(name, incremental = true)
+      assertSidecarLayout(name, dmSidecars(stillSpilled), SidecarType.Type.DomainMetadata, 2)
+      assert(stillSpilled.domainMetadata.map(_.domain).toSet == defaultAlwaysInlineDomains)
+      // 1 user domain plus both system domains are at the threshold.
+      commit(name, txns = Nil, domains = Seq(userDomain(2, removed = true)))
       val shrunk = checkpoint(name, incremental = true)
       assert(shrunk.sidecars.isEmpty)
-      assert(userDomains(shrunk.domainMetadata) == (1 to 2).map(userDomain(_)).toSet)
+      assert(userDomains(shrunk.domainMetadata) == userDomainsAtSmallThreshold.toSet)
       assert(shrunk.domainMetadata.size == smallThreshold)
       assert(userDomains(reconstructed(freshSnapshot(name))._2) ==
-        (1 to 2).map(userDomain(_)).toSet)
+        userDomainsAtSmallThreshold.toSet)
     }
   }
 
@@ -905,8 +913,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   test("write metrics report the sidecars written and reused per kind") {
     withSmallSidecarTable("amt_sidecar_metrics_written_reused") {
       val name = "amt_sidecar_metrics_written_reused"
-      // 5 txns -> sidecars of 2, 2 and 1; 4 user domains plus the always-inline row tracking
-      // domain are above the threshold, so the 4 user domains -> sidecars of 2 and 2.
+      // 5 txns -> sidecars of 2, 2 and 1; 4 user domains -> sidecars of 2 and 2.
       commit(name, (1 to 5).map(txn(_)), (1 to 4).map(userDomain(_)))
       val (full, fullMetrics) = checkpointWithMetrics(name, incremental = false)
       assertSidecarMetrics(name, full, fullMetrics,
@@ -938,11 +945,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   test("write metrics report no sidecars when every entry stays inline") {
     withSmallSidecarTable("amt_sidecar_metrics_inline") {
       val name = "amt_sidecar_metrics_inline"
-      // The insert of withTestTable wrote the row tracking domain, which counts towards the
-      // domain metadata threshold, so the user domains fill the threshold minus one. Both kinds
-      // are then exactly at the threshold of 3 and stay inline.
-      assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
-      commit(name, (1 to smallThreshold).map(txn(_)), (1 until smallThreshold).map(userDomain(_)))
+      // 1 user domain plus both system domains fills the threshold of 3.
+      assert(alwaysInlineDomains(freshSnapshot(name)) == defaultAlwaysInlineDomains)
+      commit(name, (1 to smallThreshold).map(txn(_)), userDomainsAtSmallThreshold)
       Seq(false, true).foreach { incremental =>
         val (cp, metrics) = checkpointWithMetrics(name, incremental)
         assert(cp.sidecars.isEmpty, s"incremental = $incremental")
@@ -952,10 +957,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
         assert(cp.domainMetadata.size == smallThreshold)
       }
 
-      // Above the threshold (5 txns; 4 user domains plus the row tracking domain) but with the
+      // Above the threshold (5 txns; 4 user domains plus both system domains) but with the
       // write switch off, everything also stays inline.
-      commit(name, (4 to 5).map(txn(_)),
-        (smallThreshold to smallThreshold + 1).map(userDomain(_)))
+      commit(name, (4 to 5).map(txn(_)), (2 to 4).map(userDomain(_)))
       withSQLConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key -> "false") {
         Seq(false, true).foreach { incremental =>
           val (cp, metrics) = checkpointWithMetrics(name, incremental)
@@ -964,7 +968,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
             txnWritten = 0, txnReused = 0, dmWritten = 0, dmReused = 0)
           assert(metrics.numSetTransactions == 5L)
           assert(userDomains(cp.domainMetadata) == (1 to 4).map(userDomain(_)).toSet)
-          assert(cp.domainMetadata.size == 5)
+          assert(cp.domainMetadata.size == 4 + defaultAlwaysInlineDomains.size)
         }
       }
     }
@@ -1055,24 +1059,23 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   test("write metrics report the inline entries and the sidecars referenced per kind") {
     withSmallSidecarTable("amt_sidecar_metrics_counts") {
       val name = "amt_sidecar_metrics_counts"
-      // The insert of withTestTable wrote the row tracking domain, the only always-inline domain.
-      assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
-      // 3 txns, and 2 user domains plus the row tracking domain: both kinds are exactly at the
+      assert(alwaysInlineDomains(freshSnapshot(name)) == defaultAlwaysInlineDomains)
+      // 3 txns, and 1 user domain plus both system domains: both kinds are exactly at the
       // threshold of 3 and stay inline.
-      commit(name, (1 to 3).map(txn(_)), (1 to 2).map(userDomain(_)))
+      commit(name, (1 to 3).map(txn(_)), userDomainsAtSmallThreshold)
       Seq(false, true).foreach { incremental =>
         val (cp, metrics) = checkpointWithMetrics(name, incremental)
         assertInlineAndSidecarCounts(cp, metrics, inlineTxns = 3, txnSidecarCount = 0,
-          alwaysInlineDms = 1, inlineOtherDms = 2, dmSidecarCount = 0)
+          alwaysInlineDms = defaultAlwaysInlineDomains.size,
+          inlineOtherDms = userDomainsAtSmallThreshold.size, dmSidecarCount = 0)
       }
 
-      // 5 txns -> txn sidecars of 2, 2 and 1; 4 user domains plus the row tracking domain are
-      // above the threshold, so the 4 user domains -> sidecars of 2 and 2, and the row tracking
-      // domain stays inline.
-      commit(name, (4 to 5).map(txn(_)), (3 to 4).map(userDomain(_)))
+      // 5 txns -> sidecars of 2, 2 and 1; 4 user domains -> sidecars of 2 and 2.
+      // Both system domains stay inline.
+      commit(name, (4 to 5).map(txn(_)), (2 to 4).map(userDomain(_)))
       val (full, fullMetrics) = checkpointWithMetrics(name, incremental = false)
       assertInlineAndSidecarCounts(full, fullMetrics, inlineTxns = 0, txnSidecarCount = 3,
-        alwaysInlineDms = 1, inlineOtherDms = 0, dmSidecarCount = 2)
+        alwaysInlineDms = defaultAlwaysInlineDomains.size, inlineOtherDms = 0, dmSidecarCount = 2)
 
       // Only data changes: the incremental write reuses the sidecars of both kinds, which count
       // as referenced too.
@@ -1082,14 +1085,15 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       assert(reusedMetrics.numTxnSidecarsReused == 3)
       assert(reusedMetrics.numDomainMetadataSidecarsReused == 2)
       assertInlineAndSidecarCounts(reused, reusedMetrics, inlineTxns = 0, txnSidecarCount = 3,
-        alwaysInlineDms = 1, inlineOtherDms = 0, dmSidecarCount = 2)
+        alwaysInlineDms = defaultAlwaysInlineDomains.size, inlineOtherDms = 0, dmSidecarCount = 2)
 
       // With the write switch off, every entry stays inline.
       withSQLConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key -> "false") {
         Seq(false, true).foreach { incremental =>
           val (cp, metrics) = checkpointWithMetrics(name, incremental)
           assertInlineAndSidecarCounts(cp, metrics, inlineTxns = 5, txnSidecarCount = 0,
-            alwaysInlineDms = 1, inlineOtherDms = 4, dmSidecarCount = 0)
+            alwaysInlineDms = defaultAlwaysInlineDomains.size,
+            inlineOtherDms = 4, dmSidecarCount = 0)
         }
       }
     }
@@ -1102,10 +1106,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     val defaultThreshold = 100
     withTestTable("amt_sidecar_default_threshold") {
       val name = "amt_sidecar_default_threshold"
-      // The insert of withTestTable wrote the row tracking domain, which counts towards the
-      // domain metadata threshold, so 99 user domains bring the table to 100 domains.
-      assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
-      val numUserDomainsAtThreshold = defaultThreshold - 1
+      // Both system domains count towards the domain metadata threshold.
+      assert(alwaysInlineDomains(freshSnapshot(name)) == defaultAlwaysInlineDomains)
+      val numUserDomainsAtThreshold = defaultThreshold - defaultAlwaysInlineDomains.size
       commit(name, (1 to defaultThreshold).map(txn(_)),
         (1 to numUserDomainsAtThreshold).map(userDomain(_)))
       val atThreshold = checkpoint(name, incremental = false)
@@ -1118,7 +1121,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       Seq(true, false).foreach { incremental =>
         val above = checkpoint(name, incremental)
         assert(above.txns.isEmpty, s"incremental = $incremental")
-        assert(above.domainMetadata.map(_.domain).toSet == Set(rowTrackingDomain))
+        assert(above.domainMetadata.map(_.domain).toSet == defaultAlwaysInlineDomains)
         assertSidecarLayout(name, txnSidecars(above), SidecarType.Type.Txn,
           expectedEntries = defaultThreshold + 1, maxPerSidecar = 50000)
         assertSidecarLayout(name, dmSidecars(above), SidecarType.Type.DomainMetadata,

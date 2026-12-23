@@ -45,7 +45,6 @@ import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.sources.DeltaSource
-import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.collectMetadataActions
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset
 import org.apache.spark.sql.delta.sources.DeltaSourceOffsetLogic
@@ -66,7 +65,6 @@ import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
 import org.apache.spark.sql.delta.v2.utils.PartitionUtils
 import org.apache.spark.sql.delta.v2.utils.PartitionValueCaster
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils
-import org.apache.spark.sql.delta.v2.utils.StreamingHelper
 import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.internal.MDC
@@ -121,12 +119,6 @@ private[read] class DeltaV2MicroBatchStream(
    * later-batch path.
    */
   private var isFirstBatch: Boolean = false
-
-  /**
-   * A global flag to mark whether we have done a per-stream start check for column mapping schema
-   * changes (rename / drop).
-   */
-  @volatile private var hasCheckedReadIncompatibleSchemaChangesOnStreamStart: Boolean = false
 
   /** One-shot flag for {@link #validateCDFEnabledOnTable}. */
   @volatile private var cdfEnabledOnStreamStartValidated: Boolean = false
@@ -305,8 +297,7 @@ private[read] class DeltaV2MicroBatchStream(
       endOffset
     } catch { case e: Exception =>
       throwIfKernelWrappedInterrupt(e)
-      // Translate Kernel's protocol-version error into Delta's InvalidProtocolVersionException.
-      throw StreamingHelper.toInvalidProtocolVersionError(e).orElse(e)
+      throw e
     }
   }
 
@@ -334,8 +325,6 @@ private[read] class DeltaV2MicroBatchStream(
     } else {
       startVersionForMetadataLogInit = previousOffset.reservoirVersion
     }
-    // getMetadataTrackingLogForMicroBatchStream creates V2 logs with initMetadataLogEagerly set
-    // to true, so an empty V2 log can be initialized here on restart.
     if (readyToInitializeMetadataTrackingEagerly) {
       initializeMetadataTrackingAndExitStream(startVersionForMetadataLogInit)
     }
@@ -362,6 +351,7 @@ private[read] class DeltaV2MicroBatchStream(
 
     val partitionedFiles: List[PartitionedFile] = new ArrayList[PartitionedFile]()
     var totalBytesToRead: Long = 0
+    var maxVersionSeen = fromVersion - 1
     val isCDC: Boolean = options.readChangeFeed
     val zoneId: ZoneId = DateTimeUtils.getZoneId(sqlConf.sessionLocalTimeZone)
     val caster: PartitionValueCaster = new PartitionValueCaster(partitionSchema, zoneId)
@@ -382,6 +372,7 @@ private[read] class DeltaV2MicroBatchStream(
         fileChanges =>
         while (fileChanges.hasNext) {
           val (indexedFile, cdcFile) = fileChanges.next()
+          maxVersionSeen = indexedFile.version
           buildPartitionedFile(indexedFile, isCDC, cdcFile, caster).foreach { pf =>
             // Also check replay of an already planned batch, which skips latestOffset validation.
             checkDeletionVectorsReadable(indexedFile, cdcFile)
@@ -391,6 +382,7 @@ private[read] class DeltaV2MicroBatchStream(
         }
       }
     }
+    validateTrailingCommit(fromVersion, fromIndex, isInitialSnapshot, endOffset, maxVersionSeen)
 
     PartitionUtils.planInputPartitions(
         spark, partitionedFiles, totalBytesToRead, hadoopConf, sqlConf)
@@ -677,6 +669,8 @@ private[read] class DeltaV2MicroBatchStream(
         startSnapshot = streamingBackend.getSnapshotAt(startVersion)
       } catch { case e: io.delta.kernel.exceptions.KernelException =>
         // startVersion may not yet exist (e.g. startingVersion=latest resolves to latest+1).
+        // An unsupported protocol version is not caught here: the backend throws V1's
+        // InvalidProtocolVersionException for it, which fails the stream as in V1.
         // TODO(#6745): narrow this catch once kernel exposes a specific exception subclass
         // for "version not yet materialized".
         return
@@ -748,84 +742,6 @@ private[read] class DeltaV2MicroBatchStream(
     // Check for column mapping + streaming incompatible schema changes
     checkReadIncompatibleSchemaChangeOnStreamStartOnce(
         startVersion, Some(endVersionForMetadataLogInit))
-  }
-
-  /**
-   * Check read-incompatible schema changes during stream (re)start so we could fail fast.
-   *
-   * <p>This is called ONCE during the first latestOffset call to catch cases that normal per-commit
-   * validation (checkReadIncompatibleSchemaChanges) misses.
-   *
-   * <p><b>Why needed?</b> Normal validation only checks commits with metadata actions. If a stream
-   * starts at version 1 with the latest version is version 3 and there is a schema change at
-   * version 2, validateCommits only validates version 2's schema against version 3 (SAME, passes).
-   * But version 1 files may have an incompatible older schema that was never checked since version
-   * 1 has no metadata action.
-   *
-   * <p>This method explicitly loads and validates the snapshot in the scan range, regardless of
-   * whether it has a metadata action, catching such incompatibilities before planInputPartitions
-   *
-   * <p>Skipped if schema tracking log is already initialized.
-   *
-   * @param batchStartVersion Start version we want to verify read compatibility against
-   * @param batchEndVersionOpt Optionally, if we are checking against an existing constructed batch
-   *     during streaming initialization, we would also like to verify all schema changes in between
-   *     as well before we can lazily initialize the schema log if needed.
-   */
-  override protected def checkReadIncompatibleSchemaChangeOnStreamStartOnce(
-      batchStartVersion: Long, batchEndVersionOpt: Option[Long]): Unit = {
-    // With schema tracking enabled, DeltaSourceMetadataEvolutionSupport handles schema changes
-    // through the barrier protocol, so skip the traditional compatibility check.
-    if (trackingMetadataChange) return
-
-    if (hasCheckedReadIncompatibleSchemaChangesOnStreamStart) return
-
-    var startVersionSnapshot: Snapshot = null
-    var err: Exception = null
-    try {
-      startVersionSnapshot = streamingBackend.getSnapshotAt(batchStartVersion)
-    } catch { case e: Exception =>
-      err = e
-    }
-
-    // Cannot perfectly verify column mapping schema changes if we cannot compute a start snapshot.
-    if (!schemaReadOptions.allowUnsafeStreamingReadOnColumnMappingSchemaChanges
-        && schemaReadOptions.isStreamingFromColumnMappingTable
-        && (err != null)) {
-      throw DeltaErrors.failedToGetSnapshotDuringColumnMappingStreamingReadCheck(err)
-    }
-
-    // Perform schema check if we need to, considering all escape flags.
-    if (!schemaReadOptions.allowUnsafeStreamingReadOnColumnMappingSchemaChanges
-        || schemaReadOptions.typeWideningEnabled
-        || !schemaReadOptions
-            .forceEnableStreamingReadOnReadIncompatibleSchemaChangesDuringStreamStart) {
-      if (startVersionSnapshot != null) {
-        checkReadIncompatibleSchemaChanges(
-            startVersionSnapshot.metadata,
-            startVersionSnapshot.version,
-            batchStartVersion,
-            batchEndVersionOpt,
-            /* validatedDuringStreamStart= */ true)
-        // If end version is defined (i.e. we have a pending batch), let's also eagerly check all
-        // intermediate schema changes against the stream read schema to capture corners cases such
-        // as rename and rename back.
-        if (batchEndVersionOpt.isDefined) {
-          for ((version, metadata) <- collectMetadataActions(
-              streamingBackend, batchStartVersion, batchEndVersionOpt)) {
-            checkReadIncompatibleSchemaChanges(
-                metadata,
-                version,
-                batchStartVersion,
-                batchEndVersionOpt,
-                /* validatedDuringStreamStart= */ true)
-          }
-        }
-      }
-    }
-
-    // Mark as checked
-    hasCheckedReadIncompatibleSchemaChangesOnStreamStart = true
   }
 
   /**
