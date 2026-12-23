@@ -1093,6 +1093,15 @@ trait OptimisticTransactionImpl extends TransactionHelper
   }
 
   protected def assertMetadata(metadata: Metadata): Unit = {
+    // Session defaults and cloned metadata do not pass through property validation.
+    if (!protocol.isFeatureSupported(RowCommitTimestampsTableFeature) &&
+        DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(metadata) &&
+        (snapshot.version < 0 ||
+          !DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(snapshot.metadata)) &&
+        TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name).isEmpty) {
+      throw DeltaErrors.unsupportedTableFeatureConfigsException(
+        Seq(DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key))
+    }
     assert(!CharVarcharUtils.hasCharVarchar(metadata.schema),
       "The schema in Delta log should not contain char/varchar type.")
     SchemaMergingUtils.checkColumnNameDuplication(metadata.schema, "METADATA_UPDATE")

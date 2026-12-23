@@ -18,6 +18,8 @@ package org.apache.spark.sql.delta
 
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.amt.{AMTDowngrade, AMTFileMetadata, AMTUtils}
@@ -425,6 +427,19 @@ object TableFeature {
         TestFeatureWithDependency,
         TestFeatureWithTransitiveDependency,
         TestWriterFeatureWithTransitiveDependency)
+    }
+    val rowCommitTimestampsEnabled =
+      try {
+        SparkSession
+          .getActiveSession
+          .map(_.conf.get(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED))
+          .getOrElse(false)
+      } catch {
+        case NonFatal(_) => false
+      }
+    // Timestamp assignment and preservation must land before production enablement.
+    if (isTesting && rowCommitTimestampsEnabled) {
+      features += RowCommitTimestampsTableFeature
     }
     // Both AMT features are always registered, so every client can read and write their tables;
     // their SQL confs only gate creating them (see `AdaptiveMetadataTableFeatureBase`).
@@ -1045,6 +1060,22 @@ object AdaptiveMetadataTableFeatureBase {
 
   /** Whether `protocol` supports either AMT table feature. */
   def isSupportedBy(protocol: Protocol): Boolean = supportedBy(protocol).isDefined
+}
+
+// Removal needs its own downgrade behavior and is deferred with timestamp processing.
+object RowCommitTimestampsTableFeature
+  extends WriterFeature(name = "rowCommitTimestamp")
+  with FeatureAutomaticallyEnabledByMetadata {
+  override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
+
+  override def metadataRequiresFeatureToBeEnabled(
+      protocol: Protocol,
+      metadata: Metadata,
+      spark: SparkSession): Boolean =
+    DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(metadata)
+
+  override def requiredFeatures: Set[TableFeature] =
+    Set(RowTrackingFeature, InCommitTimestampTableFeature)
 }
 
 object RowTrackingFeature extends WriterFeature(name = "rowTracking")
