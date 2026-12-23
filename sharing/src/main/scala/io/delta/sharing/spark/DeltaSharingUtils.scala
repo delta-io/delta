@@ -24,6 +24,7 @@ import scala.reflect.ClassTag
 
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions.{DeletionVectorDescriptor, Metadata, Protocol}
+import org.apache.spark.sql.delta.coordinatedcommits.DeltaSharingSyntheticLogCommitCoordinatorProvider
 import com.google.common.hash.Hashing
 import io.delta.sharing.client.{DeltaSharingClient, DeltaSharingRestClient}
 import io.delta.sharing.client.model.{DeltaTableFiles, DeltaTableMetadata, Table}
@@ -572,4 +573,17 @@ HAAAHAAAHAAAHAAAHAAAAJUqAABQQVIx""".stripMargin.replaceAll("\n", "")
   val FAKE_CHECKPOINT_BYTE_ARRAY = {
     java.util.Base64.getDecoder.decode(FAKE_CHECKPOINT_FILE_BASE64_ENCODED_STRING)
   }
+
+  /**
+   * Adds catalogManaged when the synthetic log coordinator can read it. The server keeps the
+   * feature in a delta-format response only for readers that advertise it.
+   */
+  def withSyntheticLogReaderFeatures(spark: SparkSession, features: Seq[String]): Seq[String] = {
+    if (DeltaSharingSyntheticLogCommitCoordinatorProvider.isEnabled(spark.sparkContext)) {
+      features :+ CatalogManagedTableFeature.name
+    } else {
+      features
+    }
+  }
+
 }
