@@ -2,6 +2,7 @@ package org.apache.spark.sql.delta.v2.read.changelog;
 
 import org.apache.spark.sql.delta.Snapshot;
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table;
+import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext;
 import org.apache.spark.sql.delta.v2.read.cdc.CDCSchemaContext;
 import org.apache.spark.sql.delta.v2.shims.CatalogV2UtilShims;
 import org.apache.spark.sql.delta.v2.utils.SchemaUtils;
@@ -54,6 +55,14 @@ public class DeltaV2Changelog implements Changelog {
     this.endVersion = endVersion;
   }
 
+  /**
+   * Returns the query context for a changelog read's snapshot, version and commit-range loads. It
+   * carries the catalog metadata of the resolved table.
+   */
+  static DeltaV2QueryContext queryContext(DeltaV2Table deltaV2Table) {
+    return deltaV2Table.getQueryContext();
+  }
+
   @Override
   public String name() {
     return tableName + " (changes)";
@@ -63,7 +72,8 @@ public class DeltaV2Changelog implements Changelog {
   public Column[] columns() {
     // Resolve lazily so catalog construction stays side-effect free. The scan path validates
     // each per-commit Metadata against this same end-version schema.
-    Snapshot endSnapshot = deltaV2Table.getSnapshotManager().loadSnapshotAt(endVersion);
+    Snapshot endSnapshot =
+        deltaV2Table.getTableManager().loadSnapshotAt(endVersion, queryContext(deltaV2Table));
     StructType endSchema = endSnapshot.schema();
     StructType cdcSchema = changelogSchema(endSchema);
 
