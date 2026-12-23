@@ -297,31 +297,39 @@ public class DeltaV2StreamingBackendTest extends DeltaV2TestBase {
     };
   }
 
-  @Test
-  public void unsafeVolatileSnapshotIsAtLeastAsNewAsActiveCommit(@TempDir File tempDir) {
-    String path = createTable(tempDir, /* commits= */ 1);
-    DeltaV2StreamingBackend backend =
-        new DeltaV2StreamingBackend(
-            DeltaV2TableManagerCache$.MODULE$.forTable(
-                spark, path, Collections.emptyMap(), Option.empty()),
-            queryContext,
-            /* snapshotVersionAtSourceInit= */ 0L,
-            spark,
-            defaultOptions());
-    assertEquals(0L, backend.update().version());
+  // A positive staleness limit must not leave the latest snapshot behind the active commit.
+  @ParameterizedTest
+  @ValueSource(strings = {"0", "1h"})
+  public void unsafeVolatileSnapshotIsAtLeastAsNewAsActiveCommit(
+      String stalenessLimit, @TempDir File tempDir) throws Exception {
+    withSQLConf(
+        DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT().key(),
+        stalenessLimit,
+        () -> {
+          String path = createTable(tempDir, /* commits= */ 1);
+          DeltaV2StreamingBackend backend =
+              new DeltaV2StreamingBackend(
+                  DeltaV2TableManagerCache$.MODULE$.forTable(
+                      spark, path, Collections.emptyMap(), Option.empty()),
+                  queryContext,
+                  /* snapshotVersionAtSourceInit= */ 0L,
+                  spark,
+                  defaultOptions());
+          assertEquals(0L, backend.update().version());
 
-    spark.range(1).write().format("delta").mode("append").save(path);
-    long commitVersion =
-        backend
-            .getActiveCommitAtTime(
-                new Timestamp(System.currentTimeMillis()),
-                /* canReturnLastCommit= */ true,
-                /* mustBeRecreatable= */ false,
-                /* canReturnEarliestCommit= */ true)
-            .version();
+          spark.range(1).write().format("delta").mode("append").save(path);
+          long commitVersion =
+              backend
+                  .getActiveCommitAtTime(
+                      new Timestamp(System.currentTimeMillis()),
+                      /* canReturnLastCommit= */ true,
+                      /* mustBeRecreatable= */ false,
+                      /* canReturnEarliestCommit= */ true)
+                  .version();
 
-    assertEquals(1L, commitVersion);
-    assertEquals(1L, backend.unsafeVolatileSnapshot().version());
+          assertEquals(1L, commitVersion);
+          assertEquals(1L, backend.unsafeVolatileSnapshot().version());
+        });
   }
 
   @Test
