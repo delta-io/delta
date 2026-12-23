@@ -17,11 +17,14 @@ package org.apache.spark.sql.delta.v2.read;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
@@ -94,6 +97,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.verification.VerificationMode;
 import scala.Option;
 import scala.collection.JavaConverters;
 import scala.collection.immutable.Map$;
@@ -4136,6 +4140,201 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     assertEquals(condition, error.getCondition());
     assertEquals(sqlState, error.getSqlState());
     assertEquals(parameters, error.getMessageParameters());
+  }
+
+  /**
+   * Like V1: when the start snapshot of a column mapping table does not load, latestOffset fails
+   * with DELTA_STREAMING_CHECK_COLUMN_MAPPING_NO_SNAPSHOT from the stream-start schema check,
+   * caused by the load failure. A non-fatal Error, such as an AssertionError, is a load failure
+   * too.
+   */
+  @ParameterizedTest(name = "loadFailureIsAnError={0}")
+  @CsvSource({"false", "true"})
+  void streamStartCheckFailsWhenTheColumnMappingStartSnapshotDoesNotLoad(
+      boolean loadFailureIsAnError, @TempDir File tempDir) {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "stream_start_check_cm_" + System.nanoTime();
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (id INT, name STRING) USING delta LOCATION '%s' "
+                + "TBLPROPERTIES ('delta.columnMapping.mode' = 'name')",
+            tableName, tablePath));
+    insertTwoCommits(tableName);
+    DeltaV2TableManager tableManager = spyTableManager(tablePath);
+    DeltaV2MicroBatchStream stream = createStreamOnLatestSnapshot(tableManager);
+    try {
+      Throwable loadFailure =
+          loadFailureIsAnError
+              ? new AssertionError("injected snapshot load failure")
+              : new IllegalStateException("injected snapshot load failure");
+      doThrow(loadFailure).when(tableManager).loadSnapshotAt(anyLong(), any());
+
+      DeltaAnalysisException error =
+          assertThrows(
+              DeltaAnalysisException.class,
+              () -> stream.latestOffset(offsetAtVersion(tablePath, 1L), ReadLimit.allAvailable()));
+      String unsafeColumnMappingRead =
+          DeltaSQLConf.DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES()
+              .key();
+      checkError(
+          error,
+          "DELTA_STREAMING_CHECK_COLUMN_MAPPING_NO_SNAPSHOT",
+          "KD002",
+          Map.of("config", unsafeColumnMappingRead));
+      assertSame(loadFailure, error.getCause());
+    } finally {
+      stream.stop();
+    }
+  }
+
+  /**
+   * Like V1: the stream-start schema check in latestOffset loads the start snapshot only when one
+   * of its checks needs it. With the unsafe column mapping read and the unsafe stream-start read
+   * on, and type widening off, no check runs. Control: with the defaults, the same call loads it.
+   */
+  @Test
+  void streamStartCheckDoesNotLoadTheStartSnapshotWhenNoCheckRuns(@TempDir File tempDir)
+      throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "stream_start_check_lazy_" + System.nanoTime();
+    createEmptyTestTable(tablePath, tableName);
+    insertTwoCommits(tableName);
+    String unsafeColumnMappingRead =
+        DeltaSQLConf.DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES()
+            .key();
+    String unsafeStreamStartRead =
+        DeltaSQLConf
+            .DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_SCHEMA_CHANGES_DURING_STREAM_START()
+            .key();
+    String typeWidening = DeltaSQLConf.DELTA_ALLOW_TYPE_WIDENING_STREAMING_SOURCE().key();
+    withSQLConf(
+        unsafeColumnMappingRead,
+        "true",
+        () ->
+            withSQLConf(
+                unsafeStreamStartRead,
+                "true",
+                () ->
+                    withSQLConf(
+                        typeWidening,
+                        "false",
+                        () -> assertStartSnapshotLoads(tablePath, /* expectedLoads= */ never()))));
+    assertStartSnapshotLoads(tablePath, /* expectedLoads= */ atLeastOnce());
+  }
+
+  /**
+   * Like V1: with the unsafe column mapping read and the unsafe stream-start read on, the type
+   * widening check still needs the start snapshot, so latestOffset loads it on a table with type
+   * widening.
+   */
+  @Test
+  void streamStartCheckLoadsTheStartSnapshotForTypeWidening(@TempDir File tempDir)
+      throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "stream_start_check_type_widening_" + System.nanoTime();
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (id INT, name STRING) USING delta LOCATION '%s' "
+                + "TBLPROPERTIES ('delta.enableTypeWidening' = 'true')",
+            tableName, tablePath));
+    insertTwoCommits(tableName);
+    String unsafeColumnMappingRead =
+        DeltaSQLConf.DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES()
+            .key();
+    String unsafeStreamStartRead =
+        DeltaSQLConf
+            .DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_SCHEMA_CHANGES_DURING_STREAM_START()
+            .key();
+    String typeWidening = DeltaSQLConf.DELTA_ALLOW_TYPE_WIDENING_STREAMING_SOURCE().key();
+    withSQLConf(
+        unsafeColumnMappingRead,
+        "true",
+        () ->
+            withSQLConf(
+                unsafeStreamStartRead,
+                "true",
+                () ->
+                    withSQLConf(
+                        typeWidening,
+                        "true",
+                        () ->
+                            assertStartSnapshotLoads(
+                                tablePath, /* expectedLoads= */ atLeastOnce()))));
+  }
+
+  /**
+   * Runs latestOffset from version 1 on a new stream over the table at {@code tablePath} and checks
+   * how often the stream loads a snapshot. On this path only the stream-start check loads one.
+   */
+  private void assertStartSnapshotLoads(String tablePath, VerificationMode expectedLoads) {
+    DeltaV2TableManager tableManager = spyTableManager(tablePath);
+    DeltaV2MicroBatchStream stream = createStreamOnLatestSnapshot(tableManager);
+    try {
+      clearInvocations(tableManager);
+      stream.latestOffset(offsetAtVersion(tablePath, 1L), ReadLimit.allAvailable());
+      verify(tableManager, expectedLoads).loadSnapshotAt(anyLong(), any());
+    } finally {
+      stream.stop();
+    }
+  }
+
+  /**
+   * Like V1: the stream-start schema check in latestOffset catches only non-fatal errors of the
+   * start snapshot load, so a raw InterruptedException (a query stop) is not swallowed.
+   */
+  @Test
+  void streamStartCheckRethrowsAnInterruptedStartSnapshotLoad(@TempDir File tempDir) {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "stream_start_check_interrupt_" + System.nanoTime();
+    createEmptyTestTable(tablePath, tableName);
+    insertTwoCommits(tableName);
+    DeltaV2TableManager tableManager = spyTableManager(tablePath);
+    DeltaV2MicroBatchStream stream = createStreamOnLatestSnapshot(tableManager);
+    try {
+      InterruptedException interrupt = new InterruptedException("injected interrupt");
+      // Version 0: the restart hook checks from the version before the offset at version 1.
+      doAnswer(
+              invocation -> {
+                throw interrupt;
+              })
+          .when(tableManager)
+          .loadSnapshotAt(eq(0L), any());
+
+      InterruptedException error =
+          assertThrows(
+              InterruptedException.class,
+              () -> stream.latestOffset(offsetAtVersion(tablePath, 1L), ReadLimit.allAvailable()));
+      assertSame(interrupt, error);
+    } finally {
+      stream.stop();
+    }
+  }
+
+  /** Adds versions 1 and 2 to {@code tableName}, so latestOffset from version 1 finds files. */
+  private void insertTwoCommits(String tableName) {
+    spark.sql(String.format("INSERT INTO %s VALUES (1, 'a')", tableName));
+    spark.sql(String.format("INSERT INTO %s VALUES (2, 'b')", tableName));
+  }
+
+  /** The offset at the start of {@code version} of the table at {@code tablePath}. */
+  private DeltaSourceOffset offsetAtVersion(String tablePath, long version) {
+    String tableId = DeltaLog.forTable(spark, new Path(tablePath)).tableId();
+    boolean isInitialSnapshot = false;
+    return new DeltaSourceOffset(
+        tableId, version, DeltaSourceOffset.BASE_INDEX(), isInitialSnapshot);
+  }
+
+  /** A spy of the table manager of the table at {@code tablePath}, so a test can stub its loads. */
+  private DeltaV2TableManager spyTableManager(String tablePath) {
+    return spy(
+        DeltaV2TableManagerCache$.MODULE$.forTable(
+            spark, tablePath, Collections.emptyMap(), Option.empty()));
+  }
+
+  /** A stream on the latest snapshot that reads the table through {@code tableManager}. */
+  private DeltaV2MicroBatchStream createStreamOnLatestSnapshot(DeltaV2TableManager tableManager) {
+    return createTestStream(
+        tableManager, tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false));
   }
 
   /**
