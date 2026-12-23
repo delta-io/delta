@@ -316,14 +316,18 @@ class AdaptiveMetadataTableFeatureSuite
     }
   }
 
-  test("creating the table with non-id column mapping mode is rejected") {
-    withTable("amt_bad_mode") {
-      val ex = intercept[DeltaAnalysisException] {
-        createAdaptiveMetadataTable(
-          "amt_bad_mode", Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> "name"))
+  AdaptiveMetadataTableFeatureBase.features.foreach { amtFeature =>
+    test(s"creating the table with non-id column mapping mode is rejected: ${amtFeature.name}") {
+      withConf(DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true") {
+        withTable("amt_bad_mode") {
+          val ex = intercept[DeltaAnalysisException] {
+            createAdaptiveMetadataTable("amt_bad_mode",
+              Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> "name"), feature = amtFeature)
+          }
+          assert(ex.getErrorClass === "DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE",
+            s"Unexpected error: ${ex.getMessage}")
+        }
       }
-      assert(ex.getErrorClass === "DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE",
-        s"Unexpected error: ${ex.getMessage}")
     }
   }
 
