@@ -92,6 +92,21 @@ object CatalogManagedTableUtils extends DeltaLogging {
     if (!snapshot.isCatalogManaged) {
       return None
     }
+    // Presigned-URL Sharing logs copy a snapshot the provider's UC already ratified, with local
+    // versions and no catalog entry, so no catalog coordinator applies; use a read-only one.
+    lazy val hadoopConf = snapshot.deltaLog.newDeltaHadoopConf()
+    DeltaSharingSyntheticLogCommitCoordinatorProvider.forPath(
+      spark.sparkContext, snapshot.logPath, hadoopConf) match {
+      case Some(client) =>
+        return Some(TableCommitCoordinatorClient(
+          commitCoordinatorClient = client,
+          logPath = snapshot.logPath,
+          tableConf = Map.empty,
+          hadoopConf = hadoopConf,
+          logStore = snapshot.deltaLog.store
+        ))
+      case None =>
+    }
     catalogTableOpt.map { catalogTable =>
       // Resolve commit coordinator name by contacting catalog.
       val cc = getCommitCoordinator(

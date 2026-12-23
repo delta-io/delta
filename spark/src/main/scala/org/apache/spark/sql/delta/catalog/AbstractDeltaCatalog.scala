@@ -1320,8 +1320,22 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
           case comment: UpdateColumnComment =>
             val field = comment.fieldNames()
             val spec = getColumn(field)
-            columnUpdates(field) = spec.copy(
-              newColumn = spec.newColumn.withComment(comment.newComment()))
+            // A null comment comes from `COMMENT ON COLUMN ... IS NULL` and removes the comment.
+            val newColumn = Option(comment.newComment()) match {
+              case Some(newComment) => spec.newColumn.withComment(newComment)
+              case None =>
+                if (spark.sessionState.conf.getConf(
+                    DeltaSQLConf.DELTA_ALTER_TABLE_DROP_COLUMN_COMMENT_ENABLED)) {
+                  spec.newColumn.copy(metadata = new MetadataBuilder()
+                    .withMetadata(spec.newColumn.metadata)
+                    .remove("comment")
+                    .build())
+                } else {
+                  // Kill switch off: the behavior before the fix, which keeps the comment.
+                  spec.newColumn.withComment(null)
+                }
+            }
+            columnUpdates(field) = spec.copy(newColumn = newColumn)
 
           case dataType: UpdateColumnType =>
             val field = dataType.fieldNames()

@@ -28,7 +28,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
-import io.delta.kernel.exceptions.UnsupportedProtocolVersionException;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.nio.channels.ClosedByInterruptException;
@@ -525,6 +524,147 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     // error.
     assertFailsLikeV1OnUnsupportedProtocol(
         tempDir, () -> stream.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+  }
+
+  @Test
+  public void testPlanInputPartitions_unsupportedProtocolFailsLikeV1(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_plan_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            createDeltaOptions("startingVersion", "0"));
+    Offset startOffset = stream.initialOffset();
+    Offset endOffset = stream.latestOffset(startOffset, ReadLimit.allAvailable());
+    // The batch ends after version 1, at the start of version 2, which is newer than the version
+    // that the stream started at, so planning the batch loads the latest snapshot.
+    assertEquals(2L, ((DeltaSourceOffset) endOffset).reservoirVersion());
+
+    // A commit after `latestOffset` sets a reader version that Kernel rejects. Planning the batch
+    // must fail with V1's error.
+    assertFailsLikeV1OnUnsupportedProtocol(
+        tempDir, () -> stream.planInputPartitions(startOffset, endOffset));
+  }
+
+  @Test
+  public void testInitialOffset_unsupportedProtocolFailsLikeV1(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_initial_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    // With the protocol check of the starting version off, `initialOffset` checks that the
+    // version exists, which loads the latest snapshot.
+    withSQLConf(
+        DeltaSQLConf.FAST_DROP_FEATURE_STREAMING_ALWAYS_VALIDATE_PROTOCOL().key(),
+        "false",
+        () -> {
+          Configuration hadoopConf = new Configuration();
+          DeltaV2MicroBatchStream stream =
+              createTestStreamWithDefaults(
+                  new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+                  hadoopConf,
+                  createDeltaOptions("startingVersion", "1"));
+
+          // A commit before the stream starts sets a reader version that Kernel rejects.
+          assertFailsLikeV1OnUnsupportedProtocol(tempDir, stream::initialOffset);
+        });
+  }
+
+  @Test
+  public void testInitialOffset_startingTimestamp_unsupportedProtocolFailsLikeV1(
+      @TempDir File tempDir) throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_initial_ts_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    String beforeVersion1 = new Timestamp(System.currentTimeMillis()).toString();
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    // A starting timestamp makes `initialOffset` look up the commit at that time, which loads the
+    // latest snapshot.
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            createDeltaOptions("startingTimestamp", beforeVersion1));
+
+    // A commit before the stream starts sets a reader version that Kernel rejects.
+    assertFailsLikeV1OnUnsupportedProtocol(tempDir, stream::initialOffset);
+  }
+
+  @Test
+  public void testValidateCDFEnabled_unsupportedProtocolFailsLikeV1(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_cdf_check_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            emptyDeltaOptions());
+
+    // The start version check skips a version that does not exist yet, but a start version whose
+    // protocol Kernel rejects must fail with V1's error.
+    assertFailsLikeV1OnUnsupportedProtocol(tempDir, () -> stream.validateCDFEnabledOnTable(2L));
+  }
+
+  @Test
+  public void testLatestOffset_columnMappingRestart_unsupportedProtocolFailsLikeV1(
+      @TempDir File tempDir) throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_cm_restart_unsupported_protocol_" + System.nanoTime();
+    // Version 0 creates a column-mapping table and version 1 inserts rows.
+    createSchemaEvolutionTestTable(testTablePath, testTableName);
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            emptyDeltaOptions());
+    String tableId = DeltaLog.forTable(spark, testTablePath).tableId();
+    Files.writeString(
+        new File(tempDir, "_delta_log/00000000000000000002.json").toPath(),
+        "{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":2}}\n");
+
+    // A restart in version 2 checks the column-mapping schema at version 2. Its snapshot needs a
+    // reader version that Kernel rejects, so the check fails, with V1's protocol error as the
+    // cause, as in V1.
+    DeltaSourceOffset restartOffset = new DeltaSourceOffset(tableId, 2L, 0L, false);
+    DeltaAnalysisException error =
+        assertThrows(
+            DeltaAnalysisException.class,
+            () -> stream.latestOffset(restartOffset, ReadLimit.allAvailable()));
+    assertEquals("DELTA_STREAMING_CHECK_COLUMN_MAPPING_NO_SNAPSHOT", error.getCondition());
+    InvalidProtocolVersionException cause =
+        assertInstanceOf(InvalidProtocolVersionException.class, error.getCause());
+    assertEquals(4, cause.readerRequiredVersion());
   }
 
   @Test
@@ -4006,12 +4146,12 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
    * Like V1: when the start snapshot of a column mapping table does not load, latestOffset fails
    * with DELTA_STREAMING_CHECK_COLUMN_MAPPING_NO_SNAPSHOT from the stream-start schema check,
    * caused by the load failure. A non-fatal Error, such as an AssertionError, is a load failure
-   * too, and a Kernel protocol-version error does not replace the error.
+   * too.
    */
-  @ParameterizedTest(name = "loadFailure={0}")
-  @ValueSource(strings = {"exception", "error", "kernelProtocolError"})
+  @ParameterizedTest(name = "loadFailureIsAnError={0}")
+  @CsvSource({"false", "true"})
   void streamStartCheckFailsWhenTheColumnMappingStartSnapshotDoesNotLoad(
-      String loadFailureKind, @TempDir File tempDir) {
+      boolean loadFailureIsAnError, @TempDir File tempDir) {
     String tablePath = tempDir.getAbsolutePath();
     String tableName = "stream_start_check_cm_" + System.nanoTime();
     spark.sql(
@@ -4023,7 +4163,10 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     DeltaV2TableManager tableManager = spyTableManager(tablePath);
     DeltaV2MicroBatchStream stream = createStreamOnLatestSnapshot(tableManager);
     try {
-      Throwable loadFailure = injectedSnapshotLoadFailure(loadFailureKind, tablePath);
+      Throwable loadFailure =
+          loadFailureIsAnError
+              ? new AssertionError("injected snapshot load failure")
+              : new IllegalStateException("injected snapshot load failure");
       doThrow(loadFailure).when(tableManager).loadSnapshotAt(anyLong(), any());
 
       DeltaAnalysisException error =
@@ -4041,24 +4184,6 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       assertSame(loadFailure, error.getCause());
     } finally {
       stream.stop();
-    }
-  }
-
-  /** The failure that the stubbed start snapshot load of the table at {@code tablePath} throws. */
-  private static Throwable injectedSnapshotLoadFailure(String kind, String tablePath) {
-    switch (kind) {
-      case "exception":
-        return new IllegalStateException("injected snapshot load failure");
-      case "error":
-        return new AssertionError("injected snapshot load failure");
-      case "kernelProtocolError":
-        return new UnsupportedProtocolVersionException(
-            tablePath,
-            /* minReaderVersion= */ 4,
-            /* minWriterVersion= */ 2,
-            UnsupportedProtocolVersionException.ProtocolVersionType.READER);
-      default:
-        throw new IllegalArgumentException(kind);
     }
   }
 

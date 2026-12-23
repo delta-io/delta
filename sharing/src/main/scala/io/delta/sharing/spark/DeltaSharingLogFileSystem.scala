@@ -28,11 +28,14 @@ import scala.util.control.NonFatal
 import org.apache.spark.sql.delta.Checkpoints
 import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, DeletionVectorDescriptor, RemoveFile, SingleAction}
+import org.apache.spark.sql.delta.coordinatedcommits.DeltaSharingSyntheticLogCommitCoordinatorProvider
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.util.FileNames
 import com.google.common.hash.Hashing
 import io.delta.sharing.client.util.JsonUtils
 import io.delta.sharing.spark.DeltaSharingUtils.{DeltaSharingTableMetadata, FAKE_CHECKPOINT_BYTE_ARRAY}
+import io.delta.storage.commit.CommitCoordinatorClient
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs._
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.util.Progressable
@@ -49,8 +52,15 @@ import org.apache.spark.storage.BlockId
  * In executor, when it tries to read data from the delta log, this file system class will return
  * the data fetched from the block manager.
  */
-private[sharing] class DeltaSharingLogFileSystem extends FileSystem with Logging {
+private[sharing] class DeltaSharingLogFileSystem
+    extends FileSystem
+    with Logging
+    with DeltaSharingSyntheticLogCommitCoordinatorProvider {
   import DeltaSharingLogFileSystem._
+
+  override def readOnlyCommitCoordinator(
+      hadoopConf: Configuration): Option[CommitCoordinatorClient] =
+    Some(new DeltaSharingSyntheticLogCommitCoordinatorClient(hadoopConf))
 
   override def getScheme: String = SCHEME
 
@@ -524,9 +534,10 @@ private[sharing] object DeltaSharingLogFileSystem extends Logging {
   /**
    * The preserving counterpart of updateListingDeltaLog. It rewrites the newest listed JSON at or
    * before maxVersion to hold only the latest protocol and metadata, and lists it after an empty
-   * checkpoint one version earlier. Returns the blocks cleanup must keep, or None to skip this
-   * round. This drops the boundary's file actions, so it relies on the caller cleaning up only
-   * versions the stream has finished reading, on the same thread as its reads.
+   * checkpoint one version earlier. Keeping a JSON lets the synthetic coordinator report a version.
+   * Returns the blocks cleanup must keep, or None to skip this round. This drops the boundary's
+   * file actions, so it relies on the caller cleaning up only versions the stream has finished
+   * reading, on the same thread as its reads.
    */
   private def updateListingPreservingProtocolAndMetadata(
       deltaLogPath: String,

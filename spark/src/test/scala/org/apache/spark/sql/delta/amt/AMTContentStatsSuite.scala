@@ -17,7 +17,7 @@
 package org.apache.spark.sql.delta.amt
 
 import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CatalogManagedTableFeature, ColumnMappingTableFeature, DeletionVectorsTableFeature, DeltaColumnMapping, DeltaConfigs, DeltaLog, DomainMetadataTableFeature, RowTrackingFeature, TableFeature}
-import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
+import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, Metadata, Protocol}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.DataSkippingDeltaTestsUtils
 import org.apache.spark.sql.delta.stats.DeltaStatistics.{TIGHT_BOUNDS, TIGHT_STATS}
@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructField, StructType, TimestampNTZType, TimestampType, VariantType}
+import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructField, StructType, TimestampNTZType, TimestampType, VariantType, YearMonthIntervalType}
 
 /**
  * Tests for [[AMTContentStats]] -- the conversion between Delta's stats JSON string and the typed
@@ -82,6 +82,212 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaT
     }.toMap
     assert(actual == expectedSubFieldToValueMapping,
       s"content_stats.$columnName\n  expected=$expectedSubFieldToValueMapping\n  actual=$actual")
+  }
+
+  private case class PartitionStatsFixture(
+      metadata: Metadata,
+      typed: DataFrame,
+      written: DataFrame)
+
+  // Four entries: the DATA entry `part-00000.parquet` (7 records, stats without `tightStats`),
+  // `no-stats` (no Delta stats), `null-values` (every partition value null) and a manifest
+  // `pointer`. Every DATA entry must get partition stats; the pointer must get none.
+  private def partitionStatsFixture(
+      typesAndValues: Seq[(String, DataType, String)]): PartitionStatsFixture = {
+    val schema = typesAndValues.foldLeft(new StructType().add("id", LongType)) {
+      case (current, (name, dataType, _)) => current.add(name, dataType)
+    }
+    val metadata = metadataWithColumnIds(schema, typesAndValues.map(_._1))
+    val values = typesAndValues.map { case (name, _, value) =>
+      DeltaColumnMapping.getPhysicalName(metadata.schema(name)) -> value
+    }.toMap
+    val add = AddFile("part-00000.parquet", values, 1024L, 100L, dataChange = true,
+      stats = """{"numRecords":7,"tightBounds":true}""")
+    val entry = DataEntry.fromAddFile(add, AMTWriteHelper.addedTrackingForDataEntry(), tableRoot)
+    val nullValues = values.map { case (name, _) => name -> null.asInstanceOf[String] }
+    val pointer = DataManifestEntry(
+      "pointer", AMTSingleAction.FileFormatParquet, entry.tracking, 7L, 1024L,
+      ManifestInfo(AMTSingleAction.FormatVersionV4, 1, 0, 0, 0, 0,
+        7L, 0L, 0L, 0L, 0L, 0L, None), partition = Some(values),
+      content_stats = entry.content_stats)
+    val actions = Seq(
+      entry.wrap,
+      entry.copy(location = "no-stats", content_stats = None).wrap,
+      entry.copy(location = "null-values", partition = Some(nullValues)).wrap,
+      pointer.wrap)
+    val typed = AMTPartitionValues.forWrite(actions.toDS().toDF(), metadata.partitionSchema)
+    val written = AMTContentStats.forWrite(typed, metadata, amtProtocol)
+    PartitionStatsFixture(metadata, typed, written)
+  }
+
+  private def samePartitionValue(expected: Any, actual: Any): Boolean =
+    (expected, actual) match {
+      case (expectedBytes: Array[Byte], actualBytes: Array[Byte]) =>
+        java.util.Arrays.equals(expectedBytes, actualBytes)
+      case _ => expected == actual
+    }
+
+  private def partitionValueString(value: Any): String = value match {
+    case bytes: Array[Byte] => java.util.Arrays.toString(bytes)
+    case _ => String.valueOf(value)
+  }
+
+  private def assertPartitionBounds(
+      column: String,
+      expected: Any,
+      lowerBound: Any,
+      upperBound: Any): Unit = {
+    val boundsMatch = samePartitionValue(expected, lowerBound) &&
+      samePartitionValue(expected, upperBound)
+    val clue = s"$column expected partition value ${partitionValueString(expected)}, " +
+      s"wrote lower_bound=${partitionValueString(lowerBound)} and " +
+      s"upper_bound=${partitionValueString(upperBound)}"
+    assert(boundsMatch, clue)
+  }
+
+  private def assertPartitionNullCount(
+      column: String,
+      partitionValue: Any,
+      nullCount: Long,
+      recordCount: Long): Unit = {
+    val expected = if (partitionValue == null) recordCount else 0L
+    assert(nullCount == expected,
+      s"$column expected null_value_count=$expected, wrote $nullCount")
+  }
+
+  private def assertFreshPartitionStats(
+      typesAndValues: Seq[(String, DataType, String)]): Unit = {
+    val fixture = partitionStatsFixture(typesAndValues)
+    val metadata = fixture.metadata
+    val contentSchema = AMTContentStats.persistedSchema(metadata, amtProtocol)
+
+    val writtenData = fixture.written.where(col("content_type") ===
+      AMTSingleAction.ContentType.Type.Data).alias("written")
+    val typedData = fixture.typed.where(col("content_type") ===
+      AMTSingleAction.ContentType.Type.Data).alias("typed")
+    val dataRows = writtenData.join(typedData, Seq("location"))
+    typesAndValues.foreach { case (name, dataType, _) =>
+      val field = metadata.schema(name)
+      val id = DeltaColumnMapping.getColumnId(field).toLong
+      val statsName = s"${name}_$id"
+      val stats = contentSchema(statsName)
+      assert(stats.metadata.getLong(ParquetUtils.FIELD_ID_METADATA_KEY) ==
+        AMTContentStats.STATS_ID_START + AMTContentStats.STATS_IDS_PER_FIELD * id)
+      val fields = stats.dataType.asInstanceOf[StructType]
+      assert(fields("lower_bound").dataType == dataType)
+      assert(fields("upper_bound").dataType == dataType)
+      val value = col("typed.partition").getField(name)
+      val perColumn = col("written.content_stats").getField(statsName)
+      val checks = dataRows.select(
+        col("location"), value,
+        perColumn.getField("lower_bound"), perColumn.getField("upper_bound"),
+        perColumn.getField("null_value_count"), col("written.record_count")).collect()
+      assert(checks.length == 3, s"expected three DATA entries, got ${checks.length}")
+      checks.foreach { row =>
+        assertPartitionBounds(name, row.get(1), row.get(2), row.get(3))
+        assertPartitionNullCount(name, row.get(1), row.getLong(4), row.getLong(5))
+      }
+      assert(dataRows.where(col("location") === "no-stats")
+        .select(perColumn.isNotNull).head().getBoolean(0),
+        s"$name partition stats must be written when Delta data stats are absent")
+      val pointers = fixture.written.where(col("content_type") ===
+        AMTSingleAction.ContentType.Type.DataManifest)
+      val pointerStats = col("content_stats").getField(statsName)
+      assert(pointers.select(pointerStats.isNull).head().getBoolean(0),
+        s"$name partition stats must not be written for a manifest pointer")
+    }
+  }
+
+  test("forWrite writes exact typed stats for partition columns") {
+    assertFreshPartitionStats(Seq[(String, DataType, String)](
+      ("p_bool", BooleanType, "true"),
+      ("p_byte", ByteType, "12"),
+      ("p_short", ShortType, "123"),
+      ("p_int", IntegerType, "1234"),
+      ("p_long", LongType, "12345"),
+      ("p_float", FloatType, "1.25"),
+      ("p_double", DoubleType, "1.25"),
+      ("p_decimal", DecimalType(12, 3), "123.456"),
+      ("p_string", StringType, "x" * 300),
+      ("p_binary", BinaryType, "binary-value"),
+      ("p_date", DateType, "2026-07-25"),
+      ("p_ts", TimestampType, "2026-07-25 01:02:03.123456"),
+      ("p_ntz", TimestampNTZType, "2026-07-25 01:02:03.123456"),
+      ("p_ym", YearMonthIntervalType(), "INTERVAL '2-6' YEAR TO MONTH"),
+      ("p_dt", DayTimeIntervalType(), "INTERVAL '7 12:34:56.123456' DAY TO SECOND")))
+  }
+
+  test("forWrite writes partition stats for a partition column whose name has a dot") {
+    assertFreshPartitionStats(Seq[(String, DataType, String)](("p.x", IntegerType, "1234")))
+  }
+
+  test("a null partition value counts the live rows only when the entry's stats are tight") {
+    val metadata = metadataWithColumnIds(
+      new StructType().add("id", LongType).add("p_int", IntegerType), Seq("p_int"))
+    val physicalP = DeltaColumnMapping.getPhysicalName(metadata.schema("p_int"))
+    val dv = DeletionVectorDescriptor.onDiskWithAbsolutePath(
+      path = "s3://bucket/dvs/dv.bin", sizeInBytes = 12, cardinality = 2L, offset = Some(4))
+    // 7 physical rows, 2 of them deleted. Stats without `tightStats` leave `tight_stats` null.
+    val tightnessByLocation = Map(
+      "tight" -> "\"tightStats\":true",
+      "wide" -> "\"tightStats\":false",
+      "unknown" -> "\"tightBounds\":false")
+    val statsName = s"p_int_${DeltaColumnMapping.getColumnId(metadata.schema("p_int"))}"
+    val actual = tightnessByLocation.map { case (location, tightness) =>
+      val written = writeStats(s"""{"numRecords":7,$tightness}""", metadata, amtProtocol,
+        partitionValues = Map(physicalP -> null), deletionVector = dv)
+      val row = written.select(col("tight_stats"),
+        col(s"content_stats.$statsName.null_value_count")).head()
+      location -> (Option(row.get(0)), row.getLong(1))
+    }
+    assert(actual == Map(
+      "tight" -> (Some(true), 5L),
+      "wide" -> (Some(false), 7L),
+      "unknown" -> (None, 7L)))
+  }
+
+
+  test("preview output and Delta add.stats omit partition stats") {
+    val fixture = partitionStatsFixture(Seq[(String, DataType, String)](
+      ("p_int", IntegerType, "1234"),
+      ("p_binary", BinaryType, "binary-value")))
+    val preview = AMTContentStats.forWrite(fixture.typed, fixture.metadata, previewAMTProtocol)
+    assert(preview.columns.contains("partition"), "preview tables keep partition values")
+    assert(AMTSingleAction.persistedSchema(fixture.metadata, previewAMTProtocol).fieldNames
+      .contains("partition"))
+    assert(!AMTContentStats.persistedSchema(fixture.metadata, previewAMTProtocol).fieldNames
+      .exists(_.startsWith("p_")))
+    val expected = AMTContentStats.forRead(preview, fixture.metadata, previewAMTProtocol)
+      .select("location", "content_stats").collect().map(row => row.getString(0) ->
+        Option(row.getString(1)).map(JsonUtils.mapper.readTree)).toMap
+    val actual = AMTContentStats.forRead(fixture.written, fixture.metadata, amtProtocol)
+      .select("location", "content_stats").collect().map(row => row.getString(0) ->
+        Option(row.getString(1)).map(JsonUtils.mapper.readTree)).toMap
+    assert(actual == expected, s"Delta stats changed: expected $expected but wrote $actual")
+    val noStatsJson = AMTContentStats.forRead(fixture.written, fixture.metadata, amtProtocol)
+      .where(col("location") === "no-stats")
+      .select("content_stats").as[String].head()
+    assert(noStatsJson == null, s"partition stats became Delta stats: $noStatsJson")
+    // Its `content_stats` holds partition stats only, so `tight_stats` has no bounds to describe.
+    val noStats = fixture.written.where(col("location") === "no-stats")
+    BOOLEAN_DOMAIN.foreach { tightStats =>
+      val restored = readStats(
+        noStats.withColumn("tight_stats", lit(tightStats)), fixture.metadata, amtProtocol)
+      assert(flagOf(restored, TIGHT_BOUNDS).contains(tightStats), restored)
+      assert(flagOf(restored, TIGHT_STATS).isEmpty, restored)
+    }
+    Seq("part-00000.parquet", "no-stats").foreach { location =>
+      val previewRow = preview.where(col("location") === location)
+      val writtenRow = fixture.written.where(col("location") === location)
+      val previewStats = previewRow.select(
+        AMTContentStats.addFileStatsJson(spark, fixture.metadata, previewAMTProtocol))
+        .as[String].head()
+      val writtenStats = writtenRow.select(
+        AMTContentStats.addFileStatsJson(spark, fixture.metadata, amtProtocol))
+        .as[String].head()
+      assert(JsonUtils.mapper.readTree(writtenStats) == JsonUtils.mapper.readTree(previewStats),
+        s"$location Delta add.stats changed: preview=$previewStats, written=$writtenStats")
+    }
   }
 
   test("forWrite persists content_stats as the typed struct the delta log's stats fill") {
@@ -304,17 +510,23 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaT
    * Builds the [[AMTSingleAction]] input for one data file carrying `statsJson`, then runs
    * [[AMTContentStats.forWrite]] to get the persisted, typed `content_stats`.
    */
-  private def writeStats(statsJson: String, metadata: Metadata, protocol: Protocol): DataFrame = {
+  private def writeStats(
+      statsJson: String,
+      metadata: Metadata,
+      protocol: Protocol,
+      partitionValues: Map[String, String] = Map.empty,
+      deletionVector: DeletionVectorDescriptor = null): DataFrame = {
     val addFile = AddFile(
       path = "part-00000.parquet",
-      partitionValues = Map("p" -> "1"),
+      partitionValues = partitionValues,
       size = 1024L,
       modificationTime = 100L,
       dataChange = true,
-      stats = statsJson)
+      stats = statsJson,
+      deletionVector = deletionVector)
     val entry = DataEntry.fromAddFile(
       addFile, AMTWriteHelper.addedTrackingForDataEntry(), tableRoot)
-    val input = Seq(entry.wrap).toDS().toDF()
+    val input = AMTPartitionValues.forWrite(Seq(entry.wrap).toDS().toDF(), metadata.partitionSchema)
     AMTContentStats.forWrite(input, metadata, protocol)
   }
 
@@ -322,10 +534,48 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaT
    * Runs [[AMTContentStats.forRead]] on a persisted DataFrame and returns the single entry's
    * reconstructed Delta stats JSON.
    */
-  private def readStats(persisted: DataFrame, metadata: Metadata, protocol: Protocol): String =
-    AMTContentStats.forRead(persisted, metadata, protocol)
+  private def readStats(persisted: DataFrame, metadata: Metadata, protocol: Protocol): String = {
+    val decoded = AMTPartitionValues.forRead(persisted, metadata.partitionSchema)
+    AMTContentStats.forRead(decoded, metadata, protocol)
       .as[AMTSingleAction].head()
       .unwrap.asInstanceOf[DataEntry].toAddFile(tableRoot).stats
+  }
+
+  test("content_stats follows field ids when a partition column precedes a data column") {
+    val metadata = metadataWithColumnIds(
+      schema = new StructType().add("p", IntegerType).add("id", LongType),
+      partitionColumns = Seq("p"))
+    val partitionField = metadata.schema("p")
+    val dataField = metadata.schema("id")
+    val partitionId = DeltaColumnMapping.getColumnId(partitionField)
+    val dataId = DeltaColumnMapping.getColumnId(dataField)
+    assert(partitionId < dataId, s"p must have the lower id: p=$partitionId, id=$dataId")
+    val partitionStats = s"p_$partitionId"
+    val dataStats = s"id_$dataId"
+    assert(AMTContentStats.persistedSchema(metadata, amtProtocol).fieldNames.toSeq ==
+      Seq(partitionStats, dataStats))
+
+    val physicalId = DeltaColumnMapping.getPhysicalName(dataField)
+    val stats = s"""{"numRecords":10,"minValues":{"$physicalId":1},""" +
+      s""""maxValues":{"$physicalId":9},"nullCount":{"$physicalId":0},"tightStats":true}"""
+    val written = writeStats(stats, metadata, amtProtocol,
+      partitionValues = Map(DeltaColumnMapping.getPhysicalName(partitionField) -> "5"))
+    val writtenFields = written.schema("content_stats").dataType.asInstanceOf[StructType]
+    assert(writtenFields.fieldNames.toSeq == Seq(partitionStats, dataStats), writtenFields)
+    val row = written.selectExpr(
+      Seq(partitionStats, dataStats).flatMap(column =>
+        Seq("lower_bound", "upper_bound", "null_value_count").map(s => s"content_stats.$column.$s")
+      ): _*).head()
+    assertPartitionBounds("p", 5, row.get(0), row.get(1))
+    assertPartitionNullCount("p", 5, row.getLong(2), recordCount = 10L)
+    assert(Seq(row.getLong(3), row.getLong(4), row.getLong(5)) == Seq(1L, 9L, 0L),
+      s"id stats landed in the wrong fields: $row")
+
+    val restored = readStats(written, metadata, amtProtocol)
+    assert(JsonUtils.mapper.readTree(restored) == JsonUtils.mapper.readTree(stats),
+      s"expected $stats but read back $restored")
+  }
+
 
   test("variant columns persist a null count but no bounds") {
     // Delta collects min/max for VARIANT, but AMTContentStats has no Iceberg V4 bound
@@ -395,31 +645,63 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaT
   }
 
   test("content stats adapter round-trips a table that collects no statistics") {
-    // numIndexedCols = 0 means Delta collects only numRecords, so there are no per-column stats and
-    // `content_stats` is dropped from the schema (an empty struct is not Parquet-writable).
-    val metadata = metadataWithColumnIds(
-      schema = new StructType().add("id", LongType),
-      configuration = Map(DeltaConfigs.DATA_SKIPPING_NUM_INDEXED_COLS.key -> "0"))
-    val protocol = amtProtocol
+    // numIndexedCols = 0 means Delta collects only numRecords, so there are no data-column stats.
+    // Unpartitioned, `content_stats` is dropped from the schema (an empty struct is not
+    // Parquet-writable); partitioned, it holds only the partition stats.
+    for (partitioned <- BOOLEAN_DOMAIN) {
+      val schema = new StructType().add("id", LongType)
+      val metadata = metadataWithColumnIds(
+        schema = if (partitioned) schema.add("p", IntegerType) else schema,
+        partitionColumns = if (partitioned) Seq("p") else Nil,
+        configuration = Map(DeltaConfigs.DATA_SKIPPING_NUM_INDEXED_COLS.key -> "0"))
+      val protocol = amtProtocol
+      val persistedFields = AMTSingleAction.persistedSchema(metadata, protocol).fieldNames
 
-    assert(
-      !AMTSingleAction.persistedSchema(metadata, protocol).fieldNames.contains(
-        "content_stats"),
-      "a table with no per-column statistics omits content_stats from the persisted schema")
+      val persisted = if (partitioned) {
+        val partitionField = metadata.schema("p")
+        val statsName = s"p_${DeltaColumnMapping.getColumnId(partitionField)}"
+        assert(AMTContentStats.persistedSchema(metadata, protocol).fieldNames.toSeq ==
+          Seq(statsName))
+        assert(persistedFields.contains("content_stats"))
+        val written = writeStats("""{"numRecords":7,"tightStats":true}""", metadata, protocol,
+          partitionValues = Map(DeltaColumnMapping.getPhysicalName(partitionField) -> "5"))
+        val row = written.select(
+          col("content_stats").getField(statsName).getField("lower_bound"),
+          col("content_stats").getField(statsName).getField("upper_bound"),
+          col("content_stats").getField(statsName).getField("null_value_count")).head()
+        assertPartitionBounds("p", 5, row.get(0), row.get(1))
+        assertPartitionNullCount("p", 5, row.getLong(2), recordCount = 7L)
 
-    val persisted = writeStats("""{"numRecords":7,"tightBounds":true}""", metadata, protocol)
-    assert(persistedTightStats(persisted).contains(false),
-      "tight_stats is set even when content_stats is dropped")
-    // record_count and tight_stats alone reconstruct the stats. tightBounds must be spelled out
-    // here too: an absent one would read as tight.
-    Seq(Some(true) -> true, Some(false) -> false, None -> false).foreach {
-      case (tightStats, expected) =>
-        val flag = tightStats.map(lit).getOrElse(lit(null).cast(BooleanType))
-        val restoredJson =
-          readStats(persisted.withColumn("tight_stats", flag), metadata, protocol)
-        assert(JsonUtils.mapper.readTree(restoredJson) ==
-          JsonUtils.mapper.readTree(s"""{"numRecords":7,"tightBounds":$expected}"""),
-          s"tight_stats=$tightStats must reconstruct tightBounds=$expected")
+        val readContentStats = AMTContentStats.forRead(written, metadata, protocol)
+          .select("content_stats").as[String].head()
+        assert(readContentStats == null,
+          s"partition-only stats became Delta data stats: $readContentStats")
+        val statsJson = written.select(
+          AMTContentStats.addFileStatsJson(spark, metadata, protocol)).as[String].head()
+        assert(JsonUtils.mapper.readTree(statsJson) ==
+          JsonUtils.mapper.readTree("""{"numRecords":7,"tightBounds":true}"""), statsJson)
+        written
+      } else {
+        assert(!persistedFields.contains("content_stats"),
+          "a table with no per-column statistics omits content_stats from the persisted schema")
+        val written =
+          writeStats("""{"numRecords":7,"tightBounds":true}""", metadata, protocol)
+        assert(persistedTightStats(written).contains(false),
+          "tight_stats is set even when content_stats is dropped")
+        written
+      }
+      // record_count and tight_stats alone reconstruct the stats. tightBounds must be spelled out
+      // here too: an absent one would read as tight.
+      Seq(Some(true) -> true, Some(false) -> false, None -> false).foreach {
+        case (tightStats, expected) =>
+          val flag = tightStats.map(lit).getOrElse(lit(null).cast(BooleanType))
+          val restoredJson =
+            readStats(persisted.withColumn("tight_stats", flag), metadata, protocol)
+          assert(JsonUtils.mapper.readTree(restoredJson) ==
+            JsonUtils.mapper.readTree(s"""{"numRecords":7,"tightBounds":$expected}"""),
+            s"partitioned=$partitioned: tight_stats=$tightStats must reconstruct " +
+              s"tightBounds=$expected")
+      }
     }
   }
 
@@ -721,6 +1003,49 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaT
         val boundMatches =
           stat(reconstructedStats, statName, physicalName) == loggedBound.filter(_ => boundsSurvive)
         assert(boundMatches, clue)
+      }
+    }
+  }
+  testAcrossAMTCheckpointScenarios(
+      "partition stats survive inline and leaf checkpoint writes",
+      "amt_content_stats_partition",
+      sqlConfs = leafPackingConfs ++ clusteredFileConfs ++ Seq(
+        DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true"),
+      tableSchema = "id INT, p STRING",
+      partitionColumns = Seq("p"),
+      amtFeature = AdaptiveMetadataTableFeature)(
+      inlineCheckpointTriggerActionsOrSQL = insertFilesTrigger(
+        numFiles = leafPackedFiles,
+        columnExprs = Seq("CAST(id AS INT)",
+          "IF(id = 0, NULL, CONCAT('partition-', CAST(id AS STRING)))"))) { context =>
+    val root = context.checkpoint.contentRoot.getAbsolutePath(context.provider.tableRoot)
+    val manifests = (root +: context.provider.liveLeafManifestAbsolutePaths).map(_.toString)
+    val field = context.postCheckpointSnapshot.metadata.schema("p")
+    val statsName = s"p_${DeltaColumnMapping.getColumnId(field)}"
+    val rows = manifests.flatMap { path =>
+      withManifestDataEntries(Seq(path)) { entries =>
+        entries.selectExpr("partition.p", "record_count",
+          s"content_stats.$statsName.lower_bound", s"content_stats.$statsName.upper_bound",
+          s"content_stats.$statsName.null_value_count").collect().toSeq
+      }
+    }
+    assert(rows.nonEmpty)
+    assert(rows.exists(_.isNullAt(0)), s"no row has a null partition value: $rows")
+    assert(rows.exists(!_.isNullAt(0)), s"no row has a non-null partition value: $rows")
+    rows.foreach { row =>
+      assertPartitionBounds("p", row.get(0), row.get(2), row.get(3))
+      assertPartitionNullCount("p", row.get(0), row.getLong(4), row.getLong(1))
+    }
+    if (context.scenario != AMTCheckpointScenario.InlineIncremental) {
+      assert(context.provider.liveLeafManifestAbsolutePaths.nonEmpty)
+    }
+    // Guards Delta's writer, not AMTContentStats: add.stats come from Delta's stats schema.
+    val physicalName = DeltaColumnMapping.getPhysicalName(field)
+    liveAddFiles(context.postCheckpointSnapshot).foreach { add =>
+      val json = JsonUtils.mapper.readTree(add.stats)
+      Seq("minValues", "maxValues", "nullCount").foreach { stat =>
+        assert(!json.has(stat) || !json.get(stat).has(physicalName),
+          s"${add.path} add.stats.$stat has partition column $physicalName: ${add.stats}")
       }
     }
   }
