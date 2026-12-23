@@ -29,8 +29,10 @@ import scala.language.implicitConversions
 import com.databricks.spark.util.Log4jUsageLogger
 import org.apache.spark.sql.delta.DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED
 import org.apache.spark.sql.delta.DeltaTestUtils.{createTestAddFile, modifyCommitTimestamp}
+import org.apache.spark.sql.delta.actions.{RemoveFile, SingleAction}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
+import org.apache.spark.sql.delta.implicits.{removeFileEncoder, singleActionEncoder}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.StatsUtils
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
@@ -44,6 +46,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.util.quietly
 import org.apache.spark.sql.connector.catalog.CatalogManager
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.Utils
@@ -54,7 +57,7 @@ trait DeltaTimeTravelTestHelpers extends QueryTest
     with GivenWhenThen
     with DeltaSQLCommandTest
     with StatsUtils
-    with CatalogOwnedTestBaseSuite {
+    with CatalogManagedTestBaseSuite {
   protected implicit def durationToLong(duration: FiniteDuration): Long = {
     duration.toMillis
   }
@@ -168,7 +171,7 @@ trait DeltaTimeTravelTestHelpers extends QueryTest
 /** Delta time travel tests, built on the shared [[DeltaTimeTravelTestHelpers]]. */
 trait DeltaTimeTravelTests extends DeltaTimeTravelTestHelpers {
 
-  import testImplicits._
+  import deltaImplicits._
 
   test("time travel with partition changes and data skipping - should instantiate old schema") {
     withTempDir { dir =>
@@ -357,7 +360,7 @@ trait DeltaTimeTravelTests extends DeltaTimeTravelTestHelpers {
         val e2 = intercept[AnalysisException] {
           sql(s"select count(*) from ${versionAsOf(tblName, 0)}").collect()
         }
-        if (catalogOwnedCoordinatorBackfillBatchSize.exists(_ > 2)) {
+        if (catalogManagedCoordinatorBackfillBatchSize.exists(_ > 2)) {
           assert(e2.getMessage.contains("No commits found at"))
         } else {
           assert(e2.getMessage.contains("No recreatable commits found at"))
@@ -419,7 +422,7 @@ trait DeltaTimeTravelTests extends DeltaTimeTravelTestHelpers {
   }
 
   test("time travelling with adjusted timestamps") {
-    if (isICTEnabledForNewTablesCatalogOwned) {
+    if (isICTEnabledForNewTablesCatalogManaged) {
       // ICT Timestamps are always monotonically increasing. Therefore,
       // this test is not needed when ICT is enabled.
       cancel("This test is not compatible with InCommitTimestamps.")
@@ -581,7 +584,7 @@ abstract class DeltaHistoryManagerBase extends DeltaTimeTravelTests {
   }
 
   test("vacuumed version") {
-    assume(!catalogOwnedDefaultCreationEnabledInTests,
+    assume(!catalogManagedDefaultCreationEnabledInTests,
       "VACUUM is blocked on catalog-managed tables")
 
     quietly {
@@ -662,26 +665,32 @@ abstract class DeltaHistoryManagerBase extends DeltaTimeTravelTests {
     }
   }
 
-  test("getAllStagedAndCommittedFileActions returns add and remove actions across the commit range") {
+  test("loadChangesDf returns add and remove actions across the commit range") {
     val tblName = "delta_get_all_file_actions"
     withTable(tblName) {
       sql(s"CREATE TABLE $tblName (id INT) USING delta")
       sql(s"INSERT INTO $tblName VALUES (1), (2), (3)")   // adds
       sql(s"INSERT INTO $tblName VALUES (4), (5)")        // adds
       sql(s"INSERT OVERWRITE $tblName VALUES (6)")        // removes the earlier files, adds new
-      val deltaLog = DeltaTableV2(spark, TableIdentifier(tblName)).deltaLog
-      val latest = deltaLog.update().version
-      val historyManager = deltaLog.history
+      val table = DeltaTableV2(spark, TableIdentifier(tblName))
+      val deltaLog = table.deltaLog
+      val snapshot = deltaLog.update()
+      val latest = snapshot.version
 
       {
-        val allActions = historyManager.getAllStagedAndCommittedFileActions(0, latest).collect()
+        val allActions = deltaLog.loadChangesDf(
+          0, latest, snapshot, failOnDataLoss = false,
+          skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None)
+          .as[SingleAction].collect()
         assert(allActions.exists(_.add != null), "expected AddFile actions in the range")
         assert(allActions.exists(_.remove != null), "expected RemoveFile actions in the range")
 
-        // Up to the version before the overwrite there are only adds (no removes yet), so the
-        // adds getAllStagedAndCommittedFileActions returns must equal the files of the snapshot as of that version.
+        // Before the overwrite, the adds must equal that version's snapshot files.
         val beforeOverwriteVersion = latest - 1
-        val beforeOverwrite = historyManager.getAllStagedAndCommittedFileActions(0, beforeOverwriteVersion).collect()
+        val beforeOverwrite = deltaLog.loadChangesDf(
+          0, beforeOverwriteVersion, snapshot, failOnDataLoss = false,
+          skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None)
+          .as[SingleAction].collect()
         assert(!beforeOverwrite.exists(_.remove != null),
           "no file was removed before the overwrite commit")
         val addPathsBeforeOverwrite = beforeOverwrite.filter(_.add != null).map(_.add.path).toSet
@@ -692,33 +701,156 @@ abstract class DeltaHistoryManagerBase extends DeltaTimeTravelTests {
 
         // An inverted range (startVersion > endVersion) is rejected.
         intercept[IllegalArgumentException] {
-          historyManager.getAllStagedAndCommittedFileActions(latest + 1, latest)
+          deltaLog.loadChangesDf(
+            latest + 1, latest, snapshot, failOnDataLoss = false,
+            skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None).collect()
+        }
+        // The snapshot bounds the commit range.
+        intercept[IllegalArgumentException] {
+          deltaLog.loadChangesDf(
+            0, latest + 1, snapshot, failOnDataLoss = false,
+            skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None).collect()
         }
       }
     }
   }
 
-  test("getRemoveFileActions returns only the removes within the commit range") {
+  test("loadChangesDf ignores staged commit files the catalog did not accept") {
+    val tblName = "delta_get_file_actions_rejected_staged_commit"
+    withTable(tblName) {
+      sql(s"CREATE TABLE $tblName (id INT) USING delta")
+      sql(s"INSERT INTO $tblName VALUES (1), (2), (3)")
+      sql(s"INSERT INTO $tblName VALUES (4), (5)")
+      val table = DeltaTableV2(spark, TableIdentifier(tblName))
+      val deltaLog = table.deltaLog
+      val snapshot = deltaLog.update()
+      val latest = snapshot.version
+      val hadoopConf = deltaLog.newDeltaHadoopConf()
+
+      // A writer staged this file for the latest version and lost that version to the INSERT
+      // above: on a catalog-managed table the catalog rejected the attempt. The file stays in
+      // `_staged_commits/` although it never became a commit, so its actions must not be returned.
+      val rejectedRemove =
+        createTestAddFile(encodedPath = "rejected-attempt.parquet").removeWithTimestamp(1L)
+      val stagedCommitDir = FileNames.commitDirPath(deltaLog.logPath)
+      stagedCommitDir.getFileSystem(hadoopConf).mkdirs(stagedCommitDir)
+      deltaLog.store.write(
+        FileNames.unbackfilledDeltaFile(deltaLog.logPath, latest),
+        Iterator(rejectedRemove.json),
+        overwrite = false,
+        hadoopConf)
+
+      {
+        val actionsDf = deltaLog.loadChangesDf(
+          0, latest, snapshot, failOnDataLoss = false,
+          skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None)
+        val actions = actionsDf.as[SingleAction].collect()
+        assert(actions.exists(_.add != null), "expected the adds of the accepted commits")
+        assert(!actions.exists(a => a.remove != null && a.remove.path == rejectedRemove.path),
+          "the remove of the rejected staged commit attempt must not be returned")
+        assert(actionsDf.where("remove IS NOT NULL").count() === 0)
+      }
+    }
+  }
+
+  test("loadChangesDf reads a commit once when it is backfilled after the snapshot was loaded") {
+    val tblName = "delta_get_file_actions_backfilled_after_snapshot"
+    withTable(tblName) {
+      sql(s"CREATE TABLE $tblName (id INT) USING delta")
+      sql(s"INSERT INTO $tblName VALUES (1), (2), (3)")
+      sql(s"INSERT INTO $tblName VALUES (4), (5)")
+      sql(s"INSERT OVERWRITE $tblName VALUES (6)")
+      val table = DeltaTableV2(spark, TableIdentifier(tblName))
+      val deltaLog = table.deltaLog
+      val snapshot = deltaLog.update()
+      val latest = snapshot.version
+      // On a catalog-managed table the commits are still unbackfilled staged files at this point.
+      // Backfill them: they are now both in `_delta_log/` and in the snapshot's log segment.
+      snapshot.ensureCommitFilesBackfilled(table.catalogTable)
+
+      Seq("false", "true").foreach { singleCommitRead =>
+        withSQLConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> singleCommitRead) {
+          {
+            val actions = deltaLog.loadChangesDf(
+              0, latest, snapshot, failOnDataLoss = false,
+              skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None)
+              .as[SingleAction].collect()
+            val addPaths = actions.filter(_.add != null).map(_.add.path)
+            val removePaths = actions.filter(_.remove != null).map(_.remove.path)
+            assert(addPaths.nonEmpty && removePaths.nonEmpty)
+            assert(addPaths.distinct.size === addPaths.size, s"adds were read twice: $addPaths")
+            assert(removePaths.distinct.size === removePaths.size,
+              s"removes were read twice: $removePaths")
+            // Every file the overwrite removed was added once by an earlier commit.
+            assert(removePaths.toSet.subsetOf(addPaths.toSet))
+          }
+        }
+      }
+    }
+  }
+
+  test("loadChangesDf reads removes within the commit range") {
     val tblName = "delta_get_remove_file_actions"
     withTable(tblName) {
       sql(s"CREATE TABLE $tblName (id INT) USING delta")
       sql(s"INSERT INTO $tblName VALUES (1), (2), (3)")   // adds only
       sql(s"INSERT OVERWRITE $tblName VALUES (4)")        // removes the earlier files
-      val deltaLog = DeltaTableV2(spark, TableIdentifier(tblName)).deltaLog
-      val latest = deltaLog.update().version
-      val historyManager = deltaLog.history
+      val table = DeltaTableV2(spark, TableIdentifier(tblName))
+      val deltaLog = table.deltaLog
+      val snapshot = deltaLog.update()
+      val latest = snapshot.version
 
       {
-        val removes = historyManager.getRemoveFileActions(0, latest).collect()
+        val removes = deltaLog.loadChangesDf(
+          0, latest, snapshot, failOnDataLoss = false,
+          skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None)
+          .where("remove IS NOT NULL").select(col("remove").as[RemoveFile]).collect()
         assert(removes.nonEmpty, "expected removed files in the range")
         assert(removes.forall(_.path != null))
 
         // A range that excludes the overwrite commit has no removes.
-        assert(historyManager.getRemoveFileActions(0, latest - 1).count() === 0)
+        assert(deltaLog.loadChangesDf(
+          0, latest - 1, snapshot, failOnDataLoss = false,
+          skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None)
+          .where("remove IS NOT NULL").count() === 0)
 
         // An inverted range (startVersion > endVersion) is rejected.
         intercept[IllegalArgumentException] {
-          historyManager.getRemoveFileActions(latest + 1, latest)
+          deltaLog.loadChangesDf(
+            latest + 1, latest, snapshot, failOnDataLoss = false,
+            skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None)
+            .where("remove IS NOT NULL").count()
+        }
+      }
+    }
+  }
+
+  test("loadChangesDf with a snapshot honors failOnDataLoss for a missing commit") {
+    withTempDir { dir =>
+      val tablePath = dir.getCanonicalPath
+      spark.range(1).write.format("delta").save(tablePath)
+      spark.range(1).write.format("delta").mode("append").save(tablePath)
+      val deltaLog = DeltaLog.forTable(spark, tablePath)
+      val snapshot = deltaLog.update()
+      assert(snapshot.version === 1)
+      assert(new File(FileNames.unsafeDeltaFile(deltaLog.logPath, 0).toUri).delete())
+
+      Seq("false", "true").foreach { singleCommitRead =>
+        withSQLConf(DeltaSQLConf.AMT_SINGLE_COMMIT_READ_ENABLED.key -> singleCommitRead) {
+          {
+            val e = intercept[DeltaIllegalStateException] {
+              deltaLog.loadChangesDf(
+                0, 1, snapshot, failOnDataLoss = true,
+                skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None).collect()
+            }
+            checkError(e, "DELTA_MISSING_FILES_UNEXPECTED_VERSION", "42K03",
+              Map("startVersion" -> "0", "earliestVersion" -> "1", "option" -> "failOnDataLoss"))
+            val actions = deltaLog.loadChangesDf(
+              0, 1, snapshot, failOnDataLoss = false,
+              skipNoDataChangeFileActions = false, manifestCommitVersionsHintOpt = None)
+              .as[SingleAction].collect()
+            assert(actions.exists(_.add != null))
+          }
         }
       }
     }
@@ -746,7 +878,7 @@ abstract class DeltaHistoryManagerBase extends DeltaTimeTravelTests {
   }
 
   test("parallel search handles empty commits in a partition correctly") {
-    if (catalogOwnedDefaultCreationEnabledInTests) {
+    if (catalogManagedDefaultCreationEnabledInTests) {
       cancel("This test is not compatible with coordinated commits backfill timestamps.")
     }
     val tblName = "delta_table"

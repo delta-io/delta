@@ -18,19 +18,20 @@ package org.apache.spark.sql.delta
 
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions._
+import org.apache.spark.sql.delta.amt.{AMTDowngrade, AMTFileMetadata, AMTUtils}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.backfill.RowTrackingBackfillCommand
 import org.apache.spark.sql.delta.constraints.{Constraints, Invariants}
-import org.apache.spark.sql.delta.coordinatedcommits.CoordinatedCommitsUtils
 import org.apache.spark.sql.delta.redirect.{RedirectReaderWriter, RedirectWriterOnly}
 import org.apache.spark.sql.delta.schema.SchemaMergingUtils
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
-import org.apache.spark.sql.delta.util.FileNames
 
 import org.apache.spark.internal.config.ConfigEntry
 import org.apache.spark.sql.{Dataset, SparkSession}
@@ -271,14 +272,15 @@ sealed trait RemovableFeature { self: TableFeature =>
     }
 
     // Check if commits between 0 version and toVersion contain any traces of the feature.
-    val allHistoricalDeltaFiles = deltaLog
-      .getChangeLogFiles(startVersion = 0, catalogTableOpt = table.catalogTable)
-      .takeWhile { case (version, _) => version <= toVersion }
-      .map { case (_, file) => file }
-      .filter(FileNames.isDeltaFile)
-      .toSeq
-    DeltaLogFileIndex(DeltaLogFileIndex.COMMIT_FILE_FORMAT, allHistoricalDeltaFiles)
-      .exists(i => containsFeatureTraces(deltaLog.loadIndex(i, Action.logSchema).as[SingleAction]))
+    containsFeatureTraces(deltaLog.loadChangesDf(
+      startVersion = 0,
+      endVersion = toVersion,
+      snapshot = downgradeTxnReadSnapshot,
+      failOnDataLoss = false,
+      skipNoDataChangeFileActions = false,
+      manifestCommitVersionsHintOpt = None)
+      .drop(DeltaLogFileIndex.COMMIT_VERSION_COLUMN)
+      .as[SingleAction])
   }
 
   /** Returns whether a dataset of actions contains any trace of this feature. */
@@ -400,8 +402,7 @@ object TableFeature {
       VariantShreddingPreviewTableFeature,
       VariantShreddingTableFeature,
       FileTypePreviewTableFeature,
-      CatalogOwnedTableFeature,
-      CoordinatedCommitsTableFeature,
+      CatalogManagedTableFeature,
       CheckpointProtectionTableFeature)
     if (isTesting && testingFeaturesEnabled) {
       features ++= Set(
@@ -427,6 +428,19 @@ object TableFeature {
         TestFeatureWithTransitiveDependency,
         TestWriterFeatureWithTransitiveDependency)
     }
+    val rowCommitTimestampsEnabled =
+      try {
+        SparkSession
+          .getActiveSession
+          .map(_.conf.get(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED))
+          .getOrElse(false)
+      } catch {
+        case NonFatal(_) => false
+      }
+    // Timestamp assignment and preservation must land before production enablement.
+    if (isTesting && rowCommitTimestampsEnabled) {
+      features += RowCommitTimestampsTableFeature
+    }
     // Both AMT features are always registered, so every client can read and write their tables;
     // their SQL confs only gate creating them (see `AdaptiveMetadataTableFeatureBase`).
     features ++= AdaptiveMetadataTableFeatureBase.features
@@ -443,7 +457,7 @@ object TableFeature {
       TestUnsupportedWriterFeature)
   }
 
-  private val allDependentFeaturesMap: Map[TableFeature, Set[TableFeature]] = {
+  private def allDependentFeaturesMap: Map[TableFeature, Set[TableFeature]] = {
     val dependentFeatureTuples =
       allSupportedFeaturesMap.values.toSeq.flatMap(f => f.requiredFeatures.map(_ -> f))
     dependentFeatureTuples
@@ -924,7 +938,10 @@ object DeletionVectorsTableFeature
    */
   override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = {
     val dvsWritable = DeletionVectorUtils.deletionVectorsWritable(snapshot)
-    val dvsExist = snapshot.numDeletionVectorsOpt.getOrElse(0L) > 0
+    // Log replay counts DVs only while DVs are writable. After DROP FEATURE turns DVs off, the DV
+    // count is known only from a checksum, and a RESTORE commit can have none.
+    val dvsExist = snapshot.numDeletionVectorsOpt.map(_ > 0)
+      .getOrElse(!DeletionVectorUtils.isTableDVFree(snapshot))
 
     !(dvsWritable || dvsExist)
   }
@@ -967,7 +984,7 @@ sealed abstract class AdaptiveMetadataTableFeatureBase(name: String)
   //    must be present. Note that presence alone is not enough; `id` mode is enforced separately
   //    in [[OptimisticTransaction.scala]].
   override def requiredFeatures: Set[TableFeature] = Set(
-    CatalogOwnedTableFeature,
+    CatalogManagedTableFeature,
     RowTrackingFeature,
     DomainMetadataTableFeature,
     DeletionVectorsTableFeature,
@@ -979,9 +996,25 @@ sealed abstract class AdaptiveMetadataTableFeatureBase(name: String)
   override def preDowngradeCommand(table: DeltaTableV2): PreDowngradeTableFeatureCommand =
     AdaptiveMetadataPreDowngradeCommand(table, this)
 
-  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = true
+  // The pre-downgrade commit sets the property to false; the drop commit removes it.
+  override def tablePropertiesToRemoveAtDowngradeCommit: Seq[String] =
+    Seq(DeltaConfigs.ADAPTIVE_METADATA_ENABLED.key)
 
-  override def actionUsesFeature(action: Action): Boolean = false
+  // The drop commit removes AMT only when:
+  // 1. AMT writes are off: the pre-downgrade commit set the AMT property to false.
+  // 2. The latest checkpoint is not a tree, because readers without AMT start from it.
+  //    The slow path does not fail when a barrier checkpoint fails, so the latest checkpoint
+  //    can still be the tree.
+  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean =
+    (AMTUtils.amtState(snapshot.metadata, snapshot.protocol) == AMTUtils.Downgrading) &&
+      !AMTUtils.startsFromTree(snapshot)
+
+  // A drop with history truncation fails while a retained commit has a file action that clients
+  // without AMT read wrong.
+  override def actionUsesFeature(action: Action): Boolean = action match {
+    case f: FileAction with HasNumRecords => AMTDowngrade.unreadableWithoutAMT(f)
+    case _ => false
+  }
 }
 
 object AdaptiveMetadataPreviewTableFeature
@@ -989,6 +1022,24 @@ object AdaptiveMetadataPreviewTableFeature
 
 object AdaptiveMetadataTableFeature
   extends AdaptiveMetadataTableFeatureBase(name = "adaptiveMetadata-dev")
+  with FeatureAutomaticallyEnabledByMetadata {
+
+  // Setting the AMT property to true on an existing table upgrades it to AMT.
+  override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
+
+  override def actionsToIncludeAtDowngradeCommit(snapshot: Snapshot): Seq[Action] =
+    snapshot.domainMetadata.filter(_.domain == AMTFileMetadata.domainName)
+      .map(_.copy(removed = true))
+
+  override def metadataRequiresFeatureToBeEnabled(
+      protocol: Protocol,
+      metadata: Metadata,
+      spark: SparkSession): Boolean =
+    AMTUtils.amtPropertyValue(metadata.configuration).contains(true)
+
+  // Writers that read before the enablement commit convert their actions to the AMT form on rebase.
+  override def failConcurrentTransactionsAtUpgrade: Boolean = false
+}
 
 object AdaptiveMetadataTableFeatureBase {
   /** All AMT table features. */
@@ -1009,6 +1060,22 @@ object AdaptiveMetadataTableFeatureBase {
 
   /** Whether `protocol` supports either AMT table feature. */
   def isSupportedBy(protocol: Protocol): Boolean = supportedBy(protocol).isDefined
+}
+
+// Removal needs its own downgrade behavior and is deferred with timestamp processing.
+object RowCommitTimestampsTableFeature
+  extends WriterFeature(name = "rowCommitTimestamp")
+  with FeatureAutomaticallyEnabledByMetadata {
+  override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
+
+  override def metadataRequiresFeatureToBeEnabled(
+      protocol: Protocol,
+      metadata: Metadata,
+      spark: SparkSession): Boolean =
+    DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(metadata)
+
+  override def requiredFeatures: Set[TableFeature] =
+    Set(RowTrackingFeature, InCommitTimestampTableFeature)
 }
 
 object RowTrackingFeature extends WriterFeature(name = "rowTracking")
@@ -1325,38 +1392,8 @@ object V2CheckpointTableFeature
     V2CheckpointPreDowngradeCommand(table)
 }
 
-/** Table feature to represent tables whose commits are managed by separate commit-coordinator */
-object CoordinatedCommitsTableFeature
-  extends WriterFeature(name = "coordinatedCommits-preview")
-    with FeatureAutomaticallyEnabledByMetadata
-    with RemovableFeature {
-
-  override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
-
-  override def metadataRequiresFeatureToBeEnabled(
-      protocol: Protocol,
-      metadata: Metadata,
-      spark: SparkSession): Boolean = {
-    DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.fromMetaData(metadata).nonEmpty
-  }
-
-  override def requiredFeatures: Set[TableFeature] =
-    Set(InCommitTimestampTableFeature, VacuumProtocolCheckTableFeature)
-
-  override def preDowngradeCommand(table: DeltaTableV2)
-      : PreDowngradeTableFeatureCommand = CoordinatedCommitsPreDowngradeCommand(table)
-
-  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = {
-    !CoordinatedCommitsUtils.tablePropertiesPresent(snapshot.metadata) &&
-      !CoordinatedCommitsUtils.unbackfilledCommitsPresent(snapshot)
-  }
-
-  // This is a writer feature, so it should directly return false.
-  override def actionUsesFeature(action: Action): Boolean = false
-}
-
 /** Table feature to represent tables that commits are managed by catalog */
-object CatalogOwnedTableFeature
+object CatalogManagedTableFeature
   extends ReaderWriterFeature(name = "catalogManaged")
   with RemovableFeature {
 
@@ -1370,9 +1407,7 @@ object CatalogOwnedTableFeature
     throw DeltaErrors.dropTableFeatureFeatureNotSupportedByClient(name)
   }
 
-  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = {
-    !CoordinatedCommitsUtils.unbackfilledCommitsPresent(snapshot)
-  }
+  override def validateDropInvariants(table: DeltaTableV2, snapshot: Snapshot): Boolean = true
 
   // Before downgrade, we require to backfill all unbackfilled commits, hence time-travel is safe.
   override def actionUsesFeature(action: Action): Boolean = false

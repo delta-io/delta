@@ -26,6 +26,7 @@ import java.util.Objects;
 import java.util.Optional;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.io.api.Converter;
+import org.apache.parquet.io.api.GroupConverter;
 import org.apache.parquet.io.api.PrimitiveConverter;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.Type;
@@ -49,6 +50,10 @@ class ParquetColumnReaders {
       checkArgument(typeFromFile instanceof GroupType, "cannot be cast to GroupType");
       return new MapColumnReader(
           initialBatchSize, (MapType) typeFromClient, (GroupType) typeFromFile);
+    } else if (typeFromClient instanceof VoidType) {
+      // VOID values are always null, even if the file stores values for them (e.g. for an
+      // array element or a map value read as VOID).
+      return ignoringConverter(typeFromFile, typeFromClient);
     } else if (typeFromClient instanceof StringType
         || DataType.isTypeValueBinaryLike(typeFromClient)) {
       return new BinaryColumnReader(typeFromClient, initialBatchSize);
@@ -118,6 +123,75 @@ class ParquetColumnReaders {
     default void resizeIfNeeded() {}
 
     default void resetWorkingState() {}
+  }
+
+  /**
+   * Creates a converter for the given Parquet type that discards all values. As a {@link
+   * BaseColumnReader}, it returns an all-null vector of {@code dataType}.
+   */
+  static Converter ignoringConverter(Type typeFromFile, DataType dataType) {
+    if (typeFromFile.isPrimitive()) {
+      return new IgnoringPrimitiveConverter(dataType);
+    }
+    GroupType groupType = typeFromFile.asGroupType();
+    Converter[] children = new Converter[groupType.getFieldCount()];
+    for (int i = 0; i < children.length; i++) {
+      children[i] = ignoringConverter(groupType.getType(i), VoidType.VOID);
+    }
+    return new IgnoringGroupConverter(dataType, children);
+  }
+
+  private static class IgnoringPrimitiveConverter extends NonExistentColumnReader {
+    IgnoringPrimitiveConverter(DataType dataType) {
+      super(dataType);
+    }
+
+    @Override
+    public void addBinary(Binary value) {}
+
+    @Override
+    public void addBoolean(boolean value) {}
+
+    @Override
+    public void addDouble(double value) {}
+
+    @Override
+    public void addFloat(float value) {}
+
+    @Override
+    public void addInt(int value) {}
+
+    @Override
+    public void addLong(long value) {}
+  }
+
+  private static class IgnoringGroupConverter extends GroupConverter implements BaseColumnReader {
+    private final DataType dataType;
+    private final Converter[] children;
+
+    IgnoringGroupConverter(DataType dataType, Converter[] children) {
+      this.dataType = dataType;
+      this.children = children;
+    }
+
+    @Override
+    public Converter getConverter(int fieldIndex) {
+      return children[fieldIndex];
+    }
+
+    @Override
+    public void start() {}
+
+    @Override
+    public void end() {}
+
+    @Override
+    public ColumnVector getDataColumnVector(int batchSize) {
+      return new DefaultConstantVector(dataType, batchSize, null);
+    }
+
+    @Override
+    public void finalizeCurrentRow(long currentRowIndex) {}
   }
 
   public static class NonExistentColumnReader extends PrimitiveConverter

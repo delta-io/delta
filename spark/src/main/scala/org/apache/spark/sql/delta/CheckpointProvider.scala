@@ -25,12 +25,13 @@ import org.apache.spark.sql.delta.DataFrameUtils
 import org.apache.spark.sql.delta.DeltaLogFileIndex.COMMIT_VERSION_COLUMN
 import org.apache.spark.sql.delta.SnapshotManagement.checkpointThreadPool
 import org.apache.spark.sql.delta.actions._
-import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, DataManifestEntry, LazyCompleteAMTCheckpointProvider, UninitializedAMTCheckpointProvider}
+import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTRootInfo, LazyCompleteAMTCheckpointProvider, UninitializedAMTCheckpointProvider}
 import org.apache.spark.sql.delta.expressions.EncodeNestedVariantAsZ85String
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.LogStore
+import org.apache.spark.sql.delta.util.DeltaStatsJsonUtils.to_json_for_delta_stats
 import org.apache.spark.sql.delta.util.FileNames._
 import org.apache.spark.sql.delta.util.threads.NonFateSharingFuture
 import org.apache.hadoop.conf.Configuration
@@ -38,7 +39,7 @@ import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.sql.{Column, DataFrame, Dataset}
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.functions.{col, lit, to_json}
+import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.{StructField, StructType}
 
 /**
@@ -162,7 +163,7 @@ trait FileBasedCheckpointProvider
               }
             (
               checkpointSchemaToUse,
-              to_json(encodedStatsCol)
+              to_json_for_delta_stats(encodedStatsCol, statsParsedSchema)
             )
           } else {
             // Normal (JSON-like) schema suffices
@@ -195,16 +196,17 @@ object CheckpointProvider extends DeltaLogging {
    * waited on until a complete-checkpoint-provider method is actually called.
    */
   private def lazyAMTCheckpointProvider(
+      spark: SparkSession,
       provider: UninitializedAMTCheckpointProvider,
-      checkpointReadFuture: NonFateSharingFuture[Seq[DataManifestEntry]])
+      checkpointReadFuture: NonFateSharingFuture[AMTRootInfo])
       : CheckpointProvider = {
     new LazyCompleteAMTCheckpointProvider(provider) {
       override def createCheckpointProvider(): AMTCheckpointProvider = {
-        val leaves = checkpointReadFuture.get(Duration.Inf)
+        val rootInfo = checkpointReadFuture.get(Duration.Inf)
         AMTCheckpointProvider(
           manifestCommitVersion = provider.manifestCommitVersion,
           checkpointAction = provider.checkpointAction,
-          leaves = leaves,
+          rootInfo = rootInfo,
           tableRoot = provider.tableRoot)
       }
     }
@@ -249,7 +251,7 @@ object CheckpointProvider extends DeltaLogging {
       uninitializedCheckpointProvider: UninitializedCheckpointProvider)
       : CheckpointProvider = uninitializedCheckpointProvider match {
     case provider: UninitializedAMTCheckpointProvider =>
-      lazyAMTCheckpointProvider(provider, provider.nonFateSharingCheckpointReadFuture)
+      lazyAMTCheckpointProvider(spark, provider, provider.nonFateSharingCheckpointReadFuture)
     // Note: snapshotDescriptor.protocol should be accessed as late as possible inside the futures
     // as it might need I/O.
     case provider: UninitializedV2CheckpointProvider =>

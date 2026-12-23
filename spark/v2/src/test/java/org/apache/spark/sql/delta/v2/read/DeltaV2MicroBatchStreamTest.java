@@ -16,9 +16,22 @@
 package org.apache.spark.sql.delta.v2.read;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.nio.channels.ClosedByInterruptException;
+import java.nio.file.Files;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -28,12 +41,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.Path;
+import org.apache.spark.SparkThrowable;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.catalyst.InternalRow;
@@ -45,28 +61,43 @@ import org.apache.spark.sql.connector.read.PartitionReaderFactory;
 import org.apache.spark.sql.connector.read.streaming.Offset;
 import org.apache.spark.sql.connector.read.streaming.ReadLimit;
 import org.apache.spark.sql.delta.*;
+import org.apache.spark.sql.delta.actions.Action;
+import org.apache.spark.sql.delta.actions.AddFile;
+import org.apache.spark.sql.delta.actions.FileAction;
+import org.apache.spark.sql.delta.actions.Metadata;
+import org.apache.spark.sql.delta.actions.Protocol;
+import org.apache.spark.sql.delta.actions.Protocol$;
 import org.apache.spark.sql.delta.amt.AMTTriggerMode;
 import org.apache.spark.sql.delta.files.DeltaSourceSnapshot;
 import org.apache.spark.sql.delta.sources.DeltaSQLConf;
 import org.apache.spark.sql.delta.sources.DeltaSource;
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog;
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset;
+import org.apache.spark.sql.delta.sources.IndexedFile;
 import org.apache.spark.sql.delta.sources.PersistedMetadata;
 import org.apache.spark.sql.delta.sources.ReadMaxBytes;
 import org.apache.spark.sql.delta.storage.ClosableIterator;
+import org.apache.spark.sql.delta.storage.LogStore;
 import org.apache.spark.sql.delta.util.JsonUtils;
 import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
+import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext$;
 import org.apache.spark.sql.delta.v2.snapshot.PathBasedSnapshotManager;
+import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
+import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManagerCache$;
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils;
 import org.apache.spark.sql.delta.v2.utils.SchemaUtils;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.verification.VerificationMode;
 import scala.Option;
 import scala.collection.JavaConverters;
 import scala.collection.immutable.Map$;
@@ -85,8 +116,194 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     return createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
   }
 
+  /** A stream on the given table manager, so that a test can spy on its reads. */
+  private DeltaV2MicroBatchStream createTestStream(
+      DeltaV2TableManager tableManager, Snapshot snapshot) {
+    return createTestStream(tableManager, snapshot, Option.empty());
+  }
+
+  private DeltaV2MicroBatchStream createTestStream(
+      DeltaV2TableManager tableManager,
+      Snapshot snapshot,
+      Option<DeltaSourceMetadataTrackingLog> metadataTrackingLog) {
+    String snapshotPath = snapshot.dataPath().toString();
+    return new DeltaV2MicroBatchStream(
+        tableManager,
+        snapshot,
+        spark.sessionState().newHadoopConf(),
+        spark,
+        emptyDeltaOptions(),
+        snapshotPath,
+        snapshot.schema(),
+        new StructType(),
+        new StructType(),
+        new StructType(),
+        new org.apache.spark.sql.sources.Filter[0],
+        Map$.MODULE$.empty(),
+        metadataTrackingLog,
+        snapshotPath + "/_checkpoint",
+        DeltaV2QueryContext$.MODULE$.empty());
+  }
+
   private DeltaOptions emptyDeltaOptions() {
     return new DeltaOptions(Map$.MODULE$.empty(), spark.sessionState().conf());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"unsupportedVersion", "unsupportedReaderFeature", "writerOnlyFeature"})
+  void fileChangesValidateProtocolsBeforeReturningFiles(String scenario, @TempDir File tempDir)
+      throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    createEmptyTestTable(tablePath, "stream_protocol_" + System.nanoTime());
+    DeltaV2TableManager tableManager =
+        spy(
+            DeltaV2TableManagerCache$.MODULE$.forTable(
+                spark, tablePath, Collections.emptyMap(), Option.empty()));
+    Snapshot snapshot =
+        tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
+    String snapshotPath = snapshot.dataPath().toString();
+    DeltaV2MicroBatchStream stream = createTestStream(tableManager, snapshot);
+    Protocol protocol;
+    if (scenario.equals("unsupportedVersion")) {
+      protocol = Protocol$.MODULE$.apply(99, 7);
+    } else {
+      String readerFeatures =
+          scenario.equals("unsupportedReaderFeature") ? "[\"unknownFeature\"]" : "[]";
+      protocol =
+          (Protocol)
+              Action.fromJson(
+                  "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":"
+                      + readerFeatures
+                      + ",\"writerFeatures\":[\"unknownFeature\"]}}");
+    }
+    Files.writeString(
+        new File(tempDir, "_delta_log/00000000000000000001.json").toPath(),
+        "{\"add\":{\"path\":\"data.parquet\",\"partitionValues\":{},\"size\":1,"
+            + "\"modificationTime\":0,\"dataChange\":true}}\n"
+            + protocol.json()
+            + "\n");
+    // A readable latest snapshot ensures only the per-commit check can reject version 1.
+    Files.writeString(
+        new File(tempDir, "_delta_log/00000000000000000002.json").toPath(),
+        snapshot.protocol().json() + "\n");
+    LogStore logStore = spy(tableManager.logStore());
+    List<ClosableIterator<String>> readers = new ArrayList<>();
+    doAnswer(
+            invocation -> {
+              @SuppressWarnings("unchecked")
+              ClosableIterator<String> reader =
+                  spy((ClosableIterator<String>) invocation.callRealMethod());
+              readers.add(reader);
+              return reader;
+            })
+        .when(logStore)
+        .readAsIterator(any(FileStatus.class), any(Configuration.class));
+    doReturn(logStore).when(tableManager).logStore();
+
+    try {
+      try (ClosableIterator<IndexedFile> changes =
+          stream.getFileChanges(1L, DeltaSourceOffset.BASE_INDEX(), false, Optional.empty())) {
+        assertTrue(readers.isEmpty(), "Commit validation must wait for iteration");
+        if (scenario.equals("unsupportedVersion")) {
+          InvalidProtocolVersionException error =
+              assertThrows(InvalidProtocolVersionException.class, changes::hasNext);
+          assertEquals(snapshotPath, error.tableNameOrPath());
+        } else if (scenario.equals("unsupportedReaderFeature")) {
+          DeltaUnsupportedTableFeatureException error =
+              assertThrows(DeltaUnsupportedTableFeatureException.class, changes::hasNext);
+          assertEquals("DELTA_UNSUPPORTED_FEATURES_FOR_READ", error.getErrorClass());
+        } else {
+          int files = 0;
+          while (changes.hasNext()) {
+            if (changes.next().hasFileAction()) {
+              files++;
+            }
+          }
+          assertEquals(1, files);
+        }
+      }
+      assertFalse(readers.isEmpty());
+      for (ClosableIterator<String> reader : readers) {
+        verify(reader, atLeastOnce()).close();
+      }
+    } finally {
+      stream.stop();
+    }
+  }
+
+  @ParameterizedTest(name = "inMemory={0}, endAtLastCommitStart={1}")
+  @CsvSource({"true, false", "true, true", "false, false", "false, true"})
+  void fileChangesReadEachCommitOnceWhenItFitsInMemory(
+      boolean inMemory, boolean endAtLastCommitStart, @TempDir File tempDir) throws Exception {
+    int readsPerCommit = inMemory ? 1 : 2;
+    // The production default keeps small commits in memory, and 0 streams every commit.
+    withSQLConf(
+        DeltaSQLConf.LOG_SIZE_IN_MEMORY_THRESHOLD().key(),
+        inMemory ? DeltaSQLConf.LOG_SIZE_IN_MEMORY_THRESHOLD().defaultValueString() : "0",
+        () -> checkCommitReads(readsPerCommit, endAtLastCommitStart, tempDir));
+  }
+
+  private void checkCommitReads(int readsPerCommit, boolean endAtLastCommitStart, File tempDir)
+      throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    createEmptyTestTable(tablePath, "stream_reads_" + System.nanoTime());
+    DeltaV2TableManager tableManager =
+        spy(
+            DeltaV2TableManagerCache$.MODULE$.forTable(
+                spark, tablePath, Collections.emptyMap(), Option.empty()));
+    Snapshot snapshot =
+        tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
+    DeltaV2MicroBatchStream stream = createTestStream(tableManager, snapshot);
+    long firstVersion = snapshot.version() + 1;
+    long lastVersion = firstVersion + 1;
+    spark.sql(String.format("INSERT INTO delta.`%s` VALUES (1, 'first')", tablePath));
+    spark.sql(String.format("INSERT INTO delta.`%s` VALUES (2, 'second')", tablePath));
+    String tableId = DeltaLog.forTable(spark, new Path(tablePath)).tableId();
+    long baseIndex = DeltaSourceOffset.BASE_INDEX();
+    DeltaSourceOffset lastCommitStart =
+        new DeltaSourceOffset(tableId, lastVersion, baseIndex, /* isInitialSnapshot= */ false);
+    LogStore logStore = spy(tableManager.logStore());
+    List<String> readFiles = new ArrayList<>();
+    doAnswer(
+            invocation -> {
+              readFiles.add(invocation.<FileStatus>getArgument(0).getPath().getName());
+              return invocation.callRealMethod();
+            })
+        .when(logStore)
+        .readAsIterator(any(FileStatus.class), any(Configuration.class));
+    doReturn(logStore).when(tableManager).logStore();
+
+    try {
+      List<Long> fileVersions = new ArrayList<>();
+      try (ClosableIterator<IndexedFile> changes =
+          stream.getFileChanges(
+              firstVersion,
+              baseIndex,
+              /* isInitialSnapshot= */ false,
+              endAtLastCommitStart ? Optional.of(lastCommitStart) : Optional.empty())) {
+        while (changes.hasNext()) {
+          IndexedFile file = changes.next();
+          if (file.hasFileAction()) {
+            fileVersions.add(file.version());
+          }
+        }
+      }
+      assertEquals(
+          endAtLastCommitStart ? List.of(firstVersion) : List.of(firstVersion, lastVersion),
+          fileVersions.stream().distinct().collect(Collectors.toList()));
+      // As in V1, a commit below the threshold is read once and replayed from memory, and a
+      // larger one is read again. A batch that ends at the start of a commit also reads that
+      // commit, so an error anywhere in it fails the batch.
+      List<String> expected = new ArrayList<>();
+      for (long version = firstVersion; version <= lastVersion; version++) {
+        for (int read = 0; read < readsPerCommit; read++) {
+          expected.add(String.format("%020d.json", version));
+        }
+      }
+      assertEquals(expected, readFiles);
+    } finally {
+      stream.stop();
+    }
   }
 
   @Test
@@ -164,6 +381,290 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
 
     // With no new data, a subsequent batch returns its start offset rather than null.
     assertEquals(firstEndOffset, stream.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+  }
+
+  @Test
+  public void testLatestOffset_afterRerunOfUncommittedFirstBatch_noNewData(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_rerun_first_batch_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+    DeltaV2MicroBatchStream firstRun =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    Offset firstEndOffset;
+    try {
+      firstEndOffset = firstRun.latestOffset(firstRun.initialOffset(), ReadLimit.allAvailable());
+    } finally {
+      firstRun.stop();
+    }
+    assertNotNull(firstEndOffset);
+
+    // On restart, Spark reruns the uncommitted first batch: it calls initialOffset() on the new
+    // source, then asks for the next batch from the first batch's end offset.
+    DeltaV2MicroBatchStream restarted =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    try {
+      restarted.initialOffset();
+      // With no new data, the source returns the start offset, as V1 does, and not null.
+      assertEquals(
+          firstEndOffset, restarted.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+    } finally {
+      restarted.stop();
+    }
+
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
+    DeltaSource deltaSource = createDeltaSource(deltaLog, testTablePath);
+    assertEquals(
+        firstEndOffset, deltaSource.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+  }
+
+  @Test
+  public void testLatestOffset_afterRerunOfUncommittedFirstBatch_availableNowBoundHolds(
+      @TempDir File tempDir) throws Exception {
+    // Pin the async-update staleness limit to 0 so each lookup reads a fresh snapshot; with a
+    // positive limit the bounded lookup after the append could reuse the pre-append snapshot and
+    // pass even without the bound.
+    withSQLConf(
+        DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT().key(),
+        "0",
+        () -> {
+          String testTablePath = tempDir.getAbsolutePath();
+          String testTableName = "test_rerun_first_batch_an_" + System.nanoTime();
+          createEmptyTestTable(testTablePath, testTableName);
+          insertVersions(
+              testTableName,
+              /* numVersions= */ 1,
+              /* rowsPerVersion= */ 1,
+              /* includeEmptyVersion= */ false);
+
+          Configuration hadoopConf = new Configuration();
+          PathBasedSnapshotManager snapshotManager =
+              new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+          DeltaV2MicroBatchStream firstRun =
+              createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+          Offset firstEndOffset;
+          try {
+            firstEndOffset =
+                firstRun.latestOffset(firstRun.initialOffset(), ReadLimit.allAvailable());
+          } finally {
+            firstRun.stop();
+          }
+          assertNotNull(firstEndOffset);
+
+          // Restart under Trigger.AvailableNow and capture the bound while there is no new data.
+          DeltaV2MicroBatchStream restarted =
+              createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+          try {
+            restarted.initialOffset();
+            restarted.prepareForTriggerAvailableNow();
+            // The first call captures the bound: with no new data, the next batch after the rerun
+            // of batch 0 returns its start offset, batch 0's saved end offset.
+            assertEquals(
+                firstEndOffset, restarted.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+
+            // A commit that lands after the bound was captured must not extend this run.
+            insertVersions(
+                testTableName,
+                /* numVersions= */ 1,
+                /* rowsPerVersion= */ 1,
+                /* includeEmptyVersion= */ false);
+            assertEquals(
+                firstEndOffset, restarted.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+          } finally {
+            restarted.stop();
+          }
+
+          // Control: without the AvailableNow bound the stream sees the new commit and advances
+          // past batch 0's end, so the assertions above guard the bound, not just missing data.
+          PathBasedSnapshotManager freshManager =
+              new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+          DeltaV2MicroBatchStream unbounded =
+              createTestStreamWithDefaults(freshManager, hadoopConf, emptyDeltaOptions());
+          try {
+            Offset advanced = unbounded.latestOffset(firstEndOffset, ReadLimit.allAvailable());
+            assertNotNull(advanced, "the unbounded stream should see the new commit");
+            assertNotEquals(
+                firstEndOffset, advanced, "the unbounded stream should advance past batch 0's end");
+          } finally {
+            unbounded.stop();
+          }
+        });
+  }
+
+  @Test
+  public void testLatestOffset_unsupportedProtocolFailsLikeV1(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            emptyDeltaOptions());
+    Offset firstEndOffset = stream.latestOffset(stream.initialOffset(), ReadLimit.allAvailable());
+
+    // A later commit sets a reader version that Kernel rejects. The stream must fail with V1's
+    // error.
+    assertFailsLikeV1OnUnsupportedProtocol(
+        tempDir, () -> stream.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+  }
+
+  @Test
+  public void testPlanInputPartitions_unsupportedProtocolFailsLikeV1(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_plan_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            createDeltaOptions("startingVersion", "0"));
+    Offset startOffset = stream.initialOffset();
+    Offset endOffset = stream.latestOffset(startOffset, ReadLimit.allAvailable());
+    // The batch ends after version 1, at the start of version 2, which is newer than the version
+    // that the stream started at, so planning the batch loads the latest snapshot.
+    assertEquals(2L, ((DeltaSourceOffset) endOffset).reservoirVersion());
+
+    // A commit after `latestOffset` sets a reader version that Kernel rejects. Planning the batch
+    // must fail with V1's error.
+    assertFailsLikeV1OnUnsupportedProtocol(
+        tempDir, () -> stream.planInputPartitions(startOffset, endOffset));
+  }
+
+  @Test
+  public void testInitialOffset_unsupportedProtocolFailsLikeV1(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_initial_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    // With the protocol check of the starting version off, `initialOffset` checks that the
+    // version exists, which loads the latest snapshot.
+    withSQLConf(
+        DeltaSQLConf.FAST_DROP_FEATURE_STREAMING_ALWAYS_VALIDATE_PROTOCOL().key(),
+        "false",
+        () -> {
+          Configuration hadoopConf = new Configuration();
+          DeltaV2MicroBatchStream stream =
+              createTestStreamWithDefaults(
+                  new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+                  hadoopConf,
+                  createDeltaOptions("startingVersion", "1"));
+
+          // A commit before the stream starts sets a reader version that Kernel rejects.
+          assertFailsLikeV1OnUnsupportedProtocol(tempDir, stream::initialOffset);
+        });
+  }
+
+  @Test
+  public void testInitialOffset_startingTimestamp_unsupportedProtocolFailsLikeV1(
+      @TempDir File tempDir) throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_initial_ts_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    String beforeVersion1 = new Timestamp(System.currentTimeMillis()).toString();
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+
+    // A starting timestamp makes `initialOffset` look up the commit at that time, which loads the
+    // latest snapshot.
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            createDeltaOptions("startingTimestamp", beforeVersion1));
+
+    // A commit before the stream starts sets a reader version that Kernel rejects.
+    assertFailsLikeV1OnUnsupportedProtocol(tempDir, stream::initialOffset);
+  }
+
+  @Test
+  public void testValidateCDFEnabled_unsupportedProtocolFailsLikeV1(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_cdf_check_unsupported_protocol_" + System.nanoTime();
+    createEmptyTestTable(testTablePath, testTableName);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            emptyDeltaOptions());
+
+    // The start version check skips a version that does not exist yet, but a start version whose
+    // protocol Kernel rejects must fail with V1's error.
+    assertFailsLikeV1OnUnsupportedProtocol(tempDir, () -> stream.validateCDFEnabledOnTable(2L));
+  }
+
+  @Test
+  public void testLatestOffset_columnMappingRestart_unsupportedProtocolFailsLikeV1(
+      @TempDir File tempDir) throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_cm_restart_unsupported_protocol_" + System.nanoTime();
+    // Version 0 creates a column-mapping table and version 1 inserts rows.
+    createSchemaEvolutionTestTable(testTablePath, testTableName);
+    Configuration hadoopConf = new Configuration();
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(
+            new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf)),
+            hadoopConf,
+            emptyDeltaOptions());
+    String tableId = DeltaLog.forTable(spark, testTablePath).tableId();
+    Files.writeString(
+        new File(tempDir, "_delta_log/00000000000000000002.json").toPath(),
+        "{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":2}}\n");
+
+    // A restart in version 2 checks the column-mapping schema at version 2. Its snapshot needs a
+    // reader version that Kernel rejects, so the check fails, with V1's protocol error as the
+    // cause, as in V1.
+    DeltaSourceOffset restartOffset = new DeltaSourceOffset(tableId, 2L, 0L, false);
+    DeltaAnalysisException error =
+        assertThrows(
+            DeltaAnalysisException.class,
+            () -> stream.latestOffset(restartOffset, ReadLimit.allAvailable()));
+    assertEquals("DELTA_STREAMING_CHECK_COLUMN_MAPPING_NO_SNAPSHOT", error.getCondition());
+    InvalidProtocolVersionException cause =
+        assertInstanceOf(InvalidProtocolVersionException.class, error.getCause());
+    assertEquals(4, cause.readerRequiredVersion());
   }
 
   @Test
@@ -397,14 +898,14 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
               new DeltaSourceOffset(
                   deltaLog.tableId(), endVersion.get(), offsetIndex, isInitialSnapshot));
     }
-    ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> deltaChanges =
+    ClosableIterator<IndexedFile> deltaChanges =
         deltaSource.getFileChanges(
             fromVersion,
             fromIndex,
             isInitialSnapshot,
             scalaEndOffset,
             /* verifyMetadataAction= */ true);
-    List<org.apache.spark.sql.delta.sources.IndexedFile> deltaFilesList = new ArrayList<>();
+    List<IndexedFile> deltaFilesList = new ArrayList<>();
     while (deltaChanges.hasNext()) {
       deltaFilesList.add(deltaChanges.next());
     }
@@ -423,7 +924,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       while (kernelChanges.hasNext()) {
         kernelFilesList.add(kernelChanges.next());
       }
-      compareFileChanges(deltaFilesList, kernelFilesList);
+      compareFileChangesAndStats(deltaFilesList, kernelFilesList);
     }
   }
 
@@ -583,13 +1084,13 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     Optional<DeltaSource.AdmissionLimits> dsv1Limits =
         createAdmissionLimits(deltaSource, maxFiles, maxBytes);
 
-    ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> deltaChanges =
+    ClosableIterator<IndexedFile> deltaChanges =
         deltaSource.getFileChangesWithRateLimit(
             fromVersion,
             DeltaSourceOffset.BASE_INDEX(),
             isInitialSnapshot,
             ScalaUtils.toScalaOption(dsv1Limits));
-    List<org.apache.spark.sql.delta.sources.IndexedFile> deltaFilesList = new ArrayList<>();
+    List<IndexedFile> deltaFilesList = new ArrayList<>();
     while (deltaChanges.hasNext()) {
       deltaFilesList.add(deltaChanges.next());
     }
@@ -612,7 +1113,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       while (kernelChanges.hasNext()) {
         kernelFilesList.add(kernelChanges.next());
       }
-      compareFileChanges(deltaFilesList, kernelFilesList);
+      compareFileChangesAndStats(deltaFilesList, kernelFilesList);
     }
   }
 
@@ -665,8 +1166,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
 
   /** Package-private so CDC tests can reuse without duplication. */
   static void compareFileChanges(
-      List<org.apache.spark.sql.delta.sources.IndexedFile> deltaSourceFiles,
-      List<IndexedFile> kernelFiles) {
+      List<IndexedFile> deltaSourceFiles, List<IndexedFile> kernelFiles) {
     assertEquals(
         deltaSourceFiles.size(),
         kernelFiles.size(),
@@ -675,64 +1175,137 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
             deltaSourceFiles.size(), kernelFiles.size()));
 
     for (int i = 0; i < deltaSourceFiles.size(); i++) {
-      org.apache.spark.sql.delta.sources.IndexedFile deltaFile = deltaSourceFiles.get(i);
+      IndexedFile deltaFile = deltaSourceFiles.get(i);
       IndexedFile kernelFile = kernelFiles.get(i);
 
       assertEquals(
           deltaFile.version(),
-          kernelFile.getVersion(),
+          kernelFile.version(),
           String.format(
               "Version mismatch at index %d: dsv1=%d, dsv2=%d",
-              i, deltaFile.version(), kernelFile.getVersion()));
+              i, deltaFile.version(), kernelFile.version()));
 
       assertEquals(
           deltaFile.index(),
-          kernelFile.getIndex(),
+          kernelFile.index(),
           String.format(
               "Index mismatch at index %d: dsv1=%d, dsv2=%d",
-              i, deltaFile.index(), kernelFile.getIndex()));
+              i, deltaFile.index(), kernelFile.index()));
 
-      // Compare file paths across all action types: AddFile, RemoveFile, and explicit CDC.
-      // DSv1 holds add/remove/cdc as separate fields; DSv2 wraps them in CDCDataFile.
-      String dsv1AddPath = deltaFile.add() != null ? deltaFile.add().path() : null;
-      String dsv2AddPath = null;
-      if (kernelFile.getAddFile() != null) {
-        dsv2AddPath = kernelFile.getAddFile().path();
-      } else if (kernelFile.getCDCDataFile() != null
-          && kernelFile.getCDCDataFile().getAddFile() != null) {
-        dsv2AddPath = kernelFile.getCDCDataFile().getAddFile().getPath();
-      }
+      FileAction deltaAction = deltaFile.getFileAction();
+      FileAction kernelAction = kernelFile.getFileAction();
       assertEquals(
-          dsv1AddPath,
-          dsv2AddPath,
-          String.format(
-              "AddFile path mismatch at index %d: dsv1=%s, dsv2=%s", i, dsv1AddPath, dsv2AddPath));
-
-      String dsv1RemovePath = deltaFile.remove() != null ? deltaFile.remove().path() : null;
-      String dsv2RemovePath = null;
-      if (kernelFile.getCDCDataFile() != null
-          && kernelFile.getCDCDataFile().getRemoveFile() != null) {
-        dsv2RemovePath = kernelFile.getCDCDataFile().getRemoveFile().getPath();
-      }
+          deltaAction != null ? deltaAction.getClass() : null,
+          kernelAction != null ? kernelAction.getClass() : null,
+          "File action type mismatch at index " + i);
       assertEquals(
-          dsv1RemovePath,
-          dsv2RemovePath,
-          String.format(
-              "RemoveFile path mismatch at index %d: dsv1=%s, dsv2=%s",
-              i, dsv1RemovePath, dsv2RemovePath));
-
-      // Explicit CDC: DSv1 has cdc.path(), DSv2 doesn't store the path yet (added in cdf5).
-      // For now, verify both sides agree on whether an explicit CDC file is present.
-      boolean dsv1HasCDC = deltaFile.cdc() != null;
-      boolean dsv2HasCDC =
-          kernelFile.getCDCDataFile() != null && kernelFile.getCDCDataFile().isAddCDCFile();
-      assertEquals(
-          dsv1HasCDC,
-          dsv2HasCDC,
-          String.format(
-              "Explicit CDC presence mismatch at index %d: dsv1=%s, dsv2=%s",
-              i, dsv1HasCDC, dsv2HasCDC));
+          deltaAction != null ? deltaAction.path() : null,
+          kernelAction != null ? kernelAction.path() : null,
+          "File path mismatch at index " + i);
     }
+  }
+
+  /**
+   * Like {@link #compareFileChanges}, and also checks that dsv1 and dsv2 keep the same {@code
+   * AddFile.stats} (both clear them). Not for CDC, where dsv2 keeps the stats.
+   */
+  private static void compareFileChangesAndStats(
+      List<IndexedFile> deltaSourceFiles, List<IndexedFile> kernelFiles) {
+    compareFileChanges(deltaSourceFiles, kernelFiles);
+    for (int i = 0; i < deltaSourceFiles.size(); i++) {
+      AddFile deltaAdd = deltaSourceFiles.get(i).add();
+      AddFile kernelAdd = kernelFiles.get(i).add();
+      assertEquals(
+          deltaAdd != null ? deltaAdd.stats() : null,
+          kernelAdd != null ? kernelAdd.stats() : null,
+          "AddFile stats mismatch at index " + i);
+    }
+  }
+
+  /**
+   * Checks that dsv2 getSnapshotAt returns the same in-commit timestamp as dsv1, and that the
+   * initial-snapshot read of getFileChanges gives the same files. Without a CRC file, the Kernel
+   * must read the in-commit timestamp from the commit file.
+   */
+  @ParameterizedTest(name = "ict={0}, withCrc={1}")
+  @CsvSource({"true, true", "true, false", "false, true"})
+  public void getSnapshotAtReturnsInCommitTimestampLikeDsv1(
+      boolean ictEnabled, boolean withCrc, @TempDir File tempDir) throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_snapshot_ict_" + System.nanoTime();
+    sql(
+        "CREATE TABLE %s (id INT, name STRING) USING delta LOCATION '%s'"
+            + " TBLPROPERTIES ('delta.enableInCommitTimestamps' = '%s')",
+        testTableName, testTablePath, ictEnabled);
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 2,
+        /* rowsPerVersion= */ 10,
+        /* includeEmptyVersion= */ false);
+    long version = 2L;
+    java.nio.file.Path crcFile =
+        java.nio.file.Paths.get(testTablePath, "_delta_log", String.format("%020d.crc", version));
+    assertTrue(Files.exists(crcFile), "Expected a CRC file at " + crcFile);
+    if (!withCrc) {
+      Files.delete(crcFile);
+    }
+
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
+    Option<Object> expectedTimestamp =
+        ictEnabled
+            ? Option.apply(
+                (Object)
+                    deltaLog
+                        .history()
+                        .getHistory(version, scala.Option.apply(version), scala.Option.empty())
+                        .apply(0)
+                        .timestamp()
+                        .getTime())
+            : Option.empty();
+
+    // dsv1
+    DeltaSource deltaSource = createDeltaSource(deltaLog, testTablePath);
+    scala.Tuple2<scala.collection.Iterator<IndexedFile>, Option<Object>> dsv1Snapshot =
+        deltaSource.getSnapshotAt(version);
+    assertEquals(expectedTimestamp, dsv1Snapshot._2(), "dsv1 in-commit timestamp");
+    List<IndexedFile> dsv1SnapshotFiles = drain(dsv1Snapshot._1());
+    List<IndexedFile> dsv1Changes;
+    try (ClosableIterator<IndexedFile> changes =
+        deltaSource.getFileChanges(
+            version,
+            DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ true,
+            /* endOffset= */ Option.empty(),
+            /* verifyMetadataAction= */ true)) {
+      dsv1Changes = drain(changes);
+    }
+
+    // dsv2
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    scala.Tuple2<scala.collection.Iterator<IndexedFile>, Option<Object>> dsv2Snapshot =
+        stream.getSnapshotAt(version);
+    assertEquals(expectedTimestamp, dsv2Snapshot._2(), "dsv2 in-commit timestamp");
+    compareFileChanges(dsv1SnapshotFiles, drain(dsv2Snapshot._1()));
+    try (ClosableIterator<IndexedFile> dsv2Changes =
+        stream.getFileChanges(
+            version,
+            DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ true,
+            /* endOffset= */ Optional.empty())) {
+      compareFileChanges(dsv1Changes, drain(dsv2Changes));
+    }
+  }
+
+  private static List<IndexedFile> drain(scala.collection.Iterator<IndexedFile> files) {
+    List<IndexedFile> result = new ArrayList<>();
+    while (files.hasNext()) {
+      result.add(files.next());
+    }
+    return result;
   }
 
   // ================================================================================================
@@ -769,10 +1342,10 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
     DeltaSource deltaSource = createDeltaSource(deltaLog, testTablePath);
 
-    ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> deltaChanges =
+    ClosableIterator<IndexedFile> deltaChanges =
         deltaSource.getFileChanges(
             fromVersion, fromIndex, isInitialSnapshot, endOffset, /* verifyMetadataAction= */ true);
-    List<org.apache.spark.sql.delta.sources.IndexedFile> deltaFilesList = new ArrayList<>();
+    List<IndexedFile> deltaFilesList = new ArrayList<>();
     while (deltaChanges.hasNext()) {
       deltaFilesList.add(deltaChanges.next());
     }
@@ -793,7 +1366,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       }
 
       // Compare results
-      compareFileChanges(deltaFilesList, kernelFilesList);
+      compareFileChangesAndStats(deltaFilesList, kernelFilesList);
     }
   }
 
@@ -827,12 +1400,14 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     String testTableName = "test_lazy_loading_" + System.nanoTime();
     createEmptyTestTable(testTablePath, testTableName);
 
-    // Create 3 INSERT versions (versions 1-3 with ADD files only)
-    sql("INSERT INTO %s VALUES (1, 'User1'), (2, 'User2')", testTableName);
-    sql("INSERT INTO %s VALUES (3, 'User3'), (4, 'User4')", testTableName);
-    sql("INSERT INTO %s VALUES (5, 'User5'), (6, 'User6')", testTableName);
+    // Keep both rows in one file so DELETE rewrites a file instead of only removing one.
+    for (int version = 1; version <= 3; version++) {
+      sql(
+          "INSERT INTO %s SELECT /*+ COALESCE(1) */ id, 'User' "
+              + "FROM VALUES (%d), (%d) AS t(id)",
+          testTableName, 2 * version - 1, 2 * version);
+    }
 
-    // Version 4: DELETE operation that will create a REMOVE file
     sql("DELETE FROM %s WHERE id = 1", testTableName);
 
     Configuration hadoopConf = new Configuration();
@@ -841,57 +1416,121 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     DeltaV2MicroBatchStream stream =
         createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
 
-    // Get file changes from version 0 (which will include versions 1-4)
-    ClosableIterator<IndexedFile> kernelChanges =
+    // The later DELETE must not prevent iteration over the earlier valid commits.
+    try (ClosableIterator<IndexedFile> changes =
         stream.getFileChanges(
             /* fromVersion= */ 0L,
             /* fromIndex= */ DeltaSourceOffset.BASE_INDEX(),
             /* isInitialSnapshot= */ false,
-            /* endOffset= */ Optional.empty());
-
-    try {
-      // Partially consume the iterator: only read files from versions 1-2
-      // With lazy loading, this should succeed without hitting the REMOVE file error in version 4
-      List<IndexedFile> partialFiles = new ArrayList<>();
-      int filesRead = 0;
-      int targetVersion = 2; // Only read up to version 2
-
-      while (kernelChanges.hasNext()) {
-        IndexedFile file = kernelChanges.next();
-        partialFiles.add(file);
-        filesRead++;
-
-        // Stop after we've passed version 2's END sentinel
-        // Each version has: BEGIN sentinel + actual files + END sentinel
-        if (file.getVersion() == targetVersion
-            && file.getIndex() == DeltaSourceOffset.END_INDEX()) {
-          break;
-        }
+            /* endOffset= */ Optional.empty())) {
+      // The starting position excludes version 0's BEGIN marker, and CREATE adds no files.
+      assertSentinel(changes, 0L, DeltaSourceOffset.END_INDEX());
+      for (int version = 1; version <= 3; version++) {
+        assertSingleFileCommit(changes, version);
       }
 
-      // If we got here, lazy loading worked - we successfully read versions 1-2 without
-      // encountering the REMOVE file error in version 4
-      // Version 0 (CREATE TABLE): BEGIN + 1 metadata/protocol action + END = 3 files
-      // Version 1 (INSERT): BEGIN + 1 data file + END = 3 files
-      // Version 2 (INSERT): BEGIN + 1 data file + END = 3 files
-      // Total = 9 files
-      assertEquals(9, filesRead, "Should have read exactly 9 IndexedFiles from versions 0-2");
-
-      // Now consume the rest of the iterator - this should hit the REMOVE file in version 4
-      assertThrows(
-          UnsupportedOperationException.class,
-          () -> {
-            while (kernelChanges.hasNext()) {
-              kernelChanges.next(); // This should throw when it reaches version 4's REMOVE
-            }
-          },
-          "Should throw UnsupportedOperationException when reaching version 4 with REMOVE file");
-    } finally {
-      try {
-        kernelChanges.close();
-      } catch (Exception ignored) {
-      }
+      DeltaUnsupportedOperationException deleteException =
+          assertThrows(
+              DeltaUnsupportedOperationException.class,
+              () -> {
+                if (changes.hasNext()) {
+                  changes.next();
+                }
+              },
+              "Advancing to version 4 must reject the DELETE before returning an entry");
+      assertEquals("DELTA_SOURCE_TABLE_IGNORE_CHANGES", deleteException.getErrorClass());
+      assertEquals("DELETE", extractOperationName(deleteException.getMessage()));
+      assertEquals("4", deleteException.getMessageParameters().get("version"));
     }
+  }
+
+  /**
+   * Verifies that DSv1 and DSv2 throw the same ignore-changes error for a commit that adds and
+   * removes data files, also when its commitInfo has no operation name.
+   */
+  @ParameterizedTest
+  @CsvSource({"withOperation", "withoutOperation"})
+  public void testGetFileChanges_changeCommitErrorMatchesDsv1(
+      String scenario, @TempDir File tempDir) throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    createEmptyTestTable(testTablePath, "test_change_error_" + System.nanoTime());
+    String commitInfo =
+        scenario.equals("withOperation")
+            ? "{\"commitInfo\":{\"timestamp\":0,\"operation\":\"UPDATE\",\"operationParameters\":"
+                + "{\"predicate\":\"[\\\"(id = 1)\\\"]\",\"mode\":\"Overwrite\"}}}"
+            : "{\"commitInfo\":{\"timestamp\":0}}";
+    Files.writeString(
+        new File(tempDir, "_delta_log/00000000000000000001.json").toPath(),
+        commitInfo
+            + "\n{\"add\":{\"path\":\"new.parquet\",\"partitionValues\":{},\"size\":1,"
+            + "\"modificationTime\":0,\"dataChange\":true}}\n"
+            + "{\"remove\":{\"path\":\"old.parquet\",\"deletionTimestamp\":0,"
+            + "\"dataChange\":true}}\n");
+
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
+    DeltaSource deltaSource = createDeltaSource(deltaLog, testTablePath);
+    Option<DeltaSourceOffset> endOffset = Option.empty();
+    DeltaUnsupportedOperationException dsv1Error =
+        assertThrows(
+            DeltaUnsupportedOperationException.class,
+            () -> {
+              ClosableIterator<IndexedFile> changes =
+                  deltaSource.getFileChanges(
+                      1L,
+                      DeltaSourceOffset.BASE_INDEX(),
+                      false,
+                      endOffset,
+                      /* verifyMetadataAction= */ true);
+              try {
+                while (changes.hasNext()) {
+                  changes.next();
+                }
+              } finally {
+                changes.close();
+              }
+            });
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    DeltaUnsupportedOperationException dsv2Error =
+        assertThrows(
+            DeltaUnsupportedOperationException.class,
+            () -> {
+              try (ClosableIterator<IndexedFile> changes =
+                  stream.getFileChanges(
+                      1L, DeltaSourceOffset.BASE_INDEX(), false, Optional.empty())) {
+                while (changes.hasNext()) {
+                  changes.next();
+                }
+              }
+            });
+
+    assertEquals("DELTA_SOURCE_TABLE_IGNORE_CHANGES", dsv2Error.getErrorClass());
+    assertEquals(dsv1Error.getMessage(), dsv2Error.getMessage());
+    String changeInfo = dsv2Error.getMessageParameters().get("changeInfo");
+    String expectedPrefix = scenario.equals("withOperation") ? "UPDATE (Map(" : "null (";
+    assertTrue(changeInfo.startsWith(expectedPrefix), changeInfo);
+  }
+
+  private void assertSentinel(ClosableIterator<IndexedFile> changes, long version, long index) {
+    assertTrue(changes.hasNext(), "Expected a commit boundary marker");
+    IndexedFile sentinel = changes.next();
+    assertEquals(version, sentinel.version());
+    assertEquals(index, sentinel.index());
+    assertNull(sentinel.add());
+  }
+
+  private void assertSingleFileCommit(ClosableIterator<IndexedFile> changes, long version) {
+    assertSentinel(changes, version, DeltaSourceOffset.BASE_INDEX());
+    assertTrue(changes.hasNext(), "Expected the file added by the INSERT");
+    IndexedFile file = changes.next();
+    assertEquals(version, file.version());
+    assertEquals(0L, file.index());
+    assertNotNull(file.add());
+    assertSentinel(changes, version, DeltaSourceOffset.END_INDEX());
   }
 
   // ================================================================================================
@@ -929,7 +1568,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         assertThrows(
             UnsupportedOperationException.class,
             () -> {
-              ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> deltaChanges =
+              ClosableIterator<IndexedFile> deltaChanges =
                   deltaSource.getFileChanges(
                       fromVersion,
                       fromIndex,
@@ -986,8 +1625,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
             testDescription, dsv1SuccessfulCalls.get(), dsv2SuccessfulCalls.get()));
 
     // Verify both error messages reference the same CommitInfo operation name.
-    // We compare only the operation name (e.g. "MERGE", "DELETE") because the full
-    // operationParameters differ in key ordering and value quoting between V1 and V2.
+    // testGetFileChanges_changeCommitErrorMatchesDsv1 compares the full messages.
     String dsv1Op = extractOperationName(dsv1Exception.getMessage());
     String dsv2Op = extractOperationName(dsv2Exception.getMessage());
     assertEquals(
@@ -1122,10 +1760,10 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
     DeltaSource deltaSource = createDeltaSource(deltaLog, testTablePath, options);
     Option<DeltaSourceOffset> endOffset = Option.empty();
-    ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> deltaChanges =
+    ClosableIterator<IndexedFile> deltaChanges =
         deltaSource.getFileChanges(
             fromVersion, fromIndex, isInitialSnapshot, endOffset, /* verifyMetadataAction= */ true);
-    List<org.apache.spark.sql.delta.sources.IndexedFile> deltaFilesList = new ArrayList<>();
+    List<IndexedFile> deltaFilesList = new ArrayList<>();
     while (deltaChanges.hasNext()) {
       deltaFilesList.add(deltaChanges.next());
     }
@@ -1179,7 +1817,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         assertThrows(
             UnsupportedOperationException.class,
             () -> {
-              ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> deltaChanges =
+              ClosableIterator<IndexedFile> deltaChanges =
                   deltaSource.getFileChanges(
                       fromVersion,
                       fromIndex,
@@ -1567,7 +2205,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       }
 
       // Filter to get only actual data files (addFile != null)
-      long actualFileCount = kernelFilesList.stream().filter(f -> f.getAddFile() != null).count();
+      long actualFileCount = kernelFilesList.stream().filter(f -> f.add() != null).count();
 
       // Should be able to read 5 data files from versions 1-5
       assertEquals(
@@ -2104,7 +2742,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
 
     DeltaV2MicroBatchStream stream =
         new DeltaV2MicroBatchStream(
-            snapshotManager,
+            DeltaV2TableManagerCache$.MODULE$.forTable(
+                spark, testTablePath, Collections.emptyMap(), Option.empty()),
             snapshotManager.loadLatestSnapshot(),
             spark.sessionState().newHadoopConf(),
             spark,
@@ -2118,7 +2757,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
             new org.apache.spark.sql.sources.Filter[0],
             Map$.MODULE$.empty(),
             Option.empty(),
-            testTablePath + "/_checkpoint");
+            testTablePath + "/_checkpoint",
+            DeltaV2QueryContext$.MODULE$.empty());
 
     InputPartition[] partitions = stream.planInputPartitions(startOffset, planPartitionsEndOffset);
     PartitionReaderFactory readerFactory = stream.createReaderFactory();
@@ -2289,7 +2929,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
 
     DeltaV2MicroBatchStream stream =
         new DeltaV2MicroBatchStream(
-            snapshotManager,
+            DeltaV2TableManagerCache$.MODULE$.forTable(
+                spark, testTablePath, Collections.emptyMap(), Option.empty()),
             snapshotManager.loadLatestSnapshot(),
             spark.sessionState().newHadoopConf(),
             spark,
@@ -2303,7 +2944,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
             new org.apache.spark.sql.sources.Filter[0],
             Map$.MODULE$.empty(),
             Option.empty(),
-            testTablePath + "/_checkpoint");
+            testTablePath + "/_checkpoint",
+            DeltaV2QueryContext$.MODULE$.empty());
 
     InputPartition[] partitions = stream.planInputPartitions(startOffset, endOffset);
     PartitionReaderFactory readerFactory = stream.createReaderFactory();
@@ -2566,7 +3208,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         new PathBasedSnapshotManager(testTablePath, createKernelContext(new Configuration()));
     DeltaV2MicroBatchStream dsv2Stream =
         createTestStreamWithDefaults(snapshotManager, new Configuration(), emptyDeltaOptions());
-    Optional<Long> dsv2Result = dsv2Stream.getStartingVersion();
+    scala.Option<Object> dsv2Result = dsv2Stream.getStartingVersion();
 
     compareStartingVersionResults(dsv1Result, dsv2Result, Optional.empty(), "No options provided");
   }
@@ -2699,7 +3341,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
             snapshotManager,
             new Configuration(),
             createDeltaOptions("startingVersion", startingVersion));
-    Optional<Long> dsv2Result = dsv2Stream.getStartingVersion();
+    scala.Option<Object> dsv2Result = dsv2Stream.getStartingVersion();
 
     compareStartingVersionResults(
         dsv1Result,
@@ -2790,7 +3432,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
               snapshotManager,
               new Configuration(),
               createDeltaOptions("startingTimestamp", timestamp));
-      Optional<Long> dsv2Result = dsv2Stream.getStartingVersion();
+      scala.Option<Object> dsv2Result = dsv2Stream.getStartingVersion();
 
       compareStartingVersionResults(dsv1Result, dsv2Result, Optional.of(expectedVersion), message);
     }
@@ -2885,7 +3527,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
           assertThrows(
               DeltaIllegalStateException.class,
               () -> {
-                ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> deltaChanges =
+                ClosableIterator<IndexedFile> deltaChanges =
                     deltaSource.getFileChanges(
                         fromVersion,
                         fromIndex,
@@ -2979,14 +3621,14 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       // Test DSv1 DeltaSource
       DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
       DeltaSource deltaSource = createDeltaSource(deltaLog, testTablePath);
-      ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> deltaChanges =
+      ClosableIterator<IndexedFile> deltaChanges =
           deltaSource.getFileChanges(
               fromVersion,
               fromIndex,
               isInitialSnapshot,
               endOffset,
               /* verifyMetadataAction= */ true);
-      List<org.apache.spark.sql.delta.sources.IndexedFile> deltaFilesList = new ArrayList<>();
+      List<IndexedFile> deltaFilesList = new ArrayList<>();
       while (deltaChanges.hasNext()) {
         deltaFilesList.add(deltaChanges.next());
       }
@@ -3062,7 +3704,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
           assertThrows(
               DeltaUnsupportedOperationException.class,
               () -> {
-                ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> deltaChanges =
+                ClosableIterator<IndexedFile> deltaChanges =
                     deltaSource.getFileChanges(
                         fromVersion,
                         fromIndex,
@@ -3168,7 +3810,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
           assertThrows(
               DeltaUnsupportedOperationException.class,
               () -> {
-                ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> deltaChanges =
+                ClosableIterator<IndexedFile> deltaChanges =
                     deltaSource.getFileChanges(
                         fromVersion,
                         fromIndex,
@@ -3320,6 +3962,382 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   }
 
   /**
+   * Restart after a committed batch, with schema tracking off. The batch ended just before a
+   * metadata-only column rename, and nothing was committed after the rename. The next-offset
+   * computation checks only the offset's version, which already has the new name. Only the restart
+   * check in {@code initMetadataTrackingAndCheckSchemaOnRestart} sees the old name that the batch
+   * read, and it must raise the error that V1 raises in its recovery getBatch.
+   */
+  @Test
+  public void testSchemaEvolution_restartCheckSeesSchemaOfCommittedBatch(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_restart_check_committed_batch_" + System.nanoTime();
+    createSchemaEvolutionTestTable(testTablePath, testTableName);
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
+    long lastReadVersion = deltaLog.unsafeVolatileSnapshot().version();
+    // The committed batch read all files up to lastReadVersion, so it ended at the next version.
+    DeltaSourceOffset committedEndOffset =
+        new DeltaSourceOffset(
+            deltaLog.tableId(),
+            lastReadVersion + 1,
+            DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ false);
+    // A metadata-only rename at lastReadVersion + 1; then the query restarts.
+    spark.sql(String.format("ALTER table %s RENAME COLUMN id TO userId", testTableName));
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    // Without the restart check, the next-offset computation finds no file change and throws
+    // nothing.
+    DeltaStreamingNonAdditiveSchemaIncompatibleException e =
+        assertThrows(
+            DeltaStreamingNonAdditiveSchemaIncompatibleException.class,
+            () -> stream.latestOffset(committedEndOffset, ReadLimitConfig.noLimit().toReadLimit()));
+    // The error class depends on the schema-tracking config; both variants have this SQLSTATE.
+    assertTrue(
+        Arrays.asList(
+                "DELTA_STREAMING_INCOMPATIBLE_SCHEMA_CHANGE",
+                "DELTA_STREAMING_INCOMPATIBLE_SCHEMA_CHANGE_USE_SCHEMA_LOG")
+            .contains(e.getErrorClass()),
+        "Unexpected error class: " + e.getErrorClass());
+    assertEquals("42KD4", e.getSqlState());
+    // The error carries the schema of the committed batch (old name) and the schema at restart
+    // (new name).
+    List<String> committedBatchColumns = Arrays.asList(e.readSchema().fieldNames());
+    assertTrue(committedBatchColumns.contains("id") && !committedBatchColumns.contains("userId"));
+    assertTrue(Arrays.asList(e.incompatibleSchema().fieldNames()).contains("userId"));
+  }
+
+  /** Both tracking-log write paths load the latest table id before writing an entry. */
+  @ParameterizedTest(name = "atBarrier={0}, failLookup={1}")
+  @CsvSource({"true, false", "false, false", "true, true", "false, true"})
+  void schemaLogEntryNamesTheLatestTableId(
+      boolean atBarrier, boolean failLookup, @TempDir File tempDir) throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "schema_log_table_id_" + System.nanoTime();
+    createEmptyTestTable(tablePath, tableName);
+    withSQLConf(
+        DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT().key(),
+        "0",
+        () -> {
+          PathBasedSnapshotManager manager =
+              new PathBasedSnapshotManager(
+                  tablePath, createKernelContext(spark.sessionState().newHadoopConf()));
+          Snapshot initial = manager.loadLatestSnapshot();
+          String checkpoint = initial.dataPath() + "/_checkpoint";
+          DeltaSourceMetadataTrackingLog log =
+              createTrackingLog(
+                  manager,
+                  new File(tempDir, "schema_tracking").getAbsolutePath(),
+                  checkpoint,
+                  Collections.emptyMap());
+          PersistedMetadata seed =
+              log.writeNewMetadata(
+                  PersistedMetadata.apply(
+                      initial.metadata().id(),
+                      initial.version(),
+                      initial.metadata(),
+                      initial.protocol(),
+                      checkpoint),
+                  false);
+          DeltaV2TableManager tableManager =
+              spy(
+                  DeltaV2TableManagerCache$.MODULE$.forTable(
+                      spark, tablePath, Collections.emptyMap(), Option.empty()));
+          DeltaV2MicroBatchStream stream =
+              createTestStream(tableManager, initial, Option.apply(log));
+          try {
+            spark.sql("ALTER TABLE " + tableName + " ADD COLUMNS (age INT)");
+            Metadata changed = stream.streamingBackend().getSnapshotAt(1L).metadata();
+            String replacementId = UUID.randomUUID().toString();
+            // Replace the table id at v2 after the stream has pinned v0 for reading.
+            Files.writeString(
+                new File(tempDir, "_delta_log/00000000000000000002.json").toPath(),
+                changed.json().replace(changed.id(), replacementId) + "\n");
+
+            long barrier = DeltaSourceOffset.METADATA_CHANGE_INDEX();
+            DeltaSourceOffset offset = DeltaSourceOffset.apply(changed.id(), 1L, barrier, false);
+            Executable writeEntry =
+                () -> {
+                  if (atBarrier) {
+                    stream.commit(offset);
+                  } else {
+                    stream.getSnapshotAt(2L);
+                  }
+                };
+            if (failLookup) {
+              IllegalStateException failure =
+                  new IllegalStateException("latest snapshot unavailable");
+              doThrow(failure).when(tableManager).loadLatestSnapshot(any(), eq(false));
+              assertSame(failure, assertThrows(IllegalStateException.class, writeEntry));
+              assertEquals(0L, log.getCurrentTrackedSeqNum());
+              assertEquals(seed, log.getLatestMetadata().get());
+            } else {
+              DeltaRuntimeException error = assertThrows(DeltaRuntimeException.class, writeEntry);
+              // The config parameter lists table properties in map iteration order.
+              Set<String> expectedProperties =
+                  ScalaUtils.toJavaMap(changed.configuration()).entrySet().stream()
+                      .map(entry -> entry.getKey() + ":" + entry.getValue())
+                      .collect(Collectors.toSet());
+              String config = error.getMessageParameters().getOrDefault("config", "");
+              assertEquals(
+                  expectedProperties, config.isEmpty() ? Set.of() : Set.of(config.split(", ")));
+              checkError(
+                  error,
+                  "DELTA_STREAMING_METADATA_EVOLUTION",
+                  "22000",
+                  Map.of(
+                      "schema", changed.schema().treeString(),
+                      "config", config,
+                      "protocol", initial.protocol().simpleString()));
+              assertEquals(replacementId, log.getCurrentTrackedMetadata().get().tableId());
+            }
+          } finally {
+            stream.stop();
+          }
+        });
+  }
+
+  @ParameterizedTest(name = "plannedEndVersion={0}")
+  @ValueSource(booleans = {false, true})
+  void logInitializationTranslatesAMissingStartSnapshotFile(
+      boolean plannedEndVersion, @TempDir File tempDir) {
+    String tablePath = tempDir.getAbsolutePath();
+    createEmptyTestTable(tablePath, "missing_start_snapshot_" + System.nanoTime());
+    // Inject a raw file error at the backend boundary, after the stream captures its snapshot.
+    DeltaV2TableManager manager =
+        spy(
+            DeltaV2TableManagerCache$.MODULE$.forTable(
+                spark, tablePath, Collections.emptyMap(), Option.empty()));
+    Snapshot snapshot = manager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
+    DeltaV2MicroBatchStream stream = createTestStream(manager, snapshot);
+    FileNotFoundException missing = new FileNotFoundException("missing commit file");
+    doAnswer(
+            invocation -> {
+              throw missing;
+            })
+        .when(manager)
+        .loadSnapshotAt(eq(0L), any());
+    try {
+      Option<Object> endVersion = plannedEndVersion ? Option.apply(0L) : Option.empty();
+      DeltaFileNotFoundException error =
+          assertThrows(
+              DeltaFileNotFoundException.class,
+              () -> stream.initializeMetadataTrackingAndExitStream(0L, endVersion, false));
+      checkError(error, "DELTA_LOG_FILE_NOT_FOUND_FOR_STREAMING_SOURCE", "42K03", Map.of());
+      assertSame(missing, error.getCause());
+    } finally {
+      stream.stop();
+    }
+  }
+
+  private static void checkError(
+      SparkThrowable error, String condition, String sqlState, Map<String, String> parameters) {
+    assertEquals(condition, error.getCondition());
+    assertEquals(sqlState, error.getSqlState());
+    assertEquals(parameters, error.getMessageParameters());
+  }
+
+  /**
+   * Like V1: when the start snapshot of a column mapping table does not load, latestOffset fails
+   * with DELTA_STREAMING_CHECK_COLUMN_MAPPING_NO_SNAPSHOT from the stream-start schema check,
+   * caused by the load failure. A non-fatal Error, such as an AssertionError, is a load failure
+   * too.
+   */
+  @ParameterizedTest(name = "loadFailureIsAnError={0}")
+  @CsvSource({"false", "true"})
+  void streamStartCheckFailsWhenTheColumnMappingStartSnapshotDoesNotLoad(
+      boolean loadFailureIsAnError, @TempDir File tempDir) {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "stream_start_check_cm_" + System.nanoTime();
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (id INT, name STRING) USING delta LOCATION '%s' "
+                + "TBLPROPERTIES ('delta.columnMapping.mode' = 'name')",
+            tableName, tablePath));
+    insertTwoCommits(tableName);
+    DeltaV2TableManager tableManager = spyTableManager(tablePath);
+    DeltaV2MicroBatchStream stream = createStreamOnLatestSnapshot(tableManager);
+    try {
+      Throwable loadFailure =
+          loadFailureIsAnError
+              ? new AssertionError("injected snapshot load failure")
+              : new IllegalStateException("injected snapshot load failure");
+      doThrow(loadFailure).when(tableManager).loadSnapshotAt(anyLong(), any());
+
+      DeltaAnalysisException error =
+          assertThrows(
+              DeltaAnalysisException.class,
+              () -> stream.latestOffset(offsetAtVersion(tablePath, 1L), ReadLimit.allAvailable()));
+      String unsafeColumnMappingRead =
+          DeltaSQLConf.DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES()
+              .key();
+      checkError(
+          error,
+          "DELTA_STREAMING_CHECK_COLUMN_MAPPING_NO_SNAPSHOT",
+          "KD002",
+          Map.of("config", unsafeColumnMappingRead));
+      assertSame(loadFailure, error.getCause());
+    } finally {
+      stream.stop();
+    }
+  }
+
+  /**
+   * Like V1: the stream-start schema check in latestOffset loads the start snapshot only when one
+   * of its checks needs it. With the unsafe column mapping read and the unsafe stream-start read
+   * on, and type widening off, no check runs. Control: with the defaults, the same call loads it.
+   */
+  @Test
+  void streamStartCheckDoesNotLoadTheStartSnapshotWhenNoCheckRuns(@TempDir File tempDir)
+      throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "stream_start_check_lazy_" + System.nanoTime();
+    createEmptyTestTable(tablePath, tableName);
+    insertTwoCommits(tableName);
+    String unsafeColumnMappingRead =
+        DeltaSQLConf.DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES()
+            .key();
+    String unsafeStreamStartRead =
+        DeltaSQLConf
+            .DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_SCHEMA_CHANGES_DURING_STREAM_START()
+            .key();
+    String typeWidening = DeltaSQLConf.DELTA_ALLOW_TYPE_WIDENING_STREAMING_SOURCE().key();
+    withSQLConf(
+        unsafeColumnMappingRead,
+        "true",
+        () ->
+            withSQLConf(
+                unsafeStreamStartRead,
+                "true",
+                () ->
+                    withSQLConf(
+                        typeWidening,
+                        "false",
+                        () -> assertStartSnapshotLoads(tablePath, /* expectedLoads= */ never()))));
+    assertStartSnapshotLoads(tablePath, /* expectedLoads= */ atLeastOnce());
+  }
+
+  /**
+   * Like V1: with the unsafe column mapping read and the unsafe stream-start read on, the type
+   * widening check still needs the start snapshot, so latestOffset loads it on a table with type
+   * widening.
+   */
+  @Test
+  void streamStartCheckLoadsTheStartSnapshotForTypeWidening(@TempDir File tempDir)
+      throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "stream_start_check_type_widening_" + System.nanoTime();
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (id INT, name STRING) USING delta LOCATION '%s' "
+                + "TBLPROPERTIES ('delta.enableTypeWidening' = 'true')",
+            tableName, tablePath));
+    insertTwoCommits(tableName);
+    String unsafeColumnMappingRead =
+        DeltaSQLConf.DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES()
+            .key();
+    String unsafeStreamStartRead =
+        DeltaSQLConf
+            .DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_SCHEMA_CHANGES_DURING_STREAM_START()
+            .key();
+    String typeWidening = DeltaSQLConf.DELTA_ALLOW_TYPE_WIDENING_STREAMING_SOURCE().key();
+    withSQLConf(
+        unsafeColumnMappingRead,
+        "true",
+        () ->
+            withSQLConf(
+                unsafeStreamStartRead,
+                "true",
+                () ->
+                    withSQLConf(
+                        typeWidening,
+                        "true",
+                        () ->
+                            assertStartSnapshotLoads(
+                                tablePath, /* expectedLoads= */ atLeastOnce()))));
+  }
+
+  /**
+   * Runs latestOffset from version 1 on a new stream over the table at {@code tablePath} and checks
+   * how often the stream loads a snapshot. On this path only the stream-start check loads one.
+   */
+  private void assertStartSnapshotLoads(String tablePath, VerificationMode expectedLoads) {
+    DeltaV2TableManager tableManager = spyTableManager(tablePath);
+    DeltaV2MicroBatchStream stream = createStreamOnLatestSnapshot(tableManager);
+    try {
+      clearInvocations(tableManager);
+      stream.latestOffset(offsetAtVersion(tablePath, 1L), ReadLimit.allAvailable());
+      verify(tableManager, expectedLoads).loadSnapshotAt(anyLong(), any());
+    } finally {
+      stream.stop();
+    }
+  }
+
+  /**
+   * Like V1: the stream-start schema check in latestOffset catches only non-fatal errors of the
+   * start snapshot load, so a raw InterruptedException (a query stop) is not swallowed.
+   */
+  @Test
+  void streamStartCheckRethrowsAnInterruptedStartSnapshotLoad(@TempDir File tempDir) {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "stream_start_check_interrupt_" + System.nanoTime();
+    createEmptyTestTable(tablePath, tableName);
+    insertTwoCommits(tableName);
+    DeltaV2TableManager tableManager = spyTableManager(tablePath);
+    DeltaV2MicroBatchStream stream = createStreamOnLatestSnapshot(tableManager);
+    try {
+      InterruptedException interrupt = new InterruptedException("injected interrupt");
+      // Version 0: the restart hook checks from the version before the offset at version 1.
+      doAnswer(
+              invocation -> {
+                throw interrupt;
+              })
+          .when(tableManager)
+          .loadSnapshotAt(eq(0L), any());
+
+      InterruptedException error =
+          assertThrows(
+              InterruptedException.class,
+              () -> stream.latestOffset(offsetAtVersion(tablePath, 1L), ReadLimit.allAvailable()));
+      assertSame(interrupt, error);
+    } finally {
+      stream.stop();
+    }
+  }
+
+  /** Adds versions 1 and 2 to {@code tableName}, so latestOffset from version 1 finds files. */
+  private void insertTwoCommits(String tableName) {
+    spark.sql(String.format("INSERT INTO %s VALUES (1, 'a')", tableName));
+    spark.sql(String.format("INSERT INTO %s VALUES (2, 'b')", tableName));
+  }
+
+  /** The offset at the start of {@code version} of the table at {@code tablePath}. */
+  private DeltaSourceOffset offsetAtVersion(String tablePath, long version) {
+    String tableId = DeltaLog.forTable(spark, new Path(tablePath)).tableId();
+    boolean isInitialSnapshot = false;
+    return new DeltaSourceOffset(
+        tableId, version, DeltaSourceOffset.BASE_INDEX(), isInitialSnapshot);
+  }
+
+  /** A spy of the table manager of the table at {@code tablePath}, so a test can stub its loads. */
+  private DeltaV2TableManager spyTableManager(String tablePath) {
+    return spy(
+        DeltaV2TableManagerCache$.MODULE$.forTable(
+            spark, tablePath, Collections.emptyMap(), Option.empty()));
+  }
+
+  /** A stream on the latest snapshot that reads the table through {@code tableManager}. */
+  private DeltaV2MicroBatchStream createStreamOnLatestSnapshot(DeltaV2TableManager tableManager) {
+    return createTestStream(
+        tableManager, tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false));
+  }
+
+  /**
    * Forward counterpart: schema change is applied AFTER stream construction, so the source's
    * snapshot-at-init is pre-change. Only one restart is needed:
    *
@@ -3403,6 +4421,20 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       assertEquals(
           preChangeRowCount, countRowsBetweenOffsets(streamPreChange, startOffset, barrierOffset));
 
+      // Insert the post-change row now: a source that reads past POST_METADATA_CHANGE_INDEX while
+      // it still has the pre-change schema would then return an offset that includes the row.
+      insertPostChangeRow.setup(testTableName, tempDir);
+      Offset preChangePostBarrierOffset =
+          streamPreChange.latestOffset(barrierOffset, ReadLimit.allAvailable());
+      DeltaSourceOffset preChangePostBarrierDelta = (DeltaSourceOffset) preChangePostBarrierOffset;
+      assertEquals(schemaChangeVersion, preChangePostBarrierDelta.reservoirVersion());
+      assertEquals(
+          DeltaSourceOffset.POST_METADATA_CHANGE_INDEX(), preChangePostBarrierDelta.index());
+      assertEquals(
+          preChangePostBarrierOffset,
+          streamPreChange.latestOffset(preChangePostBarrierOffset, ReadLimit.allAvailable()),
+          "The pre-change source must stay at POST_METADATA_CHANGE_INDEX");
+
       DeltaRuntimeException barrierEx =
           assertThrows(DeltaRuntimeException.class, () -> streamPreChange.commit(barrierOffset));
       assertMetadataEvolutionException(barrierEx, "on barrier commit (forward)");
@@ -3436,10 +4468,9 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       assertEquals(schemaChangeVersion, afterPostBarrierCommit.deltaCommitVersion());
       assertPostChangeSchema.accept(afterPostBarrierCommit.dataSchema());
 
-      // Insert a row shaped to the post-change schema and read it through the evolved stream.
+      // Read the row inserted above (shaped to the post-change schema) through the evolved stream.
       // Asserting a column value (not just the row count) verifies the projection actually honors
       // the evolved schema — a stale-schema read would also produce 1 row.
-      insertPostChangeRow.setup(testTableName, tempDir);
       Offset postInsertOffset =
           streamPostChange.latestOffset(postBarrierOffset, ReadLimit.allAvailable());
       List<InternalRow> postInsertRows =
@@ -3660,7 +4691,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
             IllegalArgumentException.class,
             () -> stream.latestOffset(startOffset, ReadLimit.allAvailable()));
     assertTrue(
-        ex.getMessage().contains("schema tracking log cannot tolerate missing commit files"),
+        ex.getMessage().contains("cannot tolerate missing commit files"),
         "Unexpected message: " + ex.getMessage());
   }
 
@@ -3977,14 +5008,14 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     // DSv1
     DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
     DeltaSource deltaSource = createDeltaSource(deltaLog, testTablePath, options);
-    ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> dsv1Changes =
+    ClosableIterator<IndexedFile> dsv1Changes =
         deltaSource.getFileChanges(
             fromVersion,
             fromIndex,
             /* isInitialSnapshot= */ false,
             Option.empty(),
             /* verifyMetadataAction= */ true);
-    List<org.apache.spark.sql.delta.sources.IndexedFile> dsv1Files = new ArrayList<>();
+    List<IndexedFile> dsv1Files = new ArrayList<>();
     while (dsv1Changes.hasNext()) {
       dsv1Files.add(dsv1Changes.next());
     }
@@ -4034,7 +5065,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         assertThrows(
             DeltaIllegalStateException.class,
             () -> {
-              ClosableIterator<org.apache.spark.sql.delta.sources.IndexedFile> iter =
+              ClosableIterator<IndexedFile> iter =
                   deltaSource.getFileChanges(
                       fromVersion,
                       fromIndex,
@@ -4076,13 +5107,9 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     assertEquals(3L, dsv2Exception.getEarliestAvailableVersion().get().longValue());
   }
 
-  /**
-   * failOnDataLoss=false in v2 only handles missing start commits. Mid-log gaps (e.g., a deleted
-   * file in the middle) still throw regardless of failOnDataLoss.
-   */
+  /** failOnDataLoss=false skips missing commits in the middle of the log. */
   @Test
-  public void testFailOnDataLoss_false_midLogGapStillThrows(@TempDir File tempDir)
-      throws Exception {
+  public void testFailOnDataLoss_false_midLogGapIsSkipped(@TempDir File tempDir) throws Exception {
     String testTablePath = tempDir.getAbsolutePath();
     String testTableName = "test_fdl_mid_gap_" + System.nanoTime();
     createEmptyTestTable(testTablePath, testTableName);
@@ -4096,9 +5123,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     DeltaLog.forTable(spark, new Path(testTablePath)).checkpoint();
     Path logPath = new Path(testTablePath, "_delta_log");
     File midFile = new File(new Path(logPath, String.format("%020d.json", 3)).toUri().getPath());
-    if (midFile.exists()) {
-      midFile.delete();
-    }
+    assertTrue(midFile.delete());
 
     Configuration hadoopConf = spark.sessionState().newHadoopConf();
     PathBasedSnapshotManager snapshotManager =
@@ -4107,27 +5132,24 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     DeltaV2MicroBatchStream stream =
         createTestStreamWithDefaults(snapshotManager, hadoopConf, options);
 
-    // Reading from version 1 (which exists) should throw InvalidTableException because
-    // version 3 is missing in the middle — non-contiguous versions are not a log-retention
-    // scenario and are never ignored.
-    io.delta.kernel.exceptions.InvalidTableException midGapException =
-        assertThrows(
-            io.delta.kernel.exceptions.InvalidTableException.class,
-            () -> {
-              try (ClosableIterator<IndexedFile> changes =
-                  stream.getFileChanges(
-                      /* fromVersion= */ 1L,
-                      /* fromIndex= */ DeltaSourceOffset.BASE_INDEX(),
-                      /* isInitialSnapshot= */ false,
-                      /* endOffset= */ Optional.empty())) {
-                while (changes.hasNext()) {
-                  changes.next();
-                }
-              }
-            });
-    assertTrue(
-        midGapException.getMessage().contains("versions are not contiguous"),
-        "Unexpected message: " + midGapException.getMessage());
+    List<Long> versions = new ArrayList<>();
+    try (ClosableIterator<IndexedFile> changes =
+        stream.getFileChanges(
+            /* fromVersion= */ 1L,
+            /* fromIndex= */ DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ false,
+            /* endOffset= */ Optional.empty())) {
+      while (changes.hasNext()) {
+        IndexedFile file = changes.next();
+        if (file.hasFileAction()) {
+          versions.add(file.version());
+        }
+      }
+    } finally {
+      stream.stop();
+    }
+    assertEquals(
+        List.of(1L, 2L, 4L, 5L), versions.stream().distinct().collect(Collectors.toList()));
   }
 
   // ================================================================================================
@@ -4265,17 +5287,10 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   }
 
   /** Helper method to format a DSv1 IndexedFile for debugging. */
-  private String formatIndexedFile(org.apache.spark.sql.delta.sources.IndexedFile file) {
+  private String formatIndexedFile(IndexedFile file) {
     return String.format(
         "IndexedFile(version=%d, index=%d, hasAdd=%b)",
         file.version(), file.index(), file.add() != null);
-  }
-
-  /** Helper method to format a DSv2 IndexedFile for debugging. */
-  private String formatKernelIndexedFile(IndexedFile file) {
-    return String.format(
-        "IndexedFile(version=%d, index=%d, hasAdd=%b)",
-        file.getVersion(), file.getIndex(), file.getAddFile() != null);
   }
 
   private List<Offset> advanceOffsetSequenceDsv1(
@@ -4357,7 +5372,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
                 .filter(field -> !partitionColNames.contains(field.name()))
                 .toArray(StructField[]::new));
     return new DeltaV2MicroBatchStream(
-        snapshotManager,
+        DeltaV2TableManagerCache$.MODULE$.forTable(
+            spark, tablePath, Collections.emptyMap(), Option.empty()),
         snapshot,
         hadoopConf,
         spark,
@@ -4370,7 +5386,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         /* dataFilters= */ new org.apache.spark.sql.sources.Filter[0],
         /* scalaOptions= */ scala.collection.immutable.Map$.MODULE$.empty(),
         /* metadataTrackingLog= */ Option.empty(),
-        /* metadataPath= */ tablePath + "/_checkpoint");
+        /* metadataPath= */ tablePath + "/_checkpoint",
+        DeltaV2QueryContext$.MODULE$.empty());
   }
 
   private DeltaV2MicroBatchStream createSchemaTrackingTestStream(
@@ -4383,7 +5400,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       String metadataPath) {
     Snapshot snapshot = snapshotManager.loadLatestSnapshot();
     return new DeltaV2MicroBatchStream(
-        snapshotManager,
+        DeltaV2TableManagerCache$.MODULE$.forTable(
+            spark, tablePath, Collections.emptyMap(), Option.empty()),
         snapshot,
         hadoopConf,
         spark,
@@ -4397,7 +5415,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         /* dataFilters= */ new org.apache.spark.sql.sources.Filter[0],
         /* scalaOptions= */ scala.collection.immutable.Map$.MODULE$.empty(),
         metadataTrackingLog,
-        metadataPath);
+        metadataPath,
+        DeltaV2QueryContext$.MODULE$.empty());
   }
 
   private DeltaSourceMetadataTrackingLog createTrackingLog(
@@ -4583,7 +5602,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
             snapshotManager,
             new Configuration(),
             createDeltaOptions("startingVersion", startingVersion));
-    Optional<Long> dsv2Result = dsv2Stream.getStartingVersion();
+    scala.Option<Object> dsv2Result = dsv2Stream.getStartingVersion();
 
     compareStartingVersionResults(dsv1Result, dsv2Result, expectedVersion, testDescription);
   }
@@ -4591,25 +5610,17 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   /** Helper method to compare getStartingVersion results from DSv1 and DSv2. */
   private void compareStartingVersionResults(
       scala.Option<Object> dsv1Result,
-      Optional<Long> dsv2Result,
+      scala.Option<Object> dsv2Result,
       Optional<Long> expectedVersion,
       String testDescription) {
-
-    Optional<Long> dsv1Optional;
-    if (dsv1Result.isEmpty()) {
-      dsv1Optional = Optional.empty();
-    } else {
-      dsv1Optional = Optional.of((Long) dsv1Result.get());
-    }
-
     assertEquals(
-        dsv1Optional,
+        dsv1Result,
         dsv2Result,
         String.format("DSv1 and DSv2 getStartingVersion should match for %s", testDescription));
 
     assertEquals(
         expectedVersion,
-        dsv2Result,
+        ScalaUtils.toJavaOptional(dsv2Result).map(Long.class::cast),
         String.format("DSv2 getStartingVersion should match for %s", testDescription));
   }
 
@@ -4846,8 +5857,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
 
       // Only END sentinel — no data files, BEGIN filtered by boundary check.
       assertEquals(1, files.size());
-      assertEquals(DeltaSourceOffset.END_INDEX(), files.get(0).getIndex());
-      assertNull(files.get(0).getAddFile());
+      assertEquals(DeltaSourceOffset.END_INDEX(), files.get(0).index());
+      assertNull(files.get(0).add());
 
       assertTrue(files.stream().noneMatch(IndexedFile::hasFileAction));
     } finally {

@@ -15,13 +15,12 @@
  */
 package org.apache.spark.sql.delta.v2.snapshot.unitycatalog
 
-import java.util.Optional
-
 import scala.jdk.CollectionConverters._
 
 import io.delta.kernel.exceptions.{KernelException, VersionToLoadAfterLatestCommitException}
 import io.delta.kernel.unitycatalog.{InMemoryUCClient, UCCatalogManagedClient, UCCatalogManagedTestUtils, UCTableIdentifier}
 import org.apache.spark.sql.delta.v2.exception.VersionNotFoundException
+import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager.GetTableChangesParam
 import org.apache.spark.sql.delta.v2.kernel.KernelContext
 import io.delta.storage.commit.uccommitcoordinator.InvalidTargetTableException
 
@@ -43,7 +42,8 @@ class UCManagedTableSnapshotManagerSuite
   private val testUcToken = "test-token"
   private val testUcAuthConfig = Map("token" -> testUcToken).asJava
 
-  private def kernelContext = new KernelContext(Map.empty, LogStore(spark))
+  private def kernelContext =
+    new KernelContext(Map.empty, LogStore(spark))
 
   private def createManager(
       ucClient: InMemoryUCClient,
@@ -52,6 +52,49 @@ class UCManagedTableSnapshotManagerSuite
     val tableInfo =
       new UCTableInfo(testUcTableId, tablePath, testTableIdentifier, testUcUri, testUcAuthConfig)
     new UCManagedTableSnapshotManager(client, tableInfo, kernelContext)
+  }
+
+  // Delta Spark creates catalog-managed tables with vacuumProtocolCheck; the shared test table
+  // predates that, so this runs `testFx` on a copy whose protocol lists it, with UC ratifying the
+  // copy's staged commits.
+  private def withUCClientAndTestTableWithVacuumProtocolCheck(
+      testFx: (InMemoryUCClientWithMetrics, String, Long) => Unit): Unit = {
+    val tempDir = java.nio.file.Files.createTempDirectory("uc-test-table").toFile
+    try {
+      org.apache.commons.io.FileUtils.copyDirectory(
+        new java.io.File(getTestResourceFilePath("catalog-owned-preview")), tempDir)
+      val v0 = new java.io.File(tempDir, "_delta_log/00000000000000000000.json").toPath
+      val log = new String(java.nio.file.Files.readAllBytes(v0), "UTF-8")
+      val withVacuumProtocolCheck =
+        log.replace("\"catalogManaged\"", "\"catalogManaged\",\"vacuumProtocolCheck\"")
+      assert(withVacuumProtocolCheck != log)
+      java.nio.file.Files.write(v0, withVacuumProtocolCheck.getBytes("UTF-8"))
+
+      val ucClient = new InMemoryUCClientWithMetrics("ucMetastoreId")
+      val fs = org.apache.hadoop.fs.FileSystem.get(new org.apache.hadoop.conf.Configuration())
+      val stagedCommits =
+        new java.io.File(tempDir, "_delta_log/_staged_commits").listFiles().sortBy(_.getName)
+      stagedCommits.foreach { file =>
+        val status = fs.getFileStatus(new org.apache.hadoop.fs.Path(file.getCanonicalPath))
+        val version = file.getName.takeWhile(_ != '.').toLong
+        ucClient.commit(
+          testUcTableId,
+          tempDir.toURI,
+          new io.delta.storage.commit.TableIdentifier("cat", "sch", "tbl"),
+          java.util.Optional.of(new io.delta.storage.commit.Commit(
+            version, status, status.getModificationTime)),
+          java.util.Optional.empty(),
+          java.util.Optional.empty(),
+          java.util.Optional.empty(),
+          java.util.Optional.empty(),
+          java.util.Optional.empty(),
+          java.util.Collections.emptyList(),
+          java.util.Optional.empty())
+      }
+      testFx(ucClient, tempDir.getCanonicalPath, stagedCommits.length.toLong)
+    } finally {
+      org.apache.commons.io.FileUtils.deleteDirectory(tempDir)
+    }
   }
 
   // ==================== Constructor ====================
@@ -86,7 +129,7 @@ class UCManagedTableSnapshotManagerSuite
   // ==================== loadLatestSnapshot ====================
 
   test("loadLatestSnapshot: returns snapshot at max ratified version") {
-    withUCClientAndTestTable { (ucClient, tablePath, maxRatifiedVersion) =>
+    withUCClientAndTestTableWithVacuumProtocolCheck { (ucClient, tablePath, maxRatifiedVersion) =>
       val manager = createManager(ucClient, tablePath)
 
       val snapshot = manager.loadLatestSnapshot()
@@ -117,7 +160,7 @@ class UCManagedTableSnapshotManagerSuite
   // ==================== loadSnapshotAt ====================
 
   test("loadSnapshotAt: valid versions including v0 succeed, invalid versions throw") {
-    withUCClientAndTestTable { (ucClient, tablePath, maxRatifiedVersion) =>
+    withUCClientAndTestTableWithVacuumProtocolCheck { (ucClient, tablePath, maxRatifiedVersion) =>
       val manager = createManager(ucClient, tablePath)
 
       assert(manager.loadSnapshotAt(0L).version == 0L)
@@ -278,28 +321,28 @@ class UCManagedTableSnapshotManagerSuite
       val manager = createManager(ucClient, tablePath)
 
       // Valid ranges including v0 and latest boundaries
-      val fullRange = manager.getTableChanges(defaultEngine, 0L, Optional.of(maxRatifiedVersion))
+      val fullRange = manager.getTableChanges(
+        defaultEngine, GetTableChangesParam(0L, Some(maxRatifiedVersion)))
       assert(fullRange.getStartVersion == 0L)
       assert(fullRange.getEndVersion == maxRatifiedVersion)
       assert(ucClient.getLastGetCommitsTableIdentifier.getNamespace.toSeq == Seq("cat", "sch"))
       assert(ucClient.getLastGetCommitsTableIdentifier.getName == "tbl")
 
-      val toLatest = manager.getTableChanges(defaultEngine, 1L, Optional.empty())
+      val toLatest = manager.getTableChanges(defaultEngine, GetTableChangesParam(1L, None))
       assert(toLatest.getStartVersion == 1L)
       assert(toLatest.getEndVersion == maxRatifiedVersion)
 
-      val single = manager.getTableChanges(defaultEngine, 1L, Optional.of(1L))
+      val single = manager.getTableChanges(defaultEngine, GetTableChangesParam(1L, Some(1L)))
       assert(single.getStartVersion == 1L)
       assert(single.getEndVersion == 1L)
 
-      val first = manager.getTableChanges(defaultEngine, 0L, Optional.of(0L))
+      val first = manager.getTableChanges(defaultEngine, GetTableChangesParam(0L, Some(0L)))
       assert(first.getStartVersion == 0L)
       assert(first.getEndVersion == 0L)
 
       val last = manager.getTableChanges(
         defaultEngine,
-        maxRatifiedVersion,
-        Optional.of(maxRatifiedVersion))
+        GetTableChangesParam(maxRatifiedVersion, Some(maxRatifiedVersion)))
       assert(last.getStartVersion == maxRatifiedVersion)
       assert(last.getEndVersion == maxRatifiedVersion)
 
@@ -307,8 +350,7 @@ class UCManagedTableSnapshotManagerSuite
       intercept[IllegalArgumentException] {
         manager.getTableChanges(
           defaultEngine,
-          maxRatifiedVersion,
-          Optional.of(maxRatifiedVersion - 1))
+          GetTableChangesParam(maxRatifiedVersion, Some(maxRatifiedVersion - 1)))
       }
     }
   }
@@ -319,10 +361,10 @@ class UCManagedTableSnapshotManagerSuite
 
       Seq(maxRatifiedVersion + 1, maxRatifiedVersion + 5).foreach { version =>
         intercept[VersionToLoadAfterLatestCommitException] {
-          manager.getTableChanges(defaultEngine, version, Optional.empty())
+          manager.getTableChanges(defaultEngine, GetTableChangesParam(version, None))
         }
         intercept[VersionToLoadAfterLatestCommitException] {
-          manager.getTableChanges(defaultEngine, 0L, Optional.of(version))
+          manager.getTableChanges(defaultEngine, GetTableChangesParam(0L, Some(version)))
         }
       }
     }
@@ -351,7 +393,7 @@ class UCManagedTableSnapshotManagerSuite
     assert(ex3.getCause.isInstanceOf[InvalidTargetTableException])
 
     val ex4 = intercept[RuntimeException] {
-      manager.getTableChanges(defaultEngine, 0L, Optional.empty())
+      manager.getTableChanges(defaultEngine, GetTableChangesParam(0L, None))
     }
     assert(ex4.getCause.isInstanceOf[InvalidTargetTableException])
   }

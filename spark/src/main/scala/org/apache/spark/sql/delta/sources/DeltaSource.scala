@@ -17,10 +17,8 @@
 package org.apache.spark.sql.delta.sources
 
 // scalastyle:off import.ordering.noEmptyLine
-import java.io.FileNotFoundException
 import java.sql.Timestamp
 
-import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 import scala.util.matching.Regex
 
@@ -112,13 +110,13 @@ private[delta] case class IndexedFile(
 trait DeltaSourceBase extends Source
     with SupportsAdmissionControl
     with SupportsTriggerAvailableNow
-    with DeltaLogging { self: DeltaSource =>
+    with DeltaSourceOffsetLogic { self: DeltaSource =>
 
   /**
    * Configuration options for handling schema changes behavior. Controls unsafe operations like
    * column mapping changes, partition column changes, nullability changes, and type widening.
    */
-  protected lazy val schemaReadOptions: DeltaStreamUtils.SchemaReadOptions = {
+  override protected lazy val schemaReadOptions: DeltaStreamUtils.SchemaReadOptions = {
     val schemaReadOptions = DeltaStreamUtils.SchemaReadOptions.fromSparkSession(
       spark = spark,
       isStreamingFromColumnMappingTable =
@@ -132,92 +130,18 @@ trait DeltaSourceBase extends Source
   }
 
   /**
-   * The persisted schema from the schema log that must be used to read data files in this Delta
-   * streaming source.
-   */
-  protected val persistedMetadataAtSourceInit: Option[PersistedMetadata] =
-    metadataTrackingLog.flatMap(_.getCurrentTrackedMetadata)
-
-  /**
    * The read schema for this source during initialization, taking in account of SchemaLog.
    */
   protected val readSchemaAtSourceInit: StructType = readSnapshotDescriptor.metadata.schema
 
-  protected val readProtocolAtSourceInit: Protocol = readSnapshotDescriptor.protocol
-
-  /**
-   * Create a snapshot descriptor, customizing its metadata using metadata tracking if necessary
-   */
-  protected lazy val readSnapshotDescriptor: SnapshotDescriptor =
-    persistedMetadataAtSourceInit
-      .map(DeltaSourceMetadataEvolutionSupport.buildReadSnapshotDescriptor(
-        snapshotAtSourceInit, _))
-      .getOrElse(snapshotAtSourceInit)
-
-  /**
-   * A global flag to mark whether we have done a per-stream start check for column mapping
-   * schema changes (rename / drop).
-   */
-  @volatile protected var hasCheckedReadIncompatibleSchemaChangesOnStreamStart: Boolean = false
-
-  override val schema: StructType = {
-    val readSchemaWithCdc = if (options.readChangeFeed) {
-      CDCReader.cdcReadSchema(readSchemaAtSourceInit)
-    } else {
-      readSchemaAtSourceInit
-    }
-    DeltaTableUtils.removeInternalDeltaMetadata(
-      spark, DeltaTableUtils.removeInternalWriterMetadata(spark, readSchemaWithCdc))
-  }
+  override val schema: StructType =
+    DeltaSource.sourceSchema(spark, options, readSchemaAtSourceInit)
 
   // A dummy empty dataframe that can be returned at various point during streaming
   protected val emptyDataFrame: DataFrame =
     DataFrameUtils.ofRows(spark, LocalRelation(schema).copy(isStreaming = true))
 
-  /**
-   * When `AvailableNow` is used, this offset will be the upper bound where this run of the query
-   * will process up. We may run multiple micro batches, but the query will stop itself when it
-   * reaches this offset.
-   */
-  protected var lastOffsetForTriggerAvailableNow: Option[DeltaSourceOffset] = None
-
-  private var isLastOffsetForTriggerAvailableNowInitialized = false
-
-  private var isTriggerAvailableNow = false
-
-  override def prepareForTriggerAvailableNow(): Unit = {
-    logInfo(log"The streaming query reports to use Trigger.AvailableNow.")
-    isTriggerAvailableNow = true
-  }
-
-  /**
-   * initialize the internal states for AvailableNow if this method is called first time after
-   * `prepareForTriggerAvailableNow`.
-   */
-  protected def initForTriggerAvailableNowIfNeeded(
-    startOffsetOpt: Option[DeltaSourceOffset]): Unit = {
-    if (isTriggerAvailableNow && !isLastOffsetForTriggerAvailableNowInitialized) {
-      isLastOffsetForTriggerAvailableNowInitialized = true
-      initLastOffsetForTriggerAvailableNow(startOffsetOpt)
-    }
-  }
-
-  protected def initLastOffsetForTriggerAvailableNow(
-    startOffsetOpt: Option[DeltaSourceOffset]): Unit = {
-    val offset = latestOffsetInternal(startOffsetOpt, ReadLimit.allAvailable())
-    lastOffsetForTriggerAvailableNow = offset
-    lastOffsetForTriggerAvailableNow.foreach { lastOffset =>
-
-    logInfo(log"lastOffset for Trigger.AvailableNow has set to " +
-      log"${MDC(DeltaLogKeys.OFFSET, lastOffset.json)}")
-    }
-  }
-
-  /** An internal `latestOffsetInternal` to get the latest offset. */
-  protected def latestOffsetInternal(
-    startOffset: Option[DeltaSourceOffset], limit: ReadLimit): Option[DeltaSourceOffset]
-
-  protected def getFileChangesWithRateLimit(
+  override protected def getFileChangesWithRateLimit(
       fromVersion: Long,
       fromIndex: Long,
       isInitialSnapshot: Boolean,
@@ -231,18 +155,9 @@ trait DeltaSourceBase extends Source
       getFileChangesForCDC(fromVersion, fromIndex, isInitialSnapshot, limits, None).flatMap(_._2)
         .toClosable
     } else {
-      val changes = getFileChanges(fromVersion, fromIndex, isInitialSnapshot)
-
-      // Take each change until we've seen the configured number of addFiles. Some changes don't
-      // represent file additions; we retain them for offset tracking, but they don't count towards
-      // the maxFilesPerTrigger conf.
-      if (limits.isEmpty) {
-        changes
-      } else {
-        val admissionControl = limits.get
-        changes.withClose { it => it.takeWhile { admissionControl.admit(_) }
-        }
-      }
+      getFileChangesWithAdmissionLimits(
+        fromVersion, fromIndex, isInitialSnapshot, limits
+      )
     }
     // Stop before any schema change barrier if detected.
     stopIndexedFileIteratorAtSchemaChangeBarrier(iter)
@@ -270,20 +185,10 @@ trait DeltaSourceBase extends Source
         isInitialSnapshot,
         endOffset = Some(endOffset)
       )
-      try {
+      Utils.tryWithSafeFinally {
         // Versions before startVersion have already been processed, so we treat
         // startVersion - 1 as already "seen".
         var maxVersionSeen = startVersion - 1
-        // The last commit version we expect the iterator to cover.
-        // If endOffset.index < 0, we don't need to read any file from
-        // endOffset.reservoirVersion, so the last version we must see is one before it.
-        // Similarly if start >= end (no data to read from that version), subtract 1.
-        val lastExpectedVersion = if (endOffset.index >= 0 &&
-          (startVersion < endOffset.reservoirVersion || startIndex < endOffset.index)) {
-          endOffset.reservoirVersion
-        } else {
-          endOffset.reservoirVersion - 1
-        }
         // iterator will be materialized during createDataFrame
         val filteredIndexedFiles = fileActionsIter.filter { indexedFile =>
           maxVersionSeen = indexedFile.version
@@ -295,14 +200,8 @@ trait DeltaSourceBase extends Source
           createDataFrame(filteredIndexedFiles)
         }
 
-        if (spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_TRAILING_COMMIT_VALIDATION) &&
-            maxVersionSeen < lastExpectedVersion) {
-          recordTrailingCommitMissingEvent(
-            startVersion, startIndex, isInitialSnapshot, endOffset,
-            lastExpectedVersion, maxVersionSeen, isStreamingCDC = false)
-          throw DeltaErrors.streamingTrailingCommitMissing(
-            lastExpectedVersion, maxVersionSeen)
-        }
+        validateTrailingCommit(
+          startVersion, startIndex, isInitialSnapshot, endOffset, maxVersionSeen)
         logInfo(log"Getting dataFrame for delta_log_path=" +
           log"${MDC(DeltaLogKeys.PATH, snapshotAtSourceInit.logPath)} with " +
           log"startVersion=${MDC(DeltaLogKeys.START_VERSION, startVersion)}, " +
@@ -311,36 +210,10 @@ trait DeltaSourceBase extends Source
           log"endOffset=${MDC(DeltaLogKeys.END_INDEX, endOffset)} took timeMs=" +
           log"${MDC(DeltaLogKeys.DURATION, duration)} ms")
         result
-      } finally {
+      } {
         fileActionsIter.close()
       }
     }
-  }
-
-  /** Records a Delta event when a trailing commit goes missing, for fleet visibility before we
-   * throw, mirroring [[DeltaFileProviderUtils.getCommitsInVersionRange]]'s contiguity check. */
-  protected def recordTrailingCommitMissingEvent(
-      startVersion: Long,
-      startIndex: Long,
-      isInitialSnapshot: Boolean,
-      endOffset: DeltaSourceOffset,
-      lastExpectedVersion: Long,
-      maxVersionSeen: Long,
-      isStreamingCDC: Boolean): Unit = {
-    recordDeltaEvent(
-      snapshotAtSourceInit,
-      opType = "delta.exceptions.streamingTrailingCommitMissing",
-      data = Map(
-        "stackTrace" -> Thread.currentThread().getStackTrace.tail.mkString("\n\t"),
-        "startVersion" -> startVersion,
-        "startIndex" -> startIndex,
-        "isInitialSnapshot" -> isInitialSnapshot,
-        "endOffsetReservoirVersion" -> endOffset.reservoirVersion,
-        "endOffsetIndex" -> endOffset.index,
-        "lastExpectedVersion" -> lastExpectedVersion,
-        "maxVersionSeen" -> maxVersionSeen,
-        "isStreamingCDC" -> isStreamingCDC
-      ))
   }
 
   /**
@@ -386,87 +259,6 @@ trait DeltaSourceBase extends Source
   }
 
   /**
-   * Returns the offset that starts from a specific delta table version. This function is
-   * called when starting a new stream query.
-   *
-   * @param fromVersion The version of the delta table to calculate the offset from.
-   * @param isInitialSnapshot Whether the delta version is for the initial snapshot or not.
-   * @param limits Indicates how much data can be processed by a micro batch.
-   */
-  protected def getStartingOffsetFromSpecificDeltaVersion(
-      fromVersion: Long,
-      isInitialSnapshot: Boolean,
-      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
-    // Initialize schema tracking log if possible, no-op if already initialized
-    // This is one of the two places can initialize schema tracking.
-    // This case specifically handles when we have a fresh stream.
-    if (readyToInitializeMetadataTrackingEagerly) {
-      initializeMetadataTrackingAndExitStream(fromVersion)
-    }
-
-    val changes = getFileChangesWithRateLimit(
-      fromVersion,
-      fromIndex = DeltaSourceOffset.BASE_INDEX,
-      isInitialSnapshot = isInitialSnapshot,
-      limits)
-
-    val lastFileChange = DeltaSource.iteratorLast(changes)
-
-    if (lastFileChange.isEmpty) {
-      None
-    } else {
-      // Block latestOffset() from generating an invalid offset by proactively verifying
-      // incompatible schema changes under column mapping. See more details in the method doc.
-      checkReadIncompatibleSchemaChangeOnStreamStartOnce(fromVersion)
-      Some(DeltaSource.buildOffsetFromIndexedFile(
-        tableId,
-        lastFileChange.get.version,
-        lastFileChange.get.index,
-        fromVersion,
-        isInitialSnapshot))
-    }
-  }
-
-  /**
-   * Return the next offset when previous offset exists.
-   */
-  protected def getNextOffsetFromPreviousOffset(
-      previousOffset: DeltaSourceOffset,
-      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
-    if (trackingMetadataChange) {
-      getNextOffsetFromPreviousOffsetIfPendingSchemaChange(previousOffset) match {
-        case None =>
-        case updatedPreviousOffsetOpt =>
-          // Stop generating new offset if there were pending schema changes
-          return updatedPreviousOffsetOpt
-      }
-    }
-
-    val changes = getFileChangesWithRateLimit(
-      previousOffset.reservoirVersion,
-      previousOffset.index,
-      previousOffset.isInitialSnapshot,
-      limits)
-
-    val lastFileChange = DeltaSource.iteratorLast(changes)
-
-    if (lastFileChange.isEmpty) {
-      Some(previousOffset)
-    } else {
-      // Similarly, block latestOffset() from generating an invalid offset by proactively
-      // verifying incompatible schema changes under column mapping. See more details in the
-      // method scala doc.
-      checkReadIncompatibleSchemaChangeOnStreamStartOnce(previousOffset.reservoirVersion)
-      Some(DeltaSource.buildOffsetFromIndexedFile(
-        tableId,
-        lastFileChange.get.version,
-        lastFileChange.get.index,
-        previousOffset.reservoirVersion,
-        previousOffset.isInitialSnapshot))
-    }
-  }
-
-  /**
    * Return the DataFrame between start and end offset.
    */
   protected def createDataFrameBetweenOffsets(
@@ -484,227 +276,6 @@ trait DeltaSourceBase extends Source
       initialState = null
     }
   }
-
-  /**
-   * Check read-incompatible schema changes during stream (re)start so we could fail fast.
-   *
-   * This only needs to be called ONCE in the life cycle of a stream, either at the very first
-   * latestOffset, or the very first getBatch to make sure we have detected an incompatible
-   * schema change.
-   * Typically, the verifyStreamHygiene that was called maybe good enough to detect these
-   * schema changes, there may be cases that wouldn't work, e.g. consider this sequence:
-   * 1. User starts a new stream @ startingVersion 1
-   * 2. latestOffset is called before getBatch() because there was no previous commits so
-   * getBatch won't be called as a recovery mechanism.
-   * Suppose there's a single rename/drop/nullability change S during computing next offset, S
-   * would look exactly the same as the latest schema so verifyStreamHygiene would not work.
-   * 3. latestOffset would return this new offset cross the schema boundary.
-   *
-   * If a schema log is already initialized, we don't have to run the initialization nor schema
-   * checks any more.
-   *
-   * @param batchStartVersion Start version we want to verify read compatibility against
-   * @param batchEndVersionOpt Optionally, if we are checking against an existing constructed batch
-   *                           during streaming initialization, we would also like to verify all
-   *                           schema changes in between as well before we can lazily initialize the
-   *                           schema log if needed.
-   */
-  protected def checkReadIncompatibleSchemaChangeOnStreamStartOnce(
-      batchStartVersion: Long,
-      batchEndVersionOpt: Option[Long] = None): Unit = {
-    if (trackingMetadataChange) return
-    if (hasCheckedReadIncompatibleSchemaChangesOnStreamStart) return
-
-    lazy val (startVersionSnapshotOpt, errOpt) =
-      Try(streamingBackend.getSnapshotAt(batchStartVersion)) match {
-        case Success(snapshot) => (Some(snapshot), None)
-        case Failure(exception) => (None, Some(exception))
-      }
-
-    // Cannot perfectly verify column mapping schema changes if we cannot compute a start snapshot.
-    if (!schemaReadOptions.allowUnsafeStreamingReadOnColumnMappingSchemaChanges &&
-        schemaReadOptions.isStreamingFromColumnMappingTable && errOpt.isDefined) {
-      throw DeltaErrors.failedToGetSnapshotDuringColumnMappingStreamingReadCheck(errOpt.get)
-    }
-
-    // Perform schema check if we need to, considering all escape flags.
-    if (!schemaReadOptions.allowUnsafeStreamingReadOnColumnMappingSchemaChanges ||
-        schemaReadOptions.typeWideningEnabled ||
-        !schemaReadOptions.
-            forceEnableStreamingReadOnReadIncompatibleSchemaChangesDuringStreamStart) {
-      startVersionSnapshotOpt.foreach { snapshot =>
-        checkReadIncompatibleSchemaChanges(
-          snapshot.metadata,
-          snapshot.version,
-          batchStartVersion,
-          batchEndVersionOpt,
-          validatedDuringStreamStart = true
-        )
-        // If end version is defined (i.e. we have a pending batch), let's also eagerly check all
-        // intermediate schema changes against the stream read schema to capture corners cases such
-        // as rename and rename back.
-        for {
-          endVersion <- batchEndVersionOpt
-          (version, metadata) <- collectMetadataActions(batchStartVersion, endVersion)
-        } {
-          checkReadIncompatibleSchemaChanges(
-            metadata,
-            version,
-            batchStartVersion,
-            Some(endVersion),
-            validatedDuringStreamStart = true)
-        }
-      }
-    }
-
-    // Mark as checked
-    hasCheckedReadIncompatibleSchemaChangesOnStreamStart = true
-  }
-
-  /**
-   * Narrow waist to verify a metadata action for read-incompatible schema changes, specifically:
-   * 1. Any column mapping related schema changes (rename / drop) columns
-   * 2. Standard read-compatibility changes including:
-   *    a) No missing columns
-   *    b) No data type changes
-   *    c) No read-incompatible nullability changes
-   * If the check fails, we throw an exception to exit the stream.
-   * If lazy log initialization is required, we also run a one time scan to safely initialize the
-   * metadata tracking log upon any non-additive schema change failures.
-   * @param metadata Metadata that contains a potential schema change
-   * @param version Version for the metadata action
-   * @param validatedDuringStreamStart Whether this check is being done during stream start.
-   */
-  protected def checkReadIncompatibleSchemaChanges(
-      metadata: Metadata,
-      version: Long,
-      batchStartVersion: Long,
-      batchEndVersionOpt: Option[Long] = None,
-      validatedDuringStreamStart: Boolean = false): Unit = {
-    log.info(s"checking read incompatibility with schema at version $version, " +
-      s"inside batch[$batchStartVersion, ${batchEndVersionOpt.getOrElse("latest")}]")
-
-    val (newMetadata, oldMetadata) = if (version < snapshotAtSourceInit.version) {
-      (snapshotAtSourceInit.metadata, metadata)
-    } else {
-      (metadata, snapshotAtSourceInit.metadata)
-    }
-
-    // Table ID has changed during streaming
-    if (newMetadata.id != oldMetadata.id) {
-      throw DeltaErrors.differentDeltaTableReadByStreamingSource(
-        newTableId = newMetadata.id, oldTableId = oldMetadata.id)
-    }
-
-    checkNonAdditiveSchemaChanges(oldMetadata, newMetadata, validatedDuringStreamStart)
-
-    // Other standard read compatibility changes
-    if (!validatedDuringStreamStart ||
-        !schemaReadOptions.
-            forceEnableStreamingReadOnReadIncompatibleSchemaChangesDuringStreamStart) {
-
-      val schemaChange = if (options.readChangeFeed) {
-        CDCReader.cdcReadSchema(metadata.schema)
-      } else {
-        metadata.schema
-      }
-
-      // There is a schema change. All of files after this commit will use `schemaChange`. Hence, we
-      // check whether we can use `schema` (the fixed source schema we use in the same run of the
-      // query) to read these new files safely.
-      val backfilling = version < snapshotAtSourceInit.version
-      // Partition column change will be ignored if user enable the unsafe flag
-      val newPartitionColumns =
-        if (schemaReadOptions.allowUnsafeStreamingReadOnPartitionColumnChanges) Seq.empty
-        else newMetadata.partitionColumns
-      val oldPartitionColumns =
-        if (schemaReadOptions.allowUnsafeStreamingReadOnPartitionColumnChanges) Seq.empty
-        else oldMetadata.partitionColumns
-
-      val checkResult = DeltaStreamUtils.checkSchemaChangesWhenNoSchemaTracking(
-        schemaChange, schema,
-        newPartitionColumns, oldPartitionColumns,
-        backfilling,
-        schemaReadOptions)
-
-      if (!DeltaStreamUtils.SchemaCompatibilityResult.isCompatible(checkResult)) {
-        val isRetryable =
-          DeltaStreamUtils.SchemaCompatibilityResult.isRetryableIncompatible(checkResult)
-        recordDeltaEvent(
-          snapshotAtSourceInit,
-          "delta.streaming.source.schemaChanged",
-          data = Map(
-            "currentVersion" -> snapshotAtSourceInit.version,
-            "newVersion" -> version,
-            "retryable" -> isRetryable,
-            "backfilling" -> backfilling,
-            "readChangeDataFeed" -> options.readChangeFeed,
-            "typeWideningEnabled" -> schemaReadOptions.typeWideningEnabled,
-            "enableSchemaTrackingForTypeWidening" ->
-                schemaReadOptions.enableSchemaTrackingForTypeWidening,
-            "containsWideningTypeChanges" ->
-              TypeWidening.containsWideningTypeChanges(schema, schemaChange)
-          )
-        )
-
-        throw DeltaErrors.schemaChangedException(
-          schema,
-          schemaChange,
-          retryable = isRetryable,
-          Some(version),
-          includeStartingVersionOrTimestampMessage = options.containsStartingVersionOrTimestamp)
-      }
-    }
-  }
-
-  /**
-   * Checks for non-additive schema changes (column renames, drops, type widening) and blocks
-   * the stream by throwing an exception if detected.
-   *
-   * Blocks when type widening tracking is enabled and widening changes exist, or when column
-   * mapping changes (rename/drop) are detected, unless `allowUnsafeStreamingReadOnColumnMapping
-   * SchemaChanges` is enabled. Upon blocking, the error requests the user to provide a schema
-   * tracking location to enable schema tracking. On restart, users must acknowledge changes via
-   * reader options or SQL confs.
-   * See [[DeltaSourceMetadataEvolutionSupport.validateIfSchemaChangeCanBeUnblocked]].
-   *
-   * Note: Should not be called when schema tracking is active (trackingMetadataChange = true).
-   *
-   * @param oldMetadata Previous metadata (typically from stream initialization)
-   * @param newMetadata New metadata with potential schema changes
-   * @param validatedDuringStreamStart Whether validating during stream start vs. execution,
-   *                                   which affects the error message.
-   * @throws DeltaAnalysisException if non-additive schema changes require blocking
-   */
-  private def checkNonAdditiveSchemaChanges(
-      oldMetadata: Metadata,
-      newMetadata: Metadata,
-      validatedDuringStreamStart: Boolean): Unit = {
-    val shouldTrackSchema: Boolean =
-      if (schemaReadOptions.typeWideningEnabled &&
-          schemaReadOptions.enableSchemaTrackingForTypeWidening &&
-        TypeWidening.containsWideningTypeChanges(oldMetadata.schema, newMetadata.schema)) {
-        // If schema tracking is enabled for type widening, we will detect widening type changes and
-        // block the stream until the user sets `allowSourceColumnTypeChange` - similar to handling
-        // DROP/RENAME for column mapping.
-        true
-      } else if (schemaReadOptions.allowUnsafeStreamingReadOnColumnMappingSchemaChanges) {
-        false
-      } else {
-        // Column mapping schema changes
-        assert(!trackingMetadataChange, "should not check schema change while tracking it")
-        !DeltaColumnMapping.hasNoColumnMappingSchemaChanges(newMetadata, oldMetadata,
-          schemaReadOptions.allowUnsafeStreamingReadOnPartitionColumnChanges)
-      }
-
-    if (shouldTrackSchema) {
-      throw DeltaErrors.blockStreamingReadsWithIncompatibleNonAdditiveSchemaChanges(
-        spark,
-        oldMetadata.schema,
-        newMetadata.schema,
-        detectedDuringStreaming = !validatedDuringStreamStart)
-    }
-  }
 }
 
 /**
@@ -718,23 +289,22 @@ trait DeltaSourceBase extends Source
  * the same answer as a batch query that had processed the entire dataset at any given point.
  */
 case class DeltaSource(
-    spark: SparkSession,
+    override val spark: SparkSession,
     deltaLog: DeltaLog,
     catalogTableOpt: Option[CatalogTable],
-    options: DeltaOptions,
-    snapshotAtSourceInit: SnapshotDescriptor,
+    override val options: DeltaOptions,
+    override val snapshotAtSourceInit: SnapshotDescriptor,
     metadataPath: String,
-    metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog] = None,
+    override val metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog] = None,
     filters: Seq[Expression] = Nil)
   extends DeltaSourceBase
-  with DeltaSourceCDCSupport
-  with DeltaSourceMetadataEvolutionSupport {
+  with DeltaSourceCDCSupport {
 
-  private val shouldValidateOffsets =
+  protected val shouldValidateOffsets =
     spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
 
   // Deprecated. Please use `skipChangeCommits` from now on.
-  private val ignoreFileDeletion = {
+  protected val ignoreFileDeletion = {
     if (options.ignoreFileDeletion) {
       logConsole(DeltaErrors.ignoreStreamingUpdatesAndDeletesWarning(spark))
       recordDeltaEvent(snapshotAtSourceInit, "delta.deprecation.ignoreFileDeletion")
@@ -744,18 +314,18 @@ case class DeltaSource(
 
   /** A check on the source table that skips commits that contain removes from the
    * set of files. */
-  private val skipChangeCommits = options.skipChangeCommits
+  protected val skipChangeCommits = options.skipChangeCommits
 
   protected val excludeRegex: Option[Regex] = options.excludeRegex
 
   // This was checked before creating ReservoirSource
   assert(schema.nonEmpty)
 
-  protected val tableId = snapshotAtSourceInit.metadata.id
+  override protected val tableId = snapshotAtSourceInit.metadata.id
 
   /** The Delta log operations that compute offsets. */
   protected lazy val streamingBackend: DeltaStreamingBackend =
-    new DeltaLogStreamingBackend(deltaLog, () => catalogTableOpt)
+    new DeltaLogStreamingBackend(deltaLog, () => catalogTableOpt, spark, options)
 
   // A metadata snapshot when starting the query.
   protected var initialState: DeltaSourceSnapshot = null
@@ -763,106 +333,6 @@ case class DeltaSource(
 
   logInfo(log"Filters being pushed down: ${MDC(DeltaLogKeys.FILTER, filters)}")
 
-  /**
-   * Get the changes starting from (startVersion, startIndex). The start point should not be
-   * included in the result.
-   *
-   * @param endOffset If defined, do not return changes beyond this offset.
-   *                  If not defined, we must be scanning the log to find the next offset.
-   * @param verifyMetadataAction If true, we will break the stream when we detect any
-   *                             read-incompatible metadata changes.
-   */
-  protected def getFileChanges(
-      fromVersion: Long,
-      fromIndex: Long,
-      isInitialSnapshot: Boolean,
-      endOffset: Option[DeltaSourceOffset] = None,
-      verifyMetadataAction: Boolean = true
-  ): ClosableIterator[IndexedFile] = {
-
-    /** Returns matching files that were added on or after startVersion among delta logs. */
-    def filterAndIndexDeltaLogs(startVersion: Long): ClosableIterator[IndexedFile] = {
-      // TODO: handle the case when failOnDataLoss = false and we are missing change log files
-      //    in that case, we need to recompute the start snapshot and evolve the schema if needed
-      require(options.failOnDataLoss || !trackingMetadataChange,
-        "Using schema from schema tracking log cannot tolerate missing commit files.")
-      streamingBackend.getSingleCommitIterator(
-        startVersion, options.failOnDataLoss).flatMapWithClose {
-        commit =>
-          val version = commit.version
-          // First pass reads the whole commit and closes the iterator.
-          val iter = DeltaSource.createRewindableActionIterator(spark, commit)
-          val (shouldSkipCommit, metadataOpt, protocolOpt) = iter
-            .processAndClose { actionsIter =>
-              validateCommitAndDecideSkipping(
-                actionsIter, version,
-                fromVersion, endOffset,
-                verifyMetadataAction && !trackingMetadataChange
-              )
-            }
-          // Rewind the iterator to the beginning, if the actions are cached in memory, they will
-          // be reused again.
-          iter.rewind()
-          // Second pass reads the commit lazily.
-          iter.withClose { actionsIter =>
-            filterAndGetIndexedFiles(
-              actionsIter, version, shouldSkipCommit, metadataOpt, protocolOpt)
-          }
-      }
-    }
-
-    val (result, duration) = Utils.timeTakenMs {
-      var iter = if (isInitialSnapshot) {
-        Iterator(1, 2).flatMapWithClose { // so that the filterAndIndexDeltaLogs call is lazy
-          case 1 => getSnapshotAt(fromVersion)._1.toClosable
-          case 2 => filterAndIndexDeltaLogs(fromVersion + 1)
-        }
-      } else {
-        filterAndIndexDeltaLogs(fromVersion)
-      }
-
-      iter = iter.withClose { it =>
-        it.filter { file =>
-          file.version > fromVersion || file.index > fromIndex
-        }
-      }
-
-      // If endOffset is provided, we are getting a batch on a constructed range so we should use
-      // the endOffset as the limit.
-      // Otherwise, we are looking for a new offset, so we try to use the latestOffset we found for
-      // Trigger.availableNow() as limit. We know endOffset <= lastOffsetForTriggerAvailableNow.
-        val lastOffsetForThisScan = endOffset.orElse(lastOffsetForTriggerAvailableNow)
-
-        lastOffsetForThisScan.foreach { bound =>
-          iter = iter.withClose { it =>
-            it.takeWhile { file =>
-              file.version < bound.reservoirVersion ||
-                (file.version == bound.reservoirVersion && file.index <= bound.index)
-            }
-          }
-        }
-      iter
-    }
-    logInfo(log"Getting file changes for delta_log_path=" +
-      log"${MDC(DeltaLogKeys.PATH, snapshotAtSourceInit.logPath)} with " +
-      log"fromVersion=${MDC(DeltaLogKeys.START_VERSION, fromVersion)}, " +
-      log"fromIndex=${MDC(DeltaLogKeys.START_INDEX, fromIndex)}, " +
-      log"isInitialSnapshot=${MDC(DeltaLogKeys.IS_INIT_SNAPSHOT, isInitialSnapshot)} " +
-      log"took timeMs=${MDC(DeltaLogKeys.DURATION, duration)} ms")
-    result
-  }
-
-  /**
-   * Adds dummy BEGIN_INDEX and END_INDEX IndexedFiles for @version before and after the
-   * contents of the iterator. The contents of the iterator must be the IndexedFiles that correspond
-   * to this version.
-   */
-  protected def addBeginAndEndIndexOffsetsForVersion(
-      version: Long, iterator: Iterator[IndexedFile]): Iterator[IndexedFile] = {
-    Iterator.single(IndexedFile(version, DeltaSourceOffset.BASE_INDEX, add = null)) ++
-      iterator ++
-      Iterator.single(IndexedFile(version, DeltaSourceOffset.END_INDEX, add = null))
-  }
 
   /**
    * This method computes the initial snapshot to read when Delta Source was initialized on a fresh
@@ -873,7 +343,7 @@ case class DeltaSource(
   protected def getSnapshotAt(version: Long): (Iterator[IndexedFile], Option[Long]) = {
     if (initialState == null || version != initialStateVersion) {
       super[DeltaSourceBase].cleanUpSnapshotResources()
-      val snapshot = getSnapshotFromDeltaLog(version)
+      val snapshot = getSnapshotFromDeltaBackend(version)
 
       initialState = new DeltaSourceSnapshot(spark, snapshot, filters)
       initialStateVersion = version
@@ -911,32 +381,6 @@ case class DeltaSource(
     (addBeginAndEndIndexOffsetsForVersion(version, initialState.iterator()), inCommitTimestampOpt)
   }
 
-  /**
-   * Narrow-waist for generating snapshot from Delta Log within Delta Source
-   */
-  protected def getSnapshotFromDeltaLog(version: Long): Snapshot = {
-    try {
-      streamingBackend.getSnapshotAt(version)
-    } catch {
-      case e: FileNotFoundException =>
-        throw DeltaErrors.logFileNotFoundExceptionForStreamingSource(e)
-    }
-  }
-
-  private def getStartingOffset(
-      limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
-
-    val (version, isInitialSnapshot) = getStartingVersion match {
-      case Some(v) => (v, false)
-      case None => (snapshotAtSourceInit.version, true)
-    }
-    if (version < 0) {
-      return None
-    }
-
-    getStartingOffsetFromSpecificDeltaVersion(version, isInitialSnapshot, limits)
-  }
-
   override def getDefaultReadLimit: ReadLimit = {
     DeltaSource.AdmissionLimits.toReadLimit(options)
   }
@@ -957,142 +401,9 @@ case class DeltaSource(
     latestOffsetInternal(deltaStartOffset, limit).orNull
   }
 
-  override protected def latestOffsetInternal(
-    startOffset: Option[DeltaSourceOffset], limit: ReadLimit): Option[DeltaSourceOffset] = {
-    val limits = DeltaSource.AdmissionLimits(options, limit)
-
-    val endOffset = startOffset.map(getNextOffsetFromPreviousOffset(_, limits))
-      .getOrElse(getStartingOffset(limits))
-
-    val startVersion = startOffset.map(_.reservoirVersion).getOrElse(-1L)
-    val endVersion = endOffset.map(_.reservoirVersion).getOrElse(-1L)
-    lazy val offsetRangeInfo = "(latestOffsetInternal)startOffset -> endOffset:" +
-      s" $startOffset -> $endOffset"
-    if (endVersion - startVersion > 1000L) {
-      // Improve the log level if the source is processing a large batch.
-      logInfo(offsetRangeInfo)
-    } else {
-      logDebug(offsetRangeInfo)
-    }
-    if (shouldValidateOffsets && startOffset.isDefined) {
-      endOffset.foreach { endOffset =>
-        DeltaSourceOffset.validateOffsets(startOffset.get, endOffset)
-      }
-    }
-    endOffset
-  }
-
   override def getOffset: Option[Offset] = {
     throw new UnsupportedOperationException(
       "latestOffset(Offset, ReadLimit) should be called instead of this method")
-  }
-
-  /**
-   * Filter the iterator with only add files that contain data change and get indexed files.
-   * @return indexed add files
-   */
-  private def filterAndGetIndexedFiles(
-      iterator: Iterator[Action],
-      version: Long,
-      shouldSkipCommit: Boolean,
-      metadataOpt: Option[Metadata],
-      protocolOpt: Option[Protocol]): Iterator[IndexedFile] = {
-    val filteredIterator =
-      if (shouldSkipCommit) {
-        Iterator.empty
-      } else {
-        iterator.collect { case a: AddFile if a.dataChange => a }
-      }
-
-    var index = -1L
-    val indexedFiles = new Iterator[IndexedFile] {
-      override def hasNext: Boolean = filteredIterator.hasNext
-      override def next(): IndexedFile = {
-        index += 1 // pre-increment the index (so it starts from 0)
-        val add = filteredIterator.next().copy(stats = null)
-        IndexedFile(version, index, add)
-      }
-    }
-    addBeginAndEndIndexOffsetsForVersion(
-      version,
-      getMetadataOrProtocolChangeIndexedFileIterator(metadataOpt, protocolOpt, version) ++
-        indexedFiles)
-  }
-
-  /**
-   * Check stream for violating any constraints.
-   *
-   * If verifyMetadataAction = true, we will break the stream when we detect any read-incompatible
-   * metadata changes.
-   *
-   * @return (true if commit should be skipped, a metadata action if found)
-   */
-  protected def validateCommitAndDecideSkipping(
-      actions: Iterator[Action],
-      version: Long,
-      batchStartVersion: Long,
-      batchEndOffsetOpt: Option[DeltaSourceOffset] = None,
-      verifyMetadataAction: Boolean = true
-  ): (Boolean, Option[Metadata], Option[Protocol]) = {
-    // If the batch end is at the beginning of this exact version, then we actually stop reading
-    // just _before_ this version. So then we can ignore the version contents entirely.
-    if (batchEndOffsetOpt.exists(end =>
-      end.reservoirVersion == version && end.index == DeltaSourceOffset.BASE_INDEX)) {
-      return (false, None, None)
-    }
-
-    /** A check on the source table that disallows changes on the source data. */
-    val shouldAllowChanges = options.ignoreChanges || ignoreFileDeletion || skipChangeCommits
-    /** A check on the source table that disallows commits that only include deletes to the data. */
-    val shouldAllowDeletes = shouldAllowChanges || options.ignoreDeletes || ignoreFileDeletion
-
-    var seenFileAdd = false
-    var skippedCommit = false
-    var metadataAction: Option[Metadata] = None
-    var protocolAction: Option[Protocol] = None
-    var removeFileActionPath: Option[String] = None
-    var operation: Option[String] = None
-    actions.foreach {
-      case a: AddFile if a.dataChange =>
-        seenFileAdd = true
-      case r: RemoveFile if r.dataChange =>
-        skippedCommit = skipChangeCommits
-        if (removeFileActionPath.isEmpty) {
-          removeFileActionPath = Some(r.path)
-        }
-      case m: Metadata =>
-        if (verifyMetadataAction) {
-          checkReadIncompatibleSchemaChanges(
-            m, version, batchStartVersion, batchEndOffsetOpt.map(_.reservoirVersion))
-        }
-        assert(metadataAction.isEmpty,
-          "Should not encounter two metadata actions in the same commit")
-        metadataAction = Some(m)
-      case protocol: Protocol =>
-        deltaLog.protocolRead(protocol)
-        assert(protocolAction.isEmpty,
-          "Should not encounter two protocol actions in the same commit")
-        protocolAction = Some(protocol)
-      case commitInfo: CommitInfo =>
-        operation = Some(s"${commitInfo.operation} (${commitInfo.operationParameters})")
-      case _ => ()
-    }
-    if (removeFileActionPath.isDefined) {
-      if (seenFileAdd && !shouldAllowChanges) {
-        throw DeltaErrors.deltaSourceIgnoreChangesError(
-          version,
-          if (operation.nonEmpty) operation.get else removeFileActionPath.get,
-          snapshotAtSourceInit.dataPath.toString
-        )
-      } else if (!seenFileAdd && !shouldAllowDeletes) {
-        throw DeltaErrors.deltaSourceIgnoreDeleteError(
-          version,
-          removeFileActionPath.get,
-          snapshotAtSourceInit.dataPath.toString
-        )
-      }
-    }
-    (skippedCommit, metadataAction, protocolAction)
   }
 
   override def getBatch(startOffsetOption: Option[Offset], end: Offset): DataFrame =
@@ -1236,12 +547,6 @@ case class DeltaSource(
 
   override def toString(): String = s"DeltaSource[${snapshotAtSourceInit.dataPath}]"
 
-  /**
-   * Extracts whether users provided the option to time travel a relation. If a query restarts from
-   * a checkpoint and the checkpoint has recorded the offset, this method should never been called.
-   */
-  protected lazy val getStartingVersion: Option[Long] = DeltaSource.getStartingVersionFromOptions(
-    spark, options, streamingBackend, snapshotAtSourceInit)
 }
 
 object DeltaSource extends DeltaLogging {
@@ -1362,6 +667,23 @@ object DeltaSource extends DeltaLogging {
           maxBytes = Some(composite.bytes.maxBytes)))
       case other => throw DeltaErrors.unknownReadLimit(other.toString())
     }
+  }
+
+  /**
+   * Returns the schema of a Delta streaming source: the read schema, plus the CDC columns when the
+   * source reads the change data feed, without internal Delta metadata.
+   */
+  def sourceSchema(
+      spark: SparkSession,
+      options: DeltaOptions,
+      readSchemaAtSourceInit: StructType): StructType = {
+    val readSchemaWithCdc = if (options.readChangeFeed) {
+      CDCReader.cdcReadSchema(readSchemaAtSourceInit)
+    } else {
+      readSchemaAtSourceInit
+    }
+    DeltaTableUtils.removeInternalDeltaMetadata(
+      spark, DeltaTableUtils.removeInternalWriterMetadata(spark, readSchemaWithCdc))
   }
 
   /**
@@ -1514,13 +836,13 @@ object DeltaSource extends DeltaLogging {
    * Scan and get the last item of the iterator.
    */
   def iteratorLast[T](iter: ClosableIterator[T]): Option[T] = {
-    try {
+    Utils.tryWithSafeFinally {
       var last: Option[T] = None
       while (iter.hasNext) {
         last = Some(iter.next())
       }
       last
-    } finally {
+    } {
       iter.close()
     }
   }

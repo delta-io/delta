@@ -16,9 +16,15 @@
 
 package org.apache.spark.sql.delta.amt
 
-import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, DeltaAnalysisException, DeltaColumnMapping, DeltaConfigs, DeltaLog, DeltaOperations}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, DomainMetadata, Metadata, RemoveFile, SetTransaction}
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
+import org.apache.spark.sql.types.{LongType, MetadataBuilder, StructField, StructType}
 
 class AMTCommitLargeSuite extends AMTCheckpointTestBase {
 
@@ -107,7 +113,7 @@ class AMTCommitLargeSuite extends AMTCheckpointTestBase {
     // replaying the commit log up to commitVersion (deltas only, independent of the AMT tree) so
     // this is a real cross-check rather than a tautological tree-vs-tree count.
     val liveFilePaths = scala.collection.mutable.Set.empty[String]
-    deltaLog.getChanges(0).takeWhile(_._1 <= commitVersion).foreach { case (_, actions) =>
+    getJsonOnlyChanges(deltaLog, 0).takeWhile(_._1 <= commitVersion).foreach { case (_, actions) =>
       actions.foreach {
         case a: AddFile => liveFilePaths += a.path
         case r: RemoveFile => liveFilePaths -= r.path
@@ -146,6 +152,95 @@ class AMTCommitLargeSuite extends AMTCheckpointTestBase {
     }
   }
 
+
+  test("large creation checks admission and reserves tags before consuming the action iterator") {
+    withSQLConf(DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true") {
+      val column = StructField("id", LongType, metadata = new MetadataBuilder()
+        .putLong(DeltaColumnMapping.COLUMN_MAPPING_METADATA_ID_KEY, 1L)
+        .putString(DeltaColumnMapping.COLUMN_MAPPING_PHYSICAL_NAME_KEY, "col-id").build())
+      val schema = StructType(Seq(column))
+      val limit = 999949L
+      Seq(
+        ("dev", AdaptiveMetadataTableFeature, limit - 1L),
+        ("preview", AdaptiveMetadataPreviewTableFeature, limit),
+        ("exhausted", AdaptiveMetadataTableFeature, limit),
+        ("disabled", AdaptiveMetadataTableFeature, limit)).foreach {
+        case (suffix, feature, maximum) =>
+          val table = s"amt_large_binding_$suffix"
+          withTable(table) {
+            withTempDir { directory =>
+              val catalogTable = CatalogTable(
+                identifier = TableIdentifier(table),
+                tableType = CatalogTableType.MANAGED,
+                storage = CatalogStorageFormat.empty.copy(locationUri = Some(directory.toURI)),
+                schema = schema,
+                provider = Some("delta"))
+              spark.sessionState.catalog.createTable(catalogTable, ignoreIfExists = false)
+              val log = DeltaLog.forTable(spark, catalogTable)
+              var consumed = false
+              val txn = log.startTransaction(Some(catalogTable))
+              assert(txn.readVersion == -1L)
+              val metadata = Metadata(schemaString = schema.json, configuration = Map(
+                s"delta.feature.${feature.name}" -> "supported",
+                DeltaConfigs.COLUMN_MAPPING_MODE.key -> "id",
+                DeltaConfigs.COLUMN_MAPPING_MAX_ID.key -> maximum.toString,
+                DeltaConfigs.ENABLE_DELETION_VECTORS_CREATION.key -> "true",
+                DeltaConfigs.ROW_TRACKING_ENABLED.key -> "true",
+                DeltaConfigs.CHECKPOINT_POLICY.key -> "classic"))
+              txn.updateMetadataForNewTable(metadata)
+              val protocol = txn.protocol
+              val expectedMaximum = if (feature == AdaptiveMetadataTableFeature) {
+                maximum + 1L
+              } else maximum
+              val inputAction = SetTransaction("streamed", 1L, None)
+              val input = Iterator.single[Action](inputAction).map { action =>
+                assert(DeltaConfigs.COLUMN_MAPPING_MAX_ID.fromMetaData(txn.metadata) ==
+                  expectedMaximum)
+                consumed = true
+                action
+              }
+              def commit(): Long = {
+                txn.commitLarge(spark, input, Some(protocol), DeltaOperations.ManualUpdate,
+                  Map.empty, Map.empty, dataChange = false)._1
+              }
+              if (suffix == "disabled") {
+                withSQLConf(DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "false") {
+                  val error = intercept[DeltaAnalysisException] { commit() }
+                  assert(error.getCondition == "DELTA_ADAPTIVE_METADATA_NOT_ENABLED")
+                }
+                assert(!consumed)
+                assert(log.update(catalogTableOpt = Some(catalogTable)).version == -1L)
+              } else if (suffix == "exhausted") {
+                val error = intercept[SparkException] { commit() }
+                assert(error.getMessage.contains("outside the content-stats ID space"))
+                assert(!consumed)
+                assert(log.update(catalogTableOpt = Some(catalogTable)).version == -1L)
+              } else {
+                val version = commit()
+                assert(consumed)
+                val snapshot = log.update(catalogTableOpt = Some(catalogTable))
+                val fields = AMTFileMetadata.fileMetadataFieldIds(snapshot.domainMetadata)
+                if (feature == AdaptiveMetadataTableFeature) {
+                  assert(fields.contains(Map(AMTTags.FIELD_NAME -> expectedMaximum)))
+                } else {
+                  assert(fields.isEmpty)
+                }
+                assert(DeltaConfigs.COLUMN_MAPPING_MAX_ID.fromMetaData(snapshot.metadata) ==
+                  expectedMaximum)
+                val committed = log.getChanges(version).next()._2
+                assert(committed.count(_.isInstanceOf[Metadata]) == 1)
+                assert(committed.count(_ == inputAction) == 1)
+                val domains = committed.collect {
+                  case domain: DomainMetadata if domain.domain == AMTFileMetadata.domainName =>
+                    domain
+                }
+                assert(domains.size == fields.size)
+              }
+            }
+          }
+      }
+    }
+  }
 
   test("a RESTORE emits a full rewrite even when a prior AMT already exists") {
     val op = restoreOp(onBoundary = true)

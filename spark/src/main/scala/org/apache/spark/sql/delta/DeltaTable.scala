@@ -285,6 +285,23 @@ object DeltaTableUtils extends PredicateHelper
 
   private val logThrottler = new LogThrottler()
 
+  /**
+   * Name reserved for converted iceberg metadata with delta universal format. It is hidden when
+   * `shouldIcebergMetadataDirBeHidden` is set, see [[isHiddenDirectory]].
+   */
+  private[delta] val ICEBERG_METADATA_DIR_NAME = "metadata"
+
+  /** Prefixes of hidden names, see [[isHiddenDirectory]]. */
+  private[delta] val HIDDEN_NAME_PREFIXES: Seq[String] = Seq(".", "_")
+
+  /**
+   * Prefixes of names that start with a [[HIDDEN_NAME_PREFIXES]] prefix but are not hidden, see
+   * [[isHiddenDirectory]]. Partition directories (`<partitionColumn>=`) are not hidden either.
+   */
+  private[delta] lazy val NON_HIDDEN_NAME_PREFIXES: Seq[String] = Seq(
+    "_delta_index",
+    "_change_data")
+
   /** Whether a path should be hidden for delta-related file operations, such as Vacuum and Fsck. */
   def isHiddenDirectory(
       partitionColumnNames: Seq[String],
@@ -293,11 +310,31 @@ object DeltaTableUtils extends PredicateHelper
     // Names of the form partitionCol=[value] are partition directories, and should be
     // GCed even if they'd normally be hidden. The _db_index directory contains (bloom filter)
     // indexes and these must be GCed when the data they are tied to is GCed.
-    // metadata name is reserved for converted iceberg metadata with delta universal format
-    (shouldIcebergMetadataDirBeHidden && pathName.equals("metadata")) ||
-    (pathName.startsWith(".") || pathName.startsWith("_")) &&
-      !pathName.startsWith("_delta_index") && !pathName.startsWith("_change_data") &&
+    (shouldIcebergMetadataDirBeHidden && pathName.equals(ICEBERG_METADATA_DIR_NAME)) ||
+    HIDDEN_NAME_PREFIXES.exists(pathName.startsWith) &&
+      !NON_HIDDEN_NAME_PREFIXES.exists(pathName.startsWith) &&
       !partitionColumnNames.exists(c => pathName.startsWith(c ++ "="))
+  }
+
+  /**
+   * Checks if a relative path (or any of its parent directories) is hidden.
+   * A path is hidden if any directory component or the filename itself matches
+   * hidden directory patterns (_delta_log, .hidden, etc.), as checked by [[isHiddenDirectory]].
+   * This matches the filesystem listing of Vacuum, which checks each directory and file name.
+   *
+   * @param relativePath Relative path within the table (e.g., "partition=a/file.parquet")
+   * @param partitionColumns Partition columns from table metadata
+   * @param shouldIcebergMetadataDirBeHidden Whether to hide Iceberg metadata
+   * @return true if path or any parent is hidden, false otherwise
+   */
+  def isPathHidden(
+      relativePath: String,
+      partitionColumns: Seq[String],
+      shouldIcebergMetadataDirBeHidden: Boolean): Boolean = {
+    // Directory components and the file name go through the same check.
+    relativePath.split("/").exists { part =>
+      part.nonEmpty && isHiddenDirectory(partitionColumns, part, shouldIcebergMetadataDirBeHidden)
+    }
   }
 
   /**

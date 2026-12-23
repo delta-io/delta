@@ -82,7 +82,7 @@ class DeltaCatalogV1 extends AbstractDeltaCatalog
  * (unwanted) state.
  *
  * Only declare a method here if it is NOT on a Spark catalog interface. The wrapper's forwarding
- * completeness is enforced by the reflection test in `DeltaV2CatalogTransactionSuite`.
+ * completeness is enforced by the reflection test in `DeltaV2SparkTransactionCatalogSuite`.
  */
 trait DeltaCatalogLike
   extends TableCatalog
@@ -153,17 +153,6 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
     val delegateField = classOf[DelegatingCatalogExtension].getDeclaredField("delegate")
     delegateField.setAccessible(true)
     delegateField.get(this).getClass.getCanonicalName.startsWith("io.unitycatalog.")
-  }
-
-  /**
-   * In Unity Catalog environments, disable variant table feature support for Spark 4.0 clients
-   * that lack the parquet variant logical type annotation.
-   */
-  private def setVariantBlockingConfigIfUC(): Unit = {
-    if (isUnityCatalog) {
-      spark.conf.set(
-        DeltaSQLConf.DISABLE_VARIANT_TABLE_FEATURE_FOR_SPARK_40.key, "true")
-    }
   }
 
   /** Converts Spark's generated- and identity-column metadata into the keys persisted by Delta. */
@@ -422,7 +411,12 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
                 snapshot.timestamp,
                 params.uniformMetadata)
             case _ =>
-              val t = V1Table(v1Table)
+              // The legacy setting can retain temporary filesystem credentials in storage
+              // properties. Keep them out of the properties passed to the delegate catalog.
+              val tableForCatalog = v1Table.copy(storage = v1Table.storage.copy(
+                properties = AbstractDeltaCatalog.withoutFileSystemOptions(
+                  v1Table.storage.properties)))
+              val t = V1Table(tableForCatalog)
               super.createTable(ident, t.columns(), t.partitioning, t.properties)
           }
         }
@@ -433,7 +427,6 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
 
   override def loadTable(ident: Identifier): Table = recordFrameProfile(
       "DeltaCatalog", "loadTable") {
-    setVariantBlockingConfigIfUC()
     try {
       val table = deltaCatalogClient
         .map(_.loadTable(ident))
@@ -629,7 +622,6 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
         // TODO: we should extract write options from table properties for all the cases. We
         //       can remove the UC check when we have confidence.
         val isUC = isUnityCatalog || properties.containsKey("test.simulateUC")
-        setVariantBlockingConfigIfUC()
         val (props, writeOptions) = if (isUC) {
           val effectiveProperties = maybeStageDeltaCreate(ident, properties)
           val (props, writeOptions) = getTablePropsAndWriteOptions(effectiveProperties)
@@ -1122,10 +1114,17 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
         "DeltaCatalog", "commitStagedChanges") {
       val conf = spark.sessionState.conf
       val (props, sqlWriteOptions) = getTablePropsAndWriteOptions(properties)
-      if (writeOptions.isEmpty && sqlWriteOptions.nonEmpty) {
-        writeOptions = sqlWriteOptions
+      val effectiveWriteOptions = AbstractDeltaCatalog.mergeStagedWriteOptions(
+        writeOptions, sqlWriteOptions, isUnityCatalog)
+      // For staged UC writes, keep filesystem options available for the write without
+      // copying them into table properties (even for writer-supplied keys) when the legacy
+      // setting is enabled.
+      val optionsForTableProperties = if (isUnityCatalog) {
+        AbstractDeltaCatalog.withoutFileSystemOptions(effectiveWriteOptions)
+      } else {
+        effectiveWriteOptions
       }
-      expandTableProps(props, writeOptions, conf)
+      expandTableProps(props, optionsForTableProperties, conf)
       if (isUnityCatalog) {
         // Unity Catalog callers may still send the deprecated `ucTableId` property key.
         // Normalize it here to the canonical `io.unitycatalog.tableId` key before create/replace.
@@ -1136,7 +1135,7 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
         schema,
         partitions,
         props,
-        writeOptions,
+        effectiveWriteOptions,
         asSelectQuery,
         operation
       )
@@ -1321,8 +1320,22 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
           case comment: UpdateColumnComment =>
             val field = comment.fieldNames()
             val spec = getColumn(field)
-            columnUpdates(field) = spec.copy(
-              newColumn = spec.newColumn.withComment(comment.newComment()))
+            // A null comment comes from `COMMENT ON COLUMN ... IS NULL` and removes the comment.
+            val newColumn = Option(comment.newComment()) match {
+              case Some(newComment) => spec.newColumn.withComment(newComment)
+              case None =>
+                if (spark.sessionState.conf.getConf(
+                    DeltaSQLConf.DELTA_ALTER_TABLE_DROP_COLUMN_COMMENT_ENABLED)) {
+                  spec.newColumn.copy(metadata = new MetadataBuilder()
+                    .withMetadata(spec.newColumn.metadata)
+                    .remove("comment")
+                    .build())
+                } else {
+                  // Kill switch off: the behavior before the fix, which keeps the comment.
+                  spec.newColumn.withComment(null)
+                }
+            }
+            columnUpdates(field) = spec.copy(newColumn = newColumn)
 
           case dataType: UpdateColumnType =>
             val field = dataType.fieldNames()
@@ -1513,6 +1526,39 @@ trait SupportsPathIdentifier extends TableCatalog { self: AbstractDeltaCatalog =
         .map(_.tableExists(ident))
         .getOrElse(super.tableExists(ident))
     }
+  }
+}
+
+object AbstractDeltaCatalog {
+  private def isFileSystemOption(key: String): Boolean = {
+    DeltaTableUtils.validDeltaTableHadoopPrefixes.exists(key.startsWith)
+  }
+
+  private def withoutFileSystemOptions(options: Map[String, String]): Map[String, String] = {
+    options.filterNot { case (key, _) =>
+      isFileSystemOption(key.toLowerCase(Locale.ROOT))
+    }
+  }
+
+  private[catalog] def mergeStagedWriteOptions(
+      writeOptions: Map[String, String],
+      sqlWriteOptions: Map[String, String],
+      isUnityCatalog: Boolean): Map[String, String] = {
+    if (writeOptions.isEmpty) {
+      return sqlWriteOptions
+    }
+    if (!isUnityCatalog) {
+      return writeOptions
+    }
+    // Spark may supply only the V1 saveAsTable overwrite marker in writeOptions. Even then,
+    // UC's filesystem options must reach DeltaLog. Other SQL options keep the old behavior:
+    // they are used only when the writer supplied no options.
+    val sqlFileSystemOptions = sqlWriteOptions.filter { case (key, _) =>
+      isFileSystemOption(key)
+    }
+    // UC filesystem options fill missing keys; an explicit writer option wins on exact-key
+    // collisions, matching DeltaFileSystemOptions.buildFsOptions.
+    sqlFileSystemOptions ++ writeOptions
   }
 }
 

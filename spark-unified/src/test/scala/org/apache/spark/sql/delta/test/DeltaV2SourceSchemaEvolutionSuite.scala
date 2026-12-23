@@ -110,6 +110,7 @@ trait DeltaV2SourceSchemaEvolutionSuiteBase extends V2ForceTest {
     // ========== Schema evolution scenarios ==========
     "consecutive schema evolutions without schema merging",
     "consecutive schema evolutions",
+    "schema merger keeps the last metadata and protocol actions before a file commit",
     "consecutive schema evolutions with protocol-only tail",
     "upgrade and downgrade",
     "multiple sources with schema evolution",

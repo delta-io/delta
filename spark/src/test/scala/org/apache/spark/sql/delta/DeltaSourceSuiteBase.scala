@@ -26,6 +26,7 @@ import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 
 import org.apache.spark.sql.{Column, DataFrame, QueryTest}
 import org.apache.spark.sql.streaming.StreamTest
+import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types.StructType
 import org.scalactic.source.Position
 import org.scalatest.Tag
@@ -57,6 +58,32 @@ trait DeltaSourceSuiteBase
   with CatalogOwnedTestBaseSuite
   with DeltaSourceConnectorTrait
   with StreamTest {
+
+  /**
+   * Waits until a live query is parked on its manual trigger clock, and fails fast with the
+   * query's exception if the query terminates first. Once parked, the stream plans no new batch
+   * until the clock advances.
+   * Data written after this is planned into the batch that the next AdvanceManualClock triggers.
+   * It does not wait for already-available data to be processed. Unlike ProcessAllAvailable(), it
+   * does not depend on a no-data batch planned after the call: that batch may already have been
+   * planned before the call.
+   */
+  protected def awaitStreamParkedOnManualClock(): StreamAction =
+    Execute("wait for the stream to park on the manual clock") { query =>
+      val clock = query.triggerClock match {
+        case manualClock: StreamManualClock => manualClock
+        case other => fail(s"Expected a StreamManualClock but the query uses ${other.getClass}")
+      }
+      eventually(timeout(streamingTimeout)) {
+        if (query.isActive) {
+          assert(clock.isStreamWaitingAt(clock.getTimeMillis()))
+        }
+      }
+      if (!query.isActive) {
+        val message = "Query terminated before parking on the manual clock"
+        query.exception.fold(fail(message))(cause => fail(message, cause))
+      }
+    }
 
   /**
    * Creates 3 temporary directories for use within a function.
@@ -127,7 +154,7 @@ trait DeltaSourceSuiteBase
     val updatedConfiguration = if (catalogOwnedDefaultCreationEnabledInTests) {
       // This withMetadata helper calls txn.commit(Metadata, ManualUpdate) directly, bypassing
       // the normal CREATE TABLE path (CreateDeltaTableCommand, DeltaTestImplicits.commitActions)
-      // that populates newProtocol with CatalogOwnedTableFeature and auto-enables ICT. Without
+      // that populates newProtocol with CatalogManagedTableFeature and auto-enables ICT. Without
       // ICT, the CatalogManaged commit coordinator rejects the commit because it requires
       // commitTimestamp on every version. This is a test-only issue: txn.commit is not a
       // user-facing table creation API, and production tables always go through the full DDL

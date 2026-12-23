@@ -88,6 +88,14 @@ public interface UpdateTableTransactionBuilder {
   UpdateTableTransactionBuilder withTablePropertiesRemoved(Set<String> propertyKeys);
 
   /**
+   * Set a new description for the table. If the table already has this description, this does not
+   * add a metadata update to the transaction.
+   *
+   * @param description The new table description. Cannot be null.
+   */
+  UpdateTableTransactionBuilder withDescription(String description);
+
+  /**
    * Update the clustering columns for the table and enable clustering if it is not already enabled.
    * Note: clustering cannot be enabled for a partitioned table.
    *
@@ -116,6 +124,22 @@ public interface UpdateTableTransactionBuilder {
    * @param transactionVersion A monotonically increasing version number for this application ID.
    */
   UpdateTableTransactionBuilder withTransactionId(String applicationId, long transactionVersion);
+
+  /**
+   * Declare this transaction a blind append: it adds data files without reading the table's data to
+   * decide what to write, and it removes no files. The commit then sets {@code isBlindAppend} to
+   * true in its commitInfo. At the WriteSerializable isolation level, Delta Spark skips these files
+   * when checking concurrent reads unless the concurrent transaction also changes table metadata.
+   *
+   * <p>Kernel cannot see what the caller read, so declare this only when the transaction read no
+   * table data. A blind append can't change the table's metadata or protocol, so building the
+   * transaction fails with an {@link IllegalArgumentException} if this builder also changes, for
+   * example, the schema or the table properties. The commit fails with a {@link KernelException} if
+   * the transaction removes a file or adds a file with {@code dataChange=false}.
+   *
+   * <p>By default, a transaction is not a blind append.
+   */
+  UpdateTableTransactionBuilder withBlindAppend();
 
   /**
    * Set the maximum number of retries for handling concurrent write conflicts.

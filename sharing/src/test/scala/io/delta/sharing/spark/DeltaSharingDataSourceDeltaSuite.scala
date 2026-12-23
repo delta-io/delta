@@ -16,19 +16,24 @@
 
 package io.delta.sharing.spark
 
-
 // scalastyle:off import.ordering.noEmptyLine
+import java.util.UUID
 
-import scala.concurrent.duration._
-
-import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, DeltaTestUtilsBase, VariantShreddingPreviewTableFeature, VariantShreddingTableFeature, VariantTypePreviewTableFeature, VariantTypeTableFeature}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, VariantShreddingPreviewTableFeature, VariantShreddingTableFeature, VariantTypePreviewTableFeature, VariantTypeTableFeature}
+import org.apache.spark.sql.delta.{ChangeDataFeedTableFeature, CheckConstraintsTableFeature}
+import org.apache.spark.sql.delta.DeltaUnsupportedOperationException
+import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
+import io.delta.sharing.spark.model.{DeltaSharingFileAction, DeltaSharingMetadata, DeltaSharingProtocol}
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.SyntheticLogTestUtils.withSyntheticLogCoordinatorConf
 import org.apache.spark.sql.delta.sharing.DeltaSharingTestSparkUtils
+import org.apache.spark.sql.delta.test.shims.StreamingTestShims.MemoryStream
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.{
   DateType,
@@ -133,7 +138,6 @@ trait DeltaSharingDataSourceDeltaSuiteBase
    */
   test("DeltaSharingDataSource able to read simple data") {
     // The shared table has VOID columns (c5, c6.b) that are read back.
-    assume(DeltaTestUtilsBase.nullTypeColumnsSupported)
     withSQLConf(DeltaSQLConf.DELTA_CREATE_DATAFRAME_DROP_NULL_COLUMNS.key -> "false") {
       withTempDir { tempDir =>
         val deltaTableName = "delta_table_simple"
@@ -1135,245 +1139,195 @@ trait DeltaSharingDataSourceDeltaSuiteBase
     }
   }
 
-  test("DeltaSharingDataSource auto-resolves responseFormat for cdf query gated by flag") {
+  test("DeltaSharingDataSource auto-resolves responseFormat for cdf query") {
     withTempDir { tempDir =>
-      for (autoResolveEnabled <- Seq(true, false)) {
-        val suffix = if (autoResolveEnabled) "on" else "off"
-        val deltaTableName = s"delta_table_cdf_autoresolve_$suffix"
-        withTable(deltaTableName) {
-          sql(s"""
-                 |CREATE TABLE $deltaTableName (c1 INT, c2 STRING) USING DELTA PARTITIONED BY (c2)
-                 |TBLPROPERTIES (
-                 |  delta.enableChangeDataFeed = true,
-                 |  delta.enableDeletionVectors = true
-                 |)
-                 |""".stripMargin)
-          sql(s"""INSERT INTO $deltaTableName VALUES (1, "one"), (2, "two")""")
-          sql(s"""INSERT INTO $deltaTableName VALUES (3, "two")""")
-          sql(s"""UPDATE $deltaTableName SET c2="new two" where c1=2""")
-          sql(s"""DELETE FROM $deltaTableName WHERE c1 = 2""")
+      val deltaTableName = "delta_table_cdf_autoresolve"
+      withTable(deltaTableName) {
+        sql(s"""
+               |CREATE TABLE $deltaTableName (c1 INT, c2 STRING) USING DELTA PARTITIONED BY (c2)
+               |TBLPROPERTIES (
+               |  delta.enableChangeDataFeed = true,
+               |  delta.enableDeletionVectors = true
+               |)
+               |""".stripMargin)
+        sql(s"""INSERT INTO $deltaTableName VALUES (1, "one"), (2, "two")""")
+        sql(s"""INSERT INTO $deltaTableName VALUES (3, "two")""")
+        sql(s"""UPDATE $deltaTableName SET c2="new two" where c1=2""")
+        sql(s"""DELETE FROM $deltaTableName WHERE c1 = 2""")
 
-          val sharedTableName = s"shared_cdf_autoresolve_$suffix"
-          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+        val sharedTableName = "shared_cdf_autoresolve"
+        prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
 
-          val autoResolveConf = Map(
-            DeltaSQLConf.DELTA_SHARING_ENABLE_AUTO_RESOLVE_FOR_CDF.key ->
-              autoResolveEnabled.toString
-          )
+        val expectedSchema: StructType = new StructType()
+          .add("c1", IntegerType)
+          .add("c2", StringType)
+          .add("_change_type", StringType)
+          .add("_commit_version", LongType)
+          .add("_commit_timestamp", TimestampType)
 
-          val expectedSchema: StructType = new StructType()
-            .add("c1", IntegerType)
-            .add("c2", StringType)
-            .add("_change_type", StringType)
-            .add("_commit_version", LongType)
-            .add("_commit_timestamp", TimestampType)
+        // Versions: v0 CREATE, v1/v2 INSERT, v3 UPDATE, v4 DELETE. Read CDF from v1, and use v3
+        // as the (inclusive) end bound for the bounded cases so it excludes the v4 delete.
+        val startVersion = 1L
+        val endVersion = 3L
+        def isoTimestampForVersion(version: Long): String =
+          DateTimeUtils
+            .toJavaTimestamp(getTimeStampForVersion(deltaTableName, version) * 1000)
+            .toInstant
+            .toString
+        val startTimestamp = isoTimestampForVersion(startVersion)
+        val endTimestamp = isoTimestampForVersion(endVersion)
 
-          // Versions: v0 CREATE, v1/v2 INSERT, v3 UPDATE, v4 DELETE. Read CDF from v1, and use v3
-          // as the (inclusive) end bound for the bounded cases so it excludes the v4 delete.
-          val startVersion = 1L
-          val endVersion = 3L
-          def isoTimestampForVersion(version: Long): String =
-            DateTimeUtils
-              .toJavaTimestamp(getTimeStampForVersion(deltaTableName, version) * 1000)
-              .toInstant
-              .toString
-          val startTimestamp = isoTimestampForVersion(startVersion)
-          val endTimestamp = isoTimestampForVersion(endVersion)
+        // Auto-resolve calls getMetadata to learn the server's preferred format, pinned to the
+        // end of the CDF range (latest when unbounded). Mock every boundary the cases exercise.
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        prepareMockedClientMetadata(
+          deltaTableName,
+          sharedTableName,
+          versionAsOf = Some(endVersion)
+        )
+        prepareMockedClientMetadata(
+          deltaTableName,
+          sharedTableName,
+          timestampAsOf = Some(endTimestamp)
+        )
 
-          // Auto-resolve calls getMetadata to learn the server's preferred format, pinned to the
-          // end of the CDF range (latest when unbounded), and the legacy parquet RemoteDeltaLog
-          // also calls getMetadata on init. Mock every boundary the cases below exercise.
-          prepareMockedClientMetadata(deltaTableName, sharedTableName)
-          prepareMockedClientMetadata(
+        val versionOnlyOpts = Seq("startingVersion" -> startVersion.toString)
+        val versionRangeOpts =
+          Seq("startingVersion" -> startVersion.toString, "endingVersion" -> endVersion.toString)
+        val timestampOnlyOpts = Seq("startingTimestamp" -> startTimestamp)
+        val timestampRangeOpts =
+          Seq("startingTimestamp" -> startTimestamp, "endingTimestamp" -> endTimestamp)
+
+        // (label, options applied to the sharing read, options applied to the expected delta
+        // read). Timestamp-based sharing reads are compared against the equivalent version
+        // bounds on the delta side to avoid depending on delta's timestamp-resolution edges.
+        val cdfCases = Seq(
+          ("startingVersion, no end", versionOnlyOpts, versionOnlyOpts),
+          ("startingVersion, endingVersion", versionRangeOpts, versionRangeOpts),
+          ("startingTimestamp, no end", timestampOnlyOpts, versionOnlyOpts),
+          ("startingTimestamp, endingTimestamp", timestampRangeOpts, versionRangeOpts)
+        )
+
+        for ((label, sharingOptions, deltaOptions) <- cdfCases) {
+          // The test client keys getCDFFiles on the starting bound only, so register the
+          // starting timestamp block when needed, and bound the mocked files by endingVersion
+          // so an ending bound is reflected in what the server returns (the local delta CDF read
+          // derives its end from those files, not from the request option).
+          val mockStartTimestamp =
+            sharingOptions.collectFirst { case ("startingTimestamp", value) => value }
+          val mockEndingVersion =
+            if (deltaOptions.exists(_._1 == "endingVersion")) Some(endVersion) else None
+          prepareMockedClientAndFileSystemResultForCdf(
             deltaTableName,
             sharedTableName,
-            versionAsOf = Some(endVersion)
-          )
-          prepareMockedClientMetadata(
-            deltaTableName,
-            sharedTableName,
-            timestampAsOf = Some(endTimestamp)
+            startVersion,
+            startingTimestamp = mockStartTimestamp,
+            endingVersion = mockEndingVersion
           )
 
-          // Flatten an exception and its causes into the concatenated message text, so assertions
-          // can look for a marker anywhere in the chain regardless of wrapping.
-          def causeChain(ex: Throwable): String =
-            Iterator
-              .iterate[Throwable](ex)(t => if (t == null) null else t.getCause)
-              .takeWhile(_ != null)
-              .map(t => Option(t.getMessage).getOrElse(""))
-              .mkString("\n")
+          // No responseFormat: the read probes getMetadata and takes the delta CDF path.
+          def testAutoResolveCdf(tablePath: String): Unit = {
+            val sharingDf = spark.read
+              .format("deltaSharing")
+              .option("readChangeFeed", "true")
+              .options(sharingOptions.toMap)
+              .load(tablePath)
+            assert(sharingDf.schema == expectedSchema, s"schema mismatch for case: $label")
 
-          val versionOnlyOpts = Seq("startingVersion" -> startVersion.toString)
-          val versionRangeOpts =
-            Seq("startingVersion" -> startVersion.toString, "endingVersion" -> endVersion.toString)
-          val timestampOnlyOpts = Seq("startingTimestamp" -> startTimestamp)
-          val timestampRangeOpts =
-            Seq("startingTimestamp" -> startTimestamp, "endingTimestamp" -> endTimestamp)
+            val expected = spark.read
+              .format("delta")
+              .option("readChangeFeed", "true")
+              .options(deltaOptions.toMap)
+              .table(deltaTableName)
+            checkAnswer(sharingDf, expected)
+            assert(sharingDf.count() > 0, s"expected non-empty result for case: $label")
+          }
 
-          // (label, options applied to the sharing read, options applied to the expected delta
-          // read). Timestamp-based sharing reads are compared against the equivalent version
-          // bounds on the delta side to avoid depending on delta's timestamp-resolution edges.
-          val cdfCases = Seq(
-            ("startingVersion, no end", versionOnlyOpts, versionOnlyOpts),
-            ("startingVersion, endingVersion", versionRangeOpts, versionRangeOpts),
-            ("startingTimestamp, no end", timestampOnlyOpts, versionOnlyOpts),
-            ("startingTimestamp, endingTimestamp", timestampRangeOpts, versionRangeOpts)
-          )
-
-          for ((label, sharingOptions, deltaOptions) <- cdfCases) {
-            // The test client keys getCDFFiles on the starting bound only, so register the
-            // starting timestamp block when needed, and bound the mocked files by endingVersion
-            // so an ending bound is reflected in what the server returns (the local delta CDF read
-            // derives its end from those files, not from the request option).
-            val mockStartTimestamp =
-              sharingOptions.collectFirst { case ("startingTimestamp", value) => value }
-            val mockEndingVersion =
-              if (deltaOptions.exists(_._1 == "endingVersion")) Some(endVersion) else None
-            prepareMockedClientAndFileSystemResultForCdf(
-              deltaTableName,
-              sharedTableName,
-              startVersion,
-              startingTimestamp = mockStartTimestamp,
-              endingVersion = mockEndingVersion
+          withSQLConf(getDeltaSharingClassesSQLConf.toSeq: _*) {
+            val profileFile = prepareProfileFile(tempDir)
+            testAutoResolveCdf(
+              profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
             )
-
-            if (autoResolveEnabled) {
-              def testAutoResolveCdf(tablePath: String): Unit = {
-                val sharingDf = spark.read
-                  .format("deltaSharing")
-                  .option("readChangeFeed", "true")
-                  .options(sharingOptions.toMap)
-                  .load(tablePath)
-                assert(sharingDf.schema == expectedSchema, s"schema mismatch for case: $label")
-
-                val expected = spark.read
-                  .format("delta")
-                  .option("readChangeFeed", "true")
-                  .options(deltaOptions.toMap)
-                  .table(deltaTableName)
-                checkAnswer(sharingDf, expected)
-                assert(sharingDf.count() > 0, s"expected non-empty result for case: $label")
-              }
-
-              withSQLConf((autoResolveConf ++ getDeltaSharingClassesSQLConf).toSeq: _*) {
-                val profileFile = prepareProfileFile(tempDir)
-                testAutoResolveCdf(
-                  profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
-                )
-              }
-            } else {
-              withSQLConf((autoResolveConf ++ getDeltaSharingClassesSQLConf).toSeq: _*) {
-                val profileFile = prepareProfileFile(tempDir)
-                val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
-                // With flag off + no responseFormat, the query falls through to the legacy parquet
-                // path. The OSS parquet RemoteDeltaLog receives the delta-format response from
-                // TestClientForDeltaFormatSharing (the test client always responds delta) and dies
-                // initializing its RemoteSnapshot. That failure proves the auto-resolve gate did
-                // NOT fire: had it fired, the request would have succeeded via the delta CDF path
-                // (as the flag-on branch demonstrates).
-                val ex = intercept[Exception] {
-                  spark.read
-                    .format("deltaSharing")
-                    .option("readChangeFeed", "true")
-                    .options(sharingOptions.toMap)
-                    .load(tablePath)
-                    .collect()
-                }
-                val chain = causeChain(ex)
-                assert(
-                  chain.contains("RemoteSnapshot"),
-                  s"Expected the legacy parquet path (RemoteSnapshot) to surface for case " +
-                    s"$label; got:\n$chain"
-                )
-              }
-            }
           }
         }
       }
     }
   }
 
-  test("DeltaSharingDataSource reads cdf from a parquet-format shared table " +
-    "regardless of auto-resolve flag") {
+  test("DeltaSharingDataSource auto-resolves cdf from a parquet-format shared table to the " +
+    "parquet path") {
     withTempDir { tempDir =>
-      // A parquet-format shared table has no advanced delta features, so a CDF read lands on the
-      // legacy parquet path either way: with the flag on it is resolved to parquet via getMetadata,
-      // and with the flag off it is the default parquet fall-through. Both should read the
-      // parquet-format CDF response end-to-end and match a direct Delta CDF read.
-      for (autoResolveEnabled <- Seq(true, false)) {
-        val suffix = if (autoResolveEnabled) "on" else "off"
-        val deltaTableName = s"delta_table_cdf_parquet_$suffix"
-        withTable(deltaTableName) {
-          // Mimic a parquet-format table: change data feed on, deletion vectors off (a real
-          // parquet-format share cannot carry advanced features like deletion vectors).
-          sql(s"""
-                 |CREATE TABLE $deltaTableName (c1 INT, c2 STRING) USING DELTA PARTITIONED BY (c2)
-                 |TBLPROPERTIES (
-                 |  delta.enableChangeDataFeed = true,
-                 |  delta.enableDeletionVectors = false
-                 |)
-                 |""".stripMargin)
-          sql(s"""INSERT INTO $deltaTableName VALUES (1, "one"), (2, "two")""")
-          sql(s"""INSERT INTO $deltaTableName VALUES (3, "two")""")
-          sql(s"""UPDATE $deltaTableName SET c2="new two" where c1=2""")
-          sql(s"""DELETE FROM $deltaTableName WHERE c1 = 2""")
+      // A parquet-format shared table has no advanced delta features, so a CDF read without a
+      // responseFormat is resolved to parquet via getMetadata and lands on the parquet path. It
+      // should read the parquet-format CDF response end-to-end and match a direct Delta CDF read.
+      val deltaTableName = "delta_table_cdf_parquet"
+      withTable(deltaTableName) {
+        // Mimic a parquet-format table: change data feed on, deletion vectors off (a real
+        // parquet-format share cannot carry advanced features like deletion vectors).
+        sql(s"""
+               |CREATE TABLE $deltaTableName (c1 INT, c2 STRING) USING DELTA PARTITIONED BY (c2)
+               |TBLPROPERTIES (
+               |  delta.enableChangeDataFeed = true,
+               |  delta.enableDeletionVectors = false
+               |)
+               |""".stripMargin)
+        sql(s"""INSERT INTO $deltaTableName VALUES (1, "one"), (2, "two")""")
+        sql(s"""INSERT INTO $deltaTableName VALUES (3, "two")""")
+        sql(s"""UPDATE $deltaTableName SET c2="new two" where c1=2""")
+        sql(s"""DELETE FROM $deltaTableName WHERE c1 = 2""")
 
-          val startVersion = 1L
-          val parquetSharedTable = s"shared_parquet_table_cdf_$suffix"
-          prepareMockedClientGetTableVersion(deltaTableName, parquetSharedTable)
-          // getMetadata responds parquet (SingleAction-shaped) -- used by the auto-resolve probe
-          // (flag on) and by the legacy parquet RemoteSnapshot init (flag off).
-          prepareMockedClientAndFileSystemResultForParquet(deltaTableName, parquetSharedTable)
-          // Parquet-format CDF response so the parquet CDF reader can read it end-to-end.
-          prepareMockedClientAndFileSystemResultForCdf(
-            deltaTableName,
-            parquetSharedTable,
-            startVersion,
-            responseFormat = DeltaSharingOptions.RESPONSE_FORMAT_PARQUET
+        val startVersion = 1L
+        val parquetSharedTable = "shared_parquet_table_cdf"
+        prepareMockedClientGetTableVersion(deltaTableName, parquetSharedTable)
+        // getMetadata responds parquet (SingleAction-shaped) to the auto-resolve probe.
+        prepareMockedClientAndFileSystemResultForParquet(deltaTableName, parquetSharedTable)
+        // Parquet-format CDF response so the parquet CDF reader can read it end-to-end.
+        prepareMockedClientAndFileSystemResultForCdf(
+          deltaTableName,
+          parquetSharedTable,
+          startVersion,
+          responseFormat = DeltaSharingOptions.RESPONSE_FORMAT_PARQUET
+        )
+
+        // The parquet CDF reader surfaces the same CDF columns but orders them differently
+        // and emits _commit_timestamp as epoch-millis (LongType) rather than delta's
+        // TimestampType, so compare on the columns whose representation is identical, and assert
+        // on the column set rather than strict schema equality.
+        val cdfColumns = Seq("c1", "c2", "_change_type", "_commit_version")
+        val expectedColumns =
+          Set("c1", "c2", "_change_type", "_commit_version", "_commit_timestamp")
+
+        def testParquetCdf(tablePath: String): Unit = {
+          val sharingDf = spark.read
+            .format("deltaSharing")
+            .option("readChangeFeed", "true")
+            .option("startingVersion", startVersion)
+            .load(tablePath)
+          assert(
+            sharingDf.columns.toSet == expectedColumns,
+            s"unexpected columns for parquet cdf read: ${sharingDf.columns.mkString(",")}"
           )
+          // Only the parquet CDF path emits _commit_timestamp as epoch-millis LongType (the delta
+          // path emits TimestampType), so this pins the read to the parquet path.
+          assert(sharingDf.schema("_commit_timestamp").dataType == LongType,
+            s"expected the parquet CDF path, got schema: ${sharingDf.schema}")
 
-          val autoResolveConf = Map(
-            DeltaSQLConf.DELTA_SHARING_ENABLE_AUTO_RESOLVE_FOR_CDF.key ->
-              autoResolveEnabled.toString
+          val expected = spark.read
+            .format("delta")
+            .option("readChangeFeed", "true")
+            .option("startingVersion", startVersion)
+            .table(deltaTableName)
+            .select(cdfColumns.map(col): _*)
+          val sharingCdf = sharingDf.select(cdfColumns.map(col): _*)
+          checkAnswer(sharingCdf, expected)
+          assert(sharingCdf.count() > 0, "expected non-empty result for parquet cdf read")
+        }
+
+        withSQLConf(getDeltaSharingClassesSQLConf.toSeq: _*) {
+          val profileFile = prepareProfileFile(tempDir)
+          testParquetCdf(
+            profileFile.getCanonicalPath + s"#share1.default.$parquetSharedTable"
           )
-
-          // The legacy parquet CDF reader surfaces the same CDF columns but orders them differently
-          // and emits _commit_timestamp as epoch-millis (LongType) rather than delta's
-          // TimestampType, so compare on the columns whose representation is identical, and assert
-          // on the column set rather than strict schema equality.
-          val cdfColumns = Seq("c1", "c2", "_change_type", "_commit_version")
-          val expectedColumns =
-            Set("c1", "c2", "_change_type", "_commit_version", "_commit_timestamp")
-
-          def testParquetCdf(tablePath: String): Unit = {
-            val sharingDf = spark.read
-              .format("deltaSharing")
-              .option("readChangeFeed", "true")
-              .option("startingVersion", startVersion)
-              .load(tablePath)
-            assert(
-              sharingDf.columns.toSet == expectedColumns,
-              s"unexpected columns for parquet cdf read: ${sharingDf.columns.mkString(",")}"
-            )
-
-            val expected = spark.read
-              .format("delta")
-              .option("readChangeFeed", "true")
-              .option("startingVersion", startVersion)
-              .table(deltaTableName)
-              .select(cdfColumns.map(col): _*)
-            val sharingCdf = sharingDf.select(cdfColumns.map(col): _*)
-            checkAnswer(sharingCdf, expected)
-            assert(sharingCdf.count() > 0, "expected non-empty result for parquet cdf read")
-          }
-
-          withSQLConf((autoResolveConf ++ getDeltaSharingClassesSQLConf).toSeq: _*) {
-            val profileFile = prepareProfileFile(tempDir)
-            testParquetCdf(
-              profileFile.getCanonicalPath + s"#share1.default.$parquetSharedTable"
-            )
-          }
         }
       }
     }
@@ -2098,4 +2052,195 @@ trait DeltaSharingDataSourceDeltaSuiteBase
   }
 }
 
-class DeltaSharingDataSourceDeltaSuite extends DeltaSharingDataSourceDeltaSuiteBase {}
+object DeltaSharingDataSourceDeltaSuite {
+  private val retainedCatalogManagedConfs = Map(
+    DeltaSQLConf.DELTA_SHARING_ENABLE_DELTA_FORMAT_BATCH.key -> "true"
+  )
+}
+
+class DeltaSharingDataSourceDeltaSuite extends DeltaSharingDataSourceDeltaSuiteBase {
+  import DeltaSharingDataSourceDeltaSuite._
+
+  private def withRetainedCatalogManagedShare(
+      prepareResponse: (String, String) => Unit)(f: (String, String) => Unit): Unit = {
+    withTempDir { tempDir =>
+      val source = "retained_cm_source"
+      val shared = "retained_cm_share"
+      withTable(source) {
+        sql(s"""CREATE TABLE $source (c1 INT, c2 STRING) USING DELTA
+               |TBLPROPERTIES (delta.enableChangeDataFeed = true)""".stripMargin)
+        sql(s"INSERT INTO $source VALUES (1, 'one'), (2, 'two')") // v1
+        sql(s"UPDATE $source SET c2 = 'uno' WHERE c1 = 1") // v2
+        sql(s"DELETE FROM $source WHERE c1 = 2") // v3
+        withServedCatalogManagedProtocol {
+          prepareResponse(source, shared)
+        }
+        prepareMockedClientGetTableVersion(source, shared)
+
+        withSyntheticLogCoordinatorConf(spark, enabled = true) {
+          withConf((getDeltaSharingClassesSQLConf ++ retainedCatalogManagedConfs).toSeq: _*) {
+            val profile = prepareProfileFile(tempDir).getCanonicalPath
+            val tablePath = s"$profile#share1.default.$shared"
+            f(source, tablePath)
+          }
+        }
+      }
+    }
+  }
+
+  test("retained catalogManaged shares support classic batch reads") {
+    withRetainedCatalogManagedShare((source, shared) =>
+      prepareMockedClientAndFileSystemResult(source, shared)) {
+      case (source, tablePath) =>
+        val responses = trackGetCommitsResponses {
+          val batch = spark.read.format("deltaSharing").option("responseFormat", "delta")
+            .load(tablePath)
+          assert(batch.schema == spark.table(source).schema)
+          checkAnswer(batch, spark.table(source))
+        }
+        assert(responses.map(r => r.commitsSize -> r.latestTableVersion).distinct ==
+          Seq(0L -> 0L), responses)
+    }
+  }
+
+  test("retained catalogManaged shares support bounded CDF reads") {
+    withRetainedCatalogManagedShare((source, shared) =>
+      prepareMockedClientAndFileSystemResultForCdf(
+        source, shared, startingVersion = 1L, endingVersion = Some(3L))) {
+      case (source, tablePath) =>
+        val sharedCdf = spark.read.format("deltaSharing").option("responseFormat", "delta")
+          .option("readChangeFeed", "true").option("startingVersion", 1)
+          .option("endingVersion", 3).load(tablePath)
+        val localCdf = spark.read.format("delta").option("readChangeFeed", "true")
+          .option("startingVersion", 1).option("endingVersion", 3).table(source)
+        assert(sharedCdf.schema == localCdf.schema)
+        checkAnswer(sharedCdf, localCdf)
+    }
+  }
+
+  private def withDbrSyntheticPathConfs[T](f: => T): T = {
+    f
+  }
+
+  private def withSyntheticPath(f: Path => Unit): Unit = {
+    val customTablePath = s"synthetic_cm_${UUID.randomUUID()}"
+    val tablePath = DeltaSharingLogFileSystem.encode(customTablePath)
+    DeltaSharingLogFileSystem.constructLocalDeltaLogAtVersionZero(
+      lines = Seq(
+        DeltaSharingProtocol(retainCatalogManaged(Protocol(1, 2))).json,
+        DeltaSharingMetadata(deltaMetadata = Metadata(
+          schemaString = new StructType().add("c1", IntegerType).json)).json),
+      customTablePath = customTablePath)
+    // The trust check reads the cluster Hadoop conf, which withConf cannot set.
+    DeltaSharingDataSource.setupFileSystem(spark.sqlContext)
+    try {
+      withSyntheticLogCoordinatorConf(spark, enabled = true) {
+        withConf("fs.delta-sharing-log.impl" -> classOf[DeltaSharingLogFileSystem].getName) {
+          withDbrSyntheticPathConfs(f(tablePath))
+        }
+      }
+    } finally {
+      DeltaLog.clearCache()
+      DeltaSharingLogFileSystem.tryToCleanUpDeltaLog(new Path(tablePath, "_delta_log").toString)
+    }
+  }
+
+
+  test("synthetic coordinator cleanup preserves metadata in warm and cold snapshots") {
+    withSyntheticPath { tablePath =>
+      val log = DeltaLog.forTable(spark, tablePath)
+      val initial = log.update()
+      val metadata = initial.metadata.copy(schemaString = initial.schema.add("c2", StringType).json)
+      val protocol = initial.protocol.withFeature(ChangeDataFeedTableFeature)
+      val futureMetadata = metadata.copy(description = "future metadata")
+      val futureProtocol = protocol.withFeature(CheckConstraintsTableFeature)
+      DeltaSharingLogFileSystem.constructLocalDeltaLogAcrossVersions(
+        lines = Seq(
+          DeltaSharingProtocol(initial.protocol, version = 0L).json,
+          DeltaSharingMetadata(deltaMetadata = initial.metadata, version = 0L).json,
+          DeltaSharingMetadata(deltaMetadata = metadata, version = 1L).json,
+          DeltaSharingProtocol(protocol, version = 2L).json,
+          DeltaSharingFileAction(id = "consumed", version = 3L, timestamp = 3L,
+            deltaSingleAction = AddFile("unused.parquet", Map.empty, 1L, 0L,
+              dataChange = true).wrap).json,
+          DeltaSharingProtocol(futureProtocol, version = 5L).json,
+          DeltaSharingMetadata(deltaMetadata = futureMetadata, version = 5L).json),
+        customTablePath = DeltaSharingLogFileSystem.decode(tablePath),
+        startingVersionOpt = Some(0L), endingVersionOpt = Some(5L))
+      val stages = Seq(
+        (0L, initial.protocol, initial.metadata), (3L, protocol, metadata),
+        (3L, protocol, metadata), (5L, futureProtocol, futureMetadata))
+      stages.foreach { case (version, expectedProtocol, expectedMetadata) =>
+        DeltaSharingLogFileSystem.tryToCleanUpPreviousBlocks(
+          new Path(tablePath, "_delta_log").toString, version, preserveProtocolAndMetadata = true)
+        Seq(false, true).foreach { cold =>
+          if (cold) DeltaLog.invalidateCache(spark, tablePath)
+          val currentLog = DeltaLog.forTable(spark, tablePath)
+          currentLog.update()
+          val snapshot = currentLog.getSnapshotAt(version)
+          assert((snapshot.version, snapshot.protocol, snapshot.metadata) ==
+            (version, expectedProtocol, expectedMetadata))
+          if (cold) {
+            assert(snapshot.logSegment.checkpointProvider.version == version - 1)
+            assert(snapshot.logSegment.deltas.map(_.getPath.getName) == Seq(f"$version%020d.json"))
+            assert(snapshot.allFiles.count() == 0)
+          }
+        }
+      }
+    }
+  }
+
+  for (write <- Seq("append", "overwrite", "streaming"); withRows <- Seq(true, false)) {
+    test(s"synthetic catalogManaged logs reject $write writes with rows = $withRows") {
+      import testImplicits._
+      withSyntheticPath { tablePath =>
+        val initial = DeltaLog.forTable(spark, tablePath).update()
+        val logPath = initial.deltaLog.logPath
+        val fs = logPath.getFileSystem(initial.deltaLog.newDeltaHadoopConf())
+        def listing: Seq[String] = fs.listStatus(logPath).map(_.getPath.getName).toSeq
+        val initialListing = listing
+        val values = if (withRows) Seq(1, 2) else Seq.empty[Int]
+        val error = intercept[Exception] {
+          if (write == "streaming") {
+            withTempDir { checkpoint =>
+              val input = MemoryStream[Int]
+              input.addData(values: _*)
+              val query = input.toDF().toDF("c1").writeStream.format("delta")
+                .option("checkpointLocation", checkpoint.getCanonicalPath)
+                .start(tablePath.toString)
+              try query.processAllAvailable() finally query.stop()
+            }
+          } else {
+            values.toDF("c1").write.format("delta").mode(write).save(tablePath.toString)
+          }
+        }
+        val causes = Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).toSeq
+        // OSS Spark writes an empty data file even without rows, so no write reaches the commit.
+        val reachesCommit = false
+        if (!reachesCommit) {
+          // The synthetic file system refuses the first data file, before any commit is attempted.
+          assert(causes.exists { cause =>
+            cause.isInstanceOf[UnsupportedOperationException] &&
+              String.valueOf(cause.getMessage).startsWith(s"create: $tablePath/")
+          }, error)
+        } else {
+          // Without data files the write reaches the commit, which the coordinator rejects.
+          val rejection = causes.collectFirst {
+            case e: DeltaUnsupportedOperationException => e
+          }.getOrElse(throw error)
+          checkError(
+            rejection,
+            condition = "DELTA_SHARING_SYNTHETIC_LOG_READ_ONLY",
+            sqlState = "0A000",
+            parameters = Map.empty[String, String])
+        }
+        assert(listing == initialListing)
+        DeltaLog.invalidateCache(spark, tablePath)
+        val current = DeltaLog.forTable(spark, tablePath).update()
+        assert((current.version, current.protocol, current.metadata) ==
+          (initial.version, initial.protocol, initial.metadata))
+      }
+    }
+  }
+
+}

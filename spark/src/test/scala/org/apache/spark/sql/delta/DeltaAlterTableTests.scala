@@ -96,7 +96,7 @@ trait DeltaAlterTableTestBase
 
 trait DeltaAlterTableTests extends DeltaAlterTableTestBase {
 
-  import testImplicits._
+  import deltaImplicits._
 
   ///////////////////////////////
   // SET/UNSET TBLPROPERTIES
@@ -1311,6 +1311,7 @@ trait DeltaAlterTableTests extends DeltaAlterTableTestBase {
     }
   }
 
+
   ddlTest("RENAME COLUMN - (unsupported) rename key/value of a MapType") {
     val df = Seq((1, 1), (2, 2)).toDF("v1", "v2")
       .withColumn("a", map('v1, 'v2))
@@ -2171,7 +2172,7 @@ trait DeltaAlterTableTests extends DeltaAlterTableTestBase {
 }
 
 trait DeltaAlterTableByNameTests extends DeltaAlterTableTests {
-  import testImplicits._
+  import deltaImplicits._
 
   override protected def createTable(schema: String, tblProperties: Map[String, String]): String = {
     val props = tblProperties.map { case (key, value) =>
@@ -2344,7 +2345,7 @@ trait DeltaAlterTableByPathTests extends DeltaAlterTableTestBase {
     }
   }
 
-  import testImplicits._
+  import deltaImplicits._
 
   ddlTest("SET/UNSET TBLPROPERTIES - simple") {
     withDeltaTable("v1 int, v2 string") { tableName =>

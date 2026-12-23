@@ -1,0 +1,3 @@
+{"commitInfo":{"timestamp":1712091398253,"operation":"WRITE","operationParameters":{"mode":"Append","partitionBy":"[]"},"isBlindAppend":false}}
+{"add":{"path":"commit_false.parquet","partitionValues":{},"size":1,"modificationTime":1712091396057,"dataChange":false}}
+{"add":{"path":"commit_true.parquet","partitionValues":{},"size":1,"modificationTime":1712091396057,"dataChange":true}}

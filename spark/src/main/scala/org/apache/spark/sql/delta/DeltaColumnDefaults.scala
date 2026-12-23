@@ -16,11 +16,16 @@
 
 package org.apache.spark.sql.delta
 
-import java.time.{LocalDate, LocalDateTime, OffsetDateTime}
+import java.time.{LocalDate, LocalDateTime, OffsetDateTime, ZoneOffset}
 import java.time.format.DateTimeFormatter
 
+import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
+import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.catalyst.parser.{AbstractSqlParser, AstBuilder, ParseException}
+import org.apache.spark.sql.catalyst.parser.SqlBaseParser.TypeConstructorContext
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.CURRENT_DEFAULT_COLUMN_METADATA_KEY
 import org.apache.spark.sql.types._
 
@@ -43,6 +48,82 @@ object DeltaColumnDefaults {
     } else {
       false
     }
+  }
+
+  /**
+   * Returns the default of `field` in the quoted form that [[hasLiteralDefault]] accepts, if the
+   * default is a typed literal of the column type, such as TIMESTAMP '1970-01-01 00:00:00' for a
+   * TIMESTAMP column. Returns None for any other default.
+   *
+   * The typed literal is parsed as Spark parses it to apply the default, so a TIMESTAMP literal
+   * without an offset is in the session time zone. The quoted form gives that instant in UTC, so
+   * Delta and the Iceberg write default have the same value in every session.
+   *
+   * The quoted string of the typed literal must itself be a default that [[hasLiteralDefault]]
+   * accepts. Spark resolves some other strings, such as 'now', 'today' or a time without a date,
+   * from the current time when it parses the default, so they are not constants.
+   */
+  def quotedTypedLiteralDefault(field: StructField): Option[String] = field.dataType match {
+    case DateType | TimestampType | TimestampNTZType if hasWriteDefault(field) =>
+      val parser = new TypedLiteralRecordingParser
+      val parsed = try {
+        Some(parser.parseExpression(field.metadata.getString(CURRENT_DEFAULT_COLUMN_METADATA_KEY)))
+      } catch {
+        // The default does not parse, or it has a typed literal with an invalid value.
+        case _: ParseException => None
+      }
+      parsed match {
+        case Some(Literal(value, literalType)) if literalType == field.dataType &&
+            parser.literalStrings.length == 1 &&
+            isLiteral(parser.literalStrings.head, field.dataType) =>
+          Some(s"'${formatDateOrTime(value, field.dataType)}'")
+        case _ => None
+      }
+    case _ => None
+  }
+
+  /** Replaces each top-level default that has a [[quotedTypedLiteralDefault]] with it. */
+  def quoteTypedLiteralDefaults(schema: StructType): StructType = StructType(schema.fields.map {
+    field =>
+      quotedTypedLiteralDefault(field).map { default =>
+        field.copy(metadata = new MetadataBuilder()
+          .withMetadata(field.metadata)
+          // Also drops a parsed expression that is kept with the SQL text.
+          .remove(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
+          .putString(CURRENT_DEFAULT_COLUMN_METADATA_KEY, default)
+          .build())
+      }.getOrElse(field)
+  })
+
+  /**
+   * The parser that Spark uses to apply a column default, which also records the quoted string of
+   * each typed literal, such as '1970-01-01 00:00:00' in TIMESTAMP '1970-01-01 00:00:00'.
+   */
+  private class TypedLiteralRecordingParser extends AbstractSqlParser {
+    val literalStrings = new ArrayBuffer[String]
+
+    override val astBuilder: AstBuilder = new AstBuilder {
+      override def visitTypeConstructor(ctx: TypeConstructorContext): Literal = {
+        val literal = super.visitTypeConstructor(ctx)
+        // The string literal is the last token of a typed literal.
+        literalStrings += ctx.getStop.getText
+        literal
+      }
+    }
+  }
+
+  /** Formats a value as ManagedIcebergSchemaUtils formats an Iceberg write default for Delta. */
+  private def formatDateOrTime(value: Any, dataType: DataType): String = dataType match {
+    case DateType =>
+      DateTimeUtils.daysToLocalDate(value.asInstanceOf[Int])
+        .format(DateTimeFormatter.ISO_LOCAL_DATE)
+    case TimestampType =>
+      DateTimeUtils.microsToInstant(value.asInstanceOf[Long])
+        .atOffset(ZoneOffset.UTC)
+        .format(DateTimeFormatter.ISO_DATE_TIME)
+    case TimestampNTZType =>
+      DateTimeUtils.microsToLocalDateTime(value.asInstanceOf[Long])
+        .format(DateTimeFormatter.ISO_LOCAL_DATE_TIME)
   }
 
   /**

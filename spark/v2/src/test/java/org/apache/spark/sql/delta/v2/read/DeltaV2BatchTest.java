@@ -15,21 +15,30 @@
  */
 package org.apache.spark.sql.delta.v2.read;
 
+import static org.apache.spark.sql.delta.v2.read.metadata.MetadataColumnTestUtils.renamedMetadataColumnStructField;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Stream;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
+import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.read.Batch;
-import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
+import org.apache.spark.sql.connector.read.InputPartition;
+import org.apache.spark.sql.connector.read.PartitionReader;
+import org.apache.spark.sql.connector.read.PartitionReaderFactory;
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table;
 import org.apache.spark.sql.sources.EqualTo;
 import org.apache.spark.sql.sources.Filter;
 import org.apache.spark.sql.sources.GreaterThan;
-import org.apache.spark.sql.util.CaseInsensitiveStringMap;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,23 +46,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
-public class DeltaV2BatchTest extends DeltaV2TestBase {
-
-  private static String tablePath;
-  private static final String tableName = "deltatbl_partitioned_batch";
+public class DeltaV2BatchTest extends DeltaV2PartitionedTableTestBase {
 
   @BeforeAll
   public static void setupPartitionedTable(@TempDir File tempDir) {
-    createPartitionedTable(tableName, tempDir.getAbsolutePath());
-    tablePath = tempDir.getAbsolutePath();
+    setUpSharedPartitionedTable("deltatbl_partitioned_batch", tempDir);
   }
-
-  private final CaseInsensitiveStringMap options =
-      new CaseInsensitiveStringMap(new java.util.HashMap<>());
-
-  private final DeltaV2Table table =
-      new DeltaV2Table(
-          Identifier.of(new String[] {"spark_catalog", "default"}, tableName), tablePath, options);
 
   // Cases where two batches built from the same table must be equal. city/date are partition
   // columns; name/cnt are data columns. Both kinds flow into DeltaV2Batch.filterSet for
@@ -83,13 +81,13 @@ public class DeltaV2BatchTest extends DeltaV2TestBase {
     if (filters1.length > 0) {
       pushFilters(builder1, filters1);
     }
-    Batch batch1 = ((DeltaV2Scan) builder1.build()).toBatch();
+    Batch batch1 = asDeltaV2Scan(builder1.build()).toBatch();
 
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     if (filters2.length > 0) {
       pushFilters(builder2, filters2);
     }
-    Batch batch2 = ((DeltaV2Scan) builder2.build()).toBatch();
+    Batch batch2 = asDeltaV2Scan(builder2.build()).toBatch();
 
     assertEquals(batch1, batch2);
     assertEquals(batch1.hashCode(), batch2.hashCode());
@@ -98,14 +96,86 @@ public class DeltaV2BatchTest extends DeltaV2TestBase {
   @Test
   public void testEqualsWithDifferentPushedFilters() {
     DeltaV2ScanBuilder builder1 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
-    Batch batch1 = ((DeltaV2Scan) builder1.build()).toBatch();
+    Batch batch1 = asDeltaV2Scan(builder1.build()).toBatch();
 
     DeltaV2ScanBuilder builder2 = (DeltaV2ScanBuilder) table.newScanBuilder(options);
     pushFilters(builder2, new EqualTo("city", "hz"));
-    Batch batch2 = ((DeltaV2Scan) builder2.build()).toBatch();
+    Batch batch2 = asDeltaV2Scan(builder2.build()).toBatch();
 
     assertNotEquals(batch1, batch2);
     assertNotEquals(batch1.hashCode(), batch2.hashCode());
+  }
+
+  @Test
+  public void testBatchReaderPreservesUserColumnWithRenamedMetadata(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String collisionTableName = "batch_metadata_collision";
+    withTable(
+        new String[] {collisionTableName},
+        () ->
+            withSQLConf(
+                "spark.databricks.delta.v2.enableMode",
+                "NONE",
+                () -> {
+                  spark.sql(
+                      String.format(
+                          "CREATE TABLE %s (id LONG, _metadata STRING) USING delta LOCATION '%s'",
+                          collisionTableName, path));
+                  spark.sql(
+                      String.format(
+                          "INSERT INTO %s VALUES (1, 'user_a'), (2, 'user_b')",
+                          collisionTableName));
+                  List<Row> expected =
+                      spark
+                          .sql(
+                              String.format(
+                                  "SELECT id, _metadata, __metadata.file_path FROM %s ORDER BY id",
+                                  collisionTableName))
+                          .collectAsList();
+                  assertEquals(2, expected.size());
+
+                  DeltaV2Table collisionTable =
+                      new DeltaV2Table(
+                          Identifier.of(
+                              new String[] {"spark_catalog", "default"}, collisionTableName),
+                          path,
+                          options);
+                  DeltaV2ScanBuilder builder =
+                      (DeltaV2ScanBuilder) collisionTable.newScanBuilder(options);
+                  builder.pruneColumns(
+                      new StructType()
+                          .add("id", DataTypes.LongType)
+                          .add("_metadata", DataTypes.StringType)
+                          .add(
+                              renamedMetadataColumnStructField(
+                                  "__metadata",
+                                  new StructType().add("file_path", DataTypes.StringType))));
+
+                  // Call the batch API directly to exercise its reader independently of FileScan.
+                  Batch batch = asDeltaV2Scan(builder.build()).toBatch();
+                  PartitionReaderFactory readerFactory = batch.createReaderFactory();
+                  List<Row> actual = new ArrayList<>();
+                  for (InputPartition partition : batch.planInputPartitions()) {
+                    assertFalse(readerFactory.supportColumnarReads(partition));
+                    try (PartitionReader<InternalRow> reader =
+                        readerFactory.createReader(partition)) {
+                      while (reader.next()) {
+                        InternalRow row = reader.get();
+                        assertFalse(row.isNullAt(2), "Renamed metadata must be populated");
+                        InternalRow metadata = row.getStruct(2, 1);
+                        assertFalse(metadata.isNullAt(0), "Generated file_path must be populated");
+                        actual.add(
+                            RowFactory.create(
+                                row.getLong(0),
+                                row.getUTF8String(1).toString(),
+                                metadata.getUTF8String(0).toString()));
+                      }
+                    }
+                  }
+                  actual.sort(Comparator.comparingLong(row -> row.getLong(0)));
+                  assertEquals(expected, actual);
+                }));
   }
 
   @Test

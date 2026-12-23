@@ -18,10 +18,12 @@ package org.apache.spark.sql.delta.constraints
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.delta.{DeltaErrors, DeltaIllegalStateException}
+import org.apache.spark.sql.delta.{AllowedUserProvidedExpressions, DeltaErrors}
+import org.apache.spark.sql.delta.DeltaIllegalStateException
 import org.apache.spark.sql.delta.constraints.Constraints.{Check, NotNull}
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.SchemaUtils
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.AnalysisHelper
 
 import org.apache.spark.rdd.RDD
@@ -169,7 +171,7 @@ object DeltaInvariantCheckerExec extends DeltaLogging {
       output: Seq[Attribute],
       constraints: Seq[Constraint],
       spark: SparkSession): Seq[CheckDeltaInvariant] = {
-    constraints.map { constraint =>
+    constraints.map(withIdentifierClausesApplied(_, spark)).map { constraint =>
       val columnExtractors = mutable.Map[String, Expression]()
       val executableExpr = constraint match {
         case n @ NotNull(column) =>
@@ -183,8 +185,31 @@ object DeltaInvariantCheckerExec extends DeltaLogging {
 
           val attributesExtracted = expr.transformUp {
             case a: UnresolvedAttribute =>
-              val ex = buildExtractor(output, a.nameParts).getOrElse(Literal(null))
-              columnExtractors(a.name) = ex
+              var resolvedAsFunction = false
+              val ex = buildExtractor(output, a.nameParts).getOrElse {
+                val resolveParenlessFunctions = spark.sessionState.conf.getConf(
+                  DeltaSQLConf.CHECK_CONSTRAINTS_RESOLVE_PARENLESS_FUNCTIONS)
+                if (resolveParenlessFunctions) {
+                  // Match the analyzer's fallback for a name that matches no column, but only
+                  // resolve functions that CHECK constraints allow the checker to evaluate.
+                  val function = LiteralFunctionResolution.resolve(a.nameParts).collect {
+                    case Alias(f, _) if isAllowedInCheckConstraint(f) => f
+                  }
+                  resolvedAsFunction = function.isDefined
+                  recordDeltaEvent(
+                    null,
+                    "delta.checkConstraints.resolveParenlessFunction",
+                    data = Map(
+                      "resolvedAsFunction" -> resolvedAsFunction))
+                  function.getOrElse(Literal(null))
+                } else {
+                  Literal(null)
+                }
+              }
+              // Functions are not columns to report in a constraint violation.
+              if (!resolvedAsFunction) {
+                columnExtractors(a.name) = ex
+              }
               ex
           }
 
@@ -227,4 +252,33 @@ object DeltaInvariantCheckerExec extends DeltaLogging {
       CheckDeltaInvariant(executableExpr, columnExtractors.toSeq, constraint)
     }
   }
+
+  /**
+   * Replaces each IDENTIFIER clause of a CHECK constraint with the expression that it names.
+   * The columns of the constraint are bound before it is analyzed, so a column named by the
+   * clause would stay unbound. The clause also holds a closure of the parser, which is not
+   * always serializable, and the write tasks receive the constraint to report a violation.
+   */
+  private def withIdentifierClausesApplied(
+      constraint: Constraint,
+      spark: SparkSession): Constraint = constraint match {
+    case check @ Check(_, expr)
+        if expr.exists(_.isInstanceOf[ExpressionWithUnresolvedIdentifier]) =>
+      check.copy(expression = expr.transformUp {
+        case clause: ExpressionWithUnresolvedIdentifier =>
+          // The name can be any constant string expression, so it is analyzed before it is read.
+          val analyzed =
+            spark.sessionState.analyzer.execute(ExpressionLogicalPlanWrapper(clause.identifierExpr))
+          val name = analyzed match {
+            case ExpressionLogicalPlanWrapper(resolved) => resolved
+            case _ => clause.identifierExpr
+          }
+          clause.exprBuilder(IdentifierResolution.evalIdentifierExpr(name), clause.otherExprs)
+      })
+    case other => other
+  }
+
+  private def isAllowedInCheckConstraint(function: Expression): Boolean =
+    AllowedUserProvidedExpressions.expressions.contains(function.getClass) ||
+      AllowedUserProvidedExpressions.checkConstraintExpressions.contains(function.getClass)
 }

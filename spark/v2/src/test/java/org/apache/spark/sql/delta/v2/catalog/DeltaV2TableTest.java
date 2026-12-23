@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
@@ -229,8 +230,13 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
     }
 
     // ===== Test getTablePath returns Path from tablePath =====
+    // A catalog table keeps the scheme of its location; a path-based table keeps the given path.
+    Path expectedPath =
+        method == ConstructionMethod.FROM_CATALOG_TABLE
+            ? new Path(catalogTable.location())
+            : new Path(path);
     Path retrievedPath = kernelTable.getTablePath();
-    assertEquals(new Path(path), retrievedPath, "getTablePath should return Path from tablePath");
+    assertEquals(expectedPath, retrievedPath, "getTablePath should return Path from tablePath");
   }
 
   /** Enum to represent different construction methods for DeltaV2Table */
@@ -493,9 +499,9 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
     URI uri = new URI("file:///data/spark%25dir%25prefix/table");
     String result = (String) getDecodedPath.invoke(null, uri);
 
-    // For file URIs, getDecodedPath returns just the path without the scheme
+    // The file scheme is kept, so the path does not resolve against the default filesystem
     assertEquals(
-        "/data/spark%dir%prefix/table",
+        "file:/data/spark%dir%prefix/table",
         result, "URL-encoded characters should be properly decoded");
   }
 
@@ -730,7 +736,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
         mockConstruction(
             CachedSnapshotManager.class,
             (mock, context) -> {
-              when(mock.loadLatestSnapshot(any(DeltaV2QueryContext.class)))
+              when(mock.loadLatestSnapshot(any(DeltaV2QueryContext.class), anyBoolean()))
                   .thenReturn(realSnapshot);
               when(mock.loadLatestSnapshot()).thenThrow(legacyApiError);
             })) {
@@ -752,7 +758,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
       CachedSnapshotManager manager = mockedManagers.constructed().get(0);
       ArgumentCaptor<DeltaV2QueryContext> queryContextCaptor =
           ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-      verify(manager, atLeastOnce()).loadLatestSnapshot(queryContextCaptor.capture());
+      verify(manager, atLeastOnce()).loadLatestSnapshot(queryContextCaptor.capture(), anyBoolean());
       verify(manager, never()).loadLatestSnapshot();
       DeltaV2QueryContext queryContext = queryContextCaptor.getValue();
       assertTrue(queryContext.catalogTableOpt().isDefined());
@@ -788,7 +794,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
   private static void assertLatestSnapshot(
       DeltaV2Table table, SparkSession activeSession, long expectedVersion, long expectedFiles) {
     DeltaV2QueryContext queryContext = DeltaV2QueryContext$.MODULE$.apply(table.getCatalogTable());
-    Snapshot snapshot = table.getTableManager().loadLatestSnapshot(queryContext);
+    Snapshot snapshot = table.getTableManager().loadLatestSnapshot(queryContext, false);
     Dataset<?> allFiles = snapshot.allFiles();
     assertEquals(expectedVersion, snapshot.version());
     assertSame(activeSession, allFiles.sparkSession());
@@ -1047,7 +1053,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
    * Verifies that pre-seeded persisted metadata (older snapshot, fewer columns) overrides the
    * current snapshot schema (which has been evolved with ALTER TABLE).
    */
-  private void verifyPersistedEntryDrivesSparkTableSchema(
+  private void verifyPersistedEntryDrivesDeltaV2TableSchema(
       File tempDir, String optionKey, String tableNameSuffix, boolean usePathBasedConstructor) {
     String tablePath = new File(tempDir, "table").getAbsolutePath();
     String schemaLogPath = new File(tempDir, "schema_log").getAbsolutePath();
@@ -1137,7 +1143,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
   /** Persisted entry overrides the snapshot schema when SCHEMA_TRACKING_LOCATION is set. */
   @Test
   public void testSchemaTracking_persistedEntryOverridesSnapshotSchema(@TempDir File tempDir) {
-    verifyPersistedEntryDrivesSparkTableSchema(
+    verifyPersistedEntryDrivesDeltaV2TableSchema(
         tempDir,
         DeltaOptions.SCHEMA_TRACKING_LOCATION(),
         "primary_key",
@@ -1148,7 +1154,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
   @Test
   public void testSchemaTracking_persistedEntryOverridesSnapshotSchemaWithAliasKey(
       @TempDir File tempDir) {
-    verifyPersistedEntryDrivesSparkTableSchema(
+    verifyPersistedEntryDrivesDeltaV2TableSchema(
         tempDir,
         DeltaOptions.SCHEMA_TRACKING_LOCATION_ALIAS(),
         "alias_key",
@@ -1159,7 +1165,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
   @Test
   public void testSchemaTracking_persistedEntryOverridesSnapshotSchemaWithPathBasedConstructor(
       @TempDir File tempDir) {
-    verifyPersistedEntryDrivesSparkTableSchema(
+    verifyPersistedEntryDrivesDeltaV2TableSchema(
         tempDir,
         DeltaOptions.SCHEMA_TRACKING_LOCATION(),
         "path_based_constructor",
@@ -1193,6 +1199,26 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
           assertEquals(
               "Schema tracking location is not supported for Delta streaming source",
               ex.getMessage());
+        });
+  }
+
+  /**
+   * A table whose reader version Kernel does not support fails at construction with V1's error, so
+   * a new query on it fails like V1 before a stream starts.
+   */
+  @Test
+  public void testConstructorFailsLikeV1OnUnsupportedProtocol(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String tableName = "unsupported_protocol_table";
+    withTable(
+        new String[] {tableName},
+        () -> {
+          spark.sql(
+              String.format("CREATE TABLE %s (id INT) USING delta LOCATION '%s'", tableName, path));
+          spark.sql(String.format("INSERT INTO %s VALUES (1)", tableName));
+          Identifier identifier = Identifier.of(new String[] {"default"}, tableName);
+          assertFailsLikeV1OnUnsupportedProtocol(tempDir, () -> new DeltaV2Table(identifier, path));
         });
   }
 

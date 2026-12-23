@@ -27,8 +27,8 @@ import org.apache.spark.sql.delta.{
  * Test suite that runs DeltaSourceColumnMappingSuite using the V2 connector
  * (V2_ENABLE_MODE=STRICT).
  *
- * SparkTable (V2) is read-only and does not support DDL, so DDL/DML operations are routed
- * through the V1 connector via `executeDml`. Only streaming reads use the V2 connector.
+ * This suite routes DDL/DML through V1 via `executeDml`. Only streaming reads use
+ * the V2 connector.
  *
  * The pass/fail sets compose [[DeltaV2SourceSuite.PassingTests]] and
  * [[DeltaV2SourceSuite.FailingTests]] with the column-mapping-specific tests added to the
@@ -73,10 +73,11 @@ trait DeltaV2SourceColumnMappingSuiteBase
       "unsafe flag can unblock drop or rename column"
     )
 
-  override protected def shouldFailTests: Set[String] = DeltaV2SourceSuite.FailingTests ++ Set(
-    // V2 source doesn't use delta log.
-    "deltaLog snapshot should not be updated outside of the stream"
-  )
+  override protected def shouldFailTests: Set[String] =
+    DeltaV2SourceSuite.FailingTests ++ Set(
+      // V2 source doesn't use delta log.
+      "deltaLog snapshot should not be updated outside of the stream"
+    )
 }
 
 class DeltaV2SourceIdColumnMappingSuite

@@ -21,22 +21,23 @@ import java.util.Locale
 import scala.collection.mutable
 
 import org.apache.spark.sql.delta._
-import org.apache.spark.sql.delta.actions.{Action, FileAction, Metadata, Protocol}
+import org.apache.spark.sql.delta.actions.{FileAction, Metadata, Protocol}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.schema.SchemaUtils
+import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.{collectMetadataActions, collectMetadataAtVersion, collectProtocolActions, collectProtocolAtVersion}
 import org.apache.spark.sql.delta.storage.ClosableIterator
 import org.apache.spark.sql.delta.storage.ClosableIterator._
 import org.apache.spark.sql.delta.v2.interop.{AbstractMetadata, AbstractProtocol}
-import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.{Logging, MDC}
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.execution.streaming.Offset
 import org.apache.spark.sql.types.StructType
 
 /**
- * Helper functions for metadata evolution related handling for DeltaSource.
+ * Helper functions for metadata evolution related handling for the Delta streaming sources. The
+ * shared trait [[DeltaSourceOffsetLogic]] extends this trait, so [[DeltaSource]] (V1) and
+ * `DeltaV2MicroBatchStream` (V2) run the same code.
  * A metadata change is one of:
  * 1. Schema change
  * 2. Delta table configuration change
@@ -90,16 +91,34 @@ import org.apache.spark.sql.types.StructType
  * schema changes to propagate. We detect such non-additive schema changes during stream start by
  * comparing the last schema log entry with the current one.
  */
-trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaSource =>
+trait DeltaSourceMetadataEvolutionSupport { base: DeltaSourceOffsetLogic =>
 
+  /** The metadata tracking log (schema tracking log) of the stream, if it has one. */
+  protected def metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog]
+
+  /** The metadata directory of this source in the checkpoint, which schema log entries name. */
+  protected def metadataPath: String
+
+  /**
+   * The persisted schema from the schema log that must be used to read data files in this Delta
+   * streaming source. Analysis may already have written a merged entry for consecutive schema
+   * changes.
+   */
+  protected val persistedMetadataAtSourceInit: Option[PersistedMetadata] =
+    metadataTrackingLog.flatMap(_.getCurrentTrackedMetadata)
+
+  /** Whether the source reads with a schema from the metadata tracking log. */
   protected def trackingMetadataChange: Boolean =
     DeltaSourceMetadataEvolutionSupport.shouldTrackMetadataChange(
       schemaReadOptions, metadataTrackingLog)
 
+  /**
+   * Whether the tracking log is provided but still empty, so the source initializes it now.
+   * Only consult it before the first write to the log.
+   */
   protected def readyToInitializeMetadataTrackingEagerly: Boolean =
     DeltaSourceMetadataEvolutionSupport.shouldInitializeMetadataTrackingEagerly(
       schemaReadOptions, metadataTrackingLog)
-
 
   /**
    * This is called from getFileChangesWithRateLimit() during latestOffset().
@@ -131,9 +150,8 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
   }
 
   /**
-   * If the current stream metadata is not equal to the metadata change in [[metadataChangeOpt]],
-   * return a metadata change barrier [[IndexedFile]].
-   * Only returns something if [[trackingMetadataChange]]is true.
+   * When [[trackingMetadataChange]] is enabled, return a metadata change barrier [[IndexedFile]] if
+   * the metadata or protocol at `version` differs from the metadata or protocol the stream reads.
    */
   protected def getMetadataOrProtocolChangeIndexedFileIterator(
       metadataChangeOpt: Option[Metadata],
@@ -146,21 +164,6 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
         .toClosable
     } else {
       Iterator.empty.toClosable
-    }
-  }
-
-  /**
-   * Collect all actions between start and end version, both inclusive
-   */
-  private def collectActions(
-      startVersion: Long,
-      endVersion: Long
-  ): ClosableIterator[(Long, Action)] = {
-    streamingBackend.getSingleCommitIterator(startVersion, options.failOnDataLoss).takeWhile {
-      commit => commit.version <= endVersion
-    }.flatMapWithClose { commit =>
-      DeltaSource.createRewindableActionIterator(spark, commit)
-        .withClose(_.map((commit.version, _)))
     }
   }
 
@@ -180,8 +183,9 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
    */
   private def validateAndResolveMetadataForLogInitialization(
       startVersion: Long, endVersion: Long): (Metadata, Protocol) = {
-    val metadataChanges = collectMetadataActions(startVersion, endVersion).map(_._2)
-    val startSnapshot = getSnapshotFromDeltaLog(startVersion)
+    val metadataChanges = collectMetadataActions(
+      streamingBackend, startVersion, Some(endVersion)).map(_._2)
+    val startSnapshot = getSnapshotFromDeltaBackend(startVersion)
     val startMetadata = startSnapshot.metadata
 
     // Try to find rename or drop columns in between, or nullability/datatype changes by using
@@ -206,7 +210,8 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
 
     // Check protocol changes and use the most supportive protocol
     val startProtocol = startSnapshot.protocol
-    val protocolChanges = collectProtocolActions(startVersion, endVersion).map(_._2)
+    val protocolChanges = collectProtocolActions(
+      streamingBackend, startVersion, Some(endVersion)).map(_._2)
 
     var mostSupportiveProtocol = startProtocol
     protocolChanges.foreach { p =>
@@ -224,54 +229,13 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
   }
 
   /**
-   * Collect a metadata action at the commit version if possible.
-   */
-  private def collectMetadataAtVersion(version: Long): Option[Metadata] = {
-    collectActions(version, version).processAndClose { iter =>
-      iter.map(_._2).collectFirst {
-        case a: Metadata => a
-      }
-    }
-  }
-
-  protected def collectMetadataActions(
-      startVersion: Long,
-      endVersion: Long): Seq[(Long, Metadata)] = {
-    collectActions(startVersion, endVersion).processAndClose { iter =>
-      iter.collect {
-        case (version, a: Metadata) => (version, a)
-      }.toSeq
-    }
-  }
-
-  /**
-   * Collect a protocol action at the commit version if possible.
-   */
-  private def collectProtocolAtVersion(version: Long): Option[Protocol] = {
-    collectActions(version, version).processAndClose { iter =>
-      iter.map(_._2).collectFirst {
-        case a: Protocol => a
-      }
-    }
-  }
-
-  protected def collectProtocolActions(
-      startVersion: Long,
-      endVersion: Long): Seq[(Long, Protocol)] = {
-    collectActions(startVersion, endVersion).processAndClose { iter =>
-      iter.collect {
-        case (version, a: Protocol) => (version, a)
-      }.toSeq
-    }
-  }
-
-
-  /**
    * If the given previous Delta source offset is a schema change offset, returns the appropriate
    * next offset. This should be called before trying any other means of determining the next
    * offset.
-   * If this returns None, then there is no schema change, and the caller should determine the next
-   * offset in the normal way.
+   * At `METADATA_CHANGE_INDEX`, return the same version at `POST_METADATA_CHANGE_INDEX`.
+   * At `POST_METADATA_CHANGE_INDEX`, return the previous offset while the stream's metadata or
+   * protocol still differs from the table's at that version, so the caller does not read past it.
+   * Otherwise return `None`, and the caller reads the file changes after `previousOffset`.
    */
   protected def getNextOffsetFromPreviousOffsetIfPendingSchemaChange(
       previousOffset: DeltaSourceOffset): Option[DeltaSourceOffset] = {
@@ -284,8 +248,8 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
     // occurred, simply block as no-op.
     if (previousOffset.index == DeltaSourceOffset.POST_METADATA_CHANGE_INDEX &&
       hasMetadataOrProtocolChangeComparedToStreamMetadata(
-        collectMetadataAtVersion(previousOffset.reservoirVersion),
-        collectProtocolAtVersion(previousOffset.reservoirVersion),
+        collectMetadataAtVersion(streamingBackend, previousOffset.reservoirVersion),
+        collectProtocolAtVersion(streamingBackend, previousOffset.reservoirVersion),
         previousOffset.reservoirVersion)) {
       return Some(previousOffset)
     }
@@ -296,8 +260,10 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
 
   /**
    * Initialize the schema tracking log if an empty schema tracking log is provided.
-   * This method also checks the range between batchStartVersion and batchEndVersion to ensure we
-   * a safe schema to be initialized in the log.
+   * For an already planned batch, check that the schema is safe for the whole version range.
+   * After writing the first entry, fail the stream if the schema, partition schema, tracked
+   * `delta.*` properties, or protocol differ from those at source initialization, or if
+   * `alwaysFailUponLogInitialized` is set.
    * @param batchStartVersion Start version of the batch of data to be proceed, it should typically
    *                          be the schema that is safe to process incoming data.
    * @param batchEndVersionOpt Optionally, if we are looking at a constructed batch with existing
@@ -320,7 +286,7 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
       // `endVersion` should be valid for initialization
       (endVersion, validMetadata, validProtocol)
     }.getOrElse {
-      val startSnapshot = getSnapshotFromDeltaLog(batchStartVersion)
+      val startSnapshot = getSnapshotFromDeltaBackend(batchStartVersion)
       (startSnapshot.version, startSnapshot.metadata, startSnapshot.protocol)
     }
 
@@ -350,8 +316,8 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
       (offset.index == DeltaSourceOffset.METADATA_CHANGE_INDEX ||
         offset.index == DeltaSourceOffset.POST_METADATA_CHANGE_INDEX)) {
       // The offset must point to a metadata or protocol change action
-      val changedMetadataOpt = collectMetadataAtVersion(offset.reservoirVersion)
-      val changedProtocolOpt = collectProtocolAtVersion(offset.reservoirVersion)
+      val changedMetadataOpt = collectMetadataAtVersion(streamingBackend, offset.reservoirVersion)
+      val changedProtocolOpt = collectProtocolAtVersion(streamingBackend, offset.reservoirVersion)
 
       // Evolve the schema when the schema is indeed different from the current stream schema. We
       // need to check this because we could potentially generate two offsets before schema
@@ -382,7 +348,7 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
         changedMetadataOpt, changedProtocolOpt, version)) {
 
       val schemaToPersist = PersistedMetadata(
-        deltaLog.unsafeVolatileTableId,
+        streamingBackend.unsafeVolatileTableId,
         version,
         changedMetadataOpt.getOrElse(readSnapshotDescriptor.metadata),
         changedProtocolOpt.getOrElse(readSnapshotDescriptor.protocol),
@@ -406,43 +372,79 @@ trait DeltaSourceMetadataEvolutionSupport extends DeltaSourceBase { base: DeltaS
 
 object DeltaSourceMetadataEvolutionSupport extends Logging {
   /**
+   * Collect a metadata action at the commit version if possible.
+   */
+  def collectMetadataAtVersion(
+      streamingBackend: DeltaStreamingBackend,
+      version: Long): Option[Metadata] = {
+    streamingBackend.collectActions(version, Some(version)).processAndClose { iter =>
+      iter.map(_._2).collectFirst {
+        case a: Metadata => a
+      }
+    }
+  }
+
+  def collectMetadataActions(
+      streamingBackend: DeltaStreamingBackend,
+      startVersion: Long,
+      endVersionOpt: Option[Long]): Seq[(Long, Metadata)] = {
+    streamingBackend.collectActions(startVersion, endVersionOpt).processAndClose { iter =>
+      iter.collect {
+        case (version, a: Metadata) => (version, a)
+      }.toList
+    }
+  }
+
+  /**
+   * Collect a protocol action at the commit version if possible.
+   */
+  def collectProtocolAtVersion(
+      streamingBackend: DeltaStreamingBackend,
+      version: Long): Option[Protocol] = {
+    streamingBackend.collectActions(version, Some(version)).processAndClose { iter =>
+      iter.map(_._2).collectFirst {
+        case a: Protocol => a
+      }
+    }
+  }
+
+  def collectProtocolActions(
+      streamingBackend: DeltaStreamingBackend,
+      startVersion: Long,
+      endVersionOpt: Option[Long]): Seq[(Long, Protocol)] = {
+    streamingBackend.collectActions(startVersion, endVersionOpt).processAndClose { iter =>
+      iter.collect {
+        case (version, a: Protocol) => (version, a)
+      }.toList
+    }
+  }
+
+  /**
    * Returns the read-time snapshot descriptor obtained by overlaying persisted stream metadata on
    * the source's initial snapshot descriptor.
    */
   def buildReadSnapshotDescriptor(
       snapshotAtSourceInit: SnapshotDescriptor,
       customMetadata: PersistedMetadata): SnapshotDescriptor = {
-    new SnapshotDescriptor {
-      val deltaLog: DeltaLog = snapshotAtSourceInit.deltaLog
-      override val dataPath: Path = snapshotAtSourceInit.dataPath
-      val logPath: Path = snapshotAtSourceInit.logPath
-      val metadata: Metadata =
-        snapshotAtSourceInit.metadata.copy(
-          schemaString = customMetadata.dataSchemaJson,
-          partitionColumns = customMetadata.partitionSchema.fieldNames,
-          // Copy the configurations so the correct file format can be constructed
-          configuration = customMetadata.tableConfigurations
-            // Fallback for backward compat only, this should technically not be triggered
-            .getOrElse {
-              val config = snapshotAtSourceInit.metadata.configuration
-              logWarning(log"Using snapshot's table configuration: " +
-                log"${MDC(DeltaLogKeys.CONFIG, config)}")
-              config
-            }
-        )
-      val protocol: Protocol = customMetadata.protocol.getOrElse {
-        val protocol = snapshotAtSourceInit.protocol
-        logWarning(log"Using snapshot's protocol: ${MDC(DeltaLogKeys.PROTOCOL, protocol)}")
-        protocol
-      }
-      // The following are not important in stream reading
-      val version: Long = customMetadata.deltaCommitVersion
-      val numOfFilesIfKnown = snapshotAtSourceInit.numOfFilesIfKnown
-      val sizeInBytesIfKnown = snapshotAtSourceInit.sizeInBytesIfKnown
-      // V2 has no DeltaLog; keep the inherited tag lookup for V1.
-      override def getCommonTags =
-        if (deltaLog == null) snapshotAtSourceInit.getCommonTags else super.getCommonTags
+    val metadata = snapshotAtSourceInit.metadata.copy(
+      schemaString = customMetadata.dataSchemaJson,
+      partitionColumns = customMetadata.partitionSchema.fieldNames,
+      // Copy the configurations so the correct file format can be constructed
+      configuration = customMetadata.tableConfigurations
+        // Fallback for backward compat only, this should technically not be triggered
+        .getOrElse {
+          val config = snapshotAtSourceInit.metadata.configuration
+          logWarning(log"Using snapshot's table configuration: " +
+            log"${MDC(DeltaLogKeys.CONFIG, config)}")
+          config
+        })
+    val protocol = customMetadata.protocol.getOrElse {
+      val protocol = snapshotAtSourceInit.protocol
+      logWarning(log"Using snapshot's protocol: ${MDC(DeltaLogKeys.PROTOCOL, protocol)}")
+      protocol
     }
+    SnapshotDescriptor.withReadMetadata(
+      snapshotAtSourceInit, metadata, protocol, customMetadata.deltaCommitVersion)
   }
 
   /** SQL configs that allow unblocking each type of schema changes. */
@@ -717,6 +719,7 @@ object DeltaSourceMetadataEvolutionSupport extends Logging {
       }
   }
 
+
   /**
    * Check the table metadata or protocol changed since the initial read snapshot. We make sure:
    * 1. The schema is the same, except for internal metadata, AND
@@ -775,6 +778,41 @@ object DeltaSourceMetadataEvolutionSupport extends Logging {
   }
 
   /**
+   * Open the schema tracking log if configured. Analysis callers supply a reader for commits
+   * starting at the tracked version. If consecutive schema merging is enabled, the merger replaces
+   * the current entry on disk. Stream startup omits the reader and uses the persisted read schema.
+   *
+   * @throws UnsupportedOperationException if schema tracking is disabled for a configured location
+   */
+  def getMetadataTrackingLog(
+      spark: SparkSession,
+      sourceSnapshot: SnapshotDescriptor,
+      parameters: Map[String, String],
+      sourceMetadataPathOpt: Option[String] = None,
+      commitsReader: Option[Long => ClosableIterator[DeltaSingleCommit]] = None)
+      : Option[DeltaSourceMetadataTrackingLog] = {
+    DeltaDataSource.extractSchemaTrackingLocationConfig(spark, parameters).map { location =>
+      if (!spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_STREAMING_ENABLE_SCHEMA_TRACKING)) {
+        throw new UnsupportedOperationException(
+          "Schema tracking location is not supported for Delta streaming source")
+      }
+      DeltaSourceMetadataTrackingLog.create(
+        spark,
+        location,
+        sourceSnapshot.metadata.id,
+        sourceSnapshot.dataPath.toString,
+        parameters,
+        sourceMetadataPathOpt,
+        mergeConsecutiveSchemaChanges = commitsReader.isDefined && spark.sessionState.conf.getConf(
+          DeltaSQLConf.DELTA_STREAMING_ENABLE_SCHEMA_TRACKING_MERGE_CONSECUTIVE_CHANGES),
+        consecutiveSchemaChangesMerger = commitsReader.map { readCommits =>
+          current => getMergedConsecutiveMetadataChanges(
+            spark, current, readCommits(current.deltaCommitVersion))
+        })
+    }
+  }
+
+  /**
    * Speculate ahead and find the next merged consecutive metadata change if possible.
    * A metadata change is either:
    * 1. A [[Metadata]] action change. OR
@@ -782,15 +820,13 @@ object DeltaSourceMetadataEvolutionSupport extends Logging {
    */
   private[sources] def getMergedConsecutiveMetadataChanges(
       spark: SparkSession,
-      deltaLog: DeltaLog,
-      catalogTableOpt: Option[CatalogTable],
-      currentMetadata: PersistedMetadata): Option[PersistedMetadata] = {
-    val currentMetadataVersion = currentMetadata.deltaCommitVersion
-    // We start from the currentSchemaVersion so that we can stop early in case the current
-    // version still has file actions that potentially needs to be processed.
-    val untilMetadataChange =
-      deltaLog.getSingleCommitIterator(
-        currentMetadataVersion, catalogTableOpt).map { commit =>
+      currentMetadata: PersistedMetadata,
+      commitIterator: ClosableIterator[DeltaSingleCommit]): Option[PersistedMetadata] = {
+    commitIterator.processAndClose { commits =>
+      val currentMetadataVersion = currentMetadata.deltaCommitVersion
+      // We start from the currentSchemaVersion so that we can stop early in case the current
+      // version still has file actions that potentially needs to be processed.
+      val untilMetadataChange = commits.map { commit =>
         var metadataAction: Option[Metadata] = None
         var protocolAction: Option[Protocol] = None
         var hasFileAction = false
@@ -806,42 +842,38 @@ object DeltaSourceMetadataEvolutionSupport extends Logging {
         (!hasFileAction && (metadataAction.isDefined || protocolAction.isDefined),
           commit.version, metadataAction, protocolAction)
       }.takeWhile(_._1)
-    // Fold the chain so the merged entry tracks the latest Metadata and Protocol seen
-    // anywhere in the run, not just the last commit's actions -- otherwise a (Metadata,
-    // Protocol-only) tail would advance deltaCommitVersion while losing the schema change.
-    var lastVersion: Option[Long] = None
-    var latestMetadata: Option[Metadata] = None
-    var latestProtocol: Option[Protocol] = None
-    val chainIter = untilMetadataChange.toClosable
-    try {
-      while (chainIter.hasNext) {
-        val (_, version, metadataOpt, protocolOpt) = chainIter.next()
+      // Fold the chain so the merged entry tracks the latest Metadata and Protocol seen
+      // anywhere in the run, not just the last commit's actions -- otherwise a (Metadata,
+      // Protocol-only) tail would advance deltaCommitVersion while losing the schema change.
+      var lastVersion: Option[Long] = None
+      var latestMetadata: Option[Metadata] = None
+      var latestProtocol: Option[Protocol] = None
+      untilMetadataChange.foreach { case (_, version, metadataOpt, protocolOpt) =>
         lastVersion = Some(version)
         metadataOpt.foreach(m => latestMetadata = Some(m))
         protocolOpt.foreach(p => latestProtocol = Some(p))
       }
-    } finally {
-      chainIter.close()
-    }
-    lastVersion.flatMap { version =>
-      if (version == currentMetadataVersion) {
-        None
-      } else {
-        log.info(s"Looked ahead from version $currentMetadataVersion and " +
-          s"will use metadata at version $version to read Delta stream.")
-        Some(
-          currentMetadata.copy(
-            deltaCommitVersion = version,
-            dataSchemaJson =
-              latestMetadata.map(_.schema.json).getOrElse(currentMetadata.dataSchemaJson),
-            partitionSchemaJson =
-              latestMetadata.map(_.partitionSchema.json)
-                .getOrElse(currentMetadata.partitionSchemaJson),
-            tableConfigurations = latestMetadata.map(_.configuration)
-              .orElse(currentMetadata.tableConfigurations),
-            protocolJson = latestProtocol.map(_.json).orElse(currentMetadata.protocolJson)
+      lastVersion.flatMap { version =>
+        if (version == currentMetadataVersion) {
+          log.info(s"Keeping Delta stream metadata at version $version after schema look-ahead.")
+          None
+        } else {
+          log.info(s"Looked ahead from version $currentMetadataVersion and " +
+            s"will use metadata at version $version to read Delta stream.")
+          Some(
+            currentMetadata.copy(
+              deltaCommitVersion = version,
+              dataSchemaJson =
+                latestMetadata.map(_.schema.json).getOrElse(currentMetadata.dataSchemaJson),
+              partitionSchemaJson =
+                latestMetadata.map(_.partitionSchema.json)
+                  .getOrElse(currentMetadata.partitionSchemaJson),
+              tableConfigurations = latestMetadata.map(_.configuration)
+                .orElse(currentMetadata.tableConfigurations),
+              protocolJson = latestProtocol.map(_.json).orElse(currentMetadata.protocolJson)
+            )
           )
-        )
+        }
       }
     }
   }

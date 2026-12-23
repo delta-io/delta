@@ -25,7 +25,7 @@ import org.apache.spark.sql.delta.{
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.SchemaUtils
-import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaSQLConf}
+import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaSourceMetadataEvolutionSupport, DeltaSQLConf}
 import io.delta.sharing.client.{DeltaSharingClient, DeltaSharingRestClient, ParsedDeltaSharingTablePath}
 import io.delta.sharing.client.model.{DeltaTableMetadata, Table => DeltaSharingTable}
 import io.delta.sharing.client.util.{ConfUtils, JsonUtils}
@@ -134,25 +134,18 @@ private[sharing] class DeltaSharingDataSource
 
       // This is the analyzed schema for Delta streaming
       val readSchema = {
-        // Check if we would like to merge consecutive schema changes, this would allow customers
-        // to write queries based on their latest changes instead of an arbitrary schema in the
-        // past.
-        val shouldMergeConsecutiveSchemas = sqlContext.sparkSession.sessionState.conf.getConf(
-          DeltaSQLConf.DELTA_STREAMING_ENABLE_SCHEMA_TRACKING_MERGE_CONSECUTIVE_CHANGES
-        )
-
         // This method is invoked during the analysis phase and would determine the schema for the
         // streaming dataframe. We only need to merge consecutive schema changes here because the
         // process would create a new entry in the schema log such that when the schema log is
         // looked up again in the execution phase, we would use the correct schema.
         // Delta sharing delta log doesn't have a catalog table, so we pass None here.
-        DeltaDataSource
-          .getMetadataTrackingLogForDeltaSource(
+        DeltaSourceMetadataEvolutionSupport
+          .getMetadataTrackingLog(
             sqlContext.sparkSession,
             snapshotDescriptor,
-            catalogTableOpt = None,
             parameters,
-            mergeConsecutiveSchemaChanges = shouldMergeConsecutiveSchemas
+            commitsReader = Some(DeltaDataSource.deltaLogCommitReader(
+              snapshotDescriptor.deltaLog, None))
           )
           .flatMap(_.getCurrentTrackedMetadata.map(_.dataSchema))
           .getOrElse(snapshotDescriptor.schema)
@@ -245,12 +238,11 @@ private[sharing] class DeltaSharingDataSource
   }
 
   /**
-   * Resolves the response format for streaming: when the relevant auto-resolve conf is true,
-   * calls getMetadata on the table and uses the server's responded format; otherwise uses the
-   * user's responseFormat option. CDF streaming (readChangeFeed=true) is gated independently by
-   * DELTA_SHARING_CDF_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT, while non-CDF streaming is gated by
-   * DELTA_SHARING_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT.
-   * Returns (responseFormat, parsedPath, deltaTableMetadataOpt). When the conf is on,
+   * Resolves the response format for streaming: when auto-resolve applies, calls getMetadata on
+   * the table and uses the server's responded format; otherwise uses the user's responseFormat
+   * option. CDF streaming (readChangeFeed=true) always auto-resolves, while non-CDF streaming is
+   * gated by DELTA_SHARING_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT.
+   * Returns (responseFormat, parsedPath, deltaTableMetadataOpt). When auto-resolve applies,
    * deltaTableMetadataOpt is Some; sourceSchema's delta path reuses it to avoid a second RPC.
    */
   private def autoResolveStreamingSource(
@@ -258,12 +250,9 @@ private[sharing] class DeltaSharingDataSource
       path: String,
       options: DeltaSharingOptions
   ): (String, ParsedDeltaSharingTablePath, Option[DeltaTableMetadata]) = {
-    val autoResolveConf = if (options.readChangeFeed) {
-      DeltaSQLConf.DELTA_SHARING_CDF_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT
-    } else {
-      DeltaSQLConf.DELTA_SHARING_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT
-    }
-    val useGetMetadata = sqlContext.sparkSession.sessionState.conf.getConf(autoResolveConf)
+    val useGetMetadata = options.readChangeFeed ||
+      sqlContext.sparkSession.sessionState.conf.getConf(
+        DeltaSQLConf.DELTA_SHARING_STREAMING_AUTO_RESOLVE_RESPONSE_FORMAT)
     val parsedPath =
       DeltaSharingRestClient.parsePath(path, options.shareCredentialsOptions)
 
@@ -355,8 +344,7 @@ private[sharing] class DeltaSharingDataSource
 
     val userInputResponseFormat = options.options.get(DeltaSharingOptions.RESPONSE_FORMAT)
 
-    if (userInputResponseFormat.isEmpty &&
-      (!options.readChangeFeed || shouldAutoResolveCDF(options, sqlContext))) {
+    if (userInputResponseFormat.isEmpty) {
       return autoResolveBaseRelation(options, sqlContext)
     }
 
@@ -428,19 +416,6 @@ private[sharing] class DeltaSharingDataSource
         s"responseformat(${options.responseFormat}) is not supported in delta sharing."
       )
     }
-  }
-
-  /**
-   * Whether a CDF query should auto-resolve its response format (parquet vs delta) by asking the
-   * server, rather than falling back to the legacy parquet path. True only for change-feed reads
-   * with the CDF auto-resolve flag enabled.
-   */
-  private def shouldAutoResolveCDF(
-      options: DeltaSharingOptions,
-      sqlContext: SQLContext): Boolean = {
-    options.readChangeFeed && sqlContext.sparkSession.sessionState.conf.getConf(
-      DeltaSQLConf.DELTA_SHARING_ENABLE_AUTO_RESOLVE_FOR_CDF
-    )
   }
 
   /**
