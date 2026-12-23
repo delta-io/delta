@@ -1734,24 +1734,6 @@ case class Metadata(
   lazy val optimizablePartitionExpressions: Map[String, Seq[OptimizablePartitionExpression]] =
     GeneratedColumn.getOptimizablePartitionExpressions(schema, partitionSchema)
 
-  /**
-   * The name of commit-coordinator which arbitrates the commits to the table. This must be
-   * available if this is a coordinated-commits table.
-   */
-  @JsonIgnore
-  lazy val coordinatedCommitsCoordinatorName: Option[String] =
-    DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.fromMetaData(this)
-
-  /** The configuration to uniquely identify the commit-coordinator for coordinated-commits. */
-  @JsonIgnore
-  lazy val coordinatedCommitsCoordinatorConf: Map[String, String] =
-    DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.fromMetaData(this)
-
-  /** The table specific configuration for coordinated-commits. */
-  @JsonIgnore
-  lazy val coordinatedCommitsTableConf: Map[String, String] =
-    DeltaConfigs.COORDINATED_COMMITS_TABLE_CONF.fromMetaData(this)
-
   override def wrap: SingleAction = SingleAction(metaData = this)
 
   override def wrapAsAMTCheckpointSingleAction: AMTCheckpointSingleAction =
