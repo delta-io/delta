@@ -281,6 +281,27 @@ class DeltaSinkImplicitCastSuite extends DeltaSinkImplicitCastSuiteBase
     }
   }
 
+  test("implicit cast in array of struct") {
+    // Writing a LONG `b` into the table's INT `b` depends on the store assignment policy.
+    withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+      withDeltaStream[(Int, Int)] { stream =>
+        val arrayOfStruct = ArrayType(new StructType().add("a", IntegerType).add("b", IntegerType))
+        stream.write((17, 57))("array(named_struct('a', _1, 'b', _2)) AS arr")
+        assert(stream.currentSchema("arr").dataType === arrayOfStruct)
+        checkAnswer(stream.read(), Row(Seq(Row(17, 57))))
+
+        // The fields are in another order than the table's, and `b` has another type.
+        stream.write((-12, 3))(
+          "array(named_struct('b', CAST(_2 AS LONG), 'a', _1), " +
+            "named_struct('b', 5L, 'a', 4)) AS arr")
+        assert(stream.currentSchema("arr").dataType === arrayOfStruct)
+        checkAnswer(
+          stream.read(),
+          Row(Seq(Row(17, 57))) :: Row(Seq(Row(-12, 3), Row(4, 5))) :: Nil)
+      }
+    }
+  }
+
   test("write invalid nested type - array -> struct") {
     withDeltaStream[Int] { stream =>
       stream.write(17)("named_struct('a', value) AS s")
