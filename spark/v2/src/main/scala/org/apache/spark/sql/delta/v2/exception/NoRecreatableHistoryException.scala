@@ -13,19 +13,15 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.spark.sql.delta.v2.exception;
+
+package org.apache.spark.sql.delta.v2.exception
 
 /** Exception thrown when the Delta log has no recreatable history at the requested path. */
-public class NoRecreatableHistoryException extends RuntimeException {
+class NoRecreatableHistoryException(path: String)
+    extends RuntimeException(String.format("No recreatable commits found at path: %s.", path)) {
 
-  private final String tablePath;
+  // Preserve Java initialization order: getTablePath returns null during super construction.
+  private[this] val tablePath: String = path
 
-  public NoRecreatableHistoryException(String tablePath) {
-    super(String.format("No recreatable commits found at path: %s.", tablePath));
-    this.tablePath = tablePath;
-  }
-
-  public String getTablePath() {
-    return tablePath;
-  }
+  def getTablePath: String = tablePath
 }
