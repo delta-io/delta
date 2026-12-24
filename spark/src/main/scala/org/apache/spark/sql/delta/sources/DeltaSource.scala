@@ -395,7 +395,7 @@ case class DeltaSource(
    */
   override def latestOffset(startOffset: streaming.Offset, limit: ReadLimit): streaming.Offset =
     recordDeltaOperation(
-      snapshotAtSourceInit.deltaLog, opType = "delta.streaming.source.latestOffset") {
+      snapshotAtSourceInit, opType = "delta.streaming.source.latestOffset") {
     val deltaStartOffset = Option(startOffset).map(toDeltaSourceOffset)
     initForTriggerAvailableNowIfNeeded(deltaStartOffset)
     latestOffsetInternal(deltaStartOffset, limit).orNull
@@ -408,7 +408,7 @@ case class DeltaSource(
 
   override def getBatch(startOffsetOption: Option[Offset], end: Offset): DataFrame =
     recordDeltaOperation(
-      snapshotAtSourceInit.deltaLog, opType = "delta.streaming.source.getBatch") {
+      snapshotAtSourceInit, opType = "delta.streaming.source.getBatch") {
     val endOffset = toDeltaSourceOffset(end)
     val startDeltaOffsetOption = startOffsetOption.map(toDeltaSourceOffset)
 
@@ -538,7 +538,7 @@ case class DeltaSource(
   // This happens AFTER `end` offset is committed by the streaming engine so we can safely fail this
   // if needed, e.g. for failing the stream to conduct schema evolution.
   override def commit(end: Offset): Unit =
-    recordDeltaOperation(snapshotAtSourceInit.deltaLog, opType = "delta.streaming.source.commit") {
+    recordDeltaOperation(snapshotAtSourceInit, opType = "delta.streaming.source.commit") {
     super.commit(end)
     // IMPORTANT: for future developers, please place any work you would like to do in commit()
     // before `updateSchemaTrackingLogAndFailTheStreamIfNeeded(end)` as it may throw an exception.

@@ -162,10 +162,6 @@ private[read] class DeltaV2MicroBatchStream(
 
   override protected val tableId: String = this.snapshotAtSourceInit.metadata.id
 
-  /** Use the source table for attribution even when the query also writes to Delta. */
-  private val loggingProvider =
-    snapshotAtSourceInit
-
   private val readSchemaAtSourceInit: StructType =
       Objects.requireNonNull(readSnapshotDescriptor.schema, "readSchemaAtSourceInit is null")
   override protected val schema: StructType =
@@ -272,7 +268,7 @@ private[read] class DeltaV2MicroBatchStream(
    *     continuation after a batch 0 rerun, returns its start offset.
    */
   override def latestOffset(startOffset: Offset, limit: ReadLimit): Offset =
-    recordDeltaOperation(loggingProvider, "delta.streaming.source.latestOffset") {
+    recordDeltaOperation(snapshotAtSourceInit, "delta.streaming.source.latestOffset") {
     Objects.requireNonNull(startOffset, "startOffset should not be null for MicroBatchStream")
     Objects.requireNonNull(limit, "limit should not be null for MicroBatchStream")
 
@@ -337,7 +333,7 @@ private[read] class DeltaV2MicroBatchStream(
   //////////
 
   override def planInputPartitions(start: Offset, end: Offset): Array[InputPartition] =
-    recordDeltaOperation(loggingProvider, "delta.v2.streaming.source.planInputPartitions") {
+    recordDeltaOperation(snapshotAtSourceInit, "delta.v2.streaming.source.planInputPartitions") {
     val startOffset: DeltaSourceOffset = start.asInstanceOf[DeltaSourceOffset]
     val endOffset: DeltaSourceOffset = end.asInstanceOf[DeltaSourceOffset]
 
@@ -461,7 +457,7 @@ private[read] class DeltaV2MicroBatchStream(
   ///////////////
 
   override def commit(end: Offset): Unit =
-    recordDeltaOperation(loggingProvider, "delta.streaming.source.commit") {
+    recordDeltaOperation(snapshotAtSourceInit, "delta.streaming.source.commit") {
     // IMPORTANT: for future developers, please place any work you would like to do in commit()
     // before updateMetadataTrackingLogAndFailTheStreamIfNeeded as it may throw an exception.
     val offset: DeltaSourceOffset = DeltaSourceOffset.apply(tableId, end)

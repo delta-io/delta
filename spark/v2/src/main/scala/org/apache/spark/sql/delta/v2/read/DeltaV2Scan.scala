@@ -244,7 +244,7 @@ private[read] class DeltaV2Scan(
       sourceMetadataPathOpt = Option(checkpointLocation))
     new DeltaV2MicroBatchStream(
       streamTableManager,
-      latestSnapshot,
+      DeltaV2Snapshot.withCatalogTable(latestSnapshot, originalQueryContext.catalogTableOpt),
       hadoopConf,
       spark,
       deltaOptions,

@@ -261,6 +261,15 @@ class DeltaV2Snapshot(
 
 object DeltaV2Snapshot {
 
+  /** Return a snapshot with this catalog table, reusing the underlying Kernel snapshot. */
+  private[v2] def withCatalogTable(
+      snapshot: Snapshot,
+      catalogTableOpt: Option[CatalogTable]): Snapshot = snapshot match {
+    case v2: DeltaV2Snapshot if v2.catalogTable != catalogTableOpt =>
+      new DeltaV2Snapshot(v2.kernelSnapshot, v2.kernelContext, catalogTableOpt)
+    case _ => snapshot
+  }
+
   /**
    * Compares table identity and version, without implying identical log segments or cached state.
    */

@@ -47,6 +47,8 @@ import org.apache.spark.sql.delta.stats.DeltaScan;
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext$;
+import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot;
+import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot$;
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils;
 import org.apache.spark.sql.execution.datasources.FilePartition;
@@ -1130,6 +1132,17 @@ public class DeltaV2ScanTest extends DeltaV2PartitionedTableTestBase {
     DeltaV2MicroBatchStream stream =
         (DeltaV2MicroBatchStream) scan.toMicroBatchStream(checkpointLocation);
     try {
+      DeltaV2Snapshot sourceSnapshot =
+          assertInstanceOf(DeltaV2Snapshot.class, stream.snapshotAtSourceInit());
+      DeltaV2Snapshot cachedSnapshot =
+          assertInstanceOf(
+              DeltaV2Snapshot.class,
+              tableManager.loadSnapshotAt(sourceSnapshot.version(), expectedContext));
+      assertEquals(expectedContext.catalogTableOpt(), sourceSnapshot.catalogTable());
+      assertEquals(Option.empty(), cachedSnapshot.catalogTable());
+      assertSame(
+          DeltaV2Snapshot$.MODULE$.getKernelSnapshot(cachedSnapshot),
+          DeltaV2Snapshot$.MODULE$.getKernelSnapshot(sourceSnapshot));
       // Verify table-manager calls made by the constructed stream, excluding initialization.
       clearInvocations(tableManager);
       Offset initialOffset = stream.initialOffset();
