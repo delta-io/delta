@@ -103,7 +103,9 @@ private[sharing] class DeltaSharingDataSource
         responseFormat = DeltaSharingOptions.RESPONSE_FORMAT_DELTA,
         // comma separated delta reader features, used to tell delta sharing server what delta
         // reader features the client is able to process.
-        readerFeatures = DeltaSharingUtils.STREAMING_SUPPORTED_READER_FEATURES.mkString(","),
+        readerFeatures = DeltaSharingUtils.withSyntheticLogReaderFeatures(
+          sqlContext.sparkSession, DeltaSharingUtils.STREAMING_SUPPORTED_READER_FEATURES
+        ).mkString(","),
         callerOrg = options.callerOrg
       )
       val dsTable = DeltaSharingTable(
@@ -211,7 +213,9 @@ private[sharing] class DeltaSharingDataSource
         responseFormat = DeltaSharingOptions.RESPONSE_FORMAT_DELTA,
         // comma separated delta reader features, used to tell delta sharing server what delta
         // reader features the client is able to process.
-        readerFeatures = DeltaSharingUtils.STREAMING_SUPPORTED_READER_FEATURES.mkString(","),
+        readerFeatures = DeltaSharingUtils.withSyntheticLogReaderFeatures(
+          sqlContext.sparkSession, DeltaSharingUtils.STREAMING_SUPPORTED_READER_FEATURES
+        ).mkString(","),
         callerOrg = options.callerOrg
       )
       val dsTable = DeltaSharingTable(
@@ -309,9 +313,12 @@ private[sharing] class DeltaSharingDataSource
     // comma separated delta reader features, used to tell delta sharing server what delta
     // reader features the client is able to process.
     val readerFeatures = if (forStreaming) {
-      DeltaSharingUtils.STREAMING_SUPPORTED_READER_FEATURES.mkString(",")
+      DeltaSharingUtils.withSyntheticLogReaderFeatures(
+        sqlContext.sparkSession, DeltaSharingUtils.STREAMING_SUPPORTED_READER_FEATURES
+      ).mkString(",")
     } else {
-      DeltaSharingUtils.SUPPORTED_READER_FEATURES.mkString(",")
+      DeltaSharingUtils.withSyntheticLogReaderFeatures(
+        sqlContext.sparkSession, DeltaSharingUtils.SUPPORTED_READER_FEATURES).mkString(",")
     }
     val client = DeltaSharingRestClient(
       profileFile = parsedPath.profileFile,
@@ -379,7 +386,8 @@ private[sharing] class DeltaSharingDataSource
         responseFormat = options.responseFormat,
         // comma separated delta reader features, used to tell delta sharing server what delta
         // reader features the client is able to process.
-        readerFeatures = DeltaSharingUtils.SUPPORTED_READER_FEATURES.mkString(","),
+        readerFeatures = DeltaSharingUtils.withSyntheticLogReaderFeatures(
+          sqlContext.sparkSession, DeltaSharingUtils.SUPPORTED_READER_FEATURES).mkString(","),
         callerOrg = options.callerOrg
       )
       val dsTable = DeltaSharingTable(
@@ -487,7 +495,8 @@ private[sharing] class DeltaSharingDataSource
         responseFormat = DeltaSharingOptions.RESPONSE_FORMAT_DELTA,
         // comma separated delta reader features, used to tell delta sharing server what delta
         // reader features the client is able to process.
-        readerFeatures = DeltaSharingUtils.SUPPORTED_READER_FEATURES.mkString(","),
+        readerFeatures = DeltaSharingUtils.withSyntheticLogReaderFeatures(
+          sqlContext.sparkSession, DeltaSharingUtils.SUPPORTED_READER_FEATURES).mkString(","),
         callerOrg = options.callerOrg
       )
       if (options.readChangeFeed) {

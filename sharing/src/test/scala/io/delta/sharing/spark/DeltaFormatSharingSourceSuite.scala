@@ -33,7 +33,7 @@ import io.delta.sharing.client.model.{Table => DeltaSharingTable}
 import org.apache.hadoop.fs.Path
 import org.scalatest.concurrent.Eventually.{eventually, timeout}
 
-import org.apache.spark.SparkEnv
+import org.apache.spark.{SparkEnv, SparkThrowable}
 import org.apache.spark.sql.Dataset
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.Row
@@ -532,6 +532,88 @@ class DeltaFormatSharingSourceSuite
         }
       }
     }
+  }
+
+  // The schema log records the protocol, so a flag change that adds or drops catalogManaged in the
+  // served protocol stops a schema-tracked stream once with DELTA_STREAMING_METADATA_EVOLUTION.
+  test("schema-tracked stream stops once after the coordinator flag is turned off") {
+    try {
+      withTempDirs { (inputDir, outputDir, checkpointDir) =>
+        val deltaTableName = "delta_table_cm_flag_rollback"
+        withTable(deltaTableName) {
+          createTableForStreaming(deltaTableName) // v0
+          val sharedTableName = "shared_cm_flag_rollback"
+          // Mocks every response a restart may request: metadata and changes up to latestVersion.
+          def prepareResponses(latestVersion: Long): Unit = {
+            (None +: (1L to latestVersion).map(Some(_))).foreach { version =>
+              prepareMockedClientMetadata(deltaTableName, sharedTableName, versionAsOf = version)
+            }
+            (1L to latestVersion).foreach { startingVersion =>
+              prepareMockedClientAndFileSystemResultForStreaming(
+                deltaTableName, sharedTableName, startingVersion, latestVersion)
+            }
+            prepareMockedClientGetTableVersion(deltaTableName, sharedTableName, Some(latestVersion))
+          }
+          def insert(values: String*): Unit =
+            values.foreach(value => sql(s"INSERT INTO $deltaTableName VALUES ('$value')"))
+
+          val tablePath = prepareProfileFile(inputDir).getCanonicalPath +
+            s"#share1.default.$sharedTableName"
+          def startStream(): StreamingQuery = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .option("startingVersion", "1")
+            .option("schemaTrackingLocation", checkpointDir.toString)
+            .load(tablePath)
+            .writeStream
+            .format("delta")
+            .option("checkpointLocation", checkpointDir.toString)
+            .start(outputDir.toString)
+          def output: Dataset[Row] = spark.read.format("delta").load(outputDir.getCanonicalPath)
+          withConf((getDeltaSharingClassesSQLConf ++ Map[String, String](
+          )).toSeq: _*) {
+            // The schema log records the retained catalogManaged protocol.
+            withSyntheticLogCoordinatorConf(spark, enabled = true) {
+              insert("a", "b") // v1, v2
+              withServedCatalogManagedProtocol(prepareResponses(2L))
+              val q = startStream()
+              try q.processAllAvailable() finally q.stop()
+            }
+            checkAnswer(output, Seq("a", "b").toDF())
+
+            // With the flag off the recipient stops advertising catalogManaged, so the server
+            // strips it from every later response.
+            withSyntheticLogCoordinatorConf(spark, enabled = false) {
+              insert("c") // v3
+              prepareResponses(3L)
+              val q = startStream()
+              try {
+                // The restart's replay fetch covers v3 and writes the stripped protocol at v1,
+                // which the schema log already covers, so the stream keeps running.
+                q.processAllAvailable()
+                checkAnswer(output, Seq("a", "b", "c").toDF())
+                // The next fetch starts at v4 with the stripped protocol, a change from the log.
+                insert("d") // v4
+                prepareResponses(4L)
+                // The source re-reads the server version at most every 10 seconds.
+                val error = intercept[StreamingQueryException](q.awaitTermination(60000))
+                val condition = error.getCause match {
+                  case e: SparkThrowable => e.getCondition
+                  case other => fail(s"Expected a SparkThrowable, got $other", error)
+                }
+                assert(condition == "DELTA_STREAMING_METADATA_EVOLUTION", error)
+              } finally q.stop()
+              checkAnswer(output, Seq("a", "b", "c").toDF())
+
+              // The schema log now records the stripped protocol, so the restart continues.
+              val restarted = startStream()
+              try restarted.processAllAvailable() finally restarted.stop()
+            }
+            checkAnswer(output, Seq("a", "b", "c", "d").toDF())
+          }
+        }
+      }
+    } finally cleanUpDeltaSharingBlocks()
   }
 
   // CDF streams check path access from DeltaSourceCDCSupport, a separate call site.
