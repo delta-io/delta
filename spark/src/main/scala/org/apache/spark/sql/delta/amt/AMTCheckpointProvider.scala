@@ -19,6 +19,7 @@ package org.apache.spark.sql.delta.amt
 import java.util.concurrent.TimeUnit
 
 import scala.collection.JavaConverters._
+import scala.concurrent.Future
 import scala.concurrent.duration.Duration
 
 import org.apache.spark.sql.delta.RowIndexFilterProvider
@@ -42,18 +43,29 @@ import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.util.ThreadUtils
 
 /**
  * Leaf pointers and optional cached root rows. The cached schema is
  * [[AMTSingleAction.persistedSchema]]. Rows contain DATA and DATA_MANIFEST entries, with partition
  * and content_stats kept as typed structs when present.
+ *
+ * @param cachedRootRows The root's rows if the root is small enough to cache, else None. Every
+ *                       accessor waits for the future to complete.
  */
 private[delta] class AMTRootInfo(
     val leaves: Seq[DataManifestEntry],
-    private val cachedRootRows: Option[AMTRows]) {
-  def hasCachedRootRows: Boolean = cachedRootRows.isDefined
+    cachedRootRows: Future[Option[AMTRows]]) {
+  def this(leaves: Seq[DataManifestEntry], cachedRootRows: Option[AMTRows]) =
+    this(leaves, Future.successful(cachedRootRows))
 
-  def liveDataRows: Option[AMTRows] = cachedRootRows.map { cached =>
+  /** The cached rows. Waits if they are still being read. */
+  private def rows: Option[AMTRows] = ThreadUtils.awaitResult(cachedRootRows, Duration.Inf)
+
+  def hasCachedRootRows: Boolean = rows.isDefined
+
+  /** The live DATA rows of the cached root. Waits if they are still being read. */
+  def liveDataRows: Option[AMTRows] = rows.map { cached =>
     val contentTypeOrdinal = cached.schema.fieldIndex("content_type")
     val trackingOrdinal = cached.schema.fieldIndex("tracking")
     val trackingSchema = cached.schema("tracking").dataType.asInstanceOf[StructType]
@@ -70,8 +82,9 @@ private[delta] class AMTRootInfo(
     cached.copy(rows = liveRows)
   }
 
-  // Build a fresh plan for the caller's session over the collected rows.
-  def toDF(spark: SparkSession): Option[DataFrame] = cachedRootRows.map { rootRows =>
+  // Build a fresh plan for the caller's session over the collected rows. Waits if they are still
+  // being read.
+  def toDF(spark: SparkSession): Option[DataFrame] = rows.map { rootRows =>
     DataFrameUtils.ofRows(spark, LocalRelation(toAttributes(rootRows.schema), rootRows.rows))
   }
 }
@@ -744,6 +757,13 @@ object AMTCheckpointProvider extends DeltaLogging {
       tableRoot = deltaLog.dataPath)
   }
 
+  /** The schema the root is read with: the persisted one, with a nullable `content_type`. */
+  private def rootReadSchema(persistedSchema: StructType): StructType =
+    // Preserve null entry kinds so discovery can reject them.
+    StructType(persistedSchema.map { field =>
+      if (field.name == "content_type") field.copy(nullable = true) else field
+    })
+
   private[delta] def loadRootFromCheckpoint(
       spark: SparkSession,
       deltaLog: DeltaLog,
@@ -755,10 +775,7 @@ object AMTCheckpointProvider extends DeltaLogging {
     val root = {
       val persistedSchema =
         AMTSingleAction.persistedSchema(checkpoint.metaData, checkpoint.protocol)
-      // Preserve null entry kinds so discovery can reject them.
-      val readSchema = StructType(persistedSchema.map { field =>
-        if (field.name == "content_type") field.copy(nullable = true) else field
-      })
+      val readSchema = rootReadSchema(persistedSchema)
       val shouldCacheRoot = checkpoint.contentRoot.numRootEntries.exists { numRootEntries =>
         AMTUtils.shouldCacheRootRows(spark, numRootEntries)
       }
