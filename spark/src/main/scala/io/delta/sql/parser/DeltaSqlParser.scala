@@ -58,7 +58,7 @@ import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Expression, Literal}
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis._
-import org.apache.spark.sql.catalyst.parser.{DeltaParseException, ParseErrorListener, ParseException, ParseExceptionShims, ParserInterface}
+import org.apache.spark.sql.catalyst.parser.{DeltaParseException, ParameterContext, ParseErrorListener, ParseException, ParseExceptionShims, ParserInterface}
 import org.apache.spark.sql.catalyst.parser.ParserUtils.{checkDuplicateClauses, string, withOrigin}
 import org.apache.spark.sql.catalyst.plans.logical.{AlterColumnSyncIdentity, AlterTableAddConstraint, AlterTableDropConstraint, AlterTableDropFeature, CloneTableStatement, LogicalPlan, RestoreTableStatement}
 import org.apache.spark.sql.catalyst.trees.Origin
@@ -77,12 +77,43 @@ class DeltaSqlParser(val delegate: ParserInterface)
   private val builder = new DeltaSqlAstBuilder
   private val substitution = new VariableSubstitution
 
-  override def parsePlan(sqlText: String): LogicalPlan = parse(sqlText) { parser =>
-    builder.visit(parser.singleStatement()) match {
+  override def parsePlan(sqlText: String): LogicalPlan =
+    parsePlanWithFallback(sqlText, delegate.parsePlan)
+
+  /**
+   * Parses `sqlText` while preserving the parameter context on fallback paths that delegate to
+   * Spark's parser.
+   */
+  override def parsePlanWithParameters(
+      sqlText: String,
+      parameterContext: ParameterContext): LogicalPlan = {
+    parsePlanWithFallback(
+      sqlText,
+      sql => delegate.parsePlanWithParameters(sql, parameterContext))
+  }
+
+  /**
+   * Parses `sqlText` with Delta's grammar and falls back to `delegateParse` for statements that
+   * are not Delta-specific.
+   *
+   * On Spark 4.1+, SparkSession.sql uses the parameter-aware entry point even with an empty
+   * parameter context, so both entry points must retain this dispatch for Delta-specific syntax.
+   *
+   * The fallback is invoked outside of `parse`'s exception handling so that errors raised by the
+   * delegate (e.g. `UNBOUND_SQL_PARAMETER`) propagate unchanged instead of being wrapped in
+   * `DELTA_PARSING_ANALYSIS_ERROR`.
+   */
+  private[parser] def parsePlanWithFallback(
+      sqlText: String,
+      delegateParse: String => LogicalPlan): LogicalPlan = {
+    val visited = parse(sqlText) { parser => builder.visit(parser.singleStatement()) }
+    // Delta's parse expands variables for dispatch. Delegates must receive the original text
+    // so Spark retains its substitution order and does not expand that result a second time.
+    visited match {
       case clusterByPlan: ClusterByPlan =>
-        ClusterByParserUtils(clusterByPlan, delegate).parsePlan(sqlText)
+        ClusterByParserUtils(clusterByPlan).parsePlan(sqlText, delegateParse)
       case plan: LogicalPlan => plan
-      case _ => delegate.parsePlan(sqlText)
+      case _ => delegateParse(sqlText)
     }
   }
 
@@ -476,24 +507,7 @@ class DeltaSqlAstBuilder extends DeltaSqlBaseBaseVisitor[AnyRef] {
   override def visitClusterBy(ctx: ClusterByContext): LogicalPlan = withOrigin(ctx) {
     val clusterBySpecCtx = ctx.clusterBySpec.asScala.head
     checkDuplicateClauses(ctx.clusterBySpec, "CLUSTER BY", clusterBySpecCtx)
-    val columnNames =
-      clusterBySpecCtx.interleave.asScala
-        .map(_.identifier.asScala.map(_.getText).toSeq)
-        .map(_.asInstanceOf[Seq[String]]).toSeq
-    // get CLUSTER BY clause positions.
-    val startIndex = clusterBySpecCtx.getStart.getStartIndex
-    val stopIndex = clusterBySpecCtx.getStop.getStopIndex
-
-    // get CLUSTER BY parenthesis positions.
-    val parenStartIndex = clusterBySpecCtx.LEFT_PAREN().getSymbol.getStartIndex
-    val parenStopIndex = clusterBySpecCtx.RIGHT_PAREN().getSymbol.getStopIndex
-    ClusterByPlan(
-      ClusterBySpec(columnNames),
-      startIndex,
-      stopIndex,
-      parenStartIndex,
-      parenStopIndex,
-      clusterBySpecCtx)
+    ClusterByPlan(clusterBySpecCtx)
   }
 
   /**
