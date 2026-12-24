@@ -1228,11 +1228,13 @@ trait OptimisticTransactionImpl extends TransactionHelper
         .collectFirst { case (config, false) => config }
         .foreach { config =>
           throw DeltaErrors.adaptiveMetadataRequiresDependentFeatureEnabled(amtFeatureName,
-            config.key, snapshot.metadata.configuration.getOrElse(config.key, "false"))
+            config.key, snapshot.metadata.configuration.getOrElse(config.key, "false"), "true")
         }
-      if (metadata.columnMappingMode != IdMapping) {
-        throw DeltaErrors.adaptiveMetadataRequiresColumnMappingIdMode(
-          amtFeatureName, metadata.columnMappingMode.name)
+      // The table keeps its column mapping mode, `id` or `name`. Delta can move a table without
+      // column mapping only to `name`.
+      if (metadata.columnMappingMode == NoMapping) {
+        throw DeltaErrors.adaptiveMetadataRequiresDependentFeatureEnabled(amtFeatureName,
+          DeltaConfigs.COLUMN_MAPPING_MODE.key, NoMapping.name, NameMapping.name)
       }
       return metadata
     }
@@ -1250,21 +1252,26 @@ trait OptimisticTransactionImpl extends TransactionHelper
           case Some(v) if v.toBoolean => None
           case Some(v) =>
             throw DeltaErrors.adaptiveMetadataRequiresDependentFeatureEnabled(
-              amtFeatureName, key, v)
+              amtFeatureName, key, v, "true")
         }
       }
     var updatedConfig = metadata.configuration ++ flagEnablements
 
-    // columnMapping: the feature requires `id` mode.
-    //  - New table, mode unspecified: auto-set `id`.
-    //  - Otherwise (e.g. an explicit mode was requested at CREATE) the resulting mode must be `id`,
-    //    else fail.
+    // columnMapping:
+    //  1. A new table (CREATE, CTAS, REPLACE, CLONE) gets `id` mode, so that it can move to Iceberg
+    //     v4 later. If the command names no mode, auto-set `id`; if it names another mode, fail.
+    //  2. An existing table keeps its mode: `id`, or `name` after an upgrade. It cannot drop
+    //     column mapping.
     val modeExplicitlySet = metadata.configuration.contains(DeltaConfigs.COLUMN_MAPPING_MODE.key)
     if (!modeExplicitlySet && isCreatingNewTable) {
       updatedConfig += (DeltaConfigs.COLUMN_MAPPING_MODE.key -> IdMapping.name)
-    } else if (metadata.columnMappingMode != IdMapping) {
+    } else if (isCreatingNewTable && metadata.columnMappingMode != IdMapping) {
       throw DeltaErrors.adaptiveMetadataRequiresColumnMappingIdMode(
         amtFeatureName, metadata.columnMappingMode.name)
+    } else if (metadata.columnMappingMode == NoMapping) {
+      throw DeltaErrors.adaptiveMetadataRequiresDependentFeatureEnabled(amtFeatureName,
+        DeltaConfigs.COLUMN_MAPPING_MODE.key, NoMapping.name,
+        snapshot.metadata.columnMappingMode.name)
     }
 
     // The AMT property is false when unset, and only `adaptiveMetadata-dev` reads it. CREATE sets

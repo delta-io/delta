@@ -982,8 +982,8 @@ sealed abstract class AdaptiveMetadataTableFeatureBase(name: String)
   //  - domainMetadata: listed explicitly even though rowTracking already requires it.
   //  - deletionVectors: deletes are expressed as DVs rather than file rewrites.
   //  - columnMapping: Iceberg v4 manifests reference columns by field ID, so column mapping
-  //    must be present. Note that presence alone is not enough; `id` mode is enforced separately
-  //    in [[OptimisticTransaction.scala]].
+  //    must be present. Note that presence alone is not enough: [[OptimisticTransaction.scala]]
+  //    checks the mode, `id` for a new table and `id` or `name` after an upgrade.
   override def requiredFeatures: Set[TableFeature] = Set(
     CatalogManagedTableFeature,
     RowTrackingFeature,
