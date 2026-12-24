@@ -261,7 +261,7 @@ object CatalogManagedTableUtils extends DeltaLogging {
       case (feature, config, targetValue) if
           !isAlreadyConfigured(config, metadata.configuration, spark) &&
           !(AMTUtils.amtRequested(metadata.configuration) &&
-            AdaptiveMetadataTableFeature.incompatibleFeatures.contains(feature)) =>
+            AdaptiveMetadataTableFeature.featuresNotAddedByDefault.contains(feature)) =>
         config.key -> targetValue
     }.toMap
     metadata.copy(configuration = metadata.configuration ++ qoLConfigsToAdd)

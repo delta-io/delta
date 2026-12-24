@@ -1035,11 +1035,12 @@ trait OptimisticTransactionImpl extends TransactionHelper
     val _newMetadata = newMetadata.getOrElse {
       throw new IllegalStateException("newMetadata is empty after updateMetadataForNewTable")
     }
-    // An AMT table cannot keep a QoL feature that AMT is incompatible with (e.g. v2Checkpoint).
+    // An AMT table does not keep a QoL feature that defaults never add to it (e.g. v2Checkpoint).
     val amtIncompatibleQoLKeys = if (AMTUtils.amtRequested(metadata.configuration)) {
       CatalogManagedTableUtils.QOL_TABLE_FEATURES_AND_PROPERTIES.collect {
         case (feature, config, _)
-            if AdaptiveMetadataTableFeature.incompatibleFeatures.contains(feature) => config.key
+            if AdaptiveMetadataTableFeature.featuresNotAddedByDefault.contains(feature) =>
+          config.key
       }.toSet
     } else {
       Set.empty[String]

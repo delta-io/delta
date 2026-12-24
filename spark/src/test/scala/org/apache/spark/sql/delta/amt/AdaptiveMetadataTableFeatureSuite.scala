@@ -45,6 +45,7 @@ import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 
@@ -54,6 +55,11 @@ class AdaptiveMetadataTableFeatureSuite
   with DeltaSQLCommandTest
   with CatalogManagedTestBaseSuite
   with DeltaTableProvider {
+
+  // The tests below check the v2Checkpoint rules with `AMT_ALLOW_V2_CHECKPOINT` off; the test
+  // that turns it on says so.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(DeltaSQLConf.AMT_ALLOW_V2_CHECKPOINT.key, "false")
 
   // Register the in-memory commit coordinator so catalog-managed tables can be created locally.
   override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
@@ -219,6 +225,22 @@ class AdaptiveMetadataTableFeatureSuite
           command = "CREATE OR REPLACE TABLE")
       }
       assertNoV2Checkpoint("amt_replace_v2_policy")
+    }
+  }
+
+  test("the table can have v2Checkpoint while AMT_ALLOW_V2_CHECKPOINT is on") {
+    withSQLConf(DeltaSQLConf.AMT_ALLOW_V2_CHECKPOINT.key -> "true") {
+      withTable("amt_v2_create", "amt_v2_alter") {
+        createAdaptiveMetadataTable(
+          "amt_v2_create", Map(DeltaConfigs.CHECKPOINT_POLICY.key -> "v2"))
+        assert(protocolOf("amt_v2_create").isFeatureSupported(V2CheckpointTableFeature))
+
+        createAdaptiveMetadataTable("amt_v2_alter")
+        assert(!protocolOf("amt_v2_alter").isFeatureSupported(V2CheckpointTableFeature))
+        sql(s"ALTER TABLE amt_v2_alter SET TBLPROPERTIES " +
+          s"('${DeltaConfigs.CHECKPOINT_POLICY.key}' = 'v2')")
+        assert(protocolOf("amt_v2_alter").isFeatureSupported(V2CheckpointTableFeature))
+      }
     }
   }
 
