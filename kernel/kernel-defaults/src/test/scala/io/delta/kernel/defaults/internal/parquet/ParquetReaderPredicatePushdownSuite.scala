@@ -25,7 +25,7 @@ import io.delta.kernel.expressions._
 import io.delta.kernel.expressions.Literal.{ofBinary, ofBoolean, ofDate, ofDouble, ofFloat, ofInt, ofLong, ofNull, ofString}
 import io.delta.kernel.internal.util.InternalUtils.daysSinceEpoch
 import io.delta.kernel.test.VectorTestUtils
-import io.delta.kernel.types.{IntegerType, StructType}
+import io.delta.kernel.types.{CollationIdentifier, IntegerType, StructType}
 
 import org.apache.parquet.filter2.predicate.{FilterApi, FilterPredicate}
 import org.apache.spark.sql.{types => sparktypes, Row}
@@ -538,6 +538,63 @@ class ParquetReaderPredicatePushdownSuite extends AnyFunSuite
       FilterApi.not(FilterApi.and(
         intEq1599Filter,
         FilterApi.eq(FilterApi.longColumn("longCol"), Long.box(1600L)))))
+  }
+
+  private val utf8Lcase = CollationIdentifier.fromString("SPARK.UTF8_LCASE")
+
+  test("a comparison with a collation other than UTF8_BINARY is not pushed down") {
+    // The row group statistics order strings by their bytes. Under UTF8_LCASE, `stringCol = 'A'`
+    // is also true for 'a', which the binary statistics can exclude.
+    val value = ofString("%05d".format(300))
+    Seq("=", "<", "<=", ">", ">=").foreach { comparator =>
+      val collated = new Predicate(comparator, col("stringCol"), value, utf8Lcase)
+      assertConvertedFilterIsEmpty(collated, testParquetTable)
+      // As one end of an AND, only the other end is pushed down.
+      assert(convertedFilter(and(intEq1599, collated)) === intEq1599Filter, comparator)
+      // Under OR or NOT it cannot be dropped, so nothing is pushed down.
+      Seq(or(intEq1599, collated), not(collated), not(and(intEq1599, collated))).foreach {
+        predicate => assertConvertedFilterIsEmpty(predicate, testParquetTable)
+      }
+    }
+    checkAnswer(
+      readUsingKernel(testParquetTable, new Predicate("=", col("stringCol"), value, utf8Lcase)),
+      generateExpData(Seq.range(0, 20)))
+
+    // UTF8_BINARY is the byte order: pushed down as without a collation.
+    val binary =
+      new Predicate("=", col("stringCol"), value, CollationIdentifier.SPARK_UTF8_BINARY)
+    assert(convertedFilter(binary) === convertedFilter(eq(col("stringCol"), value)))
+    checkAnswer(readUsingKernel(testParquetTable, binary), generateExpData(Seq(3)))
+
+    // A versioned UTF8_BINARY is another collation identifier, which the default expression
+    // evaluator does not support either: not pushed down.
+    val versioned = CollationIdentifier.fromString("SPARK.UTF8_BINARY.75.1")
+    assertConvertedFilterIsEmpty(
+      new Predicate("=", col("stringCol"), value, versioned),
+      testParquetTable)
+  }
+
+  test("a UTF8_LCASE comparison does not skip the row group of a lowercase match") {
+    // One row group per value. Under UTF8_LCASE, `s = 'S3'` is true for the 100 rows of 's3', but
+    // no row group's binary statistics contain 'S3' ('S' = 0x53 sorts before 'a' = 0x61), so a
+    // binary pushdown would skip every row group.
+    withTempDir { dir =>
+      val tablePath = dir.getCanonicalPath
+      val values = Seq("a", "b", "s3", "z").flatMap(value => Seq.fill(100)(value))
+      val df = spark.createDataFrame(
+        spark.sparkContext.parallelize(values.map(Row(_))),
+        new sparktypes.StructType().add("s", sparktypes.StringType))
+      withSQLConf("parquet.block.size" -> 1.toString) {
+        df.repartition(1).orderBy("s").write.format("delta").save(tablePath)
+      }
+      assert(footer(parquetFiles(tablePath).head.getPath).getBlocks.size === 4)
+
+      val predicate = new Predicate("=", col("s"), ofString("S3"), utf8Lcase)
+      val actData = readUsingKernel(tablePath, predicate)
+      assert(actData.count(_.get(0) == "s3") === 100, s"rows of 's3' read for $predicate")
+      checkAnswer(actData, values.map(TestRow(_)))
+      assertConvertedFilterIsEmpty(predicate, tablePath)
+    }
   }
 
   test("not support on gt") {

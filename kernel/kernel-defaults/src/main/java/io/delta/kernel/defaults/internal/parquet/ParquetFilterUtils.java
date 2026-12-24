@@ -204,6 +204,12 @@ public class ParquetFilterUtils {
    */
   private static Optional<FilterPredicate> convertToParquetFilter(
       Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate, boolean allowWeakening) {
+    Optional<CollationIdentifier> collation = deltaPredicate.getCollationIdentifier();
+    if (collation.isPresent() && !collation.get().isSparkUTF8BinaryCollation()) {
+      // The statistics order strings by their bytes, which is the order of UTF8_BINARY only.
+      return visitUnsupported(deltaPredicate, "Collation is not supported: " + collation.get());
+    }
+
     String name = deltaPredicate.getName().toLowerCase(Locale.ROOT);
     switch (name) {
       case "=":
