@@ -52,6 +52,9 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
   private Optional<List<Column>> inputLogicalClusteringColumnsOpt = Optional.empty();
   private Optional<Integer> userProvidedMaxRetries = Optional.empty();
   private boolean isBlindAppend = false;
+  private Optional<UUID> commitInfoTxnIdOpt = Optional.empty();
+  private Map<String, String> operationParameters = Collections.emptyMap();
+  private Map<String, String> operationMetrics = Collections.emptyMap();
 
   /** Number of commits between producing a log compaction file. */
   private int logCompactionInterval = 0;
@@ -127,6 +130,27 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
   }
 
   @Override
+  public UpdateTableTransactionBuilder withCommitInfoTxnId(UUID txnId) {
+    this.commitInfoTxnIdOpt = Optional.of(requireNonNull(txnId, "txnId cannot be null"));
+    return this;
+  }
+
+  @Override
+  public UpdateTableTransactionBuilder withOperationParameters(
+      Map<String, String> operationParameters) {
+    requireNonNull(operationParameters, "operationParameters cannot be null");
+    this.operationParameters = Collections.unmodifiableMap(new HashMap<>(operationParameters));
+    return this;
+  }
+
+  @Override
+  public UpdateTableTransactionBuilder withOperationMetrics(Map<String, String> operationMetrics) {
+    requireNonNull(operationMetrics, "operationMetrics cannot be null");
+    this.operationMetrics = Collections.unmodifiableMap(new HashMap<>(operationMetrics));
+    return this;
+  }
+
+  @Override
   public UpdateTableTransactionBuilder withMaxRetries(int maxRetries) {
     checkArgument(maxRetries >= 0, "maxRetries must be >= 0");
     this.userProvidedMaxRetries = Optional.of(maxRetries);
@@ -179,6 +203,9 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
         engineInfo,
         operation,
         isBlindAppend,
+        commitInfoTxnIdOpt,
+        operationParameters,
+        operationMetrics,
         txnMetadata.newProtocol,
         txnMetadata.newMetadata,
         snapshot.getCommitter(),
