@@ -225,8 +225,8 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
    * the V1 fallback planning (which runs inside the OptimisticTransaction) prepares the
    * scan instead. For V2 write plans that do NOT fall back to V1 (e.g. noop, Iceberg) we
    * must run [[PrepareDeltaScan]] now, otherwise the TahoeLogFileIndex will never be
-   * replaced with a PreparedDeltaFileIndex and PreprocessTableWithDVs will fail with
-   * "Cannot work with a non-pinned table snapshot".
+   * pinned (e.g. replaced with a PreparedDeltaFileIndex) and PreprocessTableWithDVs will fail
+   * with "Cannot work with a non-pinned table snapshot".
    *
    * V1 fallback is detected via the V1_BATCH_WRITE table capability, which is the same gate
    * Spark itself uses in DataSourceV2Strategy: a V2 table advertising this capability is
@@ -254,9 +254,21 @@ trait PrepareDeltaScanBase extends Rule[LogicalPlan]
       }
     }
 
-    // Just return the plan if statistics based skipping is off.
-    // It will fall back to just partition pruning at planning time.
-    plan
+    // Like `prepareDeltaScan`, skip subqueries, which are prepared together with the plan that
+    // contains them, and plans that will be planned again through a V1 write fallback within the
+    // transaction.
+    if (isSubqueryRoot(plan) || writeWillFallBackToV1(plan)) return plan
+
+    // Statistics based skipping is off, so don't list files here: scans fall back to just
+    // partition pruning at planning time. Still pin each scan, like a time travel scan, to the
+    // snapshot that `prepareDeltaScan` would read, so that the scans of a table in a query or
+    // transaction read the same snapshot, and all file listings of a scan return the same files.
+    // E.g. a scan reads deletion vectors only if the files listed when planning it have any.
+    transformWithSubqueries(plan) {
+      case scan @ DeltaTable(index: TahoeLogFileIndex) if !index.isTimeTravelQuery =>
+        val snapshot = getDeltaScanGenerator(index).snapshotToScan
+        DeltaTableUtils.replaceFileIndex(scan, index.pinSnapshot(snapshot))
+    }
   }
 
   /**
