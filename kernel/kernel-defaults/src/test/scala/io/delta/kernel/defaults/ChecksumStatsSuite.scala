@@ -483,7 +483,7 @@ class ChecksumSimpleStatsSuite extends ChecksumStatsSuiteBase with LogReplayBase
     }
   }
 
-  test("SIMPLE CRC keeps missing DV metrics absent when enabling DV support") {
+  test("SIMPLE CRC recovers the histogram and omits unknown DV totals when enabling DV support") {
     withTempDirAndEngine { (path, engine) =>
       commitSimple(
         getCreateTxn(engine, path, testSchema),
@@ -493,7 +493,14 @@ class ChecksumSimpleStatsSuite extends ChecksumStatsSuiteBase with LogReplayBase
         getUpdateTxn(engine, path, tableProperties = dvProperties),
         engine,
         addFileToRow(addFile("dv.parquet", Some(4L))))
-      checkCrcCorrect(engine, path, 1, 2, 200, Some(histogramForSize100Files(2)))
+      checkCrcCorrect(
+        engine,
+        path,
+        1,
+        2,
+        200,
+        Some(histogramForSize100Files(2)),
+        expectedDvHistogram = Some(Seq(1L, 1L)))
     }
   }
 
