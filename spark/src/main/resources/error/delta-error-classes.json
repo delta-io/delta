@@ -51,7 +51,7 @@
   },
   "DELTA_ADAPTIVE_METADATA_REQUIRES_DEPENDENT_FEATURE_ENABLED" : {
     "message" : [
-      "The table feature '<feature>' requires the table property '<prop>' to be enabled, but it is explicitly set to '<value>'. Set '<prop>' = 'true', or omit the property to have it enabled automatically."
+      "The table feature '<feature>' requires the table property '<prop>' to be enabled, but it is explicitly set to '<value>'. Set '<prop>' = '<requiredValue>', or omit the property to have it enabled automatically."
     ],
     "sqlState" : "42000"
   },
