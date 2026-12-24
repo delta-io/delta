@@ -5084,15 +5084,14 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     assertEquals("3", params.get("earliestVersion"));
     assertEquals(DeltaOptions.FAIL_ON_DATA_LOSS_OPTION(), params.get("option"));
 
-    // DSv2: failOnDataLoss=true throws StartVersionNotFoundException with structured fields
     Configuration hadoopConf = new Configuration();
     PathBasedSnapshotManager snapshotManager =
         new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
     DeltaV2MicroBatchStream stream =
         createTestStreamWithDefaults(snapshotManager, hadoopConf, defaultOptions);
-    io.delta.kernel.exceptions.StartVersionNotFoundException dsv2Exception =
+    DeltaIllegalStateException dsv2Exception =
         assertThrows(
-            io.delta.kernel.exceptions.StartVersionNotFoundException.class,
+            DeltaIllegalStateException.class,
             () -> {
               try (ClosableIterator<IndexedFile> iter =
                   stream.getFileChanges(
@@ -5102,9 +5101,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
                 }
               }
             });
-    assertEquals(0, dsv2Exception.getStartVersionRequested());
-    assertTrue(dsv2Exception.getEarliestAvailableVersion().isPresent());
-    assertEquals(3L, dsv2Exception.getEarliestAvailableVersion().get().longValue());
+    checkError(dsv2Exception, "DELTA_MISSING_FILES_UNEXPECTED_VERSION", "42K03", params);
   }
 
   /** failOnDataLoss=false skips missing commits in the middle of the log. */

@@ -19,7 +19,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.{Collections, EnumSet}
 
-import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaIllegalStateException, DeltaLog}
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo}
 import org.apache.spark.sql.delta.sources.{DeltaSource, DeltaSQLConf}
 import org.apache.spark.sql.delta.v2.exception.VersionNotFoundException
@@ -276,7 +276,11 @@ class DeltaV2TableManagerImplSuite
             spark.range(1).write.format("delta").save(path)
             spark.range(1, 2).write.format("delta").mode("append").save(path)
             spark.range(2, 3).write.format("delta").mode("append").save(path)
-            Files.delete(new File(dir, f"_delta_log/$missingVersion%020d.json").toPath)
+            spark.range(3, 4).write.format("delta").mode("append").save(path)
+            val missingVersions = Set(missingVersion, missingVersion + 1)
+            missingVersions.foreach { version =>
+              Files.delete(new File(dir, f"_delta_log/$version%020d.json").toPath)
+            }
             forPathAndCatalogManagers(path) { (manager, catalogTableOpt) =>
               Seq(None, Some(2L)).foreach { endVersion =>
                 val commits = manager.getSingleCommitIterator(
@@ -286,14 +290,23 @@ class DeltaV2TableManagerImplSuite
                     if (missingVersion == 1L) {
                       assert(commits.next().version === 0L)
                     }
+                    val error = intercept[DeltaIllegalStateException] {
+                      if (endVersion.isDefined) commits.next() else commits.hasNext
+                    }
+                    checkError(
+                      exception = error,
+                      condition = "DELTA_MISSING_FILES_UNEXPECTED_VERSION",
+                      parameters = Map("startVersion" -> missingVersion.toString,
+                        "earliestVersion" -> (missingVersion + 2).toString,
+                        "option" -> "failOnDataLoss"),
+                      sqlState = "42K03")
                     if (missingVersion == 0L) {
-                      intercept[KernelStartVersionNotFoundException] { commits.hasNext }
+                      assert(error.getCause.isInstanceOf[KernelStartVersionNotFoundException])
                     } else {
-                      val error = intercept[KernelInvalidTableException] { commits.hasNext }
-                      assert(error.getMessage.contains("version 1"))
+                      assert(error.getCause.isInstanceOf[KernelInvalidTableException])
                     }
                   } else {
-                    val expected = (0L to 2L).filter(_ != missingVersion).toList
+                    val expected = (0L to endVersion.getOrElse(3L)).filterNot(missingVersions)
                     assert(commits.map(_.version).toList === expected)
                   }
                 } finally {

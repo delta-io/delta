@@ -17,7 +17,7 @@ package org.apache.spark.sql.delta.v2.tablemanager
 
 import java.util.concurrent.atomic.AtomicReference
 
-import org.apache.spark.sql.delta.{DeltaSingleCommit, Snapshot}
+import org.apache.spark.sql.delta.{DeltaErrors, DeltaSingleCommit, Snapshot}
 import org.apache.spark.sql.delta.storage.{ClosableIterator, LogStoreProvider}
 import org.apache.spark.sql.delta.storage.ClosableIterator.ClosableWrapper
 import org.apache.spark.sql.delta.v2.DeltaV2Logging
@@ -33,6 +33,7 @@ import io.delta.kernel.{CommitRange => KernelCommitRange}
 import io.delta.kernel.engine.{Engine => KernelEngine}
 import io.delta.kernel.exceptions.{
   CommitRangeNotFoundException,
+  CommitVersionGapException,
   StartVersionNotFoundException
 }
 import io.delta.kernel.internal.{DeltaHistoryManager => KernelDeltaHistoryManager}
@@ -90,6 +91,33 @@ private[tablemanager] class DeltaV2TableManagerImpl(
       queryContext: DeltaV2QueryContext,
       failOnDataLoss: Boolean)
       : ClosableIterator[DeltaSingleCommit] = {
+    def open() = openSingleCommitIterator(startVersion, endVersion, queryContext, failOnDataLoss)
+    if (!failOnDataLoss) return open()
+
+    // Kernel can discover a gap while opening the range or while advancing its lazy iterator.
+    val commits = withDataLossError(open())
+    new ClosableIterator[DeltaSingleCommit] {
+      override def hasNext: Boolean = withDataLossError(commits.hasNext)
+      override def next(): DeltaSingleCommit = withDataLossError(commits.next())
+      override def close(): Unit = commits.close()
+    }
+  }
+
+  private def withDataLossError[T](read: => T): T = try {
+    read
+  } catch {
+    case e: StartVersionNotFoundException if e.getEarliestAvailableVersion.isPresent =>
+      throw DeltaErrors.failOnDataLossException(
+        e.getStartVersionRequested, e.getEarliestAvailableVersion.get(), e)
+    case e: CommitVersionGapException =>
+      throw DeltaErrors.failOnDataLossException(e.getExpectedVersion, e.getObservedVersion, e)
+  }
+
+  private def openSingleCommitIterator(
+      startVersion: Long,
+      endVersion: Option[Long],
+      queryContext: DeltaV2QueryContext,
+      failOnDataLoss: Boolean): ClosableIterator[DeltaSingleCommit] = {
     val kernelEngine = kernelContext.getDefaultEngine()
     val hadoopConf = kernelContext.materializeHadoopConf()
     var commitRange: KernelCommitRange = null
