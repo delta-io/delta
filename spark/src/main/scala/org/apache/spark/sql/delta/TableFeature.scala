@@ -37,6 +37,7 @@ import org.apache.spark.internal.config.ConfigEntry
 import org.apache.spark.sql.{Dataset, SparkSession}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.TimestampNTZType
 
 /* --------------------------------------- *
@@ -990,8 +991,17 @@ sealed abstract class AdaptiveMetadataTableFeatureBase(name: String)
     DeletionVectorsTableFeature,
     ColumnMappingTableFeature)
 
-  // AMT stores its checkpoint in the checkpoint action, so none of these may be on the table.
-  def incompatibleFeatures: Set[TableFeature] = Set(V2CheckpointTableFeature)
+  // AMT stores its checkpoint in the checkpoint action, so defaults never add these features.
+  def featuresNotAddedByDefault: Set[TableFeature] = Set(V2CheckpointTableFeature)
+
+  // The features a commit may not add. With `AMT_ALLOW_V2_CHECKPOINT` on, a user may add
+  // v2Checkpoint: it stays unused, because the table writes only AMT checkpoints.
+  def incompatibleFeatures: Set[TableFeature] =
+    if (SQLConf.get.getConf(DeltaSQLConf.AMT_ALLOW_V2_CHECKPOINT)) {
+      Set.empty
+    } else {
+      featuresNotAddedByDefault
+    }
 
   override def preDowngradeCommand(table: DeltaTableV2): PreDowngradeTableFeatureCommand =
     AdaptiveMetadataPreDowngradeCommand(table, this)
