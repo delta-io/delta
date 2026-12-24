@@ -566,6 +566,13 @@ class ParquetReaderPredicatePushdownSuite extends AnyFunSuite
     assert(convertedFilter(binary) === convertedFilter(eq(col("stringCol"), value)))
     checkAnswer(readUsingKernel(testParquetTable, binary), generateExpData(Seq(3)))
 
+    // A parsed UTF8_BINARY is equal to the constant but is another object: compared by value.
+    val parsedBinary = CollationIdentifier.fromString("SPARK.UTF8_BINARY")
+    assert(!(parsedBinary eq CollationIdentifier.SPARK_UTF8_BINARY))
+    val parsed = new Predicate("=", col("stringCol"), value, parsedBinary)
+    assert(convertedFilter(parsed) === convertedFilter(eq(col("stringCol"), value)))
+    checkAnswer(readUsingKernel(testParquetTable, parsed), generateExpData(Seq(3)))
+
     // A versioned UTF8_BINARY is another collation identifier, which the default expression
     // evaluator does not support either: not pushed down.
     val versioned = CollationIdentifier.fromString("SPARK.UTF8_BINARY.75.1")
