@@ -218,14 +218,14 @@ class MetricsReportSerializerSuite extends AnyFunSuite {
     testTransactionReport(transactionReport1)
 
     // A remove-only attempt has negative DV deltas; retries reset them without changing snapshots.
-    transactionMetrics1.resetActionMetricsForRetry()
+    transactionMetrics1.resetActionMetricsForRetry(Optional.empty())
     transactionMetrics1.updateForRemoveFile(
       1000,
       Optional.of(new DeletionVectorDescriptor("p", "/removed.bin", Optional.empty(), 32, 2)))
     val removeMetrics = transactionMetrics1.captureTransactionMetricsResult()
     assert(removeMetrics.getNumDeletionVectorsDelta === -1)
     assert(removeMetrics.getNumDeletedRecordsDelta === -2)
-    transactionMetrics1.resetActionMetricsForRetry()
+    transactionMetrics1.resetActionMetricsForRetry(Optional.empty())
     val resetMetrics = transactionMetrics1.captureTransactionMetricsResult()
     assert(resetMetrics.getNumDeletionVectorsDelta === 0)
     assert(resetMetrics.getNumDeletedRecordsDelta === 0)
