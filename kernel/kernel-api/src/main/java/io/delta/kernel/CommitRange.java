@@ -19,7 +19,9 @@ package io.delta.kernel;
 import io.delta.kernel.annotation.Evolving;
 import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.CommitVersionGapException;
 import io.delta.kernel.exceptions.KernelException;
+import io.delta.kernel.exceptions.StartVersionNotFoundException;
 import io.delta.kernel.internal.DeltaLogActionUtils;
 import io.delta.kernel.utils.CloseableIterator;
 import java.util.Optional;
@@ -44,8 +46,10 @@ public interface CommitRange {
    *
    * <p>The iterator must be closed after use. With {@link
    * CommitRangeBuilder#withFailOnDataLoss(boolean)} enabled, the iterator throws when a later
-   * commit proves a version is missing, and ends after that error. Otherwise, available files are
-   * yielded across gaps.
+   * commit proves a version is missing, and ends after that error. A missing start raises {@link
+   * StartVersionNotFoundException}. After the iterator has returned a commit, a gap raises {@link
+   * CommitVersionGapException} with the expected and observed versions. With the option disabled,
+   * the iterator yields available files across gaps.
    *
    * @return a closeable iterator over the commit files in this range
    */
