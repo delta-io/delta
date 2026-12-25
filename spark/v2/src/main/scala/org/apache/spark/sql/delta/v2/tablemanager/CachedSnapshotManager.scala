@@ -16,7 +16,6 @@
 package org.apache.spark.sql.delta.v2.tablemanager
 
 import java.util.Objects
-import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
 import org.apache.spark.sql.delta.Snapshot
@@ -52,27 +51,15 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
  */
 private[tablemanager] class CachedSnapshotManager(
     tablePath: Path,
-    kernelContext: KernelContext,
-    latestCatalogTable: AtomicReference[CatalogTable])
-    extends DeltaV2SnapshotManager
-    with DeltaV2Logging {
+    kernelContext: KernelContext)
+    extends DeltaV2Logging {
 
   private case class CachedSnapshot(snapshot: Snapshot, validatedAtMs: Long)
 
   private val snapshotLock = new ReentrantLock()
   @volatile private var currentSnapshot: CachedSnapshot = _
 
-  // === DeltaV2SnapshotManager implementation ================================
-
-  override def loadLatestSnapshot(): Snapshot = {
-    recordFrameProfile("cachedSnapshotManager.loadLatestSnapshot") {
-      loadLatestSnapshotInternal(Option(latestCatalogTable.get()), stalenessAcceptable = false)
-    }
-  }
-
-  // Pass the flag explicitly: without it, the call resolves to this overload and recurses.
-  override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =
-    loadLatestSnapshot(queryContext, stalenessAcceptable = false)
+  // === Query-context snapshot APIs, forwarded by DeltaV2TableManagerImpl ====
 
   /**
    * Loads the latest snapshot using inputs scoped to the current query.
@@ -81,7 +68,7 @@ private[tablemanager] class CachedSnapshotManager(
    *   returned. When false, the latest is validated against the log before it returns, like V1
    *   `DeltaLog.update()`.
    */
-  def loadLatestSnapshot(
+  private[tablemanager] def loadLatestSnapshot(
       queryContext: DeltaV2QueryContext,
       stalenessAcceptable: Boolean = false): Snapshot = {
     Objects.requireNonNull(queryContext, "queryContext is null")
@@ -90,13 +77,7 @@ private[tablemanager] class CachedSnapshotManager(
     }
   }
 
-  override def loadSnapshotAt(version: Long): Snapshot = {
-    recordFrameProfile("cachedSnapshotManager.loadSnapshotAt") {
-      loadSnapshotAtInternal(version, Option(latestCatalogTable.get()))
-    }
-  }
-
-  override def loadSnapshotAt(
+  private[tablemanager] def loadSnapshotAt(
       version: Long,
       queryContext: DeltaV2QueryContext): Snapshot = {
     Objects.requireNonNull(queryContext, "queryContext is null")
@@ -105,20 +86,7 @@ private[tablemanager] class CachedSnapshotManager(
     }
   }
 
-  override def getActiveCommitAtTime(
-      timestampMillis: Long,
-      canReturnLastCommit: Boolean,
-      mustBeRecreatable: Boolean,
-      canReturnEarliestCommit: Boolean): KernelDeltaHistoryManager.Commit = {
-    getActiveCommitAtTimeInternal(
-      timestampMillis,
-      canReturnLastCommit,
-      mustBeRecreatable,
-      canReturnEarliestCommit,
-      Option(latestCatalogTable.get()))
-  }
-
-  override def getActiveCommitAtTime(
+  private[tablemanager] def getActiveCommitAtTime(
       timestampMillis: Long,
       canReturnLastCommit: Boolean,
       mustBeRecreatable: Boolean,
@@ -149,18 +117,7 @@ private[tablemanager] class CachedSnapshotManager(
     }
   }
 
-  override def checkVersionExists(
-      version: Long,
-      mustBeRecreatable: Boolean,
-      allowOutOfRange: Boolean): Unit = {
-    checkVersionExistsInternal(
-      version,
-      mustBeRecreatable,
-      allowOutOfRange,
-      Option(latestCatalogTable.get()))
-  }
-
-  override def checkVersionExists(
+  private[tablemanager] def checkVersionExists(
       version: Long,
       mustBeRecreatable: Boolean,
       allowOutOfRange: Boolean,
@@ -186,13 +143,7 @@ private[tablemanager] class CachedSnapshotManager(
     }
   }
 
-  override def getTableChanges(
-      kernelEngine: KernelEngine,
-      params: GetTableChangesParam): KernelCommitRange = {
-    getTableChangesInternal(kernelEngine, params, Option(latestCatalogTable.get()))
-  }
-
-  override def getTableChanges(
+  private[tablemanager] def getTableChanges(
       kernelEngine: KernelEngine,
       params: GetTableChangesParam,
       queryContext: DeltaV2QueryContext): KernelCommitRange = {
