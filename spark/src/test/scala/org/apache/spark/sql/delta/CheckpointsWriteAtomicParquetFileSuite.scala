@@ -18,12 +18,16 @@ package org.apache.spark.sql.delta
 
 import java.io.File
 import java.net.URI
+import java.nio.file.Files
 import java.util.UUID
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{Path, RawLocalFileSystem}
+import org.apache.hadoop.fs.{FileAlreadyExistsException, Path, RawLocalFileSystem}
+import org.apache.hadoop.mapreduce.TaskAttemptContext
 
 import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.execution.datasources.{OutputWriter, OutputWriterFactory}
 import org.apache.spark.sql.functions.{col, struct}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.StructType
@@ -143,6 +147,32 @@ class CheckpointsWriteAtomicParquetFileSuite extends QueryTest with SharedSparkS
       }
       assert(ex.getErrorClass == "DELTA_CANNOT_RENAME_PATH")
       assert(exceptionCauseChainContains(ex, finalPath.getName))
+    }
+  }
+
+  test("an incomplete file is not replaced if the rows have been read already") {
+    withTempDir { dir =>
+      // Some file systems only look for an existing file when the new one is closed.
+      val factory = new OutputWriterFactory {
+        override def getFileExtension(context: TaskAttemptContext): String = ".parquet"
+        override def newInstance(
+            file: String, dataSchema: StructType, context: TaskAttemptContext): OutputWriter = {
+          new OutputWriter {
+            override def write(row: InternalRow): Unit = {}
+            override def close(): Unit = throw new FileAlreadyExistsException(file)
+            override def path(): String = file
+          }
+        }
+      }
+      val file = new File(dir, "checkpoint.parquet")
+      Files.write(file.toPath, Array[Byte](1, 2, 3))
+      val path = new Path(file.getCanonicalPath)
+      intercept[FileAlreadyExistsException] {
+        Checkpoints.writeSingleFileOnExecutor(
+          newHadoopConf(), factory, new StructType().add("id", "long"), path, path,
+          useRename = false, partition = 0, expectedNumParts = 1, Iterator(InternalRow(1L)))
+      }
+      assert(file.length() == 3)
     }
   }
 }
