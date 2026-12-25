@@ -16,11 +16,14 @@
 
 package org.apache.spark.sql.delta
 
+import java.sql.Timestamp
+
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 
 import org.apache.spark.sql.execution.command.ExecutedCommandExec
 import org.apache.spark.sql.functions.{col, from_json}
+import org.apache.spark.sql.types.TimestampType
 
 trait ConvertToDeltaSQLSuiteBase extends ConvertToDeltaSuiteBaseCommons
   with DeltaSQLCommandTest {
@@ -73,6 +76,24 @@ trait ConvertToDeltaSQLSuiteBase extends ConvertToDeltaSuiteBaseCommons
         // Validate that the command node has the correct metrics.
         val commandNode = plans.collect { case exe: ExecutedCommandExec => exe.cmd }.head
         assert(commandNode.metrics("numConvertedFiles").value === numFiles)
+      }
+    }
+  }
+
+  test("convert parquet partitioned by TIMESTAMP column") {
+    import testImplicits._
+    withTempDir { dir =>
+      withSQLConf("spark.sql.session.timeZone" -> "UTC") {
+        val tempDir = dir.getCanonicalPath
+        val expectedDF = Seq(
+          (1, "a", Timestamp.valueOf("2025-01-01 00:00:00")),
+          (2, "b", Timestamp.valueOf("2025-01-02 12:30:45"))
+        ).toDF("id", "data", "event_timestamp")
+        writeFiles(tempDir, expectedDF, partCols = Seq("event_timestamp"))
+        convertToDelta(s"parquet.`$tempDir`", Some("event_timestamp TIMESTAMP"))
+        val deltaDF = spark.read.format("delta").load(tempDir)
+        assert(deltaDF.schema("event_timestamp").dataType === TimestampType)
+        checkAnswer(deltaDF, expectedDF)
       }
     }
   }
