@@ -33,6 +33,11 @@ This design enables:
 - Metadata changes proportional to operation size
 - Stable leaf manifests that can be cached effectively
 
+## Open Questions
+
+- **Zstandard support for readers of cached leaf descriptors.** Format version 1 requires readers that use `amtCheckpoint.leaves` to accept compressed values. Should a reader without a Zstandard decoder instead be allowed to treat compressed values as unsupported and read the root manifest?
+- **Catalog transport of cached leaf descriptors.** [Binary Values in Cached Leaf Descriptors](#binary-values-in-cached-leaf-descriptors) covers `leaves` in `_last_checkpoint`. If a catalog-managed table's catalog transports the same descriptors in another form, should the same encoding apply?
+
 --------
 
 # Changes to existing sections
@@ -75,13 +80,37 @@ This design enables:
 
 <ins>The `_last_checkpoint` file remains a non-authoritative hint, as defined in the existing protocol. Readers discover whether a table supports `adaptiveMetadata` from the `protocol` action in the log or checkpoint, not from `_last_checkpoint`.</ins>
 
-<ins>When the `adaptiveMetadata` table feature is enabled and a manifest commit has been written, the `_last_checkpoint` file may embed the [`checkpoint` action](#checkpoint-action) for the latest checkpoint version:</ins>
+<ins>When the `adaptiveMetadata` table feature is enabled and a manifest commit has been written, the `_last_checkpoint` file may carry these additional fields:</ins>
 
 | Field Name | Data Type | Description |
 | - | - | - |
-| <ins>checkpoint</ins> | <ins>Struct</ins> | <ins>The `checkpoint` action for the latest manifest commit. Schema defined in [Checkpoint Action](#checkpoint-action).</ins> |
+| <ins>checkpointType</ins> | <ins>String</ins> | <ins>Optional. `AdaptiveMetadataTree` if the latest checkpoint is an AMT checkpoint, whether from a manifest commit or a [standalone checkpoint](#standalone-checkpoint); absent for classic/multi-part/V2 checkpoints. Unrecognized values are ignored (reader falls back to log replay).</ins> |
+| <ins>amtCheckpoint</ins> | <ins>Struct</ins> | <ins>Present iff `checkpointType` is `AdaptiveMetadataTree`. Describes the latest AMT checkpoint; fields below.</ins> |
 
-<ins>When the embedded `checkpoint` action is present, readers can use `contentRoot.path` to begin prefetching the root manifest immediately, and the action provides the complete table state at `checkpointMetadata.version`. If the hint is absent, stale, or does not contain a `checkpoint` action, readers fall back to log replay to locate the latest `checkpoint` action.</ins>
+<ins>The `amtCheckpoint` struct has these fields:</ins>
+
+| Field Name | Data Type | Description |
+| - | - | - |
+| <ins>manifestCommitVersion</ins> | <ins>Long</ins> | <ins>Required for both manifest and standalone checkpoints. The version of the manifest commit that published the referenced content root.</ins> |
+| <ins>contentRootVersion</ins> | <ins>Long</ins> | <ins>Required. The referenced checkpoint's `contentRoot.version`, which provides the listing floor even when `checkpoint` is omitted. Must be less than or equal to `_last_checkpoint.version`.</ins> |
+| <ins>checkpoint</ins> | <ins>Array</ins> | <ins>Optional. The checkpoint contents encoded as an array of single-action objects. For a manifest checkpoint, this is the [`checkpoint` action](#checkpoint-action)'s value. For a standalone checkpoint, this contains the checkpoint file's actions, including inline `add` and `remove` actions.</ins> |
+| <ins>leaves</ins> | <ins>Array</ins> | <ins>Optional. The complete list of leaf descriptors (`DATA_MANIFEST` [content entries](#content-entry-schema)) from the referenced root manifest, including their tracking information, manifest deletion vectors, and any recorded statistics. An empty array means the root references no leaf manifests.</ins> |
+
+<ins>`amtCheckpoint` and `v2Checkpoint` are mutually exclusive, as are the `adaptiveMetadata` and `v2Checkpoint` features.</ins>
+
+<ins>The optional fields `checkpoint` and `leaves` cache checkpoint contents and leaf descriptors for direct reuse; readers must not require them. When `checkpoint` is absent, readers compare `_last_checkpoint.version` with `amtCheckpoint.contentRootVersion` to select its source: if equal, read the `checkpoint` action from the commit file at `manifestCommitVersion`; if greater, read the standalone checkpoint file at `_last_checkpoint.version`. Equality selects the manifest commit even if a standalone checkpoint exists at that version. When `leaves` is absent, readers obtain the leaf descriptors by reading the root manifest referenced by the resolved checkpoint. Cached leaf descriptors avoid that discovery step; they do not contain the leaf files' contents.</ins>
+
+<ins>Writers should bound the serialized size of `_last_checkpoint` using an implementation-defined byte limit. If including `checkpoint` and `leaves` would exceed that limit, writers must omit both optional fields rather than truncate their contents. Writers must retain `parts`, `checkpointType`, `amtCheckpoint.manifestCommitVersion`, `amtCheckpoint.contentRootVersion`, and the other required fields for both manifest and standalone checkpoints.</ins>
+
+<ins>Binary values in `leaves` are serialized as JSON strings in the versioned encoding defined in [Binary Values in Cached Leaf Descriptors](#binary-values-in-cached-leaf-descriptors). A writer that cannot encode a binary value within the limits of that encoding must omit `leaves`, even if the file would be within the byte limit above; it may still write `checkpoint`. A reader that cannot decode a binary value in `leaves` must ignore the whole `leaves` field and obtain the leaf descriptors from the root manifest, as when `leaves` is absent.</ins>
+
+<ins>The following AMT requirements apply to the existing fields in `_last_checkpoint`:</ins>
+
+| Field Name | AMT Requirement |
+| - | - |
+| <ins>version</ins> | <ins>Required. Must equal `checkpointMetadata.version`.</ins> |
+| <ins>size</ins> | <ins>Required. Must be `-1`, indicating that the total checkpoint action count is not reported.</ins> |
+| <ins>parts</ins> | <ins>Required. Must equal the number of leaf manifests referenced by the content root plus one for the root manifest. Readers can determine the leaf count as `parts - 1` even when `leaves` is omitted.</ins> |
 
 <ins>The embedded `checkpoint` action must include all of its inline `domainMetadata` entries, including the `delta.adaptiveMetadata` domain (see [File Metadata Fields](#file-metadata-fields)) when it exists.</ins>
 
@@ -275,7 +304,7 @@ When a manifest commit occurs, the Delta log entry contains a self-contained `ch
 }
 ```
 
-The array wrapper is used only when the checkpoint is embedded inline in a commit's Delta log entry. In a [standalone checkpoint](#standalone-checkpoint), these same actions are stored as separate rows (one action per row) with no enclosing `checkpoint` array — the checkpoint file itself is the grouping.
+The array wrapper is used only when the checkpoint is embedded inline in a commit's Delta log entry or in [last checkpoint file](#last-checkpoint-file)'s `amtCheckpoint` field. In a [standalone checkpoint](#standalone-checkpoint), these same actions are stored as separate rows (one action per row) with no enclosing `checkpoint` array — the checkpoint file itself is the grouping.
 
 ### Checkpoint Action Contents
 
@@ -762,6 +791,7 @@ When `adaptiveMetadata` is supported and active, readers must:
 - Interpret `tightBounds`, `tightStats`, and timestamp bounds in file statistics according to [Per-file Statistics](#per-file-statistics) and [Stats Reconciliation](#stats-reconciliation).
 - Read any `sidecar` entries referenced by the checkpoint to obtain the complete set of transaction identifiers and domain metadata (see [Checkpoint Action](#checkpoint-action)).
 - Restore file metadata fields on `add` actions reconstructed from `DATA` entries (see [File Metadata Fields](#file-metadata-fields)).
+- When using the cached leaf descriptors in `_last_checkpoint`, decode their binary values as described in [Binary Values in Cached Leaf Descriptors](#binary-values-in-cached-leaf-descriptors), and ignore the whole `leaves` field if any of them cannot be decoded (see [Last Checkpoint File](#last-checkpoint-file)).
 
 ## Writer Requirements for Adaptive Metadata
 
@@ -772,6 +802,7 @@ When `adaptiveMetadata` is supported and active, writers must:
 - Populate manifest entries with partition values, content stats, deletion vectors, and tracking and sequence numbers (see [Content Entry Schema](#content-entry-schema) and [Row Tracking Compatibility](#row-tracking-compatibility)).
 - Store file metadata fields in content stats, and preserve stats structs for unrecognized field IDs when rewriting `DATA` entries (see [File Metadata Fields](#file-metadata-fields)).
 - Carry `amtPassthrough` on `add` and `remove` actions, preserving its fields as described in [Passthrough Fields](#passthrough-fields).
+- When writing cached leaf descriptors to `_last_checkpoint`, encode their binary values as described in [Binary Values in Cached Leaf Descriptors](#binary-values-in-cached-leaf-descriptors), and omit `leaves` if any of them cannot be encoded (see [Last Checkpoint File](#last-checkpoint-file)).
 - Materialize row-tracking and partition columns in data files, tagged with their Iceberg `field_id`s (see [Materialized Row Tracking Columns](#materialized-row-tracking-columns) and [Partition Values](#partition-values)).
 - Assign field IDs to the nested `element` field of ArrayTypes and the nested `key` and `value` fields of MapTypes; ID allocation is the same as in [IcebergCompatV2](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#writer-requirements-for-icebergcompatv2).
 - Write timestamp columns in data files as `int64` `TIMESTAMP(MICROS)`, not `int96`, with `isAdjustedToUTC = true` for `timestamp` and `false` for `timestampNtz`.
@@ -925,3 +956,98 @@ Readers that do not support `adaptiveMetadata` ignore `tightStats` and treat a m
 
 - **Iceberg interoperability**: This feature uses Iceberg V4's manifest
   format internally but does not enable Iceberg reader/writer access to the table. Iceberg interoperability [requires the separate `icebergNativeV4` feature](https://github.com/delta-io/delta/pull/7374/).
+
+- **Cached leaf descriptors**: The binary encoding of `amtCheckpoint.leaves` in `_last_checkpoint` is versioned (see [Binary Values in Cached Leaf Descriptors](#binary-values-in-cached-leaf-descriptors)). A reader that does not support a value's format version ignores `leaves` and reads the root manifest, so cached descriptors written with a newer format version, or without a version, never change query results. Writers that expect readers which do not support format version 1 can omit `leaves`. Manifests and the `add` and `remove` actions in the log are not affected by this encoding.
+
+# Appendix
+
+> ***Add a new section to the [Appendix](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#appendix)***
+
+## Binary Values in Cached Leaf Descriptors
+
+JSON has no binary type, but the leaf descriptors cached in `_last_checkpoint` (see [Last Checkpoint File](#last-checkpoint-file)) carry binary values: encryption key metadata, [Mumbling bitmaps](https://iceberg.apache.org/mumbling-spec/) for MDVs and CDF tracking, and the bounds of binary columns. This section defines how those values are written as JSON strings. Each string starts with a format version, so a reader can tell how to decode it from the string alone, without inspecting its contents and before it has read the table's `protocol`. The text encoding is [Z85](https://rfc.zeromq.org/spec/32/), which is already used for deletion vectors and Variant statistics. Z85 encodes 4-byte groups, so the encoded bytes start with a length header that separates the value from the alignment padding; bitmaps and key metadata can end in zero bytes, so padding can't be detected from the value itself. Each value can optionally be compressed with [Zstandard](https://www.rfc-editor.org/rfc/rfc8878).
+
+### Scope
+
+Every value of Delta type Binary in an element of `amtCheckpoint.leaves`, at any nesting depth, is written as a JSON string in this encoding. This includes `key_metadata`, `tracking.deleted_positions`, `tracking.replaced_positions`, `manifest_info.dv`, and the `lower_bound` and `upper_bound` of binary columns in `content_stats`. Each value is encoded independently.
+
+A missing or null field means the value is absent. A present empty byte array is encoded as a string like any other value, so the two cases remain distinct.
+
+This encoding does not apply to binary values anywhere else. In particular, `amtPassthrough.key_metadata` on `add` and `remove` actions remains a base64-encoded string (see [Passthrough Fields](#passthrough-fields)), including in the actions of `amtCheckpoint.checkpoint`, and manifests store binary values in their Parquet representation.
+
+### String Format
+
+An encoded value is a string made of a format version, a colon (`:`), and an encoded body. Format version `1` is the only version defined. Its string starts with exactly `1:`. Other prefixes, such as `01:`, or strings without a colon, are not format version 1. The colon never appears in standard base64, so a base64 string is never mistaken for a versioned value. The body may itself contain colons; the format version is everything before the first one.
+
+A new format version is needed for any change to the text encoding, the byte layout, or the compression algorithm.
+
+### Format Version 1
+
+The body is the Z85 encoding of the following bytes, called the *envelope*:
+
+| Bytes | Content |
+|-|-|
+| 2 | Length header `L`: a signed 16-bit big-endian integer. |
+| \|`L`\| | The *stored payload*. If `L` is 0 or greater, the stored payload is the value's bytes. If `L` is negative, the stored payload is the value's bytes compressed as described below. |
+| 0 to 3 | Zero bytes, as few as needed to make the envelope length a multiple of 4. |
+
+`L` ranges from -32767 to 32767; -32768 is invalid. The stored payload therefore has at most 32,767 bytes. The limit applies to the stored payload, not to the decompressed value. For a stored payload of `n` bytes, the encoded string has `2 + 5 × ceil((2 + n) / 4)` characters, including the `1:` prefix and excluding JSON quotation marks; the longest string has 40,967 characters.
+
+A compressed stored payload is exactly one Zstandard frame, as defined in [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878), with no dictionary and with the `Frame_Content_Size` field present. It contains no other frames and no trailing bytes. Decompressing it produces the value.
+
+#### Writer Requirements for Format Version 1
+
+Writers must:
+- Write each value as `1:` followed by the Z85 encoding of its envelope.
+- Set `L` to the length of the stored payload for a value stored uncompressed, and to minus that length for a compressed value.
+- Write zero bytes as padding, with no more padding than needed.
+- Store an empty value uncompressed, as `1:00000`.
+- When compressing, write a frame as described above, with `Frame_Content_Size` equal to the length of the value.
+
+Writers may choose for each value whether to compress it. Compression policy and level are up to the implementation.
+
+If a value can't be stored in 32,767 bytes or fewer, writers must omit `leaves` rather than truncate any value or omit only some values or descriptors (see [Last Checkpoint File](#last-checkpoint-file)). If the writer writes the `checksum` field of `_last_checkpoint`, it computes the checksum over the fields as written, after omitting `leaves`.
+
+#### Reader Requirements for Format Version 1
+
+Readers must:
+- Determine the format of each value from its prefix before decoding the body. This does not depend on the table's `protocol` or on the reader's own writer configuration.
+- Accept both stored representations, uncompressed and compressed, whatever compression policy the reader uses when writing.
+- Decode the value as exactly the stored payload (or its decompressed form), keeping any trailing zero bytes of the value and removing the padding.
+
+A value is malformed if any of these hold:
+- The body is not valid Z85: its length is not a multiple of 5, it contains a character outside the Z85 alphabet, or a 5-character group decodes to a number greater than 2<sup>32</sup> - 1.
+- The envelope is shorter than 2 bytes, or `L` is -32768.
+- The envelope length is not exactly `2 + |L|` rounded up to a multiple of 4, so that bytes are missing or extra.
+- A padding byte is not zero.
+- `L` is negative and the stored payload is not a single Zstandard frame as described above, lacks `Frame_Content_Size`, can't be decompressed, or decompresses to a length different from `Frame_Content_Size`.
+
+Readers may also treat a compressed value as malformed if its `Frame_Content_Size` is greater than an implementation-defined limit.
+
+A reader that finds a value that is malformed, has no format version, or has a format version the reader doesn't support must ignore the whole `leaves` field and read the leaf descriptors from the root manifest, as described in [Last Checkpoint File](#last-checkpoint-file). Ignoring `leaves` doesn't change how readers validate the `checksum` field of `_last_checkpoint`, which covers the file as written, or how they handle other errors in the file.
+
+#### Examples
+
+Valid values:
+
+| Value (hex) | Encoded string | Envelope (hex) | Notes |
+|-|-|-|-|
+| (empty) | `1:00000` | `00 00 00 00` | `L` = 0, 2 padding bytes. |
+| `01 02 03` | `1:00rl60@@r3` | `00 03 01 02 03 00 00 00` | `L` = 3, 3 padding bytes. |
+| `01 00 00` | `1:00rl400000` | `00 03 01 00 00 00 00 00` | `L` = 3. The value's two trailing zero bytes are kept; the last three zero bytes are padding. |
+| 64 zero bytes | `1:%l?wzfA01Umf0r000031Lk(u#` | `ff ef 28 b5 2f fd 20 40 45 00 00 10 00 00 01 00 93 00 16 00` | `L` = -17. The stored payload is a 17-byte Zstandard frame with `Frame_Content_Size` = 64. Stored uncompressed, the value would take 87 characters. Other compressors can produce a different valid string for the same value. |
+
+Values that readers must not decode, and that make them ignore `leaves`:
+
+| Encoded string | Reason |
+|-|-|
+| `0rrMe000000000000000` | No format version. This string is valid base64 and also valid Z85. |
+| `00000` | No format version. |
+| `1` | No colon. |
+| `01:00000` | The format version is not exactly `1`. |
+| `2:00000` | Unsupported format version. |
+| `z85:00000` | Unsupported format version. |
+| `1:0000` | The body length is not a multiple of 5. |
+| `1:0000000000` | The envelope is 8 bytes, but `L` = 0 needs 4. |
+| `1:00001` | The padding byte is not zero (envelope `00 00 00 01`). |
+| `1:Fb/MH` | `L` = -32768 (envelope `80 00 00 00`). |
