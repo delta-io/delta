@@ -46,6 +46,13 @@ class GCSLogStoreUtilTest extends AnyFunSuite {
     GCSLogStoreUtil.gcsListFrom(fs, p(v(version)), p(logDir))
       .asScala.map(s => GCSLogStoreUtil.pathToKey(s.getPath)).toSeq
 
+  private def listEntries(
+      fs: FakeGoogleHadoopFileSystem,
+      startKey: String,
+      parentKey: String): Seq[(String, Boolean)] =
+    GCSLogStoreUtil.gcsListFrom(fs, p(startKey), p(parentKey))
+      .asScala.map(s => (GCSLogStoreUtil.pathToKey(s.getPath), s.isDirectory)).toSeq
+
   test("pathToKey strips the leading slash") {
     assert("tbl/_delta_log/00.json"
       == GCSLogStoreUtil.pathToKey(new Path("gs://bucket/tbl/_delta_log/00.json")))
@@ -119,15 +126,22 @@ class GCSLogStoreUtilTest extends AnyFunSuite {
     assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 2)
   }
 
-  test("a directory placeholder at a page boundary does not end the listing") {
-    // Raw page 2 is [v2, placeholder]; the connector filters the placeholder AFTER cutting
-    // the page, so the returned page is short. Files beyond the placeholder must still be
-    // found via the successor resume.
-    val placeholder = s"$logDir/zz-subdir/"
-    val late = s"$logDir/zzz.json" // sorts after the placeholder
-    // 'z' > digits, so order is: v1, v2, placeholder, late.
-    val fake = newFakeFs(Seq(v(1), v(2), placeholder, late), pageSize = 2)
+  test("a directory placeholder in page 1 produces a short page and resumes past it") {
+    // Raw page 1 is [v1, placeholder]; the connector filters the placeholder AFTER cutting
+    // the page, so page 1 returns only [v1] (short: size 1 < pageSize 2). Stopping on a short
+    // page would miss v2 and late; the iterator must resume past it.
+    // '_' > '.' so placeholder sorts strictly between v1 and v2.
+    val placeholder = s"$logDir/00000000000000000001_subdir/"
+    val late = s"$logDir/zzz.json"
+    val fake = newFakeFs(Seq(v(1), placeholder, v(2), late), pageSize = 2)
+    assert(FakeGoogleHadoopFileSystem.keys == Seq(v(1), placeholder, v(2), late))
     assert(listFrom(fake, 1) == Seq(v(1), v(2), late))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromPageSizes.head == 1)
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.toSeq == Seq(
+      v(1),
+      v(1) + Nul,
+      v(2) + Nul,
+      late + Nul))
   }
 
   test("a raw page consisting entirely of directory placeholders does not end the listing") {
@@ -148,14 +162,154 @@ class GCSLogStoreUtilTest extends AnyFunSuite {
     assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.forall(_ < "tbl/data/part-00000"))
   }
 
-  test("entries under subdirectories of the parent are skipped, like fs.listStatus") {
-    val staged = Seq(
-      s"$logDir/_staged_commits/", // directory placeholder
-      s"$logDir/_staged_commits/${"%020d".format(3)}.uuid1.json",
-      s"$logDir/_staged_commits/${"%020d".format(4)}.uuid2.json")
-    // '_' sorts after digits, so the staged entries are inside the listed tail.
-    val fake = newFakeFs((1 to 3).map(v) ++ staged, pageSize = 2)
-    assert(listFrom(fake, 1) == (1 to 3).map(v))
+  test("direct subdirectories are emitted once and their subtrees are skipped via startOffset") {
+    val staged = s"$logDir/_staged_commits/" +:
+      (1 to 10).map(i => s"$logDir/_staged_commits/${"%020d".format(i)}.uuid$i.json")
+    val tail = s"$logDir/zzz.json"
+    // '_' sorts after digits, so _staged_commits is inside the listed tail.
+    val fake = newFakeFs((1 to 3).map(v) ++ staged :+ tail, pageSize = 2)
+    val statuses = GCSLogStoreUtil.gcsListFrom(fake, p(v(1)), p(logDir)).asScala.toSeq
+
+    assert(statuses.map(s => (GCSLogStoreUtil.pathToKey(s.getPath), s.isDirectory)) == Seq(
+      (v(1), false),
+      (v(2), false),
+      (v(3), false),
+      (s"$logDir/_staged_commits", true),
+      (tail, false)))
+
+    val dirStatus = statuses(3)
+    assert(dirStatus.isDirectory)
+    assert(dirStatus.getPath == p(s"$logDir/_staged_commits"))
+    assert(dirStatus.getPath.getName == "_staged_commits")
+    assert(dirStatus.getLen == 0L)
+    assert(dirStatus.getModificationTime == 0L)
+
+    // Page 1: [v1, v2]; Page 2 raw: [v3, _staged_commits/] -> [v3]; Page 3 raw:
+    // [_staged_commits/, _staged_commits/01] -> [_staged_commits/01]; resume jumps straight to
+    // _staged_commits0 ('0' = '/' + 1) instead of paging through the remaining 9 staged commits.
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.toSeq == Seq(
+      v(1),
+      v(2) + Nul,
+      v(3) + Nul,
+      s"$logDir/_staged_commits0",
+      tail + Nul))
+  }
+
+  test("subtree skip does not lose sibling keys starting with subDir + '0'") {
+    val keys = Seq(
+      "tbl/part=1/a.parquet",
+      "tbl/part=1/b.parquet",
+      "tbl/part=1/c.parquet",
+      "tbl/part=10/a.parquet",
+      "tbl/part=100",
+      "tbl/part=2/a.parquet")
+    val fake = newFakeFs(keys, pageSize = 2)
+    assert(listEntries(fake, "tbl/part=1", "tbl") == Seq(
+      ("tbl/part=1", true),
+      ("tbl/part=10", true),
+      ("tbl/part=100", false),
+      ("tbl/part=2", true)))
+    // Page 1: [part=1/a, part=1/b] -> skips part=1/c via startOffset "tbl/part=10" (inclusive).
+    // Page 2: [part=10/a, part=100] -> resumes at "tbl/part=100\0" to find part=2.
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.toSeq == Seq(
+      "tbl/part=1",
+      "tbl/part=10",
+      "tbl/part=100" + Nul,
+      "tbl/part=20"))
+  }
+
+  test("direct subdirectory is emitted in key order after siblings with bytes below '/'") {
+    // In UTF-8, '-' (0x2D) and '.' (0x2E) sort before '/' (0x2F), so keys under tbl/part/ sort
+    // after tbl/part-00000.parquet and tbl/part.crc. Because gcsListFrom streams lazily in
+    // key order without buffering across pages, directory "part" is emitted after those
+    // siblings rather than before them.
+    val keys = Seq(
+      "tbl/part-00000.parquet",
+      "tbl/part.crc",
+      "tbl/part/f1.parquet",
+      "tbl/part/f2.parquet",
+      "tbl/zz.parquet")
+    for (pageSize <- Seq(1, 2, 1000)) {
+      val fake = newFakeFs(keys, pageSize = pageSize)
+      assert(listEntries(fake, "tbl/part", "tbl") == Seq(
+        ("tbl/part-00000.parquet", false),
+        ("tbl/part.crc", false),
+        ("tbl/part", true),
+        ("tbl/zz.parquet", false)))
+    }
+  }
+
+  test("subdirectory whose name precedes startName is neither emitted nor paged through") {
+    val keys = (1 to 6).map(i => s"tbl/part=1/f$i.parquet") ++ Seq("tbl/part=2/f1.parquet")
+    val fake = newFakeFs(keys, pageSize = 2)
+
+    // DeltaFileOperations.recursiveListFrom passes dir + "\u0000"; in UTF-8, "part=1" <
+    // "part=1\u0000" < "part=1/f1.parquet", so part=1 must not be re-emitted and its subtree
+    // must be skipped in one jump.
+    assert(listEntries(fake, "tbl/part=1\u0000", "tbl") == Seq(("tbl/part=2", true)))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.toSeq == Seq(
+      "tbl/part=1\u0000",
+      "tbl/part=10",
+      "tbl/part=20"))
+
+    // Same when startName has '.' (< '/') after the subdir name.
+    val fake2 = newFakeFs(keys :+ "tbl/part=1.json", pageSize = 2)
+    assert(listEntries(fake2, "tbl/part=1.json", "tbl") == Seq(
+      ("tbl/part=1.json", false),
+      ("tbl/part=2", true)))
+    assert(!FakeGoogleHadoopFileSystem.listStartingFromCalls.exists(_.startsWith("tbl/part=1/")))
+  }
+
+  test("direct subdirectory names with special characters round-trip cleanly") {
+    val keys = Seq(
+      "tbl/part=a#b/f1.parquet",
+      "tbl/part=a#b/f2.parquet",
+      "tbl/ts=2026-01-01T12:00:00/f1.parquet",
+      "tbl/ts=2026-01-01T12:00:00/f2.parquet")
+    val fake = newFakeFs(keys, pageSize = 1)
+    val statuses = GCSLogStoreUtil.gcsListFrom(fake, p("tbl/a"), p("tbl")).asScala.toSeq
+    assert(statuses.map(s => (s.getPath.getName, s.isDirectory)) == Seq(
+      ("part=a#b", true),
+      ("ts=2026-01-01T12:00:00", true)))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.toSeq == Seq(
+      "tbl/a",
+      "tbl/part=a#b0",
+      "tbl/ts=2026-01-01T12:00:000"))
+  }
+
+  test("recursiveListDirs-style walk with gcsListFrom over partitioned layout matches listStatus") {
+    val keys = Seq(
+      "tbl/_delta_log/00000000000000000000.json",
+      "tbl/_delta_log/_staged_commits/00000000000000000001.uuid.json",
+      "tbl/top.parquet") ++
+      (1 to 5).map(i => s"tbl/year=2025/month=01/part-$i.parquet") ++
+      (1 to 4).map(i => s"tbl/year=2025/month=02/part-$i.parquet") ++
+      (1 to 5).map(i => s"tbl/year=2026/month=01/part-$i.parquet")
+    val fake = newFakeFs(keys, pageSize = 2)
+
+    def walk(
+        dir: Path,
+        listDir: Path => Seq[FileStatus],
+        skipHidden: Boolean): Set[(String, Boolean)] = {
+      listDir(dir)
+        .filterNot(f => skipHidden &&
+          (f.getPath.getName.startsWith("_") || f.getPath.getName.startsWith(".")))
+        .flatMap { f =>
+          val entry = (GCSLogStoreUtil.pathToKey(f.getPath), f.isDirectory)
+          if (f.isDirectory) entry +: walk(f.getPath, listDir, skipHidden).toSeq else Seq(entry)
+        }.toSet
+    }
+
+    val fastWalk: Path => Seq[FileStatus] = d =>
+      GCSLogStoreUtil.gcsListFrom(fake, new Path(d, "\u0000"), d).asScala.toSeq
+    val slowWalk: Path => Seq[FileStatus] = d => fake.listStatus(d).toSeq
+
+    // Filtered like DeltaFileOperations.defaultHiddenFileFilter (VACUUM / CONVERT TO DELTA).
+    assert(walk(p("tbl"), fastWalk, skipHidden = true) ==
+      walk(p("tbl"), slowWalk, skipHidden = true))
+    // Unfiltered walk also matches (including _delta_log and _delta_log/_staged_commits).
+    assert(walk(p("tbl"), fastWalk, skipHidden = false) ==
+      walk(p("tbl"), slowWalk, skipHidden = false))
   }
 
   test("results carry the connector's FileStatus metadata") {

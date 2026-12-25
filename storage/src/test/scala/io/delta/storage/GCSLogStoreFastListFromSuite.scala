@@ -51,6 +51,39 @@ class GCSLogStoreFastListFromSuite extends AnyFunSuite {
     store.listFrom(path, conf).asScala
       .map(s => s.getPath.toUri.getPath.stripPrefix("/")).toSeq
 
+  private def listedEntries(
+      store: GCSLogStore,
+      conf: Configuration,
+      path: Path): Seq[(String, Boolean)] =
+    store.listFrom(path, conf).asScala
+      .map(s => (s.getPath.toUri.getPath.stripPrefix("/"), s.isDirectory)).toSeq
+
+  /**
+   * Mimics DeltaFileOperations.recursiveListDirs / listUsingLogStore + recurseDirectories:
+   * lists a starting path (either `new Path(dir, "\u0000")` for a full directory walk or
+   * `new Path(dir + "\u0000")` for an incremental walk), filters hidden names (`_` / `.`),
+   * and recurses into every returned directory entry using `new Path(subDir, "\u0000")`.
+   */
+  private def recursiveWalk(
+      store: GCSLogStore,
+      conf: Configuration,
+      startPath: Path): Set[(String, Boolean)] = {
+    def isHidden(name: String): Boolean = name.startsWith("_") || name.startsWith(".")
+    def walkFrom(path: Path): Seq[(String, Boolean)] = {
+      store.listFrom(path, conf).asScala.toSeq
+        .filterNot(f => isHidden(f.getPath.getName))
+        .flatMap { f =>
+          val entry = (f.getPath.toUri.getPath.stripPrefix("/"), f.isDirectory)
+          if (f.isDirectory) {
+            entry +: walkFrom(new Path(f.getPath, "\u0000"))
+          } else {
+            Seq(entry)
+          }
+        }
+    }
+    walkFrom(startPath).toSet
+  }
+
   test("missing parent directory throws FileNotFoundException") {
     FakeGoogleHadoopFileSystem.reset((1 to 3).map(v))
     val conf = newConf(fastListFrom = true)
@@ -78,29 +111,154 @@ class GCSLogStoreFastListFromSuite extends AnyFunSuite {
     assert(FakeGoogleHadoopFileSystem.listStatusCalls.isEmpty)
   }
 
-  test("fast path matches the default implementation's files on the same fixture") {
-    val keys = (1 to 9).map(v) ++ Seq(s"$logDir/_staged_commits/", "tbl/data/part-00000")
+  test("fast path matches the default implementation on files and non-empty subdirectories") {
+    val keys = (1 to 9).map(v) ++ Seq(
+      s"$logDir/_staged_commits/${"%020d".format(9)}.uuid.json",
+      "tbl/data/part-00000")
     FakeGoogleHadoopFileSystem.reset(keys, newPageSize = 3)
 
     val fastConf = newConf(fastListFrom = true)
-    val fast = listedKeys(new GCSLogStore(fastConf), fastConf, gs(v(4)))
+    val fast = listedEntries(new GCSLogStore(fastConf), fastConf, gs(v(4)))
 
     val slowConf = newConf(fastListFrom = false)
-    val slowStore = new GCSLogStore(slowConf)
-    val slowFiles = slowStore.listFrom(gs(v(4)), slowConf).asScala
-      .filter(!_.isDirectory) // the default path also returns subdirectory entries
-      .map(s => s.getPath.toUri.getPath.stripPrefix("/")).toSeq
+    val slow = listedEntries(new GCSLogStore(slowConf), slowConf, gs(v(4)))
 
-    assert(fast == slowFiles)
+    assert(fast == slow)
+    assert(fast.contains((s"$logDir/_staged_commits", true)))
   }
 
-  test("flag off uses the default implementation and never calls the fast API") {
+  test("flag is read per call so session-level overrides take effect without a new LogStore") {
     FakeGoogleHadoopFileSystem.reset((1 to 3).map(v))
-    val conf = newConf(fastListFrom = false)
+    val offConf = newConf(fastListFrom = false)
+    val onConf = newConf(fastListFrom = true)
+
+    // Store constructed with flag off (like DelegatingLogStore's cached per-scheme instance).
+    val store = new GCSLogStore(offConf)
+
+    assert(listedKeys(store, offConf, gs(v(2))) == (2 to 3).map(v))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.isEmpty)
+    assert(FakeGoogleHadoopFileSystem.listStatusCalls.size == 1)
+
+    // Session override enables the fast path on the same GCSLogStore instance.
+    assert(listedKeys(store, onConf, gs(v(2))) == (2 to 3).map(v))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.nonEmpty)
+    assert(FakeGoogleHadoopFileSystem.listStatusCalls.size == 1)
+
+    // Session override disables it again on the same instance.
+    val fastCallsBefore = FakeGoogleHadoopFileSystem.listStartingFromCalls.size
+    assert(listedKeys(store, offConf, gs(v(2))) == (2 to 3).map(v))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == fastCallsBefore)
+    assert(FakeGoogleHadoopFileSystem.listStatusCalls.size == 2)
+
+    // Store constructed with flag on also honours a per-call override to false.
+    FakeGoogleHadoopFileSystem.reset((1 to 3).map(v))
+    val storeOn = new GCSLogStore(onConf)
+    assert(listedKeys(storeOn, offConf, gs(v(2))) == (2 to 3).map(v))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.isEmpty)
+    assert(FakeGoogleHadoopFileSystem.listStatusCalls.size == 1)
+  }
+
+  test("flag off uses the default implementation without creating an extra FileSystem") {
+    FakeGoogleHadoopFileSystem.reset((1 to 3).map(v))
+    val conf = newConf(fastListFrom = false) // fs.gs.impl.disable.cache=true
     val store = new GCSLogStore(conf)
     assert(listedKeys(store, conf, gs(v(2))) == (2 to 3).map(v))
     assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.isEmpty)
-    assert(FakeGoogleHadoopFileSystem.listStatusCalls.nonEmpty)
+    assert(FakeGoogleHadoopFileSystem.listStatusCalls.size == 1)
+    // Only super.listFrom called path.getFileSystem(hadoopConf).
+    assert(FakeGoogleHadoopFileSystem.initializeCalls == 1)
+  }
+
+  test("full-directory listing (NUL name) falls back to super.listFrom without extra FileSystem") {
+    val keys = Seq(
+      "tbl/_delta_log/00000000000000000000.json",
+      "tbl/empty_part/",
+      "tbl/part=1/a.parquet",
+      "tbl/top.parquet")
+    FakeGoogleHadoopFileSystem.reset(keys, newPageSize = 2)
+    val conf = newConf(fastListFrom = true) // fs.gs.impl.disable.cache=true
+    val store = new GCSLogStore(conf)
+
+    val entries = listedEntries(store, conf, new Path("gs://bucket/tbl", "\u0000"))
+    assert(entries == Seq(
+      ("tbl/_delta_log", true),
+      ("tbl/empty_part", true),
+      ("tbl/part=1", true),
+      ("tbl/top.parquet", false)))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.isEmpty)
+    assert(FakeGoogleHadoopFileSystem.listStatusCalls.toSeq == Seq("tbl"))
+    // Fell back before path.getFileSystem, so only super.listFrom created a FileSystem.
+    assert(FakeGoogleHadoopFileSystem.initializeCalls == 1)
+  }
+
+  test("bucket-root table falls back to super.listFrom instead of throwing") {
+    val keys = Seq(
+      "_delta_log/00000000000000000000.json",
+      "part=1/a.parquet",
+      "part=2/b.parquet",
+      "root.parquet")
+    FakeGoogleHadoopFileSystem.reset(keys, newPageSize = 2)
+    val conf = newConf(fastListFrom = true)
+    val store = new GCSLogStore(conf)
+
+    // Non-NUL listing at bucket root falls back instead of throwing UnsupportedOperationException.
+    assert(listedEntries(store, conf, gs("part=1")) == Seq(
+      ("part=1", true),
+      ("part=2", true),
+      ("root.parquet", false)))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.isEmpty)
+    assert(FakeGoogleHadoopFileSystem.listStatusCalls.toSeq == Seq(""))
+
+    // FULL VACUUM style NUL listing at bucket root also falls back without an extra FileSystem.
+    FakeGoogleHadoopFileSystem.reset(keys, newPageSize = 2)
+    assert(listedEntries(store, conf, new Path("gs://bucket/", "\u0000")) == Seq(
+      ("_delta_log", true),
+      ("part=1", true),
+      ("part=2", true),
+      ("root.parquet", false)))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.isEmpty)
+    assert(FakeGoogleHadoopFileSystem.listStatusCalls.toSeq == Seq(""))
+    assert(FakeGoogleHadoopFileSystem.initializeCalls == 1)
+  }
+
+  test("full directory walk always uses default listing; incremental walk uses fast path") {
+    val keys = Seq(
+      "tbl/_delta_log/00000000000000000000.json",
+      "tbl/_delta_log/_staged_commits/00000000000000000001.uuid.json",
+      "tbl/top.parquet") ++
+      (1 to 5).map(i => s"tbl/year=2025/month=01/part-$i.parquet") ++
+      (1 to 4).map(i => s"tbl/year=2025/month=02/part-$i.parquet") ++
+      (1 to 5).map(i => s"tbl/year=2026/month=01/part-$i.parquet")
+
+    val fastConf = newConf(fastListFrom = true)
+    val slowConf = newConf(fastListFrom = false)
+    val store = new GCSLogStore(slowConf)
+
+    // Full directory walk (listAsDirectories = true, i.e. FULL VACUUM / CONVERT TO DELTA):
+    // every level lists with a NUL name, so the fast path is never called.
+    FakeGoogleHadoopFileSystem.reset(keys, newPageSize = 2)
+    val fullFast = recursiveWalk(store, fastConf, new Path("gs://bucket/tbl", "\u0000"))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.isEmpty)
+    val fullSlow = recursiveWalk(store, slowConf, new Path("gs://bucket/tbl", "\u0000"))
+    assert(fullFast == fullSlow)
+    assert(fullFast.contains(("tbl/year=2025", true)))
+    assert(fullFast.contains(("tbl/year=2025/month=01", true)))
+    assert(fullFast.contains(("tbl/year=2026/month=01/part-5.parquet", false)))
+    assert(!fullFast.exists(_._1.startsWith("tbl/_delta_log")))
+
+    // Incremental walk (listAsDirectories = false, i.e. DeltaFileOperations.recursiveListFrom):
+    // top-level start path is non-NUL ("year=2025\u0000"), so the fast path runs, skips
+    // year=2025's subtree without re-emitting year=2025, and emits year=2026 to recurse into.
+    FakeGoogleHadoopFileSystem.reset(keys, newPageSize = 2)
+    val incFast = recursiveWalk(store, fastConf, new Path("gs://bucket/tbl/year=2025\u0000"))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.nonEmpty)
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.contains("tbl/year=20250"))
+    assert(!FakeGoogleHadoopFileSystem.listStartingFromCalls.exists(_.startsWith("tbl/year=2025/")))
+    val incSlow = recursiveWalk(store, slowConf, new Path("gs://bucket/tbl/year=2025\u0000"))
+    assert(incFast == incSlow)
+    assert(!incFast.exists(_._1.startsWith("tbl/year=2025")))
+    assert(incFast.contains(("tbl/year=2026", true)))
+    assert(incFast.contains(("tbl/year=2026/month=01/part-5.parquet", false)))
   }
 
   test("local file system uses the default implementation even with the flag on") {
@@ -136,10 +294,13 @@ class GCSLogStoreFastListFromSuite extends AnyFunSuite {
     assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 1)
     assert(FakeGoogleHadoopFileSystem.listStatusCalls.size == 1)
 
-    // Second call: the failure is remembered, the fast path is not attempted again.
+    // Second call: the failure is remembered, the fast path is not attempted again and no
+    // extra FileSystem is created.
+    val initsBeforeSecondCall = FakeGoogleHadoopFileSystem.initializeCalls
     assert(listedKeys(store, conf, gs(v(2))) == (2 to 3).map(v))
     assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 1)
     assert(FakeGoogleHadoopFileSystem.listStatusCalls.size == 2)
+    assert(FakeGoogleHadoopFileSystem.initializeCalls == initsBeforeSecondCall + 1)
   }
 
   private def deleteRecursively(dir: File): Unit = {

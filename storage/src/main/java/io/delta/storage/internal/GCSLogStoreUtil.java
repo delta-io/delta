@@ -65,12 +65,26 @@ public final class GCSLogStoreUtil {
     }
 
     /**
-     * Lists files in {@code parentPath} which are lexicographically equal to or after
-     * {@code resolvedPath}, ordered by name, using server-side startOffset pushdown:
-     * O(entries returned) instead of the O(directory size) {@code fs.listStatus} in
-     * {@code HadoopFileSystemLogStore.listFrom}. The returned iterator holds at most one list
-     * page; the first page is fetched eagerly so IO, auth and linkage problems surface here,
-     * later pages wrap their {@link IOException} in {@link UncheckedIOException}.
+     * Lists direct child files and direct subdirectories in {@code parentPath} whose names are
+     * lexicographically equal to or after {@code resolvedPath.getName()}, using server-side
+     * startOffset pushdown: O(entries returned) instead of the O(directory size)
+     * {@code fs.listStatus} in {@code HadoopFileSystemLogStore.listFrom}.
+     *
+     * Each direct subdirectory is emitted once as a directory {@link FileStatus} (matching
+     * {@code S3LogStoreUtil} and {@code fs.listStatus} so callers like
+     * {@code DeltaFileOperations.recursiveListDirs} can walk partitions), and its subtree is
+     * skipped via {@code startOffset} past the subtree's last key rather than paging through
+     * nested keys such as {@code _delta_log/_staged_commits/*}. Note that
+     * {@code GoogleHadoopFileSystem.listStatusStartingFrom} filters trailing-slash placeholder
+     * objects internally, so only subdirectories with at least one object in their subtree are
+     * visible on this path; full-directory listings (NUL / U+0000) fall back to
+     * {@code super.listFrom} in {@code GCSLogStore}.
+     *
+     * The returned iterator holds at most one list page and emits entries lazily in GCS UTF-8
+     * key order (which matches name order for all direct files and for subdirectories whenever
+     * no sibling starts with a subdirectory name followed by a byte {@code < '/'}). The first
+     * page is fetched eagerly so IO, auth and linkage problems surface here; later pages wrap
+     * their {@link IOException} in {@link UncheckedIOException}.
      *
      * @throws UnsupportedOperationException when {@code fs} is not (and does not wrap) a
      *         {@link GoogleHadoopFileSystem}, or {@code parentPath} is a bucket root.
@@ -107,12 +121,18 @@ public final class GCSLogStoreUtil {
      */
     private static final class PagedListIterator implements Iterator<FileStatus> {
         private final GoogleHadoopFileSystem ghfs;
+        private final String scheme;
+        private final String authority;
         /** Parent directory object key, including the trailing slash. */
         private final String dirKey;
+        /** Inclusive child-name lower bound, matching LogStore.listFrom. */
+        private final String startName;
 
         private final ArrayDeque<FileStatus> buffer = new ArrayDeque<>();
         /** Inclusive start of the next page; null once the listing is exhausted. */
         private Path nextPageStart;
+        /** Most recently seen direct subdirectory name, used to emit each subdir at most once. */
+        private String lastSubDir;
 
         PagedListIterator(GoogleHadoopFileSystem ghfs, Path resolvedPath, Path parentPath) {
             final String parentKey = pathToKey(parentPath);
@@ -122,8 +142,15 @@ public final class GCSLogStoreUtil {
                         resolvedPath);
             }
             this.ghfs = ghfs;
+            this.scheme = parentPath.toUri().getScheme();
+            this.authority = parentPath.toUri().getAuthority();
             this.dirKey = parentKey.endsWith("/") ? parentKey : parentKey + "/";
+            this.startName = resolvedPath.getName();
             this.nextPageStart = resolvedPath;
+        }
+
+        private Path keyToPath(String key) {
+            return new Path(scheme, authority, "/" + key);
         }
 
         @Override
@@ -158,7 +185,8 @@ public final class GCSLogStoreUtil {
                 nextPageStart = null;
                 return;
             }
-            FileStatus lastRawStatus = null;
+            String lastRawKey = null;
+            String lastEntrySubDir = null;
             for (FileStatus status : page) {
                 final String key = pathToKey(status.getPath());
                 if (!key.startsWith(dirKey)) {
@@ -167,20 +195,41 @@ public final class GCSLogStoreUtil {
                     nextPageStart = null;
                     return;
                 }
-                lastRawStatus = status;
-                if (status.isDirectory() || key.indexOf('/', dirKey.length()) >= 0) {
-                    // Only direct children, like fs.listStatus: skip entries under
-                    // subdirectories of the parent (e.g. _delta_log/_staged_commits/*).
+                lastRawKey = key;
+                final int slash = key.indexOf('/', dirKey.length());
+                if (slash >= 0) {
+                    // Key under a direct subdirectory: all keys in dirKey + subDirName + "/"
+                    // form one contiguous interval in UTF-8 key order, so tracking lastSubDir
+                    // emits each direct subdirectory at most once (when >= startName).
+                    final String subDirName = key.substring(dirKey.length(), slash);
+                    lastEntrySubDir = subDirName;
+                    if (!subDirName.equals(lastSubDir)) {
+                        lastSubDir = subDirName;
+                        if (subDirName.compareTo(startName) >= 0) {
+                            buffer.add(new FileStatus(
+                                0L, true, 1, 0L, 0L, keyToPath(dirKey + subDirName)));
+                        }
+                    }
                     continue;
                 }
+                lastEntrySubDir = null;
                 buffer.add(status);
             }
-            // Resume from the immediate lexicographic successor of the last raw key (key + NUL):
-            // startOffset is inclusive, so this excludes exactly the already-listed key and can
-            // skip no other. A short page is NOT an end-of-listing signal (the connector filters
-            // directory placeholders out of the raw page), so only an empty page or leaving the
-            // parent directory ends the listing.
-            nextPageStart = new Path(lastRawStatus.getPath().toString() + "\0");
+            if (lastEntrySubDir != null) {
+                // Skip the rest of this subdirectory's subtree instead of paging through nested
+                // keys (e.g. _delta_log/_staged_commits/* or partition data files). In UTF-8,
+                // '0' (0x30) is the immediate successor of '/' (0x2F), so dirKey + subDir + "0"
+                // is the smallest key strictly greater than every key under dirKey + subDir + "/".
+                nextPageStart = keyToPath(dirKey + lastEntrySubDir + "0");
+            } else {
+                // Resume from the immediate lexicographic successor of the last raw key
+                // (key + NUL): startOffset is inclusive, so this excludes exactly the
+                // already-listed key and can skip no other. A short page is NOT an
+                // end-of-listing signal (the connector filters directory placeholders out of
+                // the raw page), so only an empty page or leaving the parent directory ends
+                // the listing.
+                nextPageStart = keyToPath(lastRawKey + "\0");
+            }
         }
     }
 }

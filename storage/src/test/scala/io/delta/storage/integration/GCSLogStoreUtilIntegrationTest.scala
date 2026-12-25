@@ -46,7 +46,7 @@ import org.scalatest.funsuite.AnyFunSuite
  * GCS_LOG_STORE_UTIL_TEST_RUN_UID is a prefix for all keys used in the test.
  * This is useful for isolating multiple test runs.
  *
- * Everything — the setup writes, the listings under test, and the listFrom calls — goes
+ * Everything - the setup writes, the listings under test, and the listFrom calls - goes
  * through gcs-connector's GoogleHadoopFileSystem with its regular authentication (e.g.
  * Application Default Credentials), i.e. exactly the identity GCSLogStore uses in production;
  * no separate client or credentials are involved. The suite constructs GCSLogStore with
@@ -147,24 +147,35 @@ class GCSLogStoreUtilIntegrationTest extends AnyFunSuite with BeforeAndAfterAll 
     }
   }
 
-  integrationTest("files under subdirectories of _delta_log are not listed") {
+  integrationTest("direct subdirectories of _delta_log are emitted once and subtrees skipped") {
     val table = "staged"
     setupTable(table, numKeys = 3)
-    touch(s"$testRunUID/$table/_delta_log/_staged_commits/%020d.uuid.json".format(9))
-    assert(listedKeys(path(table, 1)) == (1 to 3).map(key(table, _)))
+    (1 to 4).foreach { i =>
+      touch(s"$testRunUID/$table/_delta_log/_staged_commits/%020d.uuid$i.json".format(i))
+    }
+    RecordingGoogleHadoopFileSystem.startingFromKeys.clear()
+    val entries = store.listFrom(path(table, 1), conf).asScala
+      .map(s => (s.getPath.toUri.getPath.stripPrefix("/"), s.isDirectory)).toSeq
+    assert(entries ==
+      (1 to 3).map(v => (key(table, v), false)) :+
+      (s"$testRunUID/$table/_delta_log/_staged_commits", true))
+    assert(RecordingGoogleHadoopFileSystem.startingFromKeys.contains(
+      s"$testRunUID/$table/_delta_log/_staged_commits0"))
+    assert(!RecordingGoogleHadoopFileSystem.startingFromKeys.exists(
+      _.startsWith(s"$testRunUID/$table/_delta_log/_staged_commits/")))
   }
 
-  integrationTest("fast and default listFrom return the same files") {
+  integrationTest("fast and default listFrom return the same files and subdirectories") {
     val table = "parity"
     setupTable(table, numKeys = 5)
+    touch(s"$testRunUID/$table/_delta_log/_staged_commits/%020d.uuid.json".format(9))
 
-    val fast = listedKeys(path(table, 2))
+    val fast = store.listFrom(path(table, 2), conf).asScala
+      .map(s => (s.getPath.toUri.getPath.stripPrefix("/"), s.isDirectory)).toSeq
 
     val slowConf = newConf(fastListFrom = false)
-    val slowStore = new GCSLogStore(slowConf)
-    val slow = slowStore.listFrom(path(table, 2), slowConf).asScala
-      .filter(!_.isDirectory) // the default path may also return subdirectory entries
-      .map(s => s.getPath.toUri.getPath.stripPrefix("/")).toSeq
+    val slow = store.listFrom(path(table, 2), slowConf).asScala
+      .map(s => (s.getPath.toUri.getPath.stripPrefix("/"), s.isDirectory)).toSeq
 
     assert(fast == slow)
   }
