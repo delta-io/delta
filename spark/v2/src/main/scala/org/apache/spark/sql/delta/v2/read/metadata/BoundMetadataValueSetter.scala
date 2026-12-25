@@ -13,22 +13,24 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.spark.sql.delta.v2.read.metadata;
 
-import java.io.Serializable;
-import org.apache.spark.sql.catalyst.InternalRow;
-import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
+package org.apache.spark.sql.delta.v2.read.metadata
+
+import java.io.Serializable
+
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
 
 /**
- * File-scoped resolver produced by {@link MetadataValueSetterBuilder#buildWithFile}. Writes one
- * {@code _metadata} struct ordinal per row.
+ * File-scoped resolver produced by [[MetadataValueSetterBuilder.buildWithFile]]. Writes one
+ * `_metadata` struct ordinal per row.
  */
-public interface BoundMetadataValueSetter extends Serializable {
+trait BoundMetadataValueSetter extends Serializable {
 
   /**
-   * Writes this field's value at {@code ordinal} of the caller-owned {@code metadataRow}. May read
-   * from {@code innerRow} (the raw row from the inner Parquet reader, including any row-tracking
+   * Writes this field's value at `ordinal` of the caller-owned `metadataRow`. May read
+   * from `innerRow` (the raw row from the inner Parquet reader, including any row-tracking
    * helper columns), or simply write a value captured at file-bind time.
    */
-  void setValue(GenericInternalRow metadataRow, int ordinal, InternalRow innerRow);
+  def setValue(metadataRow: GenericInternalRow, ordinal: Int, innerRow: InternalRow): Unit
 }
