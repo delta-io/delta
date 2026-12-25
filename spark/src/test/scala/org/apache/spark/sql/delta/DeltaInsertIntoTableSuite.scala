@@ -22,6 +22,7 @@ import java.util.TimeZone
 
 import scala.collection.JavaConverters._
 
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedMaintenanceIncompatible
 import org.apache.spark.sql.delta.schema.InvariantViolationException
 import org.apache.spark.sql.delta.schema.SchemaUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -1432,6 +1433,79 @@ abstract class DeltaInsertIntoTests(
           Seq(Row(4)))
 
         checkAnswer(sql(s"SELECT count(distinct(ts)) from $t1"), Seq(Row(3)))
+      }
+    }
+  }
+
+  // Clocks in New York go back from 2:00 to 1:00 at 2024-11-03T06:00:00Z, so 05:30Z and 06:30Z have
+  // the same local time.
+  private val dstOverlapValues = Seq(
+    "timestamp'2024-11-03T05:30:00Z'",
+    "timestamp'2024-11-03T06:30:00Z'",
+    "timestamp'2024-11-03T06:30:00.123456Z'",
+    "timestamp'2024-11-03T07:30:00Z'",
+    "CAST(NULL AS TIMESTAMP)")
+
+  private def checkDstOverlapPartitions(table: String): Unit = {
+    val deltaLog = DeltaLog.forTable(spark, TableIdentifier(table))
+    val partitionColName = deltaLog.update().metadata.physicalPartitionColumns.head
+    checkAnswer(
+      deltaLog.update().allFiles.select(s"partitionValues.$partitionColName").distinct(),
+      Seq(
+        Row("2024-11-03T05:30:00.000000Z"),
+        Row("2024-11-03T06:30:00.000000Z"),
+        Row("2024-11-03T06:30:00.123456Z"),
+        Row("2024-11-03T07:30:00.000000Z"),
+        Row(null)))
+    dstOverlapValues.zipWithIndex.foreach { case (value, i) =>
+      checkAnswer(sql(s"SELECT DISTINCT data FROM $table WHERE ts <=> $value"), Row(i))
+    }
+  }
+
+  Seq(0, 10).foreach { maxWriters =>
+    test("insertInto: timestamp partition values are exact when clocks are set back, " +
+        s"maxConcurrentOutputFileWriters=$maxWriters") {
+      val t1 = "dst_overlap_partition_values"
+      withTable(t1) {
+        withSQLConf(
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/New_York",
+            SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> maxWriters.toString,
+            // Also open a new file for the same partition.
+            SQLConf.MAX_RECORDS_PER_FILE.key -> "1") {
+          sql(s"CREATE TABLE $t1 (data int, ts timestamp) USING delta PARTITIONED BY (ts)")
+          val rows = dstOverlapValues.zipWithIndex.map { case (value, i) => s"($i, $value)" }
+          sql(s"INSERT INTO $t1 SELECT /*+ COALESCE(1) */ * FROM " +
+            s"VALUES ${(rows ++ rows).mkString(", ")}")
+          checkDstOverlapPartitions(t1)
+        }
+      }
+    }
+  }
+
+  test("rewriting files does not change timestamp partition values when clocks are set back",
+      CatalogManagedMaintenanceIncompatible) {
+    val t1 = "dst_overlap_rewrite"
+    withTable(t1) {
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        sql(s"CREATE TABLE $t1 (data int, ts timestamp) USING delta PARTITIONED BY (ts) " +
+          "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
+        (1 to 2).foreach { _ =>
+          sql(s"INSERT INTO $t1 VALUES " +
+            dstOverlapValues.zipWithIndex.map { case (value, i) => s"($i, $value)" }.mkString(", "))
+        }
+      }
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/New_York") {
+        sql(s"OPTIMIZE $t1")
+        assert(DeltaLog.forTable(spark, TableIdentifier(t1)).update().numOfFiles === 5)
+        checkDstOverlapPartitions(t1)
+
+        sql(s"UPDATE $t1 SET data = data")
+        checkDstOverlapPartitions(t1)
+        val version = DeltaLog.forTable(spark, TableIdentifier(t1)).update().version
+        checkAnswer(
+          sql(s"SELECT data FROM table_changes('$t1', $version) " +
+            "WHERE ts = timestamp'2024-11-03T06:30:00Z' AND _change_type = 'update_postimage'"),
+          Seq(Row(1), Row(1)))
       }
     }
   }
