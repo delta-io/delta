@@ -92,8 +92,8 @@ object RowCommitVersion {
         LongType,
         // The Row commit version field is used to read the materialized Row commit version value
         // which is nullable. The actual Row commit version expression is created using a projection
-        // injected before the optimizer pass by the [[GenerateRowIDs] rule at which point the Row
-        // commit version field is non-nullable.
+        // injected by the [[GenerateRowIDs]] optimizer rule (with a [[GenerateRowIDsStrategy]]
+        // planner fallback), at which point the Row commit version field is non-nullable.
         nullable,
         metadata = metadata(materializedColumnName, shouldSetIcebergReservedFieldId))
 

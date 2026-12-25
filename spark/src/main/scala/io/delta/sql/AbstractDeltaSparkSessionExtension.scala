@@ -91,6 +91,7 @@ class AbstractDeltaSparkSessionExtension extends (SparkSessionExtensions => Unit
     }
     // Optimize ConditionalIncrementMetric with constant condition.
     extensions.injectOptimizerRule { _ => OptimizeConditionalIncrementMetric }
+    extensions.injectOptimizerRule { _ => GenerateRowIDs }
 
     extensions.injectPostHocResolutionRule { session =>
       PreprocessTableUpdate(session.sessionState.conf)
@@ -107,14 +108,16 @@ class AbstractDeltaSparkSessionExtension extends (SparkSessionExtensions => Unit
       PostHocResolveUpCast(session)
     }
 
-    extensions.injectPlanNormalizationRule { _ => GenerateRowIDs }
-
     extensions.injectPreCBORule { session =>
       new PrepareDeltaScan(session)
     }
     // Fold constants that may have been introduced by PrepareDeltaScan. This is only useful with
     // Spark 3.5 as later versions apply constant folding after pre-CBO rules.
     extensions.injectPreCBORule { _ => ConstantFolding }
+
+    // Ensure row ID generation still runs even if GenerateRowIDs is excluded via
+    // spark.sql.optimizer.excludedRules.
+    extensions.injectPlannerStrategy { _ => GenerateRowIDsStrategy }
 
     // Add skip row column and filter.
     extensions.injectPlannerStrategy(PreprocessTableWithDVsStrategy)
