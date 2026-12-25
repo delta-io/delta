@@ -26,7 +26,7 @@ import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils.isTableDVFree
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
-import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.metering.{DeltaLogging, DeltaLoggingProvider}
 import org.apache.spark.sql.delta.storage.LogStore
 import org.apache.spark.sql.delta.util.DeltaFileOperations
 import org.apache.hadoop.fs.Path
@@ -100,7 +100,8 @@ trait GenerateSymlinkManifestImpl extends PostCommitHook with DeltaLogging with 
   protected def generateIncrementalManifest(
       spark: SparkSession,
       txn: CommittedTransaction,
-      currentSnapshot: Snapshot): Unit = recordManifestGeneration(txn.deltaLog, full = false) {
+      currentSnapshot: Snapshot): Unit =
+    recordManifestGeneration(txn.loggingProvider, full = false) {
 
     import org.apache.spark.sql.delta.implicits._
 
@@ -180,7 +181,7 @@ trait GenerateSymlinkManifestImpl extends PostCommitHook with DeltaLogging with 
       filesWritten = manifestFilePartitionsWritten.size,
       filesDeleted = nowEmptyPartitions.length,
       partitioned = partitionCols.nonEmpty)
-    recordDeltaEvent(deltaLog, s"$INCREMENTAL_MANIFEST_OP_TYPE.stats", data = stats)
+    recordDeltaEvent(txn.loggingProvider, s"$INCREMENTAL_MANIFEST_OP_TYPE.stats", data = stats)
   }
 
   /**
@@ -204,7 +205,7 @@ trait GenerateSymlinkManifestImpl extends PostCommitHook with DeltaLogging with 
   protected def generateFullManifestWithSnapshot(
       spark: SparkSession,
       deltaLog: DeltaLog,
-      snapshot: Snapshot): Unit = recordManifestGeneration(deltaLog, full = true) {
+      snapshot: Snapshot): Unit = recordManifestGeneration(snapshot, full = true) {
     val partitionCols = snapshot.metadata.partitionColumns
     val manifestRootDirPath = new Path(deltaLog.dataPath, MANIFEST_LOCATION).toString
     val hadoopConf = new SerializableConfiguration(deltaLog.newDeltaHadoopConf())
@@ -257,7 +258,7 @@ trait GenerateSymlinkManifestImpl extends PostCommitHook with DeltaLogging with 
       filesWritten = newManifestPartitionRelativePaths.size,
       filesDeleted = manifestFilePartitionsToDelete.size,
       partitioned = partitionCols.nonEmpty)
-    recordDeltaEvent(deltaLog, s"$FULL_MANIFEST_OP_TYPE.stats", data = stats)
+    recordDeltaEvent(snapshot, s"$FULL_MANIFEST_OP_TYPE.stats", data = stats)
   }
 
   protected def assertTableIsDVFree(spark: SparkSession, snapshot: Snapshot): Unit = {
@@ -409,11 +410,12 @@ trait GenerateSymlinkManifestImpl extends PostCommitHook with DeltaLogging with 
   )
 
 
-  private def recordManifestGeneration(deltaLog: DeltaLog, full: Boolean)(thunk: => Unit): Unit = {
+  private def recordManifestGeneration(
+      loggingProvider: DeltaLoggingProvider, full: Boolean)(thunk: => Unit): Unit = {
     val (opType, manifestType) =
       if (full) FULL_MANIFEST_OP_TYPE -> "full"
       else INCREMENTAL_MANIFEST_OP_TYPE -> "incremental"
-    recordDeltaOperation(deltaLog, opType) {
+    recordDeltaOperation(loggingProvider, opType) {
       withStatusCode("DELTA", s"Updating $manifestType Hive manifest for the Delta table") {
         thunk
       }

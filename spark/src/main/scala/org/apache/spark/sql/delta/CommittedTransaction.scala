@@ -21,6 +21,7 @@ import scala.collection.mutable
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo}
 import org.apache.spark.sql.delta.amt.AMTTriggerMode
 import org.apache.spark.sql.delta.hooks.PostCommitHook
+import org.apache.spark.sql.delta.metering.DeltaLoggingProvider
 
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 
@@ -88,4 +89,7 @@ case class CommittedTransaction(
     maintenanceOperation: MaintenanceOperation,
     partitionsAddedToOpt: Option[mutable.HashSet[Map[String, String]]],
     isBlindAppend: Boolean
-)
+) {
+  /** The post-commit snapshot's usage-log tags. */
+  private[delta] def loggingProvider: DeltaLoggingProvider = postCommitSnapshot
+}
