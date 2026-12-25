@@ -17,9 +17,11 @@
 package org.apache.spark.sql.delta
 
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.planning.ScanOperation
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
+import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.datasources.{FileFormat, HadoopFsRelation, LogicalRelation, LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.types.StructType
@@ -61,12 +63,28 @@ object GenerateRowIDs extends Rule[LogicalPlan] {
     }
   }
 
+  /**
+   * Returns true if `scan` is a resolved row-tracking-enabled Delta scan that references row
+   * tracking metadata fields and has not yet been wrapped by [[GenerateRowIDs]].
+   */
+  private[delta] def shouldRewriteScan(scan: LogicalRelation): Boolean = scan match {
+    case DeltaScanWithRowTrackingEnabled(_, fileFormat) =>
+      shouldRewriteScan(scan, fileFormat)
+    case _ => false
+  }
+
+  private def shouldRewriteScan(
+      scan: LogicalRelation,
+      fileFormat: DeltaParquetFileFormat): Boolean = {
+    scan.resolved &&
+      usesRowTrackingFields(scan) &&
+      !fileFormat.isGenerateRowIDsApplied
+  }
+
   override def apply(plan: LogicalPlan): LogicalPlan = plan.transformUp {
-    case node @ DeltaScanWithRowTrackingEnabled(
+    case DeltaScanWithRowTrackingEnabled(
             scan @ LogicalRelationWithTable(baseRelation: HadoopFsRelation, _), fileFormat)
-        if node.resolved &&
-          usesRowTrackingFields(scan) &&
-          !fileFormat.isGenerateRowIDsApplied =>
+        if shouldRewriteScan(scan, fileFormat) =>
       // While Row IDs and commit versions are non-nullable, we'll use the Row ID & commit
       // version attributes to read the materialized values from now on, which can be null. We make
       // the materialized Row ID & commit version attributes nullable in the scan here, and mark
@@ -189,5 +207,30 @@ object GenerateRowIDs extends Rule[LogicalPlan] {
       exprId = originalMetadata.exprId,
       qualifier = originalMetadata.qualifier,
       explicitMetadata = Some(originalMetadata.metadata))
+  }
+}
+
+/**
+ * Planner strategy fallback for [[GenerateRowIDs]].
+ *
+ * Spark's `spark.sql.optimizer.excludedRules` filters every batch in `Optimizer.defaultBatches`,
+ * including rules registered via `SparkSessionExtensions.injectOptimizerRule`, and
+ * `Optimizer.nonExcludableRules` is not extensible from `SparkSessionExtensions`. Because
+ * [[GenerateRowIDs]] is required for correctness on row-tracked tables (for example, `OPTIMIZE`
+ * materializing default row IDs), this strategy ensures that unwrapped scans referencing row
+ * tracking fields still have [[GenerateRowIDs]] applied before [[PreprocessTableWithDVsStrategy]]
+ * and [[org.apache.spark.sql.execution.datasources.FileSourceStrategy]] plan them. As with
+ * [[PreprocessTableWithDVsStrategy]], planner strategies registered ahead of Delta's (such as
+ * `experimental.extraStrategies` or earlier extensions) run first.
+ *
+ * When [[GenerateRowIDs]] already ran during optimization, `isGenerateRowIDsApplied` is `true`
+ * and this strategy returns `Nil` without modifying the plan.
+ */
+object GenerateRowIDsStrategy extends SparkStrategy {
+  override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+    case ScanOperation(_, _, _, scan @ LogicalRelationWithTable(_: HadoopFsRelation, _))
+        if GenerateRowIDs.shouldRewriteScan(scan) =>
+      planLater(GenerateRowIDs(plan)) :: Nil
+    case _ => Nil
   }
 }

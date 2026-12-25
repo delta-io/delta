@@ -115,6 +115,10 @@ class AbstractDeltaSparkSessionExtension extends (SparkSessionExtensions => Unit
     // Spark 3.5 as later versions apply constant folding after pre-CBO rules.
     extensions.injectPreCBORule { _ => ConstantFolding }
 
+    // Ensure row ID generation still runs even if GenerateRowIDs is excluded via
+    // spark.sql.optimizer.excludedRules.
+    extensions.injectPlannerStrategy { _ => GenerateRowIDsStrategy }
+
     // Add skip row column and filter.
     extensions.injectPlannerStrategy(PreprocessTableWithDVsStrategy)
 

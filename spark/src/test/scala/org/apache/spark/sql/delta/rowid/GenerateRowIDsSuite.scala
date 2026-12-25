@@ -18,6 +18,8 @@ package org.apache.spark.sql.delta.rowid
 
 import org.apache.spark.sql.delta.{
   DataFrameUtils,
+  DefaultRowCommitVersion,
+  DeltaLog,
   DeltaParquetFileFormat,
   DeltaTableUtils,
   GenerateRowIDs,
@@ -27,11 +29,14 @@ import org.apache.spark.sql.delta.{
 import org.apache.spark.sql.delta.DeltaTestUtils.BOOLEAN_DOMAIN
 
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Coalesce, EqualTo, Expression, FileSourceMetadataAttribute, GetStructField, MetadataAttributeWithLogicalName}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, LogicalPlanIntegrity, Project}
+import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
-import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.{FileFormat, HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.storage.StorageLevel
@@ -310,11 +315,98 @@ class GenerateRowIDsSuite extends QueryTest with RowIdTestUtils with AdaptiveSpa
       assert(GenerateRowIDs.apply(rowCommitVersionDf.queryExecution.optimizedPlan) ===
         rowCommitVersionDf.queryExecution.optimizedPlan)
 
-      val bothDf = DataFrameUtils.ofRows(spark, preNullablePlan)
-        .select("id", RowId.QUALIFIED_COLUMN_NAME, RowCommitVersion.QUALIFIED_COLUMN_NAME)
-      assert(GenerateRowIDs.apply(bothDf.queryExecution.optimizedPlan) ===
-        bothDf.queryExecution.optimizedPlan)
-      checkAnswer(bothDf, (0L until 20L).map(i => Row(i, i, 0L)))
+      val singlePartitionTable = "generateRowIDsSinglePartitionTable"
+      withRowTrackingEnabled(enabled = true) {
+        withTable(singlePartitionTable) {
+          spark.range(start = 0, end = 20, step = 1, numPartitions = 1)
+            .toDF("id")
+            .write
+            .format("delta")
+            .saveAsTable(singlePartitionTable)
+          val singlePartitionPlan = DeltaTableUtils.transformFileFormat(
+            spark.read.table(singlePartitionTable).queryExecution.analyzed) {
+            case format =>
+              format.copy(
+                nullableRowTrackingConstantFields = nullableConstantFields,
+                nullableRowTrackingGeneratedFields = true)
+          }
+          val bothDf = DataFrameUtils.ofRows(spark, singlePartitionPlan)
+            .select("id", RowId.QUALIFIED_COLUMN_NAME, RowCommitVersion.QUALIFIED_COLUMN_NAME)
+          assert(GenerateRowIDs.apply(bothDf.queryExecution.optimizedPlan) ===
+            bothDf.queryExecution.optimizedPlan)
+          checkAnswer(bothDf, (0L until 20L).map(i => Row(i, i, 0L)))
+        }
+      }
+    }
+  }
+
+  test("GenerateRowIDs restores pruned metadata fields while preserving output schema") {
+    def pruneMetadataTo(scan: LogicalRelation, keptFieldName: String): LogicalRelation = {
+      val prunedOutput = scan.output.map {
+        case MetadataAttributeWithLogicalName(attr, FileFormat.METADATA_NAME) =>
+          val keptField = attr.dataType.asInstanceOf[StructType](keptFieldName)
+          attr.withDataType(StructType(Seq(keptField)))
+        case other => other
+      }
+      scan.copy(output = prunedOutput)
+    }
+
+    val analyzedRowId =
+      sql(s"SELECT id, _metadata.row_id FROM $testTable").queryExecution.analyzed
+    val originalRowIdScan = analyzedRowId.collectFirst { case lr: LogicalRelation => lr }.get
+    val prunedRowIdScan = pruneMetadataTo(originalRowIdScan, RowId.ROW_ID)
+    checkMetadataFieldsPresent(prunedRowIdScan.output, Seq(RowId.ROW_ID))
+
+    GenerateRowIDs.apply(prunedRowIdScan) match {
+      case p @ Project(_, newScan: LogicalRelation) =>
+        val scanMetadataFields =
+          newScan.schema(FileFormat.METADATA_NAME).dataType.asInstanceOf[StructType]
+        assert(scanMetadataFields.fieldNames.contains(RowId.BASE_ROW_ID))
+        assert(scanMetadataFields.fieldNames.contains(ParquetFileFormat.ROW_INDEX))
+        assert(scanMetadataFields(RowId.ROW_ID).nullable)
+        checkMetadataFieldsPresent(
+          newScan.output,
+          Seq(ParquetFileFormat.ROW_INDEX, RowId.ROW_ID, RowId.BASE_ROW_ID))
+
+        assert(p.schema === prunedRowIdScan.schema)
+        assert(p.output.map(_.exprId) === prunedRowIdScan.output.map(_.exprId))
+        assert(
+          LogicalPlanIntegrity.validateOptimizedPlan(
+            prunedRowIdScan, p, lightweight = false).isEmpty)
+        assert(GenerateRowIDs.apply(p) === p)
+      case other =>
+        fail(s"Unexpected rewritten plan for pruned row_id scan: $other")
+    }
+
+    val analyzedRcv =
+      sql(s"SELECT id, _metadata.row_commit_version FROM $testTable").queryExecution.analyzed
+    val originalRcvScan = analyzedRcv.collectFirst { case lr: LogicalRelation => lr }.get
+    val prunedRcvScan =
+      pruneMetadataTo(originalRcvScan, RowCommitVersion.METADATA_STRUCT_FIELD_NAME)
+    checkMetadataFieldsPresent(
+      prunedRcvScan.output, Seq(RowCommitVersion.METADATA_STRUCT_FIELD_NAME))
+
+    GenerateRowIDs.apply(prunedRcvScan) match {
+      case p @ Project(_, newScan: LogicalRelation) =>
+        val scanMetadataFields =
+          newScan.schema(FileFormat.METADATA_NAME).dataType.asInstanceOf[StructType]
+        assert(scanMetadataFields.fieldNames.contains(
+          DefaultRowCommitVersion.METADATA_STRUCT_FIELD_NAME))
+        assert(scanMetadataFields(RowCommitVersion.METADATA_STRUCT_FIELD_NAME).nullable)
+        checkMetadataFieldsPresent(
+          newScan.output,
+          Seq(
+            DefaultRowCommitVersion.METADATA_STRUCT_FIELD_NAME,
+            RowCommitVersion.METADATA_STRUCT_FIELD_NAME))
+
+        assert(p.schema === prunedRcvScan.schema)
+        assert(p.output.map(_.exprId) === prunedRcvScan.output.map(_.exprId))
+        assert(
+          LogicalPlanIntegrity.validateOptimizedPlan(
+            prunedRcvScan, p, lightweight = false).isEmpty)
+        assert(GenerateRowIDs.apply(p) === p)
+      case other =>
+        fail(s"Unexpected rewritten plan for pruned row_commit_version scan: $other")
     }
   }
 
@@ -404,6 +496,11 @@ class GenerateRowIDsSuite extends QueryTest with RowIdTestUtils with AdaptiveSpa
     }
   }
 
+  // Guards chained DataFrame caches, SQL CACHE TABLE, and unpersist() against Spark 3.5-style
+  // CacheManager normalization mismatches. On Spark 4.3, CacheManager builds from the
+  // un-normalized plan and looks up with the normalized one, so these paths also pass without
+  // moving GenerateRowIDs out of plan normalization; the Spark 4.3 regression (re-matching and
+  // releasing a cached row-tracking query after a write) is covered below.
   test("Chained DataFrame caches, SQL CACHE TABLE, and unpersist with row tracking") {
     spark.catalog.clearCache()
     val cm = spark.sharedState.cacheManager
@@ -447,6 +544,178 @@ class GenerateRowIDsSuite extends QueryTest with RowIdTestUtils with AdaptiveSpa
       assert(cm.isEmpty)
     } finally {
       spark.catalog.clearCache()
+    }
+  }
+
+  // Verifies cache reuse and generated row_id/row_commit_version values for chained caches
+  // selecting row tracking metadata. Like the test above, Spark 4.3's CacheManager normalization
+  // already passes this case without the fix; the write-refresh failure on Spark 4.3 is guarded
+  // by the cache-after-write test below.
+  test("Chained DataFrame caches with row tracking metadata") {
+    spark.catalog.clearCache()
+    val cm = spark.sharedState.cacheManager
+    try {
+      val expectedAll = sql(
+        s"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM $testTable").collect()
+      val expectedFiltered = expectedAll.filter(_.getLong(0) >= 10L)
+      assert(expectedAll.length === 20)
+      assert(expectedAll.map(_.getLong(1)).distinct.length === 20)
+      assert(expectedAll.forall(_.getLong(2) === 0L))
+
+      val df1 = spark.table(testTable)
+        .select("id", "_metadata.row_id", "_metadata.row_commit_version")
+        .persist(StorageLevel.MEMORY_AND_DISK)
+      checkAnswer(df1, expectedAll)
+
+      val df2 = df1.filter("id >= 10").persist(StorageLevel.MEMORY_AND_DISK)
+      checkAnswer(df2, expectedFiltered)
+
+      val df2CachedOpt = cm.lookupCachedData(df2)
+      assert(df2CachedOpt.isDefined)
+      val df2CachedPlan = df2CachedOpt.get.cachedRepresentation.cacheBuilder.cachedPlan
+      assert(collect(df2CachedPlan) { case s: InMemoryTableScanExec => s }.nonEmpty)
+      assert(collect(df2CachedPlan) { case s: FileSourceScanExec => s }.isEmpty)
+
+      val df2Read = df2.select("id", "row_id", "row_commit_version")
+      checkAnswer(df2Read, expectedFiltered)
+      assert(collect(df2Read.queryExecution.executedPlan) {
+        case s: InMemoryTableScanExec => s
+      }.nonEmpty)
+
+      df2.unpersist(blocking = true)
+      df1.unpersist(blocking = true)
+      assert(cm.isEmpty)
+    } finally {
+      spark.catalog.clearCache()
+    }
+  }
+
+  // Guards the Spark 4.3 CacheManager regression: after a write, tryRebuildCacheEntry re-analyzes
+  // and re-normalizes the stored cache key. Keeping GenerateRowIDs in plan normalization makes the
+  // rebuilt key stop matching fresh normalized lookups and leaves an entry behind after unpersist.
+  test("Cached row tracking metadata stays usable and releasable after a write") {
+    val tableName = "generateRowIDsCacheAfterWriteTable"
+    val cm = spark.sharedState.cacheManager
+    spark.catalog.clearCache()
+    withRowTrackingEnabled(enabled = true) {
+      withTable(tableName) {
+        spark.range(start = 0, end = 20)
+          .toDF("id")
+          .write
+          .format("delta")
+          .saveAsTable(tableName)
+        def query: DataFrame = spark.table(tableName)
+          .select("id", "_metadata.row_id", "_metadata.row_commit_version")
+        try {
+          val before = query.collect()
+          val cached = query.persist(StorageLevel.MEMORY_AND_DISK)
+          checkAnswer(cached, before)
+
+          sql(s"INSERT INTO $tableName VALUES (100)")
+
+          val after = query
+          assert(collect(after.queryExecution.executedPlan) {
+            case s: InMemoryTableScanExec => s
+          }.nonEmpty, "the cached entry is no longer matched after the write")
+          assert(collect(after.queryExecution.executedPlan) {
+            case s: FileSourceScanExec => s
+          }.isEmpty)
+          val rows = after.collect()
+          assert(rows.length === 21)
+          assert(rows.map(_.getLong(1)).distinct.length === 21)
+          checkAnswer(after.filter("id < 100"), before)
+          assert(rows.filter(_.getLong(0) == 100L).map(_.getLong(2)) === Array(1L))
+
+          cached.unpersist(blocking = true)
+          assert(cm.isEmpty, "unpersist left the cached entry behind")
+        } finally {
+          spark.catalog.clearCache()
+        }
+      }
+    }
+  }
+
+  test("Row IDs are still generated when GenerateRowIDs is excluded via " +
+      "spark.sql.optimizer.excludedRules") {
+    def numFiles(tableName: String): Long =
+      DeltaLog.forTable(spark, TableIdentifier(tableName)).update().numOfFiles
+
+    withRowTrackingEnabled(enabled = true) {
+      val tableName = "generateRowIDsExcludedRuleTable"
+      withTable(tableName) {
+        spark.range(start = 0, end = 1, step = 1, numPartitions = 1)
+          .toDF("id")
+          .write
+          .format("delta")
+          .saveAsTable(tableName)
+        spark.range(start = 1, end = 2, step = 1, numPartitions = 1)
+          .toDF("id")
+          .write
+          .format("delta")
+          .mode("append")
+          .saveAsTable(tableName)
+        assert(numFiles(tableName) === 2L)
+
+        val expected = Seq(Row(0L, 0L, 0L), Row(1L, 1L, 1L))
+        checkAnswer(
+          sql(s"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM $tableName"),
+          expected)
+
+        withSQLConf(
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> GenerateRowIDs.ruleName) {
+          checkAnswer(
+            sql(s"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM $tableName"),
+            expected)
+          checkAnswer(
+            sql(s"SELECT id FROM $tableName WHERE _metadata.row_id = 1"),
+            Seq(Row(1L)))
+          sql(s"OPTIMIZE $tableName")
+        }
+        assert(numFiles(tableName) === 1L)
+
+        checkAnswer(
+          sql(s"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM $tableName"),
+          expected)
+      }
+
+      val dvTableName = "generateRowIDsExcludedRuleDvTable"
+      withTable(dvTableName) {
+        sql(
+          s"""CREATE TABLE $dvTableName (id BIGINT) USING delta
+             |TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')""".stripMargin)
+        spark.range(start = 0, end = 2, step = 1, numPartitions = 1)
+          .toDF("id")
+          .write
+          .format("delta")
+          .mode("append")
+          .saveAsTable(dvTableName)
+        spark.range(start = 2, end = 4, step = 1, numPartitions = 1)
+          .toDF("id")
+          .write
+          .format("delta")
+          .mode("append")
+          .saveAsTable(dvTableName)
+        sql(s"DELETE FROM $dvTableName WHERE id = 1")
+        assert(numFiles(dvTableName) === 2L)
+
+        val expectedDv = Seq(Row(0L, 0L, 1L), Row(2L, 2L, 2L), Row(3L, 3L, 2L))
+        checkAnswer(
+          sql(s"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM $dvTableName"),
+          expectedDv)
+
+        withSQLConf(
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> GenerateRowIDs.ruleName) {
+          checkAnswer(
+            sql(s"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM $dvTableName"),
+            expectedDv)
+          sql(s"OPTIMIZE $dvTableName")
+        }
+        assert(numFiles(dvTableName) === 1L)
+
+        checkAnswer(
+          sql(s"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM $dvTableName"),
+          expectedDv)
+      }
     }
   }
 }

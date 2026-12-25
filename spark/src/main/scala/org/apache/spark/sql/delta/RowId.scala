@@ -256,8 +256,9 @@ object RowId {
         RowId.ROW_ID,
         LongType,
         // The Row ID field is used to read the materialized Row ID value which is nullable. The
-        // actual Row ID expression is created using a projection injected before the optimizer pass
-        // by the [[GenerateRowIDs] rule at which point the Row ID field is non-nullable.
+        // actual Row ID expression is created using a projection injected by the [[GenerateRowIDs]]
+        // optimizer rule (with a [[GenerateRowIDsStrategy]] planner fallback), at which point the
+        // Row ID field is non-nullable.
         nullable,
         metadata = metadata(materializedColumnName, shouldSetIcebergReservedFieldId))
 
