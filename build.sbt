@@ -1253,6 +1253,179 @@ lazy val kernelUnityCatalog = (project in file("kernel/unitycatalog"))
     unidocSourceFilePatterns += SourceFilePattern("src/main/java/io/delta/unity/"),
   ).configureUnidoc()
 
+val unifiedKernelGroupId = sys.props.getOrElse("unifiedKernelGroupId", "io.delta")
+val unifiedKernelArtifactId = sys.props.getOrElse("unifiedKernelArtifactId", "unified-kernel")
+val unifiedKernelVersion = sys.props.getOrElse("unifiedKernelVersion", "0.0.1-SNAPSHOT")
+// Experimental: skip publishing kernelShadedApi and kernelJavaCompat during standard release/CI
+// publishM2 until unified-kernel is published to Maven Central. Pass
+// -DpublishKernelJavaCompat=true to publish locally or to Maven.
+val publishKernelJavaCompat = sys.props.getOrElse("publishKernelJavaCompat", "false").toBoolean
+
+// Produces `io.delta:delta-kernel-shaded-api`, relocating the in-tree Java Kernel classes
+// (`io.delta.**`) to `kerneljvm.io.delta.**` for `kernelJavaCompat`. Co-versioned with
+// Java Kernel via `version.sbt`.
+lazy val kernelShadedApi = (project in file("kernel/java-compat/shaded-kernel"))
+  .disablePlugins(JavaFormatterPlugin, ScalafmtPlugin)
+  .settings(
+    name := "delta-kernel-shaded-api",
+    commonSettings,
+    javaOnlyReleaseSettings,
+    publish / skip := !publishKernelJavaCompat,
+    publishLocal / skip := !publishKernelJavaCompat,
+    publishM2 / skip := !publishKernelJavaCompat,
+    Compile / unmanagedJars ++= Seq(
+      (kernelApi / Compile / packageBin).value,
+      (kernelDefaults / Compile / packageBin).value,
+      (storage / Compile / packageBin).value,
+      (kernelUnityCatalog / Compile / packageBin).value
+    ),
+    // RoaringBitmap is a runtime dependency of the shaded kernel-api classes; declare it as a
+    // managed dependency (excluded from the shaded JAR) so consumers inherit it cleanly.
+    libraryDependencies ++= Seq(
+      "org.roaringbitmap" % "RoaringBitmap" % "0.9.25"
+    ),
+    Compile / resourceGenerators += Def.task {
+      val rootDir = (ThisBuild / baseDirectory).value
+      val outDir = (Compile / resourceManaged).value / "META-INF"
+      Seq("LICENSE.txt", "NOTICE.txt").map { fileName =>
+        val dst = outDir / fileName
+        IO.copyFile(rootDir / fileName, dst)
+        dst
+      }
+    },
+    Compile / packageBin := assembly.value,
+    assembly / assemblyJarName := s"${name.value}-${version.value}.jar",
+    assembly / logLevel := Level.Info,
+    assembly / test := {},
+    assembly / assemblyExcludedJars := {
+      val cp = (assembly / fullClasspath).value
+      val allowedJars = Set(
+        (kernelApi / Compile / packageBin).value.getName,
+        (kernelDefaults / Compile / packageBin).value.getName,
+        (storage / Compile / packageBin).value.getName,
+        (kernelUnityCatalog / Compile / packageBin).value.getName
+      )
+      cp.filterNot(f => allowedJars.contains(f.data.getName))
+    },
+    assembly / assemblyShadeRules := Seq(
+      ShadeRule.rename("io.delta.**" -> "kerneljvm.io.delta.@1").inAll
+    ),
+    assembly / assemblyMergeStrategy := {
+      case PathList("kerneljvm", "io", "delta", _*) => MergeStrategy.first
+      case PathList("META-INF", "LICENSE.txt") => MergeStrategy.first
+      case PathList("META-INF", "NOTICE.txt") => MergeStrategy.first
+      case _ => MergeStrategy.discard
+    },
+    assemblyPackageScala / assembleArtifact := false
+  )
+
+// Drop-in Java Kernel API compatibility layer (`io.delta.kernel.*`) over Unified Kernel
+// (Rust FFI via JNR) and the privately shaded JVM backend (`kernelShadedApi`).
+// Co-versioned with Java Kernel via `version.sbt`.
+lazy val kernelJavaCompat = (project in file("kernel/java-compat"))
+  .disablePlugins(JavaFormatterPlugin, ScalafmtPlugin)
+  .settings(
+    name := "delta-kernel-java-compat",
+    commonSettings,
+    javaOnlyReleaseSettings,
+    publish / skip := !publishKernelJavaCompat,
+    publishLocal / skip := !publishKernelJavaCompat,
+    publishM2 / skip := !publishKernelJavaCompat,
+    targetJvm := "17",
+    Compile / compile / javacOptions ++= Seq("-Xlint:try", "-Werror"),
+    resolvers += Resolver.mavenLocal,
+
+    // Put the privately shaded Java Kernel JAR on the classpath (compile & test)
+    Compile / unmanagedJars += (kernelShadedApi / Compile / packageBin).value,
+    Test / unmanagedJars += (kernelShadedApi / Compile / packageBin).value,
+    Compile / compile := (Compile / compile).dependsOn(kernelShadedApi / Compile / packageBin).value,
+    Test / test := (Test / test).dependsOn(kernelShadedApi / Compile / packageBin).value,
+
+    Compile / resourceGenerators += Def.task {
+      val rootDir = (ThisBuild / baseDirectory).value
+      val outDir = (Compile / resourceManaged).value / "META-INF"
+      Seq("LICENSE.txt", "NOTICE.txt").map { fileName =>
+        val dst = outDir / fileName
+        IO.copyFile(rootDir / fileName, dst)
+        dst
+      }
+    },
+
+    // Include delta-kernel-shaded-api in the published POM (wired via unmanagedJars above so
+    // in-tree builds consume the freshly shaded assembly JAR directly).
+    pomPostProcess := { node: scala.xml.Node =>
+      import scala.xml._
+      import scala.xml.transform._
+      val shadedDep =
+        <dependency>
+          <groupId>{organization.value}</groupId>
+          <artifactId>{(kernelShadedApi / name).value}</artifactId>
+          <version>{version.value}</version>
+        </dependency>
+      new RuleTransformer(new RewriteRule {
+        override def transform(n: Node): Seq[Node] = n match {
+          case e: Elem if e.label == "dependencies" =>
+            e.copy(child = e.child :+ shadedDep)
+          case other => other
+        }
+      }).transform(node).head
+    },
+
+    libraryDependencies ++= junit5TestDependencies ++ Seq(
+      unifiedKernelGroupId % unifiedKernelArtifactId % unifiedKernelVersion,
+      // Runtime dependency of the shaded Java Kernel (not propagated by unmanagedJars).
+      "org.roaringbitmap" % "RoaringBitmap" % "0.9.25",
+      "com.google.protobuf" % "protobuf-java" % "3.25.5",
+      "com.fasterxml.jackson.core" % "jackson-core" % "2.22.0",
+      "com.fasterxml.jackson.core" % "jackson-databind" % "2.22.0",
+      "com.fasterxml.jackson.datatype" % "jackson-datatype-jdk8" % "2.22.0",
+      "com.fasterxml.jackson.core" % "jackson-annotations" % "2.22",
+      "com.google.code.findbugs" % "jsr305" % "3.0.2" % "provided",
+      "org.slf4j" % "slf4j-api" % "2.0.16",
+      // Arrow C Data Interface dependencies for scan/write bridges
+      "org.apache.arrow" % "arrow-c-data" % "18.3.0",
+      "org.apache.arrow" % "arrow-memory-netty" % "18.3.0",
+      "org.apache.arrow" % "arrow-vector" % "18.3.0",
+      "org.apache.hadoop" % "hadoop-common" % hadoopVersion % "provided",
+      "org.apache.parquet" % "parquet-hadoop" % "1.18.1" % "provided",
+      "com.github.jnr" % "jnr-ffi" % "2.2.16",
+      "org.apache.commons" % "commons-compress" % "1.27.1" % "test"
+    ),
+
+    // Exclude acceptance workloads by default (they require an external DAT corpus via
+    // -Dworkload.dir / -Dworkload.s3.uri); callers can still run them with `testOnly`.
+    testOptions := Seq(
+      Tests.Filter(name => !name.startsWith("io.delta.kernel.acceptance."))
+    ),
+    Test / javaOptions ++= Seq(
+      s"-Ddelta.kernel.engine=${sys.props.getOrElse("delta.kernel.engine", "jnr")}"
+    ) ++ Seq(
+      "delta.kernel.test.traceLevel",
+      "delta.kernel.test.expectBacktrace",
+      "workload.dir",
+      "workload.s3.uri",
+      "workload.shard.total",
+      "workload.shard.index"
+    ).flatMap(k => sys.props.get(k).map(v => s"-D$k=$v")),
+    // Native-memory tests run in their own fresh JVM because allocator statistics are
+    // process-global.
+    Test / testGrouping := {
+      val tests = (Test / definedTests).value
+      val baseForkOptions = (Test / forkOptions).value
+      val (nativeMemTests, regularTests) = tests.partition(_.name.endsWith("NativeMemoryTest"))
+      val regularGroup =
+        if (regularTests.nonEmpty) {
+          Seq(Tests.Group("jnr-tests", regularTests, Tests.SubProcess(baseForkOptions)))
+        } else {
+          Seq.empty
+        }
+      val nativeMemGroups = nativeMemTests.map { test =>
+        Tests.Group(test.name, Seq(test), Tests.SubProcess(baseForkOptions))
+      }
+      regularGroup ++ nativeMemGroups
+    }
+  )
+
 // TODO javastyle tests
 // TODO unidoc
 // TODO(scott): figure out a better way to include tests in this project
