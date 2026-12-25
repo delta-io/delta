@@ -201,9 +201,21 @@ public class ParquetFilterUtils {
    *   <li>{@code false}: the result must be equivalent to {@code deltaPredicate}, so AND, OR and
    *       NOT are converted only if all their children are. NOT converts its child this way.
    * </ul>
+   *
+   * <p>A predicate uses the collation set on it, not the collation of the column's type: one
+   * without a collation compares bytes ({@code UTF8_BINARY}), as in the default expression
+   * evaluator and in data skipping. An engine that wants a collated comparison must set the
+   * collation on the predicate. A predicate with a collation other than {@code SPARK.UTF8_BINARY}
+   * is not converted, since the row group statistics order strings by their bytes.
    */
   private static Optional<FilterPredicate> convertToParquetFilter(
       Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate, boolean allowWeakening) {
+    Optional<CollationIdentifier> collation = deltaPredicate.getCollationIdentifier();
+    if (collation.isPresent() && !collation.get().isSparkUTF8BinaryCollation()) {
+      // The statistics order strings by their bytes, which is the order of UTF8_BINARY only.
+      return visitUnsupported(deltaPredicate, "Collation is not supported: " + collation.get());
+    }
+
     String name = deltaPredicate.getName().toLowerCase(Locale.ROOT);
     switch (name) {
       case "=":
