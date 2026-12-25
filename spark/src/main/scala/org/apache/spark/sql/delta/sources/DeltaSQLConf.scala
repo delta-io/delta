@@ -1285,8 +1285,8 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .internal()
       .doc("When disabled, Delta can end up dropping " +
         s"inCommitTimestampEnablementVersion and inCommitTimestampEnablementTimestamp " +
-        s"during a REPLACE or CLONE command. This accidental removal of these " +
-        s"properties can result in failures on time travel queries.")
+        s"during a REPLACE or CLONE command, or restoring outdated values of them during a " +
+        s"RESTORE command. This can result in failures on time travel queries.")
       .booleanConf
       .createWithDefault(true)
 
