@@ -23,6 +23,7 @@ import io.delta.kernel.internal.util.Preconditions;
 import java.io.*;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.stream.Collectors;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 
@@ -66,13 +67,26 @@ public class DeltaWriterResult implements Serializable {
 
   private final transient List<Row> deltaActions;
 
+  // Null for empty results and results restored from version 1 state.
+  private String targetTableId;
+
   public DeltaWriterResult() {
     this(new ArrayList<>(), new WriterResultContext());
   }
 
   public DeltaWriterResult(List<Row> deltaActions, WriterResultContext context) {
+    this(deltaActions, context, null);
+  }
+
+  public DeltaWriterResult(
+      List<Row> deltaActions, WriterResultContext context, String targetTableId) {
     this.deltaActions = deltaActions;
     this.context = context;
+    this.targetTableId = targetTableId;
+  }
+
+  public String getTargetTableId() {
+    return targetTableId;
   }
 
   public WriterResultContext getContext() {
@@ -90,6 +104,15 @@ public class DeltaWriterResult implements Serializable {
    * @return this instance after merge
    */
   public DeltaWriterResult merge(DeltaWriterResult another) {
+    if (!another.deltaActions.isEmpty()) {
+      if (this.deltaActions.isEmpty()) {
+        this.targetTableId = another.targetTableId;
+      } else {
+        Preconditions.checkState(
+            Objects.equals(this.targetTableId, another.targetTableId),
+            "Cannot aggregate writer results from different or unknown Delta table targets");
+      }
+    }
     this.deltaActions.addAll(another.deltaActions);
     this.context.merge(another.context);
     return this;
@@ -109,7 +132,7 @@ public class DeltaWriterResult implements Serializable {
   static class Serializer implements SimpleVersionedSerializer<DeltaWriterResult> {
     @Override
     public int getVersion() {
-      return 1;
+      return 2;
     }
 
     @Override
@@ -123,6 +146,10 @@ public class DeltaWriterResult implements Serializable {
               row.getSchema().equivalent(SingleAction.FULL_SCHEMA), "Need to be an action");
           out.writeUTF(JsonUtils.rowToJson(row));
         }
+        out.writeBoolean(obj.getTargetTableId() != null);
+        if (obj.getTargetTableId() != null) {
+          out.writeUTF(obj.getTargetTableId());
+        }
         out.flush();
         return bos.toByteArray();
       }
@@ -130,6 +157,9 @@ public class DeltaWriterResult implements Serializable {
 
     @Override
     public DeltaWriterResult deserialize(int version, byte[] serialized) throws IOException {
+      if (version != 1 && version != 2) {
+        throw new IOException("Unsupported DeltaWriterResult version: " + version);
+      }
       try (ByteArrayInputStream bis = new ByteArrayInputStream(serialized);
           ObjectInputStream in = new ObjectInputStream(bis)) {
         WriterResultContext context = (WriterResultContext) in.readObject();
@@ -139,7 +169,8 @@ public class DeltaWriterResult implements Serializable {
           final String actionJson = in.readUTF();
           actions.add(JsonUtils.rowFromJson(actionJson, SingleAction.FULL_SCHEMA));
         }
-        return new DeltaWriterResult(actions, context);
+        String targetTableId = version == 2 && in.readBoolean() ? in.readUTF() : null;
+        return new DeltaWriterResult(actions, context, targetTableId);
       } catch (ClassNotFoundException e) {
         throw new RuntimeException(e);
       }

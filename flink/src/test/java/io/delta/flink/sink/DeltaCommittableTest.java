@@ -17,12 +17,15 @@
 package io.delta.flink.sink;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import io.delta.flink.TestHelper;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.internal.json.JsonUtils;
 import io.delta.kernel.types.*;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectOutputStream;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -48,14 +51,16 @@ class DeltaCommittableTest extends TestHelper {
             .collect(Collectors.toList());
 
     DeltaCommittable origin =
-        new DeltaCommittable("jobId", "operatorId", 100, actions, new WriterResultContext());
+        new DeltaCommittable(
+            "jobId", "operatorId", 100, actions, new WriterResultContext(), "file:/table-a/");
 
     DeltaCommittable.Serializer serde = new DeltaCommittable.Serializer();
-    DeltaCommittable deserialized = serde.deserialize(1, serde.serialize(origin));
+    DeltaCommittable deserialized = serde.deserialize(serde.getVersion(), serde.serialize(origin));
 
     assertEquals(origin.getJobId(), deserialized.getJobId());
     assertEquals(origin.getOperatorId(), deserialized.getOperatorId());
     assertEquals(origin.getCheckpointId(), deserialized.getCheckpointId());
+    assertEquals(origin.getTargetTableId(), deserialized.getTargetTableId());
 
     List<String> expectedJson =
         actions.stream().map(JsonUtils::rowToJson).collect(Collectors.toList());
@@ -65,5 +70,30 @@ class DeltaCommittableTest extends TestHelper {
             .collect(Collectors.toList());
 
     assertEquals(expectedJson, actualJson);
+  }
+
+  @Test
+  void testDeserializeVersionOneState() throws IOException {
+    // Version 1 did not include an originating table identifier.
+    StructType schema = new StructType().add("id", IntegerType.INTEGER);
+    Row action = dummyAddFileRow(schema, 1, Map.of());
+    try (ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+      out.writeUTF("jobId");
+      out.writeUTF("operatorId");
+      out.writeLong(100);
+      out.writeObject(new WriterResultContext());
+      out.writeInt(1);
+      out.writeUTF(JsonUtils.rowToJson(action));
+      out.flush();
+
+      DeltaCommittable recovered =
+          new DeltaCommittable.Serializer().deserialize(1, bytes.toByteArray());
+      assertNull(recovered.getTargetTableId());
+      assertEquals("jobId", recovered.getJobId());
+      assertEquals(100L, recovered.getCheckpointId());
+      assertEquals(
+          JsonUtils.rowToJson(action), JsonUtils.rowToJson(recovered.getDeltaActions().get(0)));
+    }
   }
 }
