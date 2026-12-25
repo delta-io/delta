@@ -3,8 +3,6 @@
 
 Nanosecond resolution timestamps are widely supported in related formats (Arrow, Parquet) and tools (Pandas, Iceberg, etc). However, currently the protocol only supports microsecond resolution timestamps. This proposes adding two additional primitive type for nanosecond timestamps: UTC, and without timezones, corresponding to the two already existing microsecond timestamp types.
 
-Parquet stores nanosecond timestamps as `int64`, which only covers 1677-09-21 to 2262-04-11, or, since [apache/parquet-format#601](https://github.com/apache/parquet-format/pull/601), as a 12-byte `fixed_len_byte_array` that also covers values such as `0001-01-01`. This RFC allows both.
-
 
 --------
 
