@@ -746,6 +746,33 @@ class ChecksumSuite
     }
   }
 
+  Seq("tableSizeBytes", "numFiles", "numMetadata", "numProtocol", "any field").foreach { missing =>
+    test(s"a checksum file without $missing is not used") {
+      withCrcTable { tableName =>
+        spark.range(10).repartition(3).write.format("delta").saveAsTable(tableName)
+        val original = freshSnapshot(tableName)
+        val log = original.deltaLog
+        val fields =
+          JsonUtils.fromJson[Map[String, Any]](JsonUtils.toJson(original.checksumOpt.get))
+        val incomplete = if (missing == "any field") Map.empty[String, Any] else fields - missing
+        log.store.write(
+          FileNames.checksumFile(log.logPath, original.version),
+          Iterator(JsonUtils.toJson(incomplete)),
+          overwrite = true,
+          log.newDeltaHadoopConf())
+
+        val snapshot = freshSnapshot(tableName)
+        assert(snapshot.numOfFiles == 3)
+        assert(snapshot.sizeInBytes == original.sizeInBytes)
+        assert(snapshot.checksumOpt.isEmpty)
+
+        // The next commit writes a correct checksum again.
+        spark.range(1).coalesce(1).write.format("delta").mode("append").saveAsTable(tableName)
+        assert(freshSnapshot(tableName).checksumOpt.get.numFiles == 4)
+      }
+    }
+  }
+
   /** `snapshot` served from `checksum` instead of its own checksum. */
   private def withChecksum(snapshot: Snapshot, checksum: VersionChecksum): Snapshot =
     new Snapshot(
