@@ -54,6 +54,7 @@ class DeltaV2CDCStreamSuite extends DeltaCDCStreamSuite with V2ForceTest {
     "user provided startingVersion",
     "user provided startingTimestamp",
     "startingVersion and startingTimestamp are both set",
+    "startingVersion before CDF was enabled rejects with change-data-not-recorded",
     "cdc streams should respect checkpoint",
     "cdc streams with noop merge",
     "streams updating latest offset with readChangeFeed=true",
@@ -103,11 +104,6 @@ class DeltaV2CDCStreamSuite extends DeltaCDCStreamSuite with V2ForceTest {
     "CDF stream rolls the offset past a change-data commit (keeps END marker)"
   )
 
-  override protected def shouldFailTests: Set[String] = Set(
-    // === V2 wraps DeltaAnalysisException in RuntimeException, so the test's
-    // === ExpectFailure[DeltaAnalysisException] cause-class check fails.
-    "startingVersion before CDF was enabled rejects with change-data-not-recorded"
-  )
 }
 
 /**

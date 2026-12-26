@@ -66,14 +66,27 @@ private[tablemanager] class CachedSnapshotManager(
 
   override def loadLatestSnapshot(): Snapshot = {
     recordFrameProfile("cachedSnapshotManager.loadLatestSnapshot") {
-      loadLatestSnapshotInternal(Option(latestCatalogTable.get()))
+      loadLatestSnapshotInternal(Option(latestCatalogTable.get()), stalenessAcceptable = false)
     }
   }
 
-  override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot = {
+  // Pass the flag explicitly: without it, the call resolves to this overload and recurses.
+  override def loadLatestSnapshot(queryContext: DeltaV2QueryContext): Snapshot =
+    loadLatestSnapshot(queryContext, stalenessAcceptable = false)
+
+  /**
+   * Loads the latest snapshot using inputs scoped to the current query.
+   *
+   * @param stalenessAcceptable whether a cached latest within the table's staleness limit may be
+   *   returned. When false, the latest is validated against the log before it returns, like V1
+   *   `DeltaLog.update()`.
+   */
+  def loadLatestSnapshot(
+      queryContext: DeltaV2QueryContext,
+      stalenessAcceptable: Boolean = false): Snapshot = {
     Objects.requireNonNull(queryContext, "queryContext is null")
     recordFrameProfile("cachedSnapshotManager.loadLatestSnapshot") {
-      loadLatestSnapshotInternal(queryContext.catalogTableOpt)
+      loadLatestSnapshotInternal(queryContext.catalogTableOpt, stalenessAcceptable)
     }
   }
 
@@ -205,8 +218,12 @@ private[tablemanager] class CachedSnapshotManager(
 
   // === Acquisition ==========================================================
 
-  private def loadLatestSnapshotInternal(catalogTableOpt: Option[CatalogTable]): Snapshot = {
-    val requiredFreshAfter = latestSnapshotFreshnessThreshold()
+  private def loadLatestSnapshotInternal(
+      catalogTableOpt: Option[CatalogTable],
+      stalenessAcceptable: Boolean): Snapshot = {
+    // Without staleness acceptable, the cached latest must be validated after this call starts.
+    val requiredFreshAfter =
+      if (stalenessAcceptable) latestSnapshotFreshnessThreshold() else System.currentTimeMillis()
     recordFrameProfile("cachedSnapshotManager.loadLatestSnapshotInternal") {
       val existing = currentSnapshot
       if (isFresh(existing, requiredFreshAfter)) {

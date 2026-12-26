@@ -17,17 +17,18 @@
 package org.apache.spark.sql.delta.catalog.v2
 
 import java.util
-import java.util.concurrent.ConcurrentHashMap
 
-import scala.jdk.CollectionConverters._
+import scala.collection.mutable
 import scala.util.control.NonFatal
 
-import org.apache.spark.sql.delta.{DeltaIllegalStateException, DeltaV2Mode}
+import org.apache.spark.sql.delta.{DeltaErrors, DeltaIllegalStateException, DeltaV2Mode}
+import org.apache.spark.sql.delta.catalog.{DeltaTableV2, DeltaV2TableMarker}
 import org.apache.spark.sql.delta.catalog.DeltaCatalogLike
-import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table
 import org.apache.spark.sql.delta.v2.transaction.{DeltaV2TableTransaction, DeltaV2TableTransactionSupport, DeltaV2TransactionAssertions}
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.MDC
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Changelog, ChangelogContext, Column, Identifier, NamespaceChange, StagedTable, Table, TableCatalog, TableCatalogCapability, TableChange}
@@ -63,7 +64,9 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  * Thread safety: the lifecycle methods (`commit`, `abort`, `close`) are not thread-safe. Spark
  * calls them from the thread that executes the write, including nested query executions that
  * share the transaction and may abort it again. Table loads through the transaction catalog may
- * run concurrently, so the catalog pins tables in a concurrent map and loads each one once.
+ * run concurrently, so one lock guards both pinning maps. Delta's composite ID is the
+ * source of truth for deduplication. Once an identifier resolves to a composite ID, subsequent
+ * lookups reuse it. Concurrent misses may load independently before one pin is published.
  */
 private[catalog] class DeltaV2SparkTransaction(
     delegate: DeltaCatalogLike,
@@ -150,9 +153,11 @@ object DeltaV2SparkTransaction extends DeltaLogging {
  * A transaction-scoped catalog. This is the Delta implementation of a core pattern of the v2
  * transaction machinery. The main idea is to create a dedicated catalog instance for each Spark
  * transaction, tied to the lifecycle of that transaction. It is implemented as a decorator of the
- * actual catalog. It forwards every call to the delegate, and pins every table that a
- * current-version `loadTable` returns. The transaction sees the same table instance, and thus the
- * same snapshot, for every later load of that identifier.
+ * actual catalog. It forwards calls to the delegate and pins current-version Delta tables by
+ * composite identity (metadata ID and qualified path). Compatible references to the same identity
+ * share one table instance and snapshot. Mixing named and path accesses, or different catalog
+ * registrations of one identity, is rejected to preserve catalog context. Non-Delta tables pass
+ * through unpinned.
  *
  * It extends [[DeltaCatalogLike]] (the shared Delta catalog contract) rather than the concrete
  * catalog, so it inherits none of that catalog's instance state. The contract bundles the full
@@ -180,10 +185,89 @@ private[catalog] class DeltaV2SparkTransactionCatalog(delegate: DeltaCatalogLike
   override def setDelegateCatalog(sessionCatalog: CatalogPlugin): Unit =
     delegate.setDelegateCatalog(sessionCatalog)
 
-  // Tables pinned during this transaction. A table is pinned the first time it is touched
-  // during analysis. Non-Delta tables (e.g. parquet) list their files at planning unpinned
-  // as in DSv1.
-  private val pinnedTables = new ConcurrentHashMap[Identifier, Table]()
+  private case class CompositeTableId(tableId: String, tablePath: Path)
+
+  private case class PinnedTable(
+      table: Table
+  )
+
+  // One lock protects both maps. Catalog I/O and table lifecycle operations stay outside it.
+  private class PinningState {
+    private val tableKeys = mutable.HashMap.empty[Identifier, CompositeTableId]
+    private val pinnedTables = mutable.HashMap.empty[CompositeTableId, PinnedTable]
+
+    def lookup(ident: Identifier): Option[Table] = synchronized {
+      tableKeys.get(ident).map { key =>
+        val pinned = pinnedTables(key)
+        validateAccess(key, pinned, ident, loaded = None)
+        pinned.table
+      }
+    }
+
+    def pin(
+        ident: Identifier,
+        resolvedKey: CompositeTableId,
+        loaded: Table): Table = synchronized {
+      // Another load may have pinned this identifier while catalog I/O was running.
+      // The first resolution of an identifier wins even if analysis settings later change.
+      // A discarded candidate is never returned for scan or write planning, so it has no reads
+      // or staged actions. Table-transaction starts with empty state during loading,
+      // composite-ID access opens no optimistic transaction, and close is a no-op. Discarding
+      // the candidate needs no cleanup.
+      val key = tableKeys.getOrElse(ident, resolvedKey)
+      val pinned = pinnedTables.getOrElse(
+        key, PinnedTable(
+          loaded
+        ))
+
+      // Reject incompatible access before publishing either mapping.
+      validateAccess(key, pinned, ident, Some(loaded))
+      pinnedTables.getOrElseUpdate(key, pinned)
+      tableKeys.getOrElseUpdate(ident, key)
+      pinned.table
+    }
+
+    private def validateAccess(
+        key: CompositeTableId,
+        pinned: PinnedTable,
+        ident: Identifier,
+        loaded: Option[Table]): Unit = {
+      loaded.foreach { candidate =>
+        (pinned.table, candidate) match {
+          case (previous: DeltaV2TableMarker, current: DeltaV2TableMarker) =>
+            val previousCatalog = Option(previous.getCatalogTable().orElse(null))
+            val currentCatalog = Option(current.getCatalogTable().orElse(null))
+            (previousCatalog, currentCatalog) match {
+              // A shared instance must not substitute another registration's catalog metadata.
+              // Compare resolved registrations so case variants of one name still share a pin.
+              case (Some(first), Some(second)) if first.identifier != second.identifier =>
+                throw DeltaErrors.deltaV2TransactionMixedCatalogRegistrations(
+                  first.identifier.quotedString, second.identifier.quotedString)
+              case _ if previousCatalog.isDefined != currentCatalog.isDefined =>
+                throw DeltaErrors.deltaV2TransactionMixedTableAccess(key.tablePath)
+              case _ =>
+            }
+          case _ =>
+        }
+      }
+
+    }
+
+    def tables: Seq[Table] = synchronized {
+      pinnedTables.valuesIterator.map(_.table).toVector
+    }
+
+    def tablesByIdentity: Map[CompositeTableId, Table] = synchronized {
+      pinnedTables.iterator.map { case (key, pinned) => key -> pinned.table }.toMap
+    }
+
+    def tablesByIdentifier: Map[Identifier, Table] = synchronized {
+      tableKeys.iterator.map { case (ident, key) => ident -> pinnedTables(key).table }.toMap
+    }
+  }
+
+  // Entries live for this statement. Non-Delta reads remain unpinned, as in DSv1.
+  private val pinningState = new PinningState
 
   /**
    * Finds the table transaction by inspecting the pinned tables.
@@ -194,7 +278,7 @@ private[catalog] class DeltaV2SparkTransactionCatalog(delegate: DeltaCatalogLike
 
 
   private def writeTarget: Option[DeltaV2TableTransactionSupport] = {
-    val targets = pinnedTables.values.asScala.toSeq.collect {
+    val targets = pinningState.tables.collect {
       case table: DeltaV2TableTransactionSupport if table.activeTransaction().isDefined => table
     }
     DeltaV2TransactionAssertions.assertAndThrow(
@@ -207,12 +291,12 @@ private[catalog] class DeltaV2SparkTransactionCatalog(delegate: DeltaCatalogLike
 
   /** `identifier -> table class` of every pinned table. Only used for diagnostics. */
   private[catalog] def pinnedTableClasses: Seq[String] =
-    pinnedTables.asScala.toSeq.map { case (ident, table) =>
+    pinningState.tablesByIdentifier.toSeq.map { case (ident, table) =>
       s"$ident -> ${table.getClass.getSimpleName}"
     }
 
   /** Whether the table transaction of a pinned table started. */
-  private[catalog] def tableTransactionStarted: Boolean = pinnedTables.values.asScala.exists {
+  private[catalog] def tableTransactionStarted: Boolean = pinningState.tables.exists {
     case table: DeltaV2TableTransactionSupport => table.tableTransactionStarted
     case _ => false
   }
@@ -225,9 +309,9 @@ private[catalog] class DeltaV2SparkTransactionCatalog(delegate: DeltaCatalogLike
   private[catalog] def abortTables(): Unit = {
     // Commit checks this too, but a statement that fails before commit only reaches abort.
     // Abort must still discard the state of every table, so a violation is only recorded.
-    val writeTargets = pinnedTables.asScala.toSeq.collect {
-      case (ident, table: DeltaV2TableTransactionSupport) if table.activeTransaction().isDefined =>
-        ident.toString
+    val writeTargets = pinningState.tablesByIdentity.toSeq.collect {
+      case (compositeId, table: DeltaV2TableTransactionSupport)
+          if table.activeTransaction().isDefined => compositeId.toString
     }
     DeltaV2TransactionAssertions.assert(
       writeTargets.size <= 1,
@@ -235,7 +319,7 @@ private[catalog] class DeltaV2SparkTransactionCatalog(delegate: DeltaCatalogLike
       s"Aborting with ${writeTargets.size} table transactions. Expected at most one.")(
       Map("phase" -> "abort", "writeTargets" -> writeTargets))
 
-    pinnedTables.values.asScala.foreach {
+    pinningState.tables.foreach {
       case table: DeltaV2TableTransactionSupport => table.abortTransaction()
       case _ =>
     }
@@ -246,17 +330,19 @@ private[catalog] class DeltaV2SparkTransactionCatalog(delegate: DeltaCatalogLike
    * Note, there can be only a single table with transactional context. We are defensively
    * calling close in all pinned tables.
    */
-  private[catalog] def closeTables(): Unit = pinnedTables.values.asScala.foreach {
+  private[catalog] def closeTables(): Unit = pinningState.tables.foreach {
     case table: DeltaV2TableTransactionSupport => table.closeTransaction()
     case _ =>
   }
 
-  /** Test accessor: returns the pinned tables by identifier. */
+  /** Test accessor: joins identifier aliases to their canonical pinned tables. */
   private[delta] def pinnedTablesForTesting: scala.collection.Map[Identifier, Table] =
-    pinnedTables.asScala
+    pinningState.tablesByIdentifier
 
-  // Pin table on first access. Always return the same instance of table for the same
-  // identifier.
+  // Each identifier caches its first resolved composite ID. Compatible aliases of the same Delta
+  // identity share one pinned snapshot and scan-tracking state. Mixed name/path references and
+  // different catalog registrations of one identity are rejected to preserve catalog context.
+  // Entries live until the statement finishes; lifecycle methods do not race with table loads.
   //
   // The other overloads are not overridden: their `TableCatalog` defaults route current-version
   // reads and writes here, and time travel to `loadTable(ident, version | timestamp)`.
@@ -266,8 +352,22 @@ private[catalog] class DeltaV2SparkTransactionCatalog(delegate: DeltaCatalogLike
   // - time travel (fixed to the requested version, neither checked by `requireTransactional`
   //   nor tracked).
   // - `loadChangelog` (CDF reads are not tracked).
-  override def loadTable(ident: Identifier): Table =
-    pinnedTables.computeIfAbsent(ident, id => requireTransactional(id, delegate.loadTable(id)))
+  override def loadTable(ident: Identifier): Table = pinningState.lookup(ident).getOrElse {
+    // Catalog I/O and composite-ID access must not hold the pinning-state lock.
+    val loaded = delegate.loadTable(ident)
+    loaded match {
+      // The delegate resolves path-suffix time travel inside this ordinary loadTable overload.
+      // Historical reads keep their requested snapshot and do not join the transaction.
+      case table: DeltaV2Table if table.isTimeTravel => table
+      case delta: DeltaV2TableMarker =>
+        requireTransactional(ident, delta)
+        // Reading the Kernel composite ID does not open an OptimisticTransaction.
+        val (tableId, tablePath) = delta.compositeId
+        pinningState.pin(ident, CompositeTableId(tableId, tablePath), delta)
+      // Non-Delta reads (e.g. parquet) can participate without pinning or scan tracking.
+      case table => requireTransactional(ident, table)
+    }
+  }
   // A V1 Delta table cannot join the transaction. Fail instead of silently
   // falling back. Non-Delta tables pass through: as in DSv1. Their reads are neither pinned
   // nor tracked.

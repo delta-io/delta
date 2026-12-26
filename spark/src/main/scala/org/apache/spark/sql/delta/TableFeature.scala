@@ -18,9 +18,11 @@ package org.apache.spark.sql.delta
 
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.spark.sql.delta.RowId.RowTrackingMetadataDomain
 import org.apache.spark.sql.delta.actions._
-import org.apache.spark.sql.delta.amt.{AMTDowngrade, AMTUtils}
+import org.apache.spark.sql.delta.amt.{AMTDowngrade, AMTFileMetadata, AMTUtils}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.backfill.RowTrackingBackfillCommand
@@ -35,6 +37,7 @@ import org.apache.spark.internal.config.ConfigEntry
 import org.apache.spark.sql.{Dataset, SparkSession}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.TimestampNTZType
 
 /* --------------------------------------- *
@@ -425,6 +428,19 @@ object TableFeature {
         TestFeatureWithDependency,
         TestFeatureWithTransitiveDependency,
         TestWriterFeatureWithTransitiveDependency)
+    }
+    val rowCommitTimestampsEnabled =
+      try {
+        SparkSession
+          .getActiveSession
+          .map(_.conf.get(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED))
+          .getOrElse(false)
+      } catch {
+        case NonFatal(_) => false
+      }
+    // Timestamp assignment and preservation must land before production enablement.
+    if (isTesting && rowCommitTimestampsEnabled) {
+      features += RowCommitTimestampsTableFeature
     }
     // Both AMT features are always registered, so every client can read and write their tables;
     // their SQL confs only gate creating them (see `AdaptiveMetadataTableFeatureBase`).
@@ -966,8 +982,8 @@ sealed abstract class AdaptiveMetadataTableFeatureBase(name: String)
   //  - domainMetadata: listed explicitly even though rowTracking already requires it.
   //  - deletionVectors: deletes are expressed as DVs rather than file rewrites.
   //  - columnMapping: Iceberg v4 manifests reference columns by field ID, so column mapping
-  //    must be present. Note that presence alone is not enough; `id` mode is enforced separately
-  //    in [[OptimisticTransaction.scala]].
+  //    must be present. Note that presence alone is not enough: [[OptimisticTransaction.scala]]
+  //    checks the mode, `id` for a new table and `id` or `name` after an upgrade.
   override def requiredFeatures: Set[TableFeature] = Set(
     CatalogManagedTableFeature,
     RowTrackingFeature,
@@ -975,8 +991,17 @@ sealed abstract class AdaptiveMetadataTableFeatureBase(name: String)
     DeletionVectorsTableFeature,
     ColumnMappingTableFeature)
 
-  // AMT stores its checkpoint in the checkpoint action, so none of these may be on the table.
-  def incompatibleFeatures: Set[TableFeature] = Set(V2CheckpointTableFeature)
+  // AMT stores its checkpoint in the checkpoint action, so defaults never add these features.
+  def featuresNotAddedByDefault: Set[TableFeature] = Set(V2CheckpointTableFeature)
+
+  // The features a commit may not add. With `AMT_ALLOW_V2_CHECKPOINT` on, a user may add
+  // v2Checkpoint: it stays unused, because the table writes only AMT checkpoints.
+  def incompatibleFeatures: Set[TableFeature] =
+    if (SQLConf.get.getConf(DeltaSQLConf.AMT_ALLOW_V2_CHECKPOINT)) {
+      Set.empty
+    } else {
+      featuresNotAddedByDefault
+    }
 
   override def preDowngradeCommand(table: DeltaTableV2): PreDowngradeTableFeatureCommand =
     AdaptiveMetadataPreDowngradeCommand(table, this)
@@ -1012,6 +1037,10 @@ object AdaptiveMetadataTableFeature
   // Setting the AMT property to true on an existing table upgrades it to AMT.
   override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
 
+  override def actionsToIncludeAtDowngradeCommit(snapshot: Snapshot): Seq[Action] =
+    snapshot.domainMetadata.filter(_.domain == AMTFileMetadata.domainName)
+      .map(_.copy(removed = true))
+
   override def metadataRequiresFeatureToBeEnabled(
       protocol: Protocol,
       metadata: Metadata,
@@ -1041,6 +1070,22 @@ object AdaptiveMetadataTableFeatureBase {
 
   /** Whether `protocol` supports either AMT table feature. */
   def isSupportedBy(protocol: Protocol): Boolean = supportedBy(protocol).isDefined
+}
+
+// Removal needs its own downgrade behavior and is deferred with timestamp processing.
+object RowCommitTimestampsTableFeature
+  extends WriterFeature(name = "rowCommitTimestamp")
+  with FeatureAutomaticallyEnabledByMetadata {
+  override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
+
+  override def metadataRequiresFeatureToBeEnabled(
+      protocol: Protocol,
+      metadata: Metadata,
+      spark: SparkSession): Boolean =
+    DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(metadata)
+
+  override def requiredFeatures: Set[TableFeature] =
+    Set(RowTrackingFeature, InCommitTimestampTableFeature)
 }
 
 object RowTrackingFeature extends WriterFeature(name = "rowTracking")

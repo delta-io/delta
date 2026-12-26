@@ -22,10 +22,11 @@ import java.util.UUID
 
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions, UsageRecord}
 import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CommitStats, DeltaConfigs, DeltaIllegalStateException, DeltaLog, DeltaOperations, DeltaTestUtils, Snapshot, TableFeature, VersionChecksum}
-import org.apache.spark.sql.delta.actions.{Action, Checkpoint, DomainMetadata, SetTransaction, SidecarFile, SidecarType, SingleAction}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, Checkpoint, DomainMetadata, SetTransaction, SidecarFile, SidecarType, SingleAction}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.Row
 
 /**
@@ -49,7 +50,8 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
 
 
   // Only `adaptiveMetadata-dev` tables write non-content sidecars (see
-  // AMTWriteHelper.writeNonContentSidecarsIfNeeded), so the tables of this suite have that feature.
+  // AMTNonContentSidecarWriter.writeSidecarsIfNeeded), so the tables of this suite have that
+  // feature.
   override protected def amtTableFeature: TableFeature = AdaptiveMetadataTableFeature
 
   /** Runs `body` on a fresh AMT table (one data file, no checkpoint yet). */
@@ -234,7 +236,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     val provider = amtProvider(snapshot).getOrElse(fail("expected an AMT checkpoint provider"))
     val real = new BaseAMTCheckpointActionsProvider(spark, deltaLog, provider)
     val edited = new BaseAMTActionsProvider {
-      override def load(): BaseAMTActionsResult = edit(real.load())
+      override def loadWithoutLiveRootDataRows(): BaseAMTActionsResult =
+        edit(real.loadWithoutLiveRootDataRows())
+      override def readLiveRootDataRows(): AMTRows = real.readLiveRootDataRows()
     }
     val oldVersion = provider.checkpointAction.contentRoot.version
     new IncrementalAMTWriter(spark, deltaLog).writeIncremental(
@@ -253,8 +257,12 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   private val smallThreshold = 3
   private val smallMaxPerSidecar = 2
 
-  /** Both thresholds at 3 and the per-sidecar cap at 2. */
+  /**
+   * Both thresholds at 3 and the per-sidecar cap at 2, with sidecar writes on (the tests that
+   * turn them off do so inside [[withSmallSidecarTable]]).
+   */
   private val smallSidecarConfs: Seq[(String, String)] = Seq(
+    DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key -> "true",
     DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD.key -> smallThreshold.toString,
     DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_DOMAIN_METADATA_THRESHOLD.key -> smallThreshold.toString,
     DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_MAX_ENTRIES_PER_SIDECAR.key -> smallMaxPerSidecar.toString)
@@ -309,6 +317,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       val file = new File(sidecarDir, sidecar.path)
       assert(file.isFile, s"missing sidecar ${sidecar.path}")
       assert(file.length() == sidecar.sizeInBytes)
+      // The file holds exactly one top-level column, the one named by the sidecar type.
+      assert(spark.read.parquet(file.getAbsolutePath).schema.fieldNames.toSeq ==
+        Seq(AMTNonContentSidecars.singleActionColumnName(sidecarType)), sidecar.path)
     }
     // Each sidecar is read on its own, so the keys come back in reference order.
     val keys = sidecars.flatMap { sidecar =>
@@ -336,6 +347,11 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
    */
   private val rowTrackingDomain = "delta.rowTracking"
 
+  // CREATE and the first INSERT populate these system domains on dev AMT tables.
+  private val defaultAlwaysInlineDomains = Set(rowTrackingDomain, AMTFileMetadata.domainName)
+  private val userDomainsAtSmallThreshold =
+    (1 to (smallThreshold - defaultAlwaysInlineDomains.size)).map(userDomain(_))
+
   /** The always-inline domains of `snapshot`. */
   private def alwaysInlineDomains(snapshot: Snapshot): Set[String] =
     snapshot.domainMetadata.map(_.domain).filter(AMTNonContentSidecars.isAlwaysInlineDomain).toSet
@@ -344,18 +360,18 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     "a kind exactly at its threshold stays inline",
     "amt_sidecar_at_threshold",
     sqlConfs = smallSidecarConfs)(
-    // The insert writes the row tracking domain, which counts towards the domain metadata
-    // threshold, so the user domains fill the threshold minus one.
+    // The insert adds the row tracking domain alongside the AMT domain; both count towards
+    // the domain metadata threshold.
     setup = name => sql(s"INSERT INTO $name VALUES (1)"),
     inlineCheckpointTriggerActionsOrSQL = Some { _ =>
-      Left(((1 to smallThreshold).map(txn(_)) ++ (1 until smallThreshold).map(userDomain(_)),
+      Left(((1 to smallThreshold).map(txn(_)) ++ userDomainsAtSmallThreshold,
         DeltaOperations.ManualUpdate))
     }) { context =>
     val cp = context.checkpoint
-    assert(alwaysInlineDomains(context.postCheckpointSnapshot) == Set(rowTrackingDomain))
+    assert(alwaysInlineDomains(context.postCheckpointSnapshot) == defaultAlwaysInlineDomains)
     assert(cp.sidecars.isEmpty)
     assert(cp.txns.toSet == (1 to smallThreshold).map(txn(_)).toSet)
-    assert(userDomains(cp.domainMetadata) == (1 until smallThreshold).map(userDomain(_)).toSet)
+    assert(userDomains(cp.domainMetadata) == userDomainsAtSmallThreshold.toSet)
     assert(cp.domainMetadata.size == smallThreshold)
   }
 
@@ -674,23 +690,22 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   test("removing domains down to the threshold moves the kind back inline") {
     withSmallSidecarTable("amt_sidecar_shrink") {
       val name = "amt_sidecar_shrink"
-      commit(name, txns = Nil, domains = (1 to 4).map(userDomain(_)))
+      commit(name, txns = Nil, domains = (1 to 3).map(userDomain(_)))
       assert(dmSidecars(checkpoint(name, incremental = false)).nonEmpty)
-      // The insert of withTestTable wrote the row tracking domain, which counts towards the
-      // threshold: 3 user domains plus it are still above the threshold of 3.
-      assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
-      commit(name, txns = Nil, domains = Seq(userDomain(4, removed = true)))
-      val stillSpilled = checkpoint(name, incremental = true)
-      assertSidecarLayout(name, dmSidecars(stillSpilled), SidecarType.Type.DomainMetadata, 3)
-      assert(stillSpilled.domainMetadata.map(_.domain).toSet == Set(rowTrackingDomain))
-      // 2 user domains plus the row tracking domain are at the threshold.
+      // 2 user domains plus both system domains are above the threshold of 3.
+      assert(alwaysInlineDomains(freshSnapshot(name)) == defaultAlwaysInlineDomains)
       commit(name, txns = Nil, domains = Seq(userDomain(3, removed = true)))
+      val stillSpilled = checkpoint(name, incremental = true)
+      assertSidecarLayout(name, dmSidecars(stillSpilled), SidecarType.Type.DomainMetadata, 2)
+      assert(stillSpilled.domainMetadata.map(_.domain).toSet == defaultAlwaysInlineDomains)
+      // 1 user domain plus both system domains are at the threshold.
+      commit(name, txns = Nil, domains = Seq(userDomain(2, removed = true)))
       val shrunk = checkpoint(name, incremental = true)
       assert(shrunk.sidecars.isEmpty)
-      assert(userDomains(shrunk.domainMetadata) == (1 to 2).map(userDomain(_)).toSet)
+      assert(userDomains(shrunk.domainMetadata) == userDomainsAtSmallThreshold.toSet)
       assert(shrunk.domainMetadata.size == smallThreshold)
       assert(userDomains(reconstructed(freshSnapshot(name))._2) ==
-        (1 to 2).map(userDomain(_)).toSet)
+        userDomainsAtSmallThreshold.toSet)
     }
   }
 
@@ -898,8 +913,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   test("write metrics report the sidecars written and reused per kind") {
     withSmallSidecarTable("amt_sidecar_metrics_written_reused") {
       val name = "amt_sidecar_metrics_written_reused"
-      // 5 txns -> sidecars of 2, 2 and 1; 4 user domains plus the always-inline row tracking
-      // domain are above the threshold, so the 4 user domains -> sidecars of 2 and 2.
+      // 5 txns -> sidecars of 2, 2 and 1; 4 user domains -> sidecars of 2 and 2.
       commit(name, (1 to 5).map(txn(_)), (1 to 4).map(userDomain(_)))
       val (full, fullMetrics) = checkpointWithMetrics(name, incremental = false)
       assertSidecarMetrics(name, full, fullMetrics,
@@ -931,11 +945,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   test("write metrics report no sidecars when every entry stays inline") {
     withSmallSidecarTable("amt_sidecar_metrics_inline") {
       val name = "amt_sidecar_metrics_inline"
-      // The insert of withTestTable wrote the row tracking domain, which counts towards the
-      // domain metadata threshold, so the user domains fill the threshold minus one. Both kinds
-      // are then exactly at the threshold of 3 and stay inline.
-      assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
-      commit(name, (1 to smallThreshold).map(txn(_)), (1 until smallThreshold).map(userDomain(_)))
+      // 1 user domain plus both system domains fills the threshold of 3.
+      assert(alwaysInlineDomains(freshSnapshot(name)) == defaultAlwaysInlineDomains)
+      commit(name, (1 to smallThreshold).map(txn(_)), userDomainsAtSmallThreshold)
       Seq(false, true).foreach { incremental =>
         val (cp, metrics) = checkpointWithMetrics(name, incremental)
         assert(cp.sidecars.isEmpty, s"incremental = $incremental")
@@ -945,10 +957,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
         assert(cp.domainMetadata.size == smallThreshold)
       }
 
-      // Above the threshold (5 txns; 4 user domains plus the row tracking domain) but with the
+      // Above the threshold (5 txns; 4 user domains plus both system domains) but with the
       // write switch off, everything also stays inline.
-      commit(name, (4 to 5).map(txn(_)),
-        (smallThreshold to smallThreshold + 1).map(userDomain(_)))
+      commit(name, (4 to 5).map(txn(_)), (2 to 4).map(userDomain(_)))
       withSQLConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key -> "false") {
         Seq(false, true).foreach { incremental =>
           val (cp, metrics) = checkpointWithMetrics(name, incremental)
@@ -957,7 +968,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
             txnWritten = 0, txnReused = 0, dmWritten = 0, dmReused = 0)
           assert(metrics.numSetTransactions == 5L)
           assert(userDomains(cp.domainMetadata) == (1 to 4).map(userDomain(_)).toSet)
-          assert(cp.domainMetadata.size == 5)
+          assert(cp.domainMetadata.size == 4 + defaultAlwaysInlineDomains.size)
         }
       }
     }
@@ -1048,24 +1059,23 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
   test("write metrics report the inline entries and the sidecars referenced per kind") {
     withSmallSidecarTable("amt_sidecar_metrics_counts") {
       val name = "amt_sidecar_metrics_counts"
-      // The insert of withTestTable wrote the row tracking domain, the only always-inline domain.
-      assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
-      // 3 txns, and 2 user domains plus the row tracking domain: both kinds are exactly at the
+      assert(alwaysInlineDomains(freshSnapshot(name)) == defaultAlwaysInlineDomains)
+      // 3 txns, and 1 user domain plus both system domains: both kinds are exactly at the
       // threshold of 3 and stay inline.
-      commit(name, (1 to 3).map(txn(_)), (1 to 2).map(userDomain(_)))
+      commit(name, (1 to 3).map(txn(_)), userDomainsAtSmallThreshold)
       Seq(false, true).foreach { incremental =>
         val (cp, metrics) = checkpointWithMetrics(name, incremental)
         assertInlineAndSidecarCounts(cp, metrics, inlineTxns = 3, txnSidecarCount = 0,
-          alwaysInlineDms = 1, inlineOtherDms = 2, dmSidecarCount = 0)
+          alwaysInlineDms = defaultAlwaysInlineDomains.size,
+          inlineOtherDms = userDomainsAtSmallThreshold.size, dmSidecarCount = 0)
       }
 
-      // 5 txns -> txn sidecars of 2, 2 and 1; 4 user domains plus the row tracking domain are
-      // above the threshold, so the 4 user domains -> sidecars of 2 and 2, and the row tracking
-      // domain stays inline.
-      commit(name, (4 to 5).map(txn(_)), (3 to 4).map(userDomain(_)))
+      // 5 txns -> sidecars of 2, 2 and 1; 4 user domains -> sidecars of 2 and 2.
+      // Both system domains stay inline.
+      commit(name, (4 to 5).map(txn(_)), (2 to 4).map(userDomain(_)))
       val (full, fullMetrics) = checkpointWithMetrics(name, incremental = false)
       assertInlineAndSidecarCounts(full, fullMetrics, inlineTxns = 0, txnSidecarCount = 3,
-        alwaysInlineDms = 1, inlineOtherDms = 0, dmSidecarCount = 2)
+        alwaysInlineDms = defaultAlwaysInlineDomains.size, inlineOtherDms = 0, dmSidecarCount = 2)
 
       // Only data changes: the incremental write reuses the sidecars of both kinds, which count
       // as referenced too.
@@ -1075,14 +1085,15 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       assert(reusedMetrics.numTxnSidecarsReused == 3)
       assert(reusedMetrics.numDomainMetadataSidecarsReused == 2)
       assertInlineAndSidecarCounts(reused, reusedMetrics, inlineTxns = 0, txnSidecarCount = 3,
-        alwaysInlineDms = 1, inlineOtherDms = 0, dmSidecarCount = 2)
+        alwaysInlineDms = defaultAlwaysInlineDomains.size, inlineOtherDms = 0, dmSidecarCount = 2)
 
       // With the write switch off, every entry stays inline.
       withSQLConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED.key -> "false") {
         Seq(false, true).foreach { incremental =>
           val (cp, metrics) = checkpointWithMetrics(name, incremental)
           assertInlineAndSidecarCounts(cp, metrics, inlineTxns = 5, txnSidecarCount = 0,
-            alwaysInlineDms = 1, inlineOtherDms = 4, dmSidecarCount = 0)
+            alwaysInlineDms = defaultAlwaysInlineDomains.size,
+            inlineOtherDms = 4, dmSidecarCount = 0)
         }
       }
     }
@@ -1095,10 +1106,9 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
     val defaultThreshold = 100
     withTestTable("amt_sidecar_default_threshold") {
       val name = "amt_sidecar_default_threshold"
-      // The insert of withTestTable wrote the row tracking domain, which counts towards the
-      // domain metadata threshold, so 99 user domains bring the table to 100 domains.
-      assert(alwaysInlineDomains(freshSnapshot(name)) == Set(rowTrackingDomain))
-      val numUserDomainsAtThreshold = defaultThreshold - 1
+      // Both system domains count towards the domain metadata threshold.
+      assert(alwaysInlineDomains(freshSnapshot(name)) == defaultAlwaysInlineDomains)
+      val numUserDomainsAtThreshold = defaultThreshold - defaultAlwaysInlineDomains.size
       commit(name, (1 to defaultThreshold).map(txn(_)),
         (1 to numUserDomainsAtThreshold).map(userDomain(_)))
       val atThreshold = checkpoint(name, incremental = false)
@@ -1111,11 +1121,56 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       Seq(true, false).foreach { incremental =>
         val above = checkpoint(name, incremental)
         assert(above.txns.isEmpty, s"incremental = $incremental")
-        assert(above.domainMetadata.map(_.domain).toSet == Set(rowTrackingDomain))
+        assert(above.domainMetadata.map(_.domain).toSet == defaultAlwaysInlineDomains)
         assertSidecarLayout(name, txnSidecars(above), SidecarType.Type.Txn,
           expectedEntries = defaultThreshold + 1, maxPerSidecar = 50000)
         assertSidecarLayout(name, dmSidecars(above), SidecarType.Type.DomainMetadata,
           expectedEntries = numUserDomainsAtThreshold + 1, maxPerSidecar = 50000)
+      }
+    }
+  }
+
+  test("the writer keeps everything inline for the preview AMT feature, writes no sidecar " +
+      "and rejects reuse") {
+    withConf(smallSidecarConfs: _*) {
+      val name = "amt_sidecar_writer_preview_feature"
+      withTable(name) {
+        createAMTTable(name, checkpointInterval = Int.MaxValue,
+          amtFeature = AdaptiveMetadataPreviewTableFeature)
+        sql(s"INSERT INTO $name VALUES (1)")
+        val deltaLog = deltaLogForName(name)
+        val protocol = deltaLog.update().protocol
+        assert(protocol.isFeatureSupported(AdaptiveMetadataPreviewTableFeature))
+        assert(spark.sessionState.conf.getConf(DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_ENABLED))
+        // Both kinds are above their thresholds of 3, so an adaptiveMetadata-dev table would spill
+        // them.
+        val txns = (1 to 5).map(txn(_))
+        val domains = (1 to 4).map(userDomain(_))
+        def write(reusePlan: AMTNonContentSidecarReusePlan): AMTNonContentWriteResult =
+          AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
+            spark = spark,
+            deltaLog = deltaLog,
+            protocol = protocol,
+            writeVersion = 1L,
+            txns = txns,
+            domainMetadata = domains,
+            reusePlan = reusePlan)
+        assert(write(AMTNonContentSidecarReusePlan.none) ==
+          AMTNonContentWriteResult.allInline(txns, domains))
+        // writesAnySidecar applies the same protocol gate as writeSidecarsIfNeeded.
+        assert(!AMTNonContentSidecarWriter.writesAnySidecar(
+          spark, protocol, txns, domains, AMTNonContentSidecarReusePlan.none))
+        // A reused kind is not read, so keeping everything inline would drop its entries.
+        val error = intercept[SparkException] {
+          write(AMTNonContentSidecarReusePlan(
+            reusedTxnSidecars = Some(Seq.empty), reusedDomainMetadataSidecars = None))
+        }
+        checkError(
+          exception = error,
+          condition = "INTERNAL_ERROR",
+          sqlState = "XX000",
+          parameters = Map("message" -> ("Non-content sidecars can be reused only on tables " +
+            "with the adaptiveMetadata-dev feature.")))
       }
     }
   }
@@ -1128,6 +1183,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
         AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
           spark = spark,
           deltaLog = deltaLog,
+          protocol = deltaLog.update().protocol,
           writeVersion = 1L,
           txns = (1 to numTxns).map(i => SetTransaction(f"app-$i%06d", 1L, None)),
           domainMetadata = Nil)
@@ -1157,6 +1213,7 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
         AMTNonContentSidecarWriter.writeSidecarsIfNeeded(
           spark = spark,
           deltaLog = deltaLog,
+          protocol = deltaLog.update().protocol,
           writeVersion = 1L,
           txns = Nil,
           domainMetadata = (1 to numAlwaysInline).map(alwaysInlineDomain) ++
@@ -1273,6 +1330,48 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
         }
       }
     }
+  }
+
+  // ---- Parallel read of the old non-content sidecars by incremental writes. ----
+
+  private def parallelRead(enabled: Boolean): (String, String) =
+    DeltaSQLConf.AMT_NON_CONTENT_SIDECAR_PARALLEL_READ_ENABLED.key -> enabled.toString
+
+  test("the parallel and the sequential old sidecar read give the same checkpoints") {
+    // The same commits and checkpoints on one table per mode; returns the layout of each
+    // incremental checkpoint and the state a fresh snapshot reads after it.
+    def run(
+        parallel: Boolean): Seq[(CheckpointLayout, (Set[SetTransaction], Set[DomainMetadata]))] = {
+      val name = s"amt_sidecar_parallel_read_same_$parallel"
+      var checkpoints = Seq.empty[(CheckpointLayout, (Set[SetTransaction], Set[DomainMetadata]))]
+      withConf(parallelRead(parallel)) {
+        withSmallSidecarTable(name) {
+          def checkpointAndState() = {
+            val cp = checkpoint(name, incremental = true)
+            (layoutOf(cp), reconstructed(freshSnapshot(name)))
+          }
+          commit(name, (1 to 5).map(txn(_)), (1 to 4).map(userDomain(_)))
+          checkpoint(name, incremental = false)
+          commit(name, Seq(txn(6)))
+          // Reads and rewrites the txn kind and reuses the domain metadata kind.
+          val txnRead = checkpointAndState()
+          commit(name, Nil, Seq(userDomain(5)))
+          // Reuses the txn kind and reads and rewrites the domain metadata kind.
+          val domainMetadataRead = checkpointAndState()
+          commit(name, Seq(txn(7)), Seq(userDomain(6)))
+          // Reads and rewrites both kinds.
+          val bothRead = checkpointAndState()
+          checkpoints = Seq(txnRead, domainMetadataRead, bothRead)
+        }
+      }
+      checkpoints
+    }
+    val parallel = run(parallel = true)
+    val sequential = run(parallel = false)
+    assert(parallel == sequential)
+    assert(parallel.map(_._2._1) == Seq(1 to 6, 1 to 6, 1 to 7).map(_.map(txn(_)).toSet))
+    assert(parallel.map { case (_, (_, dms)) => userDomains(dms) } ==
+      Seq(1 to 4, 1 to 5, 1 to 6).map(_.map(userDomain(_)).toSet))
   }
 
 
@@ -1401,6 +1500,38 @@ class AMTNonContentSidecarSuite extends AMTCheckpointTestBase {
       assert(loadTxns(deltaLog, withUntagged).toSet == (1 to 5).map(txn(_)).toSet)
       assert(AMTNonContentSidecarReader.readTxnSidecars(deltaLog, withUntagged.sidecars).toSet ==
         (1 to 5).map(txn(_)).toSet)
+    }
+  }
+
+  test("only the column of the sidecar type is read") {
+    withTestTable("amt_sidecar_foreign_columns") {
+      val name = "amt_sidecar_foreign_columns"
+      commit(name, txns = (1 to 3).map(txn(_)))
+      checkpoint(name, incremental = false)
+      val deltaLog = deltaLogForName(name)
+      val original = deltaLog.update()
+      // A txn sidecar from another writer whose rows also carry a populated add column.
+      val foreignAdd = AddFile(
+        path = "foreign.parquet",
+        partitionValues = Map.empty,
+        size = 1L,
+        modificationTime = 1L,
+        dataChange = true)
+      val foreign = writeSidecar(deltaLog, SidecarType.Type.Txn,
+        (1 to 3).map(i => SingleAction(txn = txn(i), add = foreignAdd)))()
+      val edited = withEditedCheckpoint(original) { cp =>
+        rebuilt(cp, txns = Nil, cp.domainMetadata, Seq(foreign))
+      }
+      assert(edited.setTransactions.toSet == (1 to 3).map(txn(_)).toSet)
+      assert(edited.allFiles.collect().map(_.path).toSet ==
+        original.allFiles.collect().map(_.path).toSet)
+      assert(!edited.allFiles.collect().exists(_.path.contains("foreign.parquet")))
+      val sidecarActions = AMTNonContentSidecarReader
+        .loadSidecarActions(deltaLog, amtProvider(edited).get.checkpointAction)
+        .getOrElse(fail("expected sidecar actions"))
+        .collect()
+      assert(sidecarActions.map(_.txn).toSet == (1 to 3).map(txn(_)).toSet)
+      assert(sidecarActions.forall(_.add == null), "the add column of the sidecar is not read")
     }
   }
 

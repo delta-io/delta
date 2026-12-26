@@ -25,7 +25,7 @@ import org.apache.spark.sql.delta.{
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.SchemaUtils
-import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaSQLConf}
+import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaSourceMetadataEvolutionSupport, DeltaSQLConf}
 import io.delta.sharing.client.{DeltaSharingClient, DeltaSharingRestClient, ParsedDeltaSharingTablePath}
 import io.delta.sharing.client.model.{DeltaTableMetadata, Table => DeltaSharingTable}
 import io.delta.sharing.client.util.{ConfUtils, JsonUtils}
@@ -134,25 +134,18 @@ private[sharing] class DeltaSharingDataSource
 
       // This is the analyzed schema for Delta streaming
       val readSchema = {
-        // Check if we would like to merge consecutive schema changes, this would allow customers
-        // to write queries based on their latest changes instead of an arbitrary schema in the
-        // past.
-        val shouldMergeConsecutiveSchemas = sqlContext.sparkSession.sessionState.conf.getConf(
-          DeltaSQLConf.DELTA_STREAMING_ENABLE_SCHEMA_TRACKING_MERGE_CONSECUTIVE_CHANGES
-        )
-
         // This method is invoked during the analysis phase and would determine the schema for the
         // streaming dataframe. We only need to merge consecutive schema changes here because the
         // process would create a new entry in the schema log such that when the schema log is
         // looked up again in the execution phase, we would use the correct schema.
         // Delta sharing delta log doesn't have a catalog table, so we pass None here.
-        DeltaDataSource
-          .getMetadataTrackingLogForDeltaSource(
+        DeltaSourceMetadataEvolutionSupport
+          .getMetadataTrackingLog(
             sqlContext.sparkSession,
             snapshotDescriptor,
-            catalogTableOpt = None,
             parameters,
-            mergeConsecutiveSchemaChanges = shouldMergeConsecutiveSchemas
+            commitsReader = Some(DeltaDataSource.deltaLogCommitReader(
+              snapshotDescriptor.deltaLog, None))
           )
           .flatMap(_.getCurrentTrackedMetadata.map(_.dataSchema))
           .getOrElse(snapshotDescriptor.schema)

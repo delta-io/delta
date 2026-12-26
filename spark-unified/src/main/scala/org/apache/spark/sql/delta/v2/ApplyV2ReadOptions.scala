@@ -16,14 +16,17 @@
 
 package org.apache.spark.sql.delta.v2
 
+import java.util.{Map => JMap}
+
+import org.apache.spark.sql.delta.DeltaOptions
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table
-import org.apache.spark.sql.delta.v2.read.MetadataEvolutionHandler
 import org.apache.spark.sql.delta.v2.read.cdc.CDCSchemaContext
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.delta.shims.StreamingRelationV2Shim
 
 /**
@@ -35,10 +38,15 @@ class ApplyV2ReadOptions extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperators {
     case s @ StreamingRelationV2Shim(_, _, table: DeltaV2Table, extraOptions, _, _, _, _)
-        if (CDCReader.isCDCRead(extraOptions) &&
-              !s.output.exists(a => CDCSchemaContext.isCDCColumn(a.name))) ||
-           MetadataEvolutionHandler.shouldPropagateSchemaTrackingToTable(
-             extraOptions, table.getOptions) =>
+        if {
+          val addCDCColumns = CDCReader.isCDCRead(extraOptions) &&
+            !s.output.exists(a => CDCSchemaContext.isCDCColumn(a.name))
+          lazy val propagateSchemaTracking =
+            ApplyV2ReadOptions.shouldPropagateSchemaTrackingToTable(extraOptions, table.getOptions)
+          logDebug(s"Delta V2 streaming table rebuild decision: addCDCColumns=$addCDCColumns, " +
+            s"propagateSchemaTracking=$propagateSchemaTracking")
+          addCDCColumns || propagateSchemaTracking
+        } =>
       val merged = new java.util.HashMap[String, String]()
       merged.putAll(table.getOptions)
       merged.putAll(extraOptions.asCaseSensitiveMap())
@@ -52,5 +60,27 @@ class ApplyV2ReadOptions extends Rule[LogicalPlan] {
         table = rebuilt,
         output = toAttributes(rebuilt.schema),
         v1Relation = None)
+  }
+}
+
+object ApplyV2ReadOptions {
+
+  /**
+   * Returns true when the read options carry a schema-tracking location but the table's own
+   * options do not -- i.e. the [[DeltaV2Table]] was built before the user-supplied
+   * `schemaTrackingLocation`/`schemaLocation` option was observed, so callers must rebuild the
+   * table with the option folded in for its schema to be driven by the tracking log.
+   */
+  def shouldPropagateSchemaTrackingToTable(
+      readOptions: CaseInsensitiveStringMap,
+      tableOptions: JMap[String, String]): Boolean = {
+    val tableOptionsCI = new CaseInsensitiveStringMap(tableOptions)
+    val inReadOptions =
+      readOptions.containsKey(DeltaOptions.SCHEMA_TRACKING_LOCATION) ||
+        readOptions.containsKey(DeltaOptions.SCHEMA_TRACKING_LOCATION_ALIAS)
+    val inTableOptions =
+      tableOptionsCI.containsKey(DeltaOptions.SCHEMA_TRACKING_LOCATION) ||
+        tableOptionsCI.containsKey(DeltaOptions.SCHEMA_TRACKING_LOCATION_ALIAS)
+    inReadOptions && !inTableOptions
   }
 }

@@ -27,6 +27,7 @@ import org.apache.spark.sql.delta.{
   DeletionVectorsTableFeature,
   DeltaAnalysisException,
   DeltaConfigs,
+  DeltaIllegalStateException,
   DeltaLog,
   DeltaOperations,
   DeltaTableFeatureException,
@@ -44,6 +45,7 @@ import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 
@@ -53,6 +55,11 @@ class AdaptiveMetadataTableFeatureSuite
   with DeltaSQLCommandTest
   with CatalogManagedTestBaseSuite
   with DeltaTableProvider {
+
+  // The tests below check the v2Checkpoint rules with `AMT_ALLOW_V2_CHECKPOINT` off; the test
+  // that turns it on says so.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(DeltaSQLConf.AMT_ALLOW_V2_CHECKPOINT.key, "false")
 
   // Register the in-memory commit coordinator so catalog-managed tables can be created locally.
   override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
@@ -221,6 +228,22 @@ class AdaptiveMetadataTableFeatureSuite
     }
   }
 
+  test("the table can have v2Checkpoint while AMT_ALLOW_V2_CHECKPOINT is on") {
+    withSQLConf(DeltaSQLConf.AMT_ALLOW_V2_CHECKPOINT.key -> "true") {
+      withTable("amt_v2_create", "amt_v2_alter") {
+        createAdaptiveMetadataTable(
+          "amt_v2_create", Map(DeltaConfigs.CHECKPOINT_POLICY.key -> "v2"))
+        assert(protocolOf("amt_v2_create").isFeatureSupported(V2CheckpointTableFeature))
+
+        createAdaptiveMetadataTable("amt_v2_alter")
+        assert(!protocolOf("amt_v2_alter").isFeatureSupported(V2CheckpointTableFeature))
+        sql(s"ALTER TABLE amt_v2_alter SET TBLPROPERTIES " +
+          s"('${DeltaConfigs.CHECKPOINT_POLICY.key}' = 'v2')")
+        assert(protocolOf("amt_v2_alter").isFeatureSupported(V2CheckpointTableFeature))
+      }
+    }
+  }
+
   /**
    * Creates a non-AMT table by name that has everything else REPLACE needs to add AMT: REPLACE
    * cannot make a table catalog-managed or change its column mapping mode, and AMT needs both.
@@ -315,14 +338,18 @@ class AdaptiveMetadataTableFeatureSuite
     }
   }
 
-  test("creating the table with non-id column mapping mode is rejected") {
-    withTable("amt_bad_mode") {
-      val ex = intercept[DeltaAnalysisException] {
-        createAdaptiveMetadataTable(
-          "amt_bad_mode", Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> "name"))
+  AdaptiveMetadataTableFeatureBase.features.foreach { amtFeature =>
+    test(s"creating the table with non-id column mapping mode is rejected: ${amtFeature.name}") {
+      withConf(DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true") {
+        withTable("amt_bad_mode") {
+          val ex = intercept[DeltaAnalysisException] {
+            createAdaptiveMetadataTable("amt_bad_mode",
+              Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> "name"), feature = amtFeature)
+          }
+          assert(ex.getErrorClass === "DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE",
+            s"Unexpected error: ${ex.getMessage}")
+        }
       }
-      assert(ex.getErrorClass === "DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE",
-        s"Unexpected error: ${ex.getMessage}")
     }
   }
 
@@ -547,6 +574,23 @@ class AdaptiveMetadataTableFeatureSuite
           },
           condition = "DELTA_ADAPTIVE_METADATA_NOT_ENABLED",
           parameters = Map("feature" -> AdaptiveMetadataTableFeature.name))
+      }
+    }
+  }
+
+  test("an initial commit with an AMT session default requires Metadata") {
+    withSQLConf(
+        defaultPropertyKey(AdaptiveMetadataTableFeature) -> FEATURE_PROP_SUPPORTED,
+        DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_COMMIT_VALIDATION_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val txn = DeltaLog.forTable(spark, dir.getCanonicalPath).startTransaction()
+        checkError(
+          intercept[DeltaIllegalStateException] {
+            txn.commit(Nil, DeltaOperations.ManualUpdate)
+          },
+          condition = "DELTA_METADATA_ABSENT",
+          parameters = Map.empty)
       }
     }
   }

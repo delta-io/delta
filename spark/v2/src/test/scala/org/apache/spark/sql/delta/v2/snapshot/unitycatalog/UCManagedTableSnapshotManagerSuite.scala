@@ -54,6 +54,49 @@ class UCManagedTableSnapshotManagerSuite
     new UCManagedTableSnapshotManager(client, tableInfo, kernelContext)
   }
 
+  // Delta Spark creates catalog-managed tables with vacuumProtocolCheck; the shared test table
+  // predates that, so this runs `testFx` on a copy whose protocol lists it, with UC ratifying the
+  // copy's staged commits.
+  private def withUCClientAndTestTableWithVacuumProtocolCheck(
+      testFx: (InMemoryUCClientWithMetrics, String, Long) => Unit): Unit = {
+    val tempDir = java.nio.file.Files.createTempDirectory("uc-test-table").toFile
+    try {
+      org.apache.commons.io.FileUtils.copyDirectory(
+        new java.io.File(getTestResourceFilePath("catalog-owned-preview")), tempDir)
+      val v0 = new java.io.File(tempDir, "_delta_log/00000000000000000000.json").toPath
+      val log = new String(java.nio.file.Files.readAllBytes(v0), "UTF-8")
+      val withVacuumProtocolCheck =
+        log.replace("\"catalogManaged\"", "\"catalogManaged\",\"vacuumProtocolCheck\"")
+      assert(withVacuumProtocolCheck != log)
+      java.nio.file.Files.write(v0, withVacuumProtocolCheck.getBytes("UTF-8"))
+
+      val ucClient = new InMemoryUCClientWithMetrics("ucMetastoreId")
+      val fs = org.apache.hadoop.fs.FileSystem.get(new org.apache.hadoop.conf.Configuration())
+      val stagedCommits =
+        new java.io.File(tempDir, "_delta_log/_staged_commits").listFiles().sortBy(_.getName)
+      stagedCommits.foreach { file =>
+        val status = fs.getFileStatus(new org.apache.hadoop.fs.Path(file.getCanonicalPath))
+        val version = file.getName.takeWhile(_ != '.').toLong
+        ucClient.commit(
+          testUcTableId,
+          tempDir.toURI,
+          new io.delta.storage.commit.TableIdentifier("cat", "sch", "tbl"),
+          java.util.Optional.of(new io.delta.storage.commit.Commit(
+            version, status, status.getModificationTime)),
+          java.util.Optional.empty(),
+          java.util.Optional.empty(),
+          java.util.Optional.empty(),
+          java.util.Optional.empty(),
+          java.util.Optional.empty(),
+          java.util.Collections.emptyList(),
+          java.util.Optional.empty())
+      }
+      testFx(ucClient, tempDir.getCanonicalPath, stagedCommits.length.toLong)
+    } finally {
+      org.apache.commons.io.FileUtils.deleteDirectory(tempDir)
+    }
+  }
+
   // ==================== Constructor ====================
 
   test("constructor rejects null arguments") {
@@ -86,7 +129,7 @@ class UCManagedTableSnapshotManagerSuite
   // ==================== loadLatestSnapshot ====================
 
   test("loadLatestSnapshot: returns snapshot at max ratified version") {
-    withUCClientAndTestTable { (ucClient, tablePath, maxRatifiedVersion) =>
+    withUCClientAndTestTableWithVacuumProtocolCheck { (ucClient, tablePath, maxRatifiedVersion) =>
       val manager = createManager(ucClient, tablePath)
 
       val snapshot = manager.loadLatestSnapshot()
@@ -117,7 +160,7 @@ class UCManagedTableSnapshotManagerSuite
   // ==================== loadSnapshotAt ====================
 
   test("loadSnapshotAt: valid versions including v0 succeed, invalid versions throw") {
-    withUCClientAndTestTable { (ucClient, tablePath, maxRatifiedVersion) =>
+    withUCClientAndTestTableWithVacuumProtocolCheck { (ucClient, tablePath, maxRatifiedVersion) =>
       val manager = createManager(ucClient, tablePath)
 
       assert(manager.loadSnapshotAt(0L).version == 0L)

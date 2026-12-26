@@ -22,7 +22,8 @@ import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 
-import org.apache.spark.sql.delta.{CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, DeltaTable, Snapshot}
+import com.databricks.spark.util.Log4jUsageLogger
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, CheckpointInstance, CheckpointProvider, Checkpoints, DeltaFileNotFoundException, DeltaLog, DeltaMinorCompactionTestUtils, DeltaOperations, DeltaTable, DeltaTableProvider, Snapshot}
 import org.apache.spark.sql.delta.DeltaTestUtils.countSparkJobs
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, ContentRoot, LastManifestCommit}
 import org.apache.spark.sql.delta.concurrency.{PhaseLockingTestMixin, TransactionExecutionTestMixin}
@@ -47,7 +48,8 @@ class AMTSnapshotDiscoverySuite
   extends AMTCheckpointTestBase
   with DeltaMinorCompactionTestUtils
   with PhaseLockingTestMixin
-  with TransactionExecutionTestMixin {
+  with TransactionExecutionTestMixin
+  with DeltaTableProvider {
 
   override protected def sparkConf: SparkConf = super.sparkConf
     .set(DeltaSQLConf.AMT_SNAPSHOT_DISCOVERY_ASYNC_COMMIT_INFO_READ_ENABLED.key, "true")
@@ -122,11 +124,15 @@ class AMTSnapshotDiscoverySuite
     }
   }
 
+  private def devLeafPackingConfs: Seq[(String, String)] =
+    leafPackingConfs :+ (DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true")
+
   test("[cold init] root prefetch handles cache metadata combinations") {
-    withSQLConf(leafPackingConfs: _*) {
+    withSQLConf(devLeafPackingConfs: _*) {
       val name = "amt_cold_root_prefetch_metadata"
       withTable(name) {
-        createAMTTable(name, checkpointInterval = Int.MaxValue)
+        createAMTTable(name, checkpointInterval = Int.MaxValue,
+          amtFeature = AdaptiveMetadataTableFeature)
         appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles)
         val deltaLog = deltaLogForName(name)
         commitCheckpoint(deltaLog, incremental = false)
@@ -662,12 +668,22 @@ class AMTSnapshotDiscoverySuite
 
       // Delete the hint; the cold read must resolve the same state, rebuilt from the CRC.
       deleteLastCheckpoint(name)
-      assertColdSnapshotStates(
-        tableName = name,
-        version = 3,
-        amtCheckpointVersion = Some(2),
-        trailingDeltas = Seq(3L),
-        lastManifestCommit = Some(lmcAtV3))
+      val reconcileLogs = collectUsageLogs(AMTUsageLogs.SNAPSHOT_DISCOVERY_RECONCILE) {
+        assertColdSnapshotStates(
+          tableName = name,
+          version = 3,
+          amtCheckpointVersion = Some(2),
+          trailingDeltas = Seq(3L),
+          lastManifestCommit = Some(lmcAtV3))
+      }
+      // Without a hint the listing starts with no checkpoint, so reconciliation reads the
+      // manifest commit to install the tree, which it logs even when a CRC holds the reference.
+      assert(reconcileLogs.size == 1)
+      val data = JsonUtils.fromJson[Map[String, Any]](reconcileLogs.head.blob)
+      assert(data("reconciliationResult") == "replaceNonAMTProvider")
+      assert(data("isChecksumAvailable") == writeChecksumEnabled)
+      assert(data("lastManifestCommitVersion") == lmcAtV3.version)
+      assert(data("lastManifestCommitContentRootVersion") == lmcAtV3.contentRootVersion)
     }
   }
 
@@ -2165,6 +2181,136 @@ class AMTSnapshotDiscoverySuite
           assert(data("contentRootVersion") == contentRoot.version)
           assert(data("contentRootSizeInBytes") == contentRoot.sizeInBytes)
           assert(data("numLeaves") == latestProvider.leaves.size.toLong)
+        }
+      }
+    }
+  }
+
+  /** A usage log's parsed blob and its tags. */
+  private case class LoggedEvent(data: Map[String, Any], tags: Map[String, String]) {
+    def tahoeId: Option[String] = tags.get("tahoeId").flatMap(Option(_))
+  }
+
+  /** Runs `f` and returns its `parentOpType` and reconcile usage logs. */
+  private def collectParentAndReconcileLogs(parentOpType: String)(
+      f: => Unit): (Seq[LoggedEvent], Seq[LoggedEvent]) = {
+    val records = Log4jUsageLogger.track(f).filter(_.metric == "tahoeEvent").toSeq
+    def events(opType: String): Seq[LoggedEvent] = filterUsageRecords(records, opType).map {
+      record => LoggedEvent(JsonUtils.fromJson[Map[String, Any]](record.blob), record.tags)
+    }
+    (events(parentOpType), events(AMTUsageLogs.SNAPSHOT_DISCOVERY_RECONCILE))
+  }
+
+  test("[reconcile log] a current provider emits a reconcile log only when it waits for " +
+      "CommitInfo") {
+    val name = "amt_discovery_reconcile_log_current"
+    withTable(name) {
+      createAMTTable(name, checkpointInterval = Int.MaxValue)
+      sql(s"INSERT INTO $name VALUES (1)")
+      val staleDeltaLog = deltaLogForName(name)
+      commitCheckpoint(staleDeltaLog, incremental = false)
+      val initialSnapshot = staleDeltaLog.update()
+      val initialProvider = amtProvider(initialSnapshot).get
+
+      var coldInitVersion = -1L
+      val coldInitLogs = collectParentAndReconcileLogs("deltaLog.getSnapshotAtInit") {
+        val (_, snapshot) = coldLoad(name)
+        assert(amtProvider(snapshot).map(_.version).contains(initialProvider.version))
+        coldInitVersion = snapshot.version
+      }
+
+      // Advance through the fresh handle without creating another checkpoint.
+      sql(s"INSERT INTO $name VALUES (2)")
+      val catalogTable = catalogTableFor(name)
+      assert(staleDeltaLog.unsafeVolatileSnapshot.version == initialSnapshot.version)
+      var warmUpdateVersion = -1L
+      val warmUpdateLogs = collectParentAndReconcileLogs("deltaLog.update") {
+        val snapshot = staleDeltaLog.update(catalogTableOpt = Some(catalogTable))
+        assert(amtProvider(snapshot).map(_.version).contains(initialProvider.version))
+        warmUpdateVersion = snapshot.version
+      }
+
+      Seq(
+        ("cold init", coldInitLogs, coldInitVersion),
+        ("warm update", warmUpdateLogs, warmUpdateVersion)
+      ).foreach { case (operation, (parentLogs, reconcileLogs), loadedVersion) =>
+        withClue(s"$operation: ") {
+          if (writeChecksumEnabled) {
+            // The CRC holds the reference, so the reconciliation does no I/O.
+            assert(reconcileLogs.isEmpty)
+          } else {
+            // OSS cold init also reconciles an earlier snapshot of the backfilled commits before
+            // updating through the commit coordinator, so only check the loaded version's log.
+            val loadedVersionLogs = reconcileLogs.filter(
+              _.data("initialLogSegmentVersion") == loadedVersion)
+            assert(loadedVersionLogs.size == 1)
+            val data = loadedVersionLogs.head.data
+            assert(data("reconciliationResult") == "keepCurrentAMTProvider")
+            assert(data("isChecksumAvailable") == false)
+            assert(data.get("commitInfoWaitDurationMs").flatMap(Option(_)).isDefined)
+            assert(data("initialCheckpointVersion") == initialProvider.version)
+            assert(data("lastManifestCommitVersion") == initialProvider.manifestCommitVersion)
+            assert(data.contains("totalDurationMs"))
+          }
+        }
+      }
+    }
+  }
+
+  test("[reconcile log] a stale provider emits a reconcile log with the update outcome") {
+    val name = "amt_discovery_reconcile_log_stale"
+    withTable(name) {
+      createAMTTable(name, checkpointInterval = Int.MaxValue)
+      sql(s"INSERT INTO $name VALUES (1)")
+      val staleDeltaLog = deltaLogForName(name)
+      commitCheckpoint(staleDeltaLog, incremental = false)
+      val initialSnapshot = staleDeltaLog.update()
+      val initialProvider = amtProvider(initialSnapshot).get
+      val staleHint = readLastCheckpointBytes(name)
+      DeltaLog.clearCache()
+
+      // Publish a newer checkpoint while retaining the old handle and hint for discovery.
+      sql(s"INSERT INTO $name VALUES (2)")
+      commitCheckpoint(deltaLogForName(name), incremental = false)
+      val latestSnapshot = deltaLogForName(name).update()
+      val latestProvider = amtProvider(latestSnapshot).get
+      val catalogTable = catalogTableFor(name)
+      overwriteLastCheckpoint(name, staleHint)
+
+      val coldInitLogs = collectParentAndReconcileLogs("deltaLog.getSnapshotAtInit") {
+        val (_, snapshot) = coldLoad(name)
+        assert(amtProvider(snapshot).map(_.version).contains(latestProvider.version))
+      }
+      assert(staleDeltaLog.unsafeVolatileSnapshot.version == initialSnapshot.version)
+      val warmUpdateLogs = collectParentAndReconcileLogs("deltaLog.update") {
+        val snapshot = staleDeltaLog.update(catalogTableOpt = Some(catalogTable))
+        assert(amtProvider(snapshot).map(_.version).contains(latestProvider.version))
+      }
+
+      Seq(
+        "cold init" -> coldInitLogs,
+        "warm update" -> warmUpdateLogs
+      ).foreach { case (operation, (parentLogs, reconcileLogs)) =>
+        withClue(s"$operation: ") {
+          // OSS cold init also reconciles an earlier snapshot of the backfilled commits before
+          // updating through the commit coordinator, so only check the loaded version's log.
+          val loadedVersionLogs = reconcileLogs.filter(
+            _.data("initialLogSegmentVersion") == latestSnapshot.version)
+          assert(loadedVersionLogs.size == 1)
+          // The reconcile log joins its parent event on tahoeId, including on cold init, where
+          // reconciliation runs before the snapshot is installed.
+          assert(loadedVersionLogs.head.tahoeId.contains(latestSnapshot.metadata.id))
+          val data = loadedVersionLogs.head.data
+          assert(data("reconciliationResult") == "updateStaleAMTProvider")
+          assert(data("isChecksumAvailable") == writeChecksumEnabled)
+          // Only a missing CRC makes reconciliation wait for the CommitInfo read.
+          assert(data.get("commitInfoWaitDurationMs").flatMap(Option(_)).isDefined ==
+            !writeChecksumEnabled)
+          assert(data("initialLogSegmentVersion") == latestSnapshot.version)
+          assert(data("initialCheckpointVersion") == initialProvider.version)
+          assert(data("lastManifestCommitVersion") == latestProvider.manifestCommitVersion)
+          assert(data("lastManifestCommitContentRootVersion") == latestProvider.version)
+          assert(data.contains("totalDurationMs"))
         }
       }
     }

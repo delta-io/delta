@@ -579,14 +579,17 @@ case class AlterTableDropFeatureDeltaCommand(
   private def dependentFeatureCheck(
       removableFeature: TableFeature,
       protocol: Protocol): Unit = {
-    val dependentFeatures = TableFeature.getDependentFeatures(removableFeature)
-    if (dependentFeatures.nonEmpty) {
-      val dependentFeaturesInProtocol = dependentFeatures.filter(protocol.isFeatureSupported)
-      if (dependentFeaturesInProtocol.nonEmpty) {
-        val dependentFeatureNames = dependentFeaturesInProtocol.map(_.name)
-        throw DeltaErrors.dropTableFeatureFailedBecauseOfDependentFeatures(
-          removableFeature.name, dependentFeatureNames.toSeq)
-      }
+    // Look in the table's protocol. `TableFeature.getDependentFeatures` uses the list of known
+    // features, which depends on the confs set when that list was built, for example the Iceberg
+    // native V4 preview.
+    val dependentFeaturesInProtocol =
+      (protocol.readerAndWriterFeatureNames.flatMap(TableFeature.featureNameToFeature) ++
+        protocol.implicitlySupportedFeatures)
+        .filter(_.requiredFeatures.contains(removableFeature))
+    if (dependentFeaturesInProtocol.nonEmpty) {
+      val dependentFeatureNames = dependentFeaturesInProtocol.map(_.name)
+      throw DeltaErrors.dropTableFeatureFailedBecauseOfDependentFeatures(
+        removableFeature.name, dependentFeatureNames.toSeq)
     }
   }
 }
@@ -786,6 +789,8 @@ case class AlterTableChangeColumnDeltaCommand(
       val metadata = txn.metadata
       val bypassCharVarcharToStringFix =
         sparkSession.conf.get(DeltaSQLConf.DELTA_BYPASS_CHARVARCHAR_TO_STRING_FIX)
+      val dropColumnCommentEnabled =
+        sparkSession.conf.get(DeltaSQLConf.DELTA_ALTER_TABLE_DROP_COLUMN_COMMENT_ENABLED)
       val oldSchema = metadata.schema
       val resolver = sparkSession.sessionState.conf.resolver
 
@@ -830,7 +835,17 @@ case class AlterTableChangeColumnDeltaCommand(
                 // Take the name, comment, nullability and data type from newField
                 // It's crucial to keep the old column's metadata, which may contain column mapping
                 // metadata.
-                var result = newColumn.getComment().map(oldColumn.withComment).getOrElse(oldColumn)
+                // `newColumn` starts from the current column, so a missing comment means the change
+                // removed it (`COMMENT ON COLUMN ... IS NULL`).
+                var result = newColumn.getComment() match {
+                  case Some(comment) => oldColumn.withComment(comment)
+                  case None if dropColumnCommentEnabled => oldColumn.copy(
+                    metadata = new MetadataBuilder()
+                      .withMetadata(oldColumn.metadata)
+                      .remove("comment")
+                      .build())
+                  case None => oldColumn
+                }
                 // Apply the current default value as well, if any.
                 result = newColumn.getCurrentDefaultValue() match {
                   case Some(newDefaultValue) => result.withCurrentDefaultValue(newDefaultValue)

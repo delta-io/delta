@@ -24,10 +24,10 @@ import scala.jdk.OptionConverters._
 
 import org.apache.spark.sql.delta.{DeltaOptions, Snapshot}
 import org.apache.spark.sql.delta.actions.AddFile
-import org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog
+import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport
 import org.apache.spark.sql.delta.stats.{DataSize, DeltaScan}
 import org.apache.spark.sql.delta.v2.DeltaV2Logging
-import org.apache.spark.sql.delta.v2.interop.{DeltaV2QueryContext, DeltaV2Snapshot, DeltaV2SnapshotManager}
+import org.apache.spark.sql.delta.v2.interop.{DeltaV2QueryContext, DeltaV2Snapshot}
 import org.apache.spark.sql.delta.v2.read.cdc.CDCSchemaContext
 import org.apache.spark.sql.delta.v2.read.deletionvector.DeletionVectorSchemaContext
 import org.apache.spark.sql.delta.v2.read.metadata.MetadataStructSchemaContext
@@ -71,9 +71,7 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  * This class must remain package-private so callers outside `v2.read` depend only on Spark's
  * public connector interfaces instead of coupling to Delta's internal V2 implementation.
  */
-// TODO: Remove snapshotManager and use tableManager as the single source of truth.
 private[read] class DeltaV2Scan(
-    private val snapshotManager: DeltaV2SnapshotManager,
     private val tableManager: Option[DeltaV2TableManager],
     private val initialSnapshot: Snapshot,
     tableSchema: StructType,
@@ -96,7 +94,6 @@ private[read] class DeltaV2Scan(
     {
   import DeltaV2Scan._
 
-  Objects.requireNonNull(snapshotManager, "snapshotManager is null")
   Objects.requireNonNull(originalQueryContext, "originalQueryContext is null")
   Objects.requireNonNull(tableManager, "tableManager is null")
   Objects.requireNonNull(initialSnapshot, "initialSnapshot is null")
@@ -240,21 +237,11 @@ private[read] class DeltaV2Scan(
     // checks. DeltaV2Scan's initialSnapshot is from analysis time and may be stale by stream
     // start/restart.
     // Matches V1's DeltaDataSource.createSource() behavior.
-    val latestSnapshot = loadLatestSnapshotForStream()
+    val latestSnapshot = loadLatestSnapshotForStream(streamTableManager)
     val spark = SparkSession.active
-    // Create metadata tracking log for non-additive schema evolution support.
-    // Mirrors V1's DeltaDataSource.getMetadataTrackingLogForDeltaSource(). At execution time the
-    // merger is gated off (mergeConsecutiveSchemaChanges=false) -- that fold only runs at analysis.
-    val metadataTrackingLog: Option[DeltaSourceMetadataTrackingLog] =
-      MetadataEvolutionHandler.getMetadataTrackingLogForMicroBatchStream(
-        spark,
-        latestSnapshot,
-        options,
-        streamTableManager,
-        Option(checkpointLocation),
-        /* mergeConsecutiveSchemaChanges= */ false,
-        originalQueryContext
-      )
+    val metadataTrackingLog = DeltaSourceMetadataEvolutionSupport.getMetadataTrackingLog(
+      spark, latestSnapshot, scalaOptions,
+      sourceMetadataPathOpt = Option(checkpointLocation))
     new DeltaV2MicroBatchStream(
       streamTableManager,
       latestSnapshot,
@@ -278,8 +265,8 @@ private[read] class DeltaV2Scan(
    * Loads the latest snapshot for a stream. If Kernel does not support the table's protocol
    * version, fails with Delta's InvalidProtocolVersionException, as V1 and V2's latestOffset do.
    */
-  private def loadLatestSnapshotForStream(): Snapshot = {
-    try snapshotManager.loadLatestSnapshot(originalQueryContext)
+  private def loadLatestSnapshotForStream(streamTableManager: DeltaV2TableManager): Snapshot = {
+    try streamTableManager.loadLatestSnapshot(originalQueryContext)
     catch {
       case e: Exception =>
         throw StreamingHelper.toInvalidProtocolVersionError(e).orElse(e)

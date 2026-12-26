@@ -20,6 +20,7 @@ import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaColumnMappingMode}
 import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.stats.{DeltaStatistics, SkippingEligibleDataType, StatisticsCollection, StatsCollectionUtils}
+import org.apache.spark.sql.delta.util.DeltaStatsJsonUtils.to_json_for_delta_stats
 
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
@@ -68,8 +69,11 @@ private[amt] object AMTContentStats extends DeltaLogging {
    * and each statistic within it sits at a fixed offset from that base. See
    * https://iceberg.apache.org/spec/#content-stats.
    */
-  private val STATS_ID_START: Long = 10000L
-  private val STATS_IDS_PER_FIELD: Long = 200L
+  private[amt] val STATS_ID_START: Long = 10000L
+  private[amt] val STATS_IDS_PER_FIELD: Long = 200L
+
+  // Exclusive end of the reserved stats ID range: https://iceberg.apache.org/spec/#content-stats.
+  private[amt] val STATS_ID_END_EXCLUSIVE: Long = 200000000L
 
   /**
    * Per-statistic offsets from a sub-struct's base id, as defined by the Iceberg V4 spec
@@ -185,8 +189,41 @@ private[amt] object AMTContentStats extends DeltaLogging {
     collect(statCollectionPhysicalSchema, Nil, Nil).sortBy(_.fieldId)
   }
 
+  private def partitionStatsColumns(metadata: Metadata, protocol: Protocol): Seq[StatsColumn] =
+    if (AMTUtils.amtSupported(protocol, isPreviewCompatible = false)) {
+      metadata.partitionSchema.fields.toSeq.map { field =>
+        StatsColumn(
+          fieldId = DeltaColumnMapping.getColumnId(field).toLong,
+          name = field.name,
+          path = Seq(DeltaColumnMapping.getPhysicalName(field)),
+          // A partition value is exact, so isSupportedBoundType's data-column limits do not apply.
+          boundType = Some(field.dataType))
+      }
+    } else {
+      Nil
+    }
+
+  private case class ContentStatsColumns(
+      stats: StatisticsCollection,
+      data: Seq[StatsColumn],
+      partition: Seq[StatsColumn]) {
+    // Id-sorted so the persisted schema is stable and the struct forWrite builds matches its order.
+    def all: Seq[StatsColumn] = (data ++ partition).sortBy(_.fieldId)
+  }
+
+  private def contentStatsColumns(
+      spark: SparkSession,
+      metadata: Metadata,
+      protocol: Protocol): ContentStatsColumns = {
+    val stats = statisticsCollection(spark, metadata, protocol)
+    ContentStatsColumns(
+      stats,
+      data = statsColumns(stats.statCollectionPhysicalSchema),
+      partition = partitionStatsColumns(metadata, protocol))
+  }
+
   /**
-   * Whether a min/max bound of this type can be represented as a typed Iceberg value.
+   * Whether a data column's min/max bound of this type can be represented as a typed Iceberg value.
    *
    * Mirrors `IcebergStatsConverter.isMinMaxStatTypeSupported`, the authority for Delta-to-Iceberg
    * bound conversion. It is restated rather than called because that object lives in the
@@ -210,15 +247,15 @@ private[amt] object AMTContentStats extends DeltaLogging {
 
   /**
    * The persisted `content_stats` struct for a table: one sub-struct per statistics-collected
-   * column, named by that column's logical name. Empty when the table collects no per-column stats,
-   * in which case `AMTSingleAction.persistedSchema` drops the whole `content_stats` field (a struct
+   * column and, on `adaptiveMetadata-dev` tables, per partition column, named by that column's
+   * logical name. Empty when the table has neither, in which case
+   * `AMTSingleAction.persistedSchema` drops the whole `content_stats` field (a struct
    * with no fields is not Parquet-writable) -- the same way it drops `partition` when the table is
    * unpartitioned.
    */
   def persistedSchema(metadata: Metadata, protocol: Protocol): StructType = {
-    val physicalSchema =
-      statisticsCollection(SparkSession.active, metadata, protocol).statCollectionPhysicalSchema
-    val perColumn = statsColumns(physicalSchema).map { column =>
+    val columns = contentStatsColumns(SparkSession.active, metadata, protocol).all
+    val perColumn = columns.map { column =>
       val baseId = STATS_ID_START + STATS_IDS_PER_FIELD * column.fieldId
       // A column with no bounds gets only its null count; omitting the bound fields keeps them out
       // of the Parquet schema rather than persisting columns that are always null. Fields are
@@ -254,41 +291,27 @@ private[amt] object AMTContentStats extends DeltaLogging {
   /**
    * Delta's stats JSON string -> the typed `content_stats` struct, and the file's `tightStats` ->
    * the entry's `tight_stats`. The file's `tightBounds` is dropped; see [[AMTContentStats]]. On a
-   * table that collects no per-column stats, the entry keeps the `tight_stats` it was built with,
-   * `false`: with no bounds or null counts, there is nothing for the flag to describe.
+   * table with neither data-column nor partition stats, the entry keeps the `tight_stats` it was
+   * built with, `false`: with no bounds or null counts, there is nothing for the flag to describe.
    *
    * `df` is a DataFrame of [[AMTSingleAction]] rows whose `content_stats` column still holds the
-   * encoder's shape (the raw Delta stats JSON). An entry with no statistics gets a null struct.
+   * encoder's shape (the raw Delta stats JSON). An entry with neither Delta stats nor partition
+   * stats gets a null struct. On `adaptiveMetadata-dev` tables, a DATA entry with partition values
+   * always gets partition stats, even without Delta stats.
    */
   def forWrite(df: DataFrame, metadata: Metadata, protocol: Protocol): DataFrame = {
-    val stats = statisticsCollection(df.sparkSession, metadata, protocol)
-    val statsSchema = stats.statsSchema // Delta's stats_parsed schema
-    val columns = statsColumns(stats.statCollectionPhysicalSchema)
+    val columns = contentStatsColumns(df.sparkSession, metadata, protocol)
+    val statsSchema = columns.stats.statsSchema // Delta's stats_parsed schema
     // `content_stats` holds the raw Delta stats JSON string (the `Option[String]` encoder shape).
     val rawJson = col(CONTENT_STATS_FIELD)
     // No per-column stats -> `content_stats` is dropped from the persisted schema (an empty struct
     // is not Parquet-writable), so drop the column here too. Mirrors `AMTPartitionValues.forWrite`
     // for an unpartitioned table.
-    if (columns.isEmpty) return df.drop(CONTENT_STATS_FIELD)
+    if (columns.all.isEmpty) return df.drop(CONTENT_STATS_FIELD)
     // Parse stats once in a separate projection so all statistics reuse the result.
     val withParsedStats = df.withColumn(PARSED_STATS_COLUMN, from_json(rawJson, statsSchema))
     val statsParsed = col(PARSED_STATS_COLUMN)
 
-    val perColumn = columns.map { column =>
-      // Ordered by ascending id (bounds, then null count) to match the persisted schema.
-      val boundColumns = column.boundType.toSeq.flatMap { _ =>
-        Seq(
-          statPath(statsParsed, DeltaStatistics.MIN, column.path).as(LOWER_BOUND),
-          statPath(statsParsed, DeltaStatistics.MAX, column.path).as(UPPER_BOUND))
-      }
-      val nullValueCount = statPath(statsParsed, DeltaStatistics.NULL_COUNT, column.path)
-        .cast(LongType).as(NULL_VALUE_COUNT)
-      struct(boundColumns :+ nullValueCount: _*).as(column.fieldName)
-    }
-
-    val contentStatsSchema = AMTContentStats.persistedSchema(metadata, protocol)
-    val contentStats = when(rawJson.isNull, lit(null).cast(contentStatsSchema))
-      .otherwise(struct(perColumn: _*))
     val fileTightStats =
       if (statsSchema.fieldNames.contains(DeltaStatistics.TIGHT_STATS)) {
         statsParsed.getField(DeltaStatistics.TIGHT_STATS)
@@ -298,18 +321,62 @@ private[amt] object AMTContentStats extends DeltaLogging {
         col(TIGHT_STATS_FIELD)
       }
     val tightStats = when(rawJson.isNull, col(TIGHT_STATS_FIELD)).otherwise(fileTightStats)
-    // `tightStats` reads the raw stats JSON in `content_stats`, so set it before replacing them.
-    val withTightStats = withParsedStats.withColumn(TIGHT_STATS_FIELD, tightStats)
-    replaceContentStats(withTightStats, contentStats).drop(PARSED_STATS_COLUMN)
+
+    val partitionIds = columns.partition.map(_.fieldId).toSet
+    val dataWithPartition = dataEntryWithPartition(columns.partition)
+    val perColumn = columns.all.map { column =>
+      (if (partitionIds.contains(column.fieldId)) {
+        val value = col("partition").getField(column.name)
+        val nullCount = when(value.isNull, partitionNullCount(tightStats)).otherwise(lit(0L))
+        when(dataWithPartition,
+          struct(value.as(LOWER_BOUND), value.as(UPPER_BOUND), nullCount.as(NULL_VALUE_COUNT)))
+      } else {
+        // Ordered by ascending id (bounds, then null count) to match the persisted schema.
+        val boundColumns = column.boundType.toSeq.flatMap { _ =>
+          Seq(
+            statPath(statsParsed, DeltaStatistics.MIN, column.path).as(LOWER_BOUND),
+            statPath(statsParsed, DeltaStatistics.MAX, column.path).as(UPPER_BOUND))
+        }
+        val nullValueCount = statPath(statsParsed, DeltaStatistics.NULL_COUNT, column.path)
+          .cast(LongType).as(NULL_VALUE_COUNT)
+        when(rawJson.isNotNull, struct(boundColumns :+ nullValueCount: _*))
+      }).as(column.fieldName)
+    }
+
+    val shouldWriteContentStats = rawJson.isNotNull || dataWithPartition
+    val contentStats = when(shouldWriteContentStats, struct(perColumn: _*))
+    withParsedStats.select(withParsedStats.columns.filterNot(_ == PARSED_STATS_COLUMN).map {
+      case CONTENT_STATS_FIELD => contentStats.as(CONTENT_STATS_FIELD)
+      case TIGHT_STATS_FIELD => tightStats.as(TIGHT_STATS_FIELD)
+      case name => col(name)
+    }: _*)
   }
+
+  private def dataEntryWithPartition(partitionColumns: Seq[StatsColumn]): Column =
+    if (partitionColumns.nonEmpty) {
+      col("content_type") === lit(AMTSingleAction.ContentType.Type.Data) &&
+        col("partition").isNotNull
+    } else {
+      lit(false)
+    }
+
+  /**
+   * The `null_value_count` of a null partition value, per the RFC's Partition Values table: the
+   * live rows when the entry's `tight_stats` holds, since tight counts cover live rows only, and
+   * `record_count` otherwise. `tightStats` must be the value that gets
+   * persisted (see [[forWrite]]); a null flag counts every row.
+   */
+  private def partitionNullCount(tightStats: Column): Column =
+    when(tightStats, col("record_count") - coalesce(col("deletion_vector.cardinality"), lit(0L)))
+      .otherwise(col("record_count"))
 
   /**
    * The typed `content_stats` struct -> the raw Delta stats JSON string the `Option[String]` field
    * holds.
    *
    * `numRecords` is not persisted in `content_stats` (the entry carries it as Iceberg field 103
-   * `record_count`); for an entry that has per-column stats it is folded back in here, and so is
-   * the file's `tightStats` (see [[AMTContentStats]]). An entry with no per-column stats (a table
+   * `record_count`); for an entry that has data-column stats it is folded back in here, and so is
+   * the file's `tightStats` (see [[AMTContentStats]]). An entry with no data-column stats (a table
    * that collects none, a data file written without stats, or a manifest pointer) reconstructs to
    * `null`; [[toStatsJson]] supplies its record count and `tightBounds`.
    */
@@ -334,27 +401,43 @@ private[amt] object AMTContentStats extends DeltaLogging {
   /** The persisted `content_stats` of an entry row as the JSON that [[forRead]] decodes it to. */
   private def statsJson(spark: SparkSession, metadata: Metadata, protocol: Protocol): Column = {
     val stats = statisticsCollection(spark, metadata, protocol)
-    if (statsColumns(stats.statCollectionPhysicalSchema).isEmpty) {
-      // No per-column stats were persisted (`content_stats` was dropped from the schema); the
-      // encoder decodes `None` and `toStatsJson` supplies the record count and `tightBounds`.
+    val columns = statsColumns(stats.statCollectionPhysicalSchema)
+    if (columns.isEmpty) {
+      // There are no data-column stats to reconstruct, even if `content_stats` still has partition
+      // stats.
       lit(null).cast(StringType)
     } else {
       // Delta's stats schema of the manifests' own metadata, so that every persisted statistic is
       // matched; `to_json` leaves out the null ones, as Delta writes no stats it does not have.
-      val encoded = to_json(parsedStats(stats, stats.statsSchema, omitMissing = true))
-      when(col(CONTENT_STATS_FIELD).isNull, lit(null).cast(StringType)).otherwise(encoded)
+      val fields = parsedStatsFields(stats, stats.statsSchema, omitMissing = true)
+      // Keep the microseconds of the persisted timestamp bounds, which `tightStats` stats require.
+      val encoded = to_json_for_delta_stats(
+        struct(fields.map { case (field, value) => value.as(field.name) }: _*),
+        stats.statsSchema)
+      when(hasDataStats(columns), encoded).otherwise(lit(null).cast(StringType))
     }
   }
 
+  // A `content_stats` with partition stats may hold no data-column stats, so test the columns'
+  // sub-structs rather than `content_stats` itself. forWrite writes every data sub-struct exactly
+  // when the file has stats, so on other tables this is `content_stats.isNotNull`.
+  private def hasDataStats(columns: Seq[StatsColumn]): Column =
+    if (columns.isEmpty) {
+      lit(false)
+    } else {
+      columns.map(column =>
+        col(CONTENT_STATS_FIELD).getField(column.fieldName).isNotNull).reduce(_ || _)
+    }
+
   /**
-   * The persisted stats of an entry row as Delta's parsed stats struct of type `statsSchema`, built
-   * out of plain field accesses into the typed `content_stats` struct.
+   * The fields of Delta's parsed stats struct of type `statsSchema`, built out of plain field
+   * accesses into the typed `content_stats` struct.
    *
    * Statistics are matched by their physical path, so `statsSchema` may come from newer metadata
    * than `stats` describes: statistics `content_stats` lacks, or that AMT does not persist (e.g.
    * collation statistics), are null. A matched statistic of another type is cast: with column
-   * mapping in `id` mode, a column keeps its physical path only through a type widening, and Delta
-   * only allows widenings that up-cast. `numRecords` is the entry's `record_count` and
+   * mapping (`id` or `name` mode), a column keeps its physical path only through a type widening,
+   * and Delta only allows widenings that up-cast. `numRecords` is the entry's `record_count` and
    * `tightBounds` and `tightStats` come from `tight_stats` as the comment in the method describes.
    * `numRecords` is set even when the entry has no `content_stats`.
    *
@@ -363,27 +446,28 @@ private[amt] object AMTContentStats extends DeltaLogging {
    *                    the `minValues` of columns AMT keeps no bounds for, is null rather than a
    *                    struct of nulls, so that `to_json` leaves it out
    */
-  private def parsedStats(
+  private def parsedStatsFields(
       stats: StatisticsCollection,
       statsSchema: StructType,
-      omitMissing: Boolean): Column = {
+      omitMissing: Boolean): Seq[(StructField, Column)] = {
     val columns = statsColumns(stats.statCollectionPhysicalSchema)
-    // With no per-column stats, `content_stats` is dropped from the persisted schema.
+    // No data-column stats to read: `content_stats` is either dropped from the persisted schema or
+    // holds partition stats only.
     val typedStatsOpt = if (columns.isEmpty) None else Some(col(CONTENT_STATS_FIELD))
     val columnByPath = columns.map(column => column.path -> column).toMap
     // AMT drops `tightBounds` (see [[AMTContentStats]]), so on a table whose stats have
     // `tightStats`, a file without `tightStats` gets `tightBounds = false`, and a file with it gets
-    // none. An entry without `content_stats` reads back with `tightBounds` alone, as
+    // none. An entry without data-column stats reads back with `tightBounds` alone, as
     // [[toStatsJson]] and [[addFileStatsJson]] spell it: it has no bounds for either flag to
     // describe. On other tables, such as preview AMT tables, `tightBounds` is `tight_stats`.
-    val hasContentStats = typedStatsOpt.map(_.isNotNull).getOrElse(lit(false))
+    val hasDataColumnStats = hasDataStats(columns)
     val fileTightBounds = if (statsSchema.fieldNames.contains(DeltaStatistics.TIGHT_STATS)) {
-      when(hasContentStats, when(col(TIGHT_STATS_FIELD).isNull, lit(false)))
+      when(hasDataColumnStats, when(col(TIGHT_STATS_FIELD).isNull, lit(false)))
         .otherwise(tightStatsAsTightBounds)
     } else {
       tightStatsAsTightBounds
     }
-    val fileTightStats = when(hasContentStats, col(TIGHT_STATS_FIELD))
+    val fileTightStats = when(hasDataColumnStats, col(TIGHT_STATS_FIELD))
 
     // The persisted `statName` of the column at `path` as a `dataType`, or None if AMT keeps none
     // for it. Each column's stats are a sub-struct of `content_stats` keyed by its `fieldName`.
@@ -413,12 +497,12 @@ private[amt] object AMTContentStats extends DeltaLogging {
         None
       } else {
         Some(struct(values.map { case (field, value) =>
-          value.getOrElse(lit(null).cast(field.dataType)).as(field.name)
+          value.getOrElse(lit(null).cast(field.dataType)).as(field.name, field.metadata)
         }: _*))
       }
     }
 
-    struct(statsSchema.fields.toIndexedSeq.map { field =>
+    statsSchema.fields.toIndexedSeq.map { field =>
       val value = (field.name, field.dataType) match {
         case (DeltaStatistics.NUM_RECORDS, dataType) => col("record_count").cast(dataType)
         case (DeltaStatistics.MIN, schema: StructType) =>
@@ -435,11 +519,11 @@ private[amt] object AMTContentStats extends DeltaLogging {
             check = false,
             name = "amt.unmappedStatistic",
             msg = "The Delta statistic " + name + " is not mapped to AMT content stats; map it " +
-              "in AMTContentStats.parsedStats.")
+              "in AMTContentStats.parsedStatsFields.")
           lit(null).cast(dataType)
       }
-      value.as(field.name)
-    }: _*)
+      field -> value
+    }
   }
 
   /**

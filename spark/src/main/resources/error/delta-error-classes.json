@@ -51,7 +51,7 @@
   },
   "DELTA_ADAPTIVE_METADATA_REQUIRES_DEPENDENT_FEATURE_ENABLED" : {
     "message" : [
-      "The table feature '<feature>' requires the table property '<prop>' to be enabled, but it is explicitly set to '<value>'. Set '<prop>' = 'true', or omit the property to have it enabled automatically."
+      "The table feature '<feature>' requires the table property '<prop>' to be enabled, but it is explicitly set to '<value>'. Set '<prop>' = '<requiredValue>', or omit the property to have it enabled automatically."
     ],
     "sqlState" : "42000"
   },
@@ -2995,6 +2995,24 @@
     ],
     "sqlState" : "42KD7"
   },
+  "DELTA_SHARING_SYNTHETIC_LOG_NO_COMMIT_FILE" : {
+    "message" : [
+      "The local copy of the shared table's log contains no commit file."
+    ],
+    "sqlState" : "XX000"
+  },
+  "DELTA_SHARING_SYNTHETIC_LOG_READ_ONLY" : {
+    "message" : [
+      "Cannot write to a shared table. Delta Sharing recipients can only read data."
+    ],
+    "sqlState" : "0A000"
+  },
+  "DELTA_SHARING_SYNTHETIC_LOG_UNEXPECTED_TABLE" : {
+    "message" : [
+      "A shared table's local log was expected, but a different table was read."
+    ],
+    "sqlState" : "XX000"
+  },
   "DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN" : {
     "message" : [
       "Non-partitioning column(s) <badCols> are specified for SHOW PARTITIONS"
@@ -3932,6 +3950,18 @@
       }
     },
     "sqlState" : "XXKDS"
+  },
+  "DELTA_V2_TRANSACTION_MIXED_CATALOG_REGISTRATIONS" : {
+    "message" : [
+      "Cannot reference the same Delta table by different names <firstTable> and <secondTable> in one transaction. Use a single name for the table."
+    ],
+    "sqlState" : "0A000"
+  },
+  "DELTA_V2_TRANSACTION_MIXED_TABLE_ACCESS" : {
+    "message" : [
+      "Cannot access Delta table at <tablePath> by both name and path in the same transaction. Reference it only by name or only by path."
+    ],
+    "sqlState" : "0A000"
   },
   "DELTA_VACUUM_RETENTION_PERIOD_NEGATIVE" : {
     "message" : [

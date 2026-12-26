@@ -662,6 +662,14 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
+  val AMT_ALLOW_V2_CHECKPOINT =
+    buildConf("amt.allowV2Checkpoint")
+      .internal()
+      .doc("When true, an AMT table may have the `v2Checkpoint` feature. The table still writes " +
+        "only AMT checkpoints.")
+      .booleanConf
+      .createWithDefault(true)
+
   val AMT_UPGRADE_ENABLED =
     buildConf("amt.upgrade.enabled")
       .internal()
@@ -760,9 +768,20 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .internal()
       .doc("When enabled, DeltaLog.getChanges reads each commit through SingleCommit, which " +
         "reconstructs the AddFile and RemoveFile actions of an inline manifest commit from its " +
-        "AMT. When disabled, it reads each commit's log file as written.")
+        "AMT, unless its log file has them and amt.singleCommitRead.logFileActions.enabled is " +
+        "enabled, in which case they are read as written. When disabled, it reads each commit's " +
+        "log file as written.")
       .booleanConf
       .createWithDefault(false)
+
+  val AMT_SINGLE_COMMIT_READ_LOG_FILE_ACTIONS_ENABLED =
+    buildConf("amt.singleCommitRead.logFileActions.enabled")
+      .internal()
+      .doc("When enabled with amt.singleCommitRead.enabled, an inline manifest commit whose log " +
+        "file has AddFile or RemoveFile actions is read as written, and its tree is not read. " +
+        "When disabled, its file actions always come from its tree.")
+      .booleanConf
+      .createWithDefault(true)
 
   final object AMTBinaryJsonCompressionPolicy {
     final val DISABLED = "disabled"
@@ -783,11 +802,12 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .checkValues(AMTBinaryJsonCompressionPolicy.VALUES)
       .createWithDefault(AMTBinaryJsonCompressionPolicy.IF_BENEFICIAL)
 
-  val AMT_BINARY_JSON_Z85_FORMAT_VERSION =
-    buildConf("amt.binaryJson.z85.formatVersion")
+  val AMT_BINARY_JSON_FORMAT_VERSION =
+    buildConf("amt.binaryJson.formatVersion")
       .internal()
-      .doc("Envelope format version used to write AMT binary payloads as Z85 JSON strings. " +
-        "Readers use the stored version byte, independently of this writer setting.")
+      .doc("Format version used to write AMT binary fields in checkpoint JSON. " +
+        "Readers select the decoder from each string's version prefix, independently of " +
+        "this writer setting.")
       .intConf
       .checkValues(Set(1))
       .createWithDefault(1)
@@ -800,7 +820,7 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "_delta_log/_sidecars/ once a kind exceeds its inline threshold. Readers always read " +
         "such sidecars, whatever the value of this flag.")
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val AMT_NON_CONTENT_SIDECAR_TXN_THRESHOLD =
     buildConf("amt.nonContentSidecar.txnThreshold")
@@ -838,6 +858,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "background thread while it writes the content manifest tree, and waits for both " +
         "before it builds the checkpoint. When disabled, the sidecars are written after the " +
         "content manifest tree. The checkpoint is the same either way.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val AMT_NON_CONTENT_SIDECAR_PARALLEL_READ_ENABLED =
+    buildConf("amt.nonContentSidecar.parallelRead.enabled")
+      .internal()
+      .doc("When enabled, an incremental AMT manifest commit reads the non-content sidecars of " +
+        "the previous AMT checkpoint that it does not reuse on a background thread while it " +
+        "reads the root manifest of the previous AMT, and waits for both before it replays " +
+        "them. When disabled, the sidecars are read after the root manifest. The checkpoint is " +
+        "the same either way.")
       .booleanConf
       .createWithDefault(true)
 
@@ -1619,6 +1650,19 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .createWithDefault(10000000)
 
   ////////////////////////
+  // ROW COMMIT TIMESTAMPS
+  ////////////////////////
+
+  val ROW_COMMIT_TIMESTAMPS_ENABLED =
+    buildConf("rowCommitTimestamps.enabled")
+      .internal()
+      .doc("Enables support for the row commit timestamp table feature in test runs only. " +
+        "The feature is not recognized outside tests or when this flag is disabled. " +
+        "Production enablement is deferred until timestamp assignment and preservation land.")
+      .booleanConf
+      .createWithDefault(false)
+
+  ////////////////////////
   // BACKFILL
   ////////////////////////
 
@@ -1970,6 +2014,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
               |record count distribution histogram for all the files. To enable this feature
               |${DELTA_CHECKSUM_DV_METRICS_ENABLED.key} needs to be enabled as well. Only
               |applies to tables that use Deletion Vectors.""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
+
+  val DELTA_DV_AWARE_FILE_METRICS_ENABLED =
+    buildConf("dvAwareFileMetrics.enabled")
+      .doc("When true, file metrics in Delta commit stats and in the operation metrics of " +
+        "CLONE and RESTORE (table history and command output) do not count an AddFile and a " +
+        "RemoveFile with the same path in one commit, such as a deletion-vector-only update, " +
+        "because no data file is added or removed. When false, every AddFile and RemoveFile is " +
+        "counted, as before.")
+      .internal()
       .booleanConf
       .createWithDefault(true)
 
@@ -3021,6 +3076,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
+  val DELTA_ALTER_TABLE_DROP_COLUMN_COMMENT_ENABLED =
+    buildConf("alterTable.dropColumnComment.enabled")
+      .internal()
+      .doc(
+        """Kill switch for removing a column comment with COMMENT ON COLUMN ... IS NULL.
+          |When true, a null column comment removes the comment. When false, ALTER TABLE keeps
+          |the existing comment, which is the behavior before the fix.
+          |""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_GET_CHANGE_LOG_FILES_LOG_GAPS =
     buildConf("deltaLog.getChangeLogFiles.logGaps")
       .internal()
@@ -3949,6 +4015,17 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "on the sharing server, passing that version to the wrapped DeltaSource. When false, the " +
         "wrapped DeltaSource resolves the timestamp again on the local delta log, where an empty " +
         "version range fails with DELTA_TIMESTAMP_GREATER_THAN_COMMIT.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
+  val DELTA_SHARING_STREAMING_PRESERVE_LOG_STATE_ON_CLEANUP =
+    buildConf("spark.sql.delta.sharing.streamingPreserveLogStateOnCleanup")
+      .doc("When true, a Delta Sharing streaming query that cleans up processed versions of its " +
+        "local delta log keeps the latest protocol and metadata in the first retained commit. " +
+        "When false, cleanup replaces processed commits with an empty checkpoint, so a later " +
+        "batch can rebuild a snapshot without metadata and fail, for example with " +
+        "DELTA_MISSING_CHANGE_DATA. Read once when the streaming source is created.")
       .internal()
       .booleanConf
       .createWithDefault(false)

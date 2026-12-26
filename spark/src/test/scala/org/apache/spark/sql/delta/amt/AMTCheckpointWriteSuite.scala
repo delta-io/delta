@@ -22,7 +22,7 @@ import java.util.{Map => JavaMap}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions, UsageRecord}
-import org.apache.spark.sql.delta.{Checkpoints, CommitStats, DeltaColumnMapping, DeltaLog, DeltaOperations, LastCheckpointInfo, RowId, Snapshot}
+import org.apache.spark.sql.delta.{AdaptiveMetadataTableFeature, Checkpoints, CommitStats, DeltaColumnMapping, DeltaLog, DeltaOperations, LastCheckpointInfo, RowId, Snapshot}
 import org.apache.spark.sql.delta.DeltaTestUtils.countSparkJobs
 import org.apache.spark.sql.delta.actions.{Action, AddFile, Checkpoint, ContentRoot, DeletionVectorDescriptor, DomainMetadata, SetTransaction, SingleAction}
 import org.apache.spark.sql.delta.coordinatedcommits.TrackingInMemoryCommitCoordinatorBuilder
@@ -989,10 +989,14 @@ class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
 
   testAcrossAMTCheckpointScenarios(
       "an emitted AMT populates _last_checkpoint",
-      "amt_last_checkpoint")(
-      setup = name => sql(s"INSERT INTO $name VALUES (1)"),
+      "amt_last_checkpoint",
+      sqlConfs = leafPackingConfs :+
+        (DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true"),
+      amtFeature = AdaptiveMetadataTableFeature)(
+      setup = name => appendRowsAsSeparateFiles(name, numFiles = leafPackedFiles - 1),
       inlineCheckpointTriggerActionsOrSQL = Some(name => Right(
-        s"INSERT INTO $name VALUES (2)"))) { context =>
+        s"INSERT INTO $name VALUES (${leafPackedFiles - 1})"))) { context =>
+    assertLeafCount(context.provider.leaves)
     val deltaLog = context.postCheckpointSnapshot.deltaLog
     val info = deltaLog.readLastCheckpointFile().getOrElse {
       fail("An AMT emission must write _last_checkpoint.")
@@ -1014,7 +1018,10 @@ class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
       fail("_last_checkpoint must carry amtCheckpoint.")
     }
     assert(amt.checkpoint == Some(context.checkpoint))
-    assertLeavesEqual(amt.leaves.get, context.provider.leaves)
+    val leaves = amt.leaves.getOrElse {
+      fail("A Dev AMT checkpoint must include the leaf descriptors for this table.")
+    }
+    assertLeavesEqual(leaves, context.provider.leaves)
     assert(amt.manifestCommitVersion == context.manifestCommitVersion,
       s"Expected manifest at v${context.manifestCommitVersion}, got v${amt.manifestCommitVersion}.")
   }
@@ -1073,7 +1080,7 @@ class AMTCheckpointWriteSuite extends AMTCheckpointTestBase {
     withSQLConf(DeltaSQLConf.AMT_WRITE_MANIFESTS_ON_DRIVER.key -> onDriver.toString) {
       val file = FileNames.newAMTRootManifestFile(FileNames.amtMetadataDirPath(deltaLog.dataPath))
       file -> AMTWriteHelper.writeAMTParquet(spark, deltaLog.newDeltaHadoopConf(), file,
-        snapshot.metadata, snapshot.protocol, rows, cacheRows = cacheRows)
+        snapshot.metadata, snapshot.protocol, rows, cacheRows = cacheRows).cachedRows
     }
 
   /** The rows of a manifest file, in file order: an entry's position is part of the manifest. */

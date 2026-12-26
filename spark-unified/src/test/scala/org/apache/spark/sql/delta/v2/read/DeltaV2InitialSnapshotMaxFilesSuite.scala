@@ -22,6 +22,7 @@ import org.apache.spark.sql.delta.{DeltaLog, DeltaUnsupportedOperationException}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.LogStore
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
+import org.apache.spark.sql.delta.test.shims.StreamingTestShims.StreamingQueryWrapper
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot
 import org.apache.spark.sql.delta.v2.kernel.KernelContext
@@ -117,9 +118,10 @@ class DeltaV2InitialSnapshotMaxFilesSuite extends StreamTest with DeltaSQLComman
     }
     try {
       query.processAllAvailable()
-      val descriptions = query.recentProgress.flatMap(_.sources.map(_.description))
       val expectedSource = if (connector == "V2") "DeltaV2MicroBatchStream" else "DeltaSource"
-      assert(descriptions.nonEmpty && descriptions.forall(_.contains(expectedSource)))
+      val execution = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
+      val sources = execution.committedOffsets.keysIterator.map(_.getClass.getSimpleName).toList
+      assert(sources == Seq(expectedSource))
       val rows = fileSinkDir.map(out => spark.read.parquet(out.getCanonicalPath))
         .getOrElse(spark.table(queryName))
       assert(rows.count() == rows.select("id").distinct().count())

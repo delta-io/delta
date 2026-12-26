@@ -45,6 +45,7 @@ import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{QueryTest, Row, SparkSession}
 import org.apache.spark.sql.catalyst.{TableIdentifier => CatalystTableIdentifier}
+import org.apache.spark.sql.delta.SyntheticLogTestUtils.withSyntheticLogCoordinatorConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.ManualClock
 
@@ -55,6 +56,28 @@ class CatalogOwnedSuite
   override def sparkConf: SparkConf = {
     // Make sure all new tables in tests use CatalogManaged table feature by default.
     super.sparkConf.set(defaultCatalogManagedFeatureEnabledKey, "supported")
+  }
+
+  test("ordinary catalog-managed tables retain their coordinator with synthetic logs enabled") {
+    import testImplicits._
+    registerBuilder(TrackingInMemoryCommitCoordinatorBuilder(batchSize = 10))
+    withSyntheticLogCoordinatorConf(spark, enabled = true) {
+        withTempDir { tempDir =>
+          val tablePath = tempDir.getAbsolutePath
+          Seq(1).toDF.write.format("delta").save(tablePath)
+          Seq(2).toDF.write.format("delta").mode("append").save(tablePath)
+          DeltaLog.clearCache()
+
+          val snapshot = DeltaLog.forTable(spark, tablePath).update()
+          assert(snapshot.isCatalogManaged)
+          // Bypassing the ordinary coordinator would lose the unbackfilled row.
+          assert(snapshot.logSegment.deltas.collect {
+            case UnbackfilledDeltaFile(_, version, _) => version
+          } === Seq(1))
+          checkAnswer(sql(s"SELECT * FROM delta.`$tablePath`"), Seq(Row(1), Row(2)))
+
+        }
+    }
   }
 }
 
@@ -180,7 +203,6 @@ abstract class CommitCoordinatorSuiteBase
       val clock = new ManualClock(System.currentTimeMillis())
       val log = DeltaLog.forTable(spark, new Path(tablePath), clock)
       assert(log.unsafeVolatileSnapshot.isInstanceOf[DummySnapshot])
-      assert(log.unsafeVolatileSnapshot.tableCommitCoordinatorClientOpt.isEmpty)
       assert(log.getCapturedSnapshot().updateTimestamp == clock.getTimeMillis())
       clock.advance(500)
       log.update()
@@ -423,7 +445,6 @@ abstract class CommitCoordinatorSuiteBase
       withSQLConf(IN_COMMIT_TIMESTAMPS_ENABLED.defaultTablePropertyKey -> "true") {
         sql(s"REPLACE TABLE delta.`${tempDir.getAbsolutePath}` (id STRING) USING delta")
       }
-      assert(DeltaLog.forTable(spark, tempDir).snapshot.tableCommitCoordinatorClientOpt.isEmpty)
       assert(!DeltaLog.forTable(spark, tempDir).snapshot.isCatalogManaged)
       assert(DeltaLog.forTable(spark, tempDir).snapshot.metadata.configuration.contains(
         IN_COMMIT_TIMESTAMPS_ENABLED.key))
@@ -438,7 +459,6 @@ abstract class CommitCoordinatorSuiteBase
       }
       sql(s"REPLACE TABLE delta.`${tempDir.getAbsolutePath}` (id STRING) USING delta")
       val snapshot = DeltaLog.forTable(spark, tempDir).unsafeVolatileSnapshot
-      assert(snapshot.tableCommitCoordinatorClientOpt.isEmpty)
       assert(!snapshot.isCatalogManaged)
       assert(!snapshot.metadata.configuration.contains(IN_COMMIT_TIMESTAMPS_ENABLED.key))
     }
@@ -469,7 +489,6 @@ abstract class CommitCoordinatorSuiteBase
           // since we don't support upgrade yet.
           assert(snapshot.metadata.configuration.contains(IN_COMMIT_TIMESTAMPS_ENABLED.key))
         } else {
-          assert(snapshot.tableCommitCoordinatorClientOpt.nonEmpty)
           CoordinatedCommitsUtils.ICT_TABLE_PROPERTY_KEYS.foreach { key =>
             assert(snapshot.metadata.configuration.contains(key))
           }
@@ -487,7 +506,6 @@ abstract class CommitCoordinatorSuiteBase
     sql(s"CREATE TABLE $source (id LONG) USING delta TBLPROPERTIES" + propertiesString)
     sql(s"CREATE TABLE $target LIKE $source USING DELTA")
     val snapshot = DeltaLog.forTable(spark, target).unsafeVolatileSnapshot
-    assert(snapshot.tableCommitCoordinatorClientOpt.isEmpty)
     assert(!snapshot.isCatalogManaged)
   }
 

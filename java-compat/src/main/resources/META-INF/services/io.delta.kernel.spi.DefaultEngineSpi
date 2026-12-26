@@ -1,0 +1,2 @@
+io.delta.kernel.internal.jvm.spi.JvmDefaultEngineSpi
+io.delta.kernel.internal.ffi.jnr.spi.JnrDefaultEngineSpi

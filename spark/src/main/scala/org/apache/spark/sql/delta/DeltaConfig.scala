@@ -210,10 +210,22 @@ trait DeltaConfigsBase extends DeltaLogging {
         // This is a CHECK constraint, we should allow it.
         kv
       case lKey if lKey.startsWith(TableFeatureProtocolUtils.FEATURE_PROP_PREFIX) =>
+        if (lKey == TableFeatureProtocolUtils.propertyKey(RowCommitTimestampsTableFeature)
+              .toLowerCase(Locale.ROOT) &&
+            TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name).isEmpty) {
+          throw DeltaErrors.unsupportedTableFeatureConfigsException(Seq(lKey))
+        }
         // This is a table feature, we should allow it.
         lKey -> value
       case lKey if lKey.startsWith("delta.") =>
         Option(entries.get(lKey.stripPrefix("delta."))) match {
+          case Some(deltaConfig) if deltaConfig == ROW_COMMIT_TIMESTAMPS_ENABLED =>
+            val validated = deltaConfig(value)
+            if (value.toBoolean &&
+                TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name).isEmpty) {
+              throw DeltaErrors.unsupportedTableFeatureConfigsException(Seq(deltaConfig.key))
+            }
+            validated
           case Some(deltaConfig) if (
             lKey == DeltaConfigs.TOMBSTONE_RETENTION.key.toLowerCase(Locale.ROOT) ||
             lKey == DeltaConfigs.LOG_RETENTION.key.toLowerCase(Locale.ROOT)) =>
@@ -789,7 +801,7 @@ trait DeltaConfigsBase extends DeltaLogging {
     "")
 
   /**
-   * Maximum columnId used in the schema so far for column mapping. Internal property that cannot
+   * Maximum columnId allocated or reserved so far for column mapping. Internal property that cannot
    * be set by users.
    */
   val COLUMN_MAPPING_MAX_ID = buildConfig[Long](
@@ -843,6 +855,14 @@ trait DeltaConfigsBase extends DeltaLogging {
    */
   val ROW_TRACKING_ENABLED = buildConfig[Boolean](
     key = "enableRowTracking",
+    defaultValue = false.toString,
+    fromString = _.toBoolean,
+    validationFunction = _ => true,
+    helpMessage = "needs to be a boolean.")
+
+  /** Enables the experimental row commit timestamp table feature. */
+  val ROW_COMMIT_TIMESTAMPS_ENABLED = buildConfig[Boolean](
+    key = "enableRowCommitTimestamps",
     defaultValue = false.toString,
     fromString = _.toBoolean,
     validationFunction = _ => true,

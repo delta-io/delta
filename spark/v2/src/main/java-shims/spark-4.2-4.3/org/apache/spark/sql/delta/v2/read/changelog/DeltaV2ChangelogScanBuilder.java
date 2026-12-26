@@ -8,9 +8,10 @@ import io.delta.kernel.internal.SnapshotImpl;
 import org.apache.spark.sql.delta.RowTracking$;
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table;
 import org.apache.spark.sql.delta.v2.kernel.KernelEngineFactory;
+import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot$;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager.GetTableChangesParam$;
-import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager;
+import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
 import org.apache.spark.sql.delta.v2.utils.SchemaUtils;
 import java.util.Objects;
 import org.apache.hadoop.conf.Configuration;
@@ -50,11 +51,13 @@ class DeltaV2ChangelogScanBuilder implements ScanBuilder {
         Objects.requireNonNull(
             SparkSession.active().sparkContext().hadoopConfiguration(), "hadoopConf is null");
     Engine engine = KernelEngineFactory.createDefaultEngine(hadoopConf);
-    DeltaV2SnapshotManager snapshotManager = deltaV2Table.getSnapshotManager();
+    DeltaV2TableManager tableManager = deltaV2Table.getTableManager();
+    DeltaV2QueryContext queryContext = DeltaV2Changelog.queryContext(deltaV2Table);
     CommitRange commitRange =
-        snapshotManager.getTableChanges(
+        tableManager.getTableChanges(
             engine,
-            GetTableChangesParam$.MODULE$.apply(startVersion, Option.apply(endVersion)));
+            GetTableChangesParam$.MODULE$.apply(startVersion, Option.apply(endVersion)),
+            queryContext);
     // Boundary checks: both endpoints must already carry the schema + RT state that
     // DeltaV2ChangelogBatch will validate each in-range Metadata action against. Without these,
     // an RT-disabled boundary with no in-range toggle commit would surface as a raw
@@ -65,9 +68,9 @@ class DeltaV2ChangelogScanBuilder implements ScanBuilder {
     // enabled), so emit DELTA_CHANGELOG_REQUIRES_ROW_TRACKING. Only if the end has RT
     // but the start does not, the toggle happened within the range -- emit
     // DELTA_CHANGELOG_ROW_TRACKING_DISABLED_IN_RANGE with the offending start version.
-    Snapshot startSnapshot = snapshotManager.loadSnapshotAt(startVersion);
+    Snapshot startSnapshot = tableManager.loadSnapshotAt(startVersion, queryContext);
     SnapshotImpl startSnapshotImpl = DeltaV2Snapshot$.MODULE$.getKernelSnapshot(startSnapshot);
-    Snapshot endSnapshot = snapshotManager.loadSnapshotAt(endVersion);
+    Snapshot endSnapshot = tableManager.loadSnapshotAt(endVersion, queryContext);
     StructType endSchema = endSnapshot.schema();
     if (!RowTracking$.MODULE$.isEnabled(endSnapshot.protocol(), endSnapshot.metadata())) {
       DeltaErrors.throwChangelogRequiresRowTracking(deltaV2Table.name());

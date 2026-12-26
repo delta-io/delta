@@ -1267,59 +1267,16 @@ case class AddFile(
    * Marks the stats wide like [[withoutTightBoundStats]], while preserving numeric precision.
    * Return `this` if bounds are already wide.
    */
-  private[delta] def withoutTightBoundStatsPreservingPrecision: AddFile = {
-    val writer = new StringWriter()
-    val factory = JsonUtils.mapper.getFactory
-    // The tightness flags of the stats, which are written last, once widened.
-    val flags = JsonUtils.mapper.createObjectNode()
-    var needsUpdate = false
-    // `tightBounds = false` makes the stats wide whatever `tightStats` says, so the copy can stop.
-    var alreadyWide = false
-    Utils.tryWithResource(factory.createParser(stats)) { parser =>
-      require(parser.nextToken() == JsonToken.START_OBJECT,
-        "Expected file statistics to be a JSON object")
-      Utils.tryWithResource(factory.createGenerator(writer)) { generator =>
-        generator.writeStartObject()
-        while (!alreadyWide && parser.nextToken() != JsonToken.END_OBJECT) {
-          val name = parser.currentName()
-          if (StatsTightness.TIGHTNESS_FLAGS.contains(name)) {
-            parser.nextToken()
-            val value = parser.readValueAsTree[JsonNode]()
-            flags.set[JsonNode](name, value)
-            alreadyWide = name == TIGHT_BOUNDS && !value.isNull && !value.asBoolean(true)
-          } else {
-            // Preserve decimal bounds without rounding through Double.
-            // Copy the field name and its value while preserving numeric precision.
-            generator.copyCurrentEventExact(parser)
-            parser.nextToken()
-            var depth = 0
-            do {
-              val token = parser.currentToken()
-              generator.copyCurrentEventExact(parser)
-              if (token.isStructStart) {
-                depth += 1
-              } else if (token.isStructEnd) {
-                depth -= 1
-              }
-              if (depth > 0) {
-                parser.nextToken()
-              }
-            } while (depth > 0)
-          }
-        }
-        needsUpdate = StatsTightness.isTight(flags)
-        if (needsUpdate) widenTightnessFlags(flags)
-        StatsTightness.TIGHTNESS_FLAGS.foreach { name =>
-          Option(flags.get(name)).foreach { value =>
-            generator.writeFieldName(name)
-            generator.writeTree(value)
-          }
-        }
-        generator.writeEndObject()
-      }
-    }
-    if (needsUpdate) this.copy(stats = writer.toString) else this
-  }
+  private[delta] def withoutTightBoundStatsPreservingPrecision: AddFile =
+    AddFile.updateTightnessFlags(stats) { flags =>
+      val tight = StatsTightness.isTight(flags)
+      if (tight) widenTightnessFlags(flags)
+      tight
+    }.map(newStats => copy(stats = newStats)).getOrElse(this)
+
+  /** `this` with `tightStats` turned into `tightBounds`, as in [[AddFile.legacyTightnessStats]]. */
+  private[delta] def withLegacyTightnessFlags: AddFile =
+    AddFile.legacyTightnessStats(stats).map(newStats => copy(stats = newStats)).getOrElse(this)
 
   /**
    * Sets the tightness flags of the parsed stats JSON `node` wide, in place, as described in
@@ -1421,6 +1378,78 @@ case class AddFile(
 }
 
 object AddFile {
+  /**
+   * `stats` with `tightStats` turned into `tightBounds`, for clients without AMT, which read stats
+   * without `tightBounds` as tight. `tightStats = true` implies tight bounds, so stats without
+   * `tightBounds` take the value of `tightStats`. Keeps numeric precision. None if `stats` has no
+   * `tightStats`.
+   */
+  private[delta] def legacyTightnessStats(stats: String): Option[String] =
+    if (stats == null || !stats.contains(TIGHT_STATS)) {
+      None
+    } else {
+      updateTightnessFlags(stats) { flags =>
+        Option(flags.remove(TIGHT_STATS)).exists { tightStats =>
+          if (!flags.hasNonNull(TIGHT_BOUNDS)) flags.set[JsonNode](TIGHT_BOUNDS, tightStats)
+          true
+        }
+      }
+    }
+
+  /**
+   * `stats` with its tightness flags changed by `update`, which returns whether it changed them.
+   * Copies every other field with its exact text, so numbers keep their precision. None if
+   * `update` changed nothing.
+   */
+  private def updateTightnessFlags(stats: String)(update: ObjectNode => Boolean): Option[String] = {
+    val writer = new StringWriter()
+    val factory = JsonUtils.mapper.getFactory
+    // The tightness flags of the stats, which are written last, once updated.
+    val flags = JsonUtils.mapper.createObjectNode()
+    var needsUpdate = false
+    Utils.tryWithResource(factory.createParser(stats)) { parser =>
+      require(parser.nextToken() == JsonToken.START_OBJECT,
+        "Expected file statistics to be a JSON object")
+      Utils.tryWithResource(factory.createGenerator(writer)) { generator =>
+        generator.writeStartObject()
+        while (parser.nextToken() != JsonToken.END_OBJECT) {
+          val name = parser.currentName()
+          if (StatsTightness.TIGHTNESS_FLAGS.contains(name)) {
+            parser.nextToken()
+            flags.set[JsonNode](name, parser.readValueAsTree[JsonNode]())
+          } else {
+            // Preserve decimal bounds without rounding through Double.
+            // Copy the field name and its value while preserving numeric precision.
+            generator.copyCurrentEventExact(parser)
+            parser.nextToken()
+            var depth = 0
+            do {
+              val token = parser.currentToken()
+              generator.copyCurrentEventExact(parser)
+              if (token.isStructStart) {
+                depth += 1
+              } else if (token.isStructEnd) {
+                depth -= 1
+              }
+              if (depth > 0) {
+                parser.nextToken()
+              }
+            } while (depth > 0)
+          }
+        }
+        needsUpdate = update(flags)
+        StatsTightness.TIGHTNESS_FLAGS.foreach { name =>
+          Option(flags.get(name)).foreach { value =>
+            generator.writeFieldName(name)
+            generator.writeTree(value)
+          }
+        }
+        generator.writeEndObject()
+      }
+    }
+    if (needsUpdate) Some(writer.toString) else None
+  }
+
   /**
    * Misc file-level metadata.
    *
@@ -1530,6 +1559,10 @@ case class RemoveFile(
 
   @JsonIgnore
   val delTimestamp: Long = deletionTimestamp.getOrElse(0L)
+
+  /** `this` with `tightStats` turned into `tightBounds`, as in [[AddFile.legacyTightnessStats]]. */
+  private[delta] def withLegacyTightnessFlags: RemoveFile =
+    AddFile.legacyTightnessStats(stats).map(newStats => copy(stats = newStats)).getOrElse(this)
 
   /**
    * Return the legacy unique id of the deletion vector, if present, or `None` if there's no DV.
@@ -1700,24 +1733,6 @@ case class Metadata(
   @JsonIgnore
   lazy val optimizablePartitionExpressions: Map[String, Seq[OptimizablePartitionExpression]] =
     GeneratedColumn.getOptimizablePartitionExpressions(schema, partitionSchema)
-
-  /**
-   * The name of commit-coordinator which arbitrates the commits to the table. This must be
-   * available if this is a coordinated-commits table.
-   */
-  @JsonIgnore
-  lazy val coordinatedCommitsCoordinatorName: Option[String] =
-    DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.fromMetaData(this)
-
-  /** The configuration to uniquely identify the commit-coordinator for coordinated-commits. */
-  @JsonIgnore
-  lazy val coordinatedCommitsCoordinatorConf: Map[String, String] =
-    DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.fromMetaData(this)
-
-  /** The table specific configuration for coordinated-commits. */
-  @JsonIgnore
-  lazy val coordinatedCommitsTableConf: Map[String, String] =
-    DeltaConfigs.COORDINATED_COMMITS_TABLE_CONF.fromMetaData(this)
 
   override def wrap: SingleAction = SingleAction(metaData = this)
 

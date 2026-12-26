@@ -231,16 +231,6 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
     // Versions before startVersion have already been processed, so we treat
     // startVersion - 1 as already "seen".
     var maxVersionSeen = startVersion - 1
-    // The last commit version we expect the iterator to cover.
-    // If endOffset.index < 0, we don't need to read any file from
-    // endOffset.reservoirVersion, so the last version we must see is one before it.
-    // Similarly if start >= end (no data to read from that version), subtract 1.
-    val lastExpectedVersion = if (endOffset.index >= 0 &&
-      (startVersion < endOffset.reservoirVersion || startIndex < endOffset.index)) {
-      endOffset.reservoirVersion
-    } else {
-      endOffset.reservoirVersion - 1
-    }
     // iterator will be materialized during CDCReader.changesToDF
     val groupedFileAndCommitInfoActions =
       changes.map { case (v, indexFiles, commitInfoOpt) =>
@@ -268,14 +258,8 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
           throw DeltaErrors.logFileNotFoundExceptionForStreamingSource(e)
       }
     }
-    if (spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_TRAILING_COMMIT_VALIDATION) &&
-        maxVersionSeen < lastExpectedVersion) {
-      recordTrailingCommitMissingEvent(
-        startVersion, startIndex, isInitialSnapshot, endOffset,
-        lastExpectedVersion, maxVersionSeen, isStreamingCDC = true)
-      throw DeltaErrors.streamingTrailingCommitMissing(
-        lastExpectedVersion, maxVersionSeen)
-    }
+    validateTrailingCommit(
+      startVersion, startIndex, isInitialSnapshot, endOffset, maxVersionSeen)
     logInfo(log"Getting CDC dataFrame for delta_log_path=" +
       log"${MDC(DeltaLogKeys.PATH, snapshotAtSourceInit.logPath)} with " +
       log"startVersion=${MDC(DeltaLogKeys.START_VERSION, startVersion)}, " +

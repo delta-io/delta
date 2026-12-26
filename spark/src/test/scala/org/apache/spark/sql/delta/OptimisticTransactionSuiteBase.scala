@@ -50,8 +50,8 @@ trait OptimisticTransactionSuiteBase
    */
   protected def testDefaultMetadata(): Metadata = Metadata()
   protected def testDefaultProtocol(): Protocol = Action.supportedProtocolVersion(
-    featuresToExclude =
-      Seq(CatalogManagedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features)
+    featuresToExclude = Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+      AdaptiveMetadataTableFeatureBase.features)
 
   /**
    * Check whether the test transaction conflict with the concurrent writes by executing the
