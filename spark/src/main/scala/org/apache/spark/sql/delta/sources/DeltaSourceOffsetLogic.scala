@@ -19,6 +19,7 @@ package org.apache.spark.sql.delta.sources
 import java.io.FileNotFoundException
 
 import scala.util.{Failure, Success, Try}
+import scala.util.matching.Regex
 
 import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaErrors, DeltaOptions, DeltaSingleCommit, Snapshot, SnapshotDescriptor, TypeWidening}
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, Metadata, Protocol, RemoveFile}
@@ -70,7 +71,7 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
   protected def schemaReadOptions: DeltaStreamUtils.SchemaReadOptions
 
   /** The id of the table, from [[snapshotAtSourceInit]]. */
-  protected def tableId: String
+  protected val tableId: String = snapshotAtSourceInit.metadata.id
 
   /**
    * Returns the files of the snapshot at `version`, with BEGIN and END markers, and the in-commit
@@ -183,11 +184,20 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
   /** Whether `latestOffsetInternal` validates the end offset against the start offset. */
   protected def shouldValidateOffsets: Boolean
 
-  /** The deprecated `ignoreFileDeletion` option. */
-  protected def ignoreFileDeletion: Boolean
+  /** The deprecated `ignoreFileDeletion` option, superseded by `skipChangeCommits`. */
+  protected val ignoreFileDeletion: Boolean = {
+    if (options.ignoreFileDeletion) {
+      logConsole(DeltaErrors.ignoreStreamingUpdatesAndDeletesWarning(spark))
+      recordDeltaEvent(snapshotAtSourceInit, "delta.deprecation.ignoreFileDeletion")
+    }
+    options.ignoreFileDeletion
+  }
 
   /** The `skipChangeCommits` option. */
-  protected def skipChangeCommits: Boolean
+  protected val skipChangeCommits: Boolean = options.skipChangeCommits
+
+  /** The `excludeRegex` option: the source skips the files whose path matches it. */
+  protected val excludeRegex: Option[Regex] = options.excludeRegex
 
 
   // ---------------------------------------------------------------------------------------------
