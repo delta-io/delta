@@ -99,6 +99,37 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
     try f finally serveCatalogManaged = previous
   }
 
+  private var preparingRetainedResponses = false
+
+  // Keys the retained responses apart, so the test client can pick a variant per request.
+  private def responseBlockTable(sharedTable: String): String =
+    if (preparingRetainedResponses) {
+      TestClientForDeltaFormatSharing.retainedResponseTable(sharedTable)
+    } else sharedTable
+
+  /** Serves sharedTable as a catalogManaged provider table, retained or stripped per request. */
+  protected def withCatalogManagedProviderTable[T](sharedTable: String)(f: => T): T = {
+    val tables = TestClientForDeltaFormatSharing.catalogManagedProviderTables
+    tables.add(sharedTable)
+    try f finally tables.remove(sharedTable)
+  }
+
+  /** Prepares both the stripped and the retained responses of a catalogManaged provider table. */
+  protected def prepareCatalogManagedProviderResponses(prepare: => Unit): Unit = {
+    prepare
+    withServedCatalogManagedProtocol {
+      preparingRetainedResponses = true
+      try prepare finally preparingRetainedResponses = false
+    }
+  }
+
+  /** Sets whether the server retains catalogManaged for clients that advertise it. */
+  protected def withServerRetainingCatalogManaged[T](retain: Boolean)(f: => T): T = {
+    val previous = TestClientForDeltaFormatSharing.serverRetainsCatalogManaged
+    TestClientForDeltaFormatSharing.serverRetainsCatalogManaged = retain
+    try f finally TestClientForDeltaFormatSharing.serverRetainsCatalogManaged = previous
+  }
+
   protected def retainCatalogManaged(protocol: Protocol): Protocol =
     protocol.merge(Protocol(3, 7).withFeature(CatalogManagedTableFeature))
 
@@ -242,8 +273,8 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
     // is keyed by versionAsOf/timestampAsOf so callers can mock the getMetadata pinned to a
     // specific boundary (e.g. the end of a CDF range).
     DeltaSharingUtils.overrideIteratorBlock[String](
-      blockId = TestClientForDeltaFormatSharing.getBlockId(
-        sharedTable, "getMetadata", versionAsOf = versionAsOf, timestampAsOf = timestampAsOf),
+      blockId = TestClientForDeltaFormatSharing.getBlockId(responseBlockTable(sharedTable),
+        "getMetadata", versionAsOf = versionAsOf, timestampAsOf = timestampAsOf),
       values = Seq(dsProtocol.json, dsMetadata.json).toIterator
     )
   }
@@ -490,7 +521,7 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
     // Put the metadata in blockManager for DeltaSharingClient to return metadata when being asked.
     DeltaSharingUtils.overrideIteratorBlock[String](
       blockId = TestClientForDeltaFormatSharing.getBlockId(
-        sharedTableName = sharedTable,
+        sharedTableName = responseBlockTable(sharedTable),
         queryType = "getMetadata",
         versionAsOf = versionAsOf,
         timestampAsOf = timestampAsOf
@@ -504,7 +535,7 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
     // http response when getFiles is called.
     DeltaSharingUtils.overrideIteratorBlock[String](
       blockId = TestClientForDeltaFormatSharing.getBlockId(
-        sharedTableName = sharedTable,
+        sharedTableName = responseBlockTable(sharedTable),
         queryType = "getFiles",
         versionAsOf = versionAsOf,
         timestampAsOf = timestampAsOf,
@@ -608,7 +639,7 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
 
     DeltaSharingUtils.overrideIteratorBlock[String](
       blockId = TestClientForDeltaFormatSharing.getBlockId(
-        sharedTable,
+        responseBlockTable(sharedTable),
         s"getFiles_${startingVersion}_$endingVersion"
       ),
       values = actionLines.result().toIterator
@@ -826,14 +857,14 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
     val resultLines = headerLines ++ actionLines.result()
 
     DeltaSharingUtils.overrideIteratorBlock[String](
-      blockId =
-        TestClientForDeltaFormatSharing.getBlockId(sharedTable, s"getCDFFiles_$startingVersion"),
+      blockId = TestClientForDeltaFormatSharing.getBlockId(
+        responseBlockTable(sharedTable), s"getCDFFiles_$startingVersion"),
       values = resultLines.toIterator
     )
     if (startingTimestamp.isDefined) {
       DeltaSharingUtils.overrideIteratorBlock[String](
         blockId = TestClientForDeltaFormatSharing.getBlockId(
-          sharedTable,
+          responseBlockTable(sharedTable),
           s"getCDFFiles_${startingTimestamp.get}"
         ),
         values = resultLines.toIterator
