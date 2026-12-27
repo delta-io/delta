@@ -20,7 +20,7 @@ import java.io.FileNotFoundException
 
 import scala.util.{Failure, Success, Try}
 
-import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaErrors, DeltaOptions, DeltaSingleCommit, Snapshot, SnapshotDescriptor, TypeWidening}
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaConfigs, DeltaErrors, DeltaOptions, DeltaSingleCommit, Snapshot, SnapshotDescriptor, TypeWidening}
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, Metadata, Protocol, RemoveFile}
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
@@ -28,6 +28,7 @@ import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.collectMetadataActions
 import org.apache.spark.sql.delta.storage.ClosableIterator
 import org.apache.spark.sql.delta.storage.ClosableIterator._
+import org.apache.spark.sql.util.ScalaExtensions._
 
 import org.apache.spark.internal.MDC
 import org.apache.spark.sql.SparkSession
@@ -71,12 +72,6 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
 
   /** The id of the table, from [[snapshotAtSourceInit]]. */
   protected def tableId: String
-
-  /**
-   * Returns the files of the snapshot at `version`, with BEGIN and END markers, and the in-commit
-   * timestamp of that snapshot if it has one.
-   */
-  protected def getSnapshotAt(version: Long): (Iterator[IndexedFile], Option[Long])
 
   /**
    * A global flag to mark whether we have done a per-stream start check for column mapping
@@ -449,6 +444,70 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
       }
     }
     (skippedCommit, metadataAction, protocolAction)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Initial snapshot
+  // ---------------------------------------------------------------------------------------------
+
+  // A metadata snapshot when starting the query.
+  private var initialState: DeltaStreamingBackend.SnapshotFiles = null
+  private var initialStateVersion: Long = -1L
+
+  /** The initial snapshot that [[getSnapshotAt]] holds, or null if it holds none. */
+  protected def initialSnapshot: DeltaStreamingBackend.SnapshotFiles = initialState
+
+  /**
+   * This method computes the initial snapshot to read when Delta Source was initialized on a fresh
+   * stream.
+   * @return A tuple where the first element is an iterator of IndexedFiles and the second element
+   *         is the in-commit timestamp of the initial snapshot if available.
+   */
+  protected def getSnapshotAt(version: Long): (Iterator[IndexedFile], Option[Long]) = {
+    if (initialState == null || version != initialStateVersion) {
+      cleanUpInitialSnapshot()
+      initialState = streamingBackend.getSnapshotFiles(getSnapshotFromDeltaBackend(version))
+      initialStateVersion = version
+
+      // This handles a special case for schema tracking log when it's initialized but the initial
+      // snapshot's schema has changed, suppose:
+      // 1. The stream starts and looks at the initial snapshot to compute the starting offset, say
+      //    at version 0 with schema <a>
+      // 2. User renames a column, creates version 1 with schema <b>
+      // 3. The read compatibility check fails during scanning version 1, initializes schema log
+      //    using the initial snapshot's schema (<a>, because that's the safest thing to do as we
+      //    have not served any data from initial snapshot yet) and exits stream.
+      // 4. Stream restarts, since no starting offset was generated, it will retry loading the
+      //    initial snapshot, which is now at version 1, but the tracked schema <a> is now different
+      //    from the "new" initial snapshot schema! Worse, since schema tracking ignores any schema
+      //    changes inside initial snapshot, we will then be reading the files using a wrong schema!
+      // The below logic allows us to detect any discrepancies when reading initial snapshot using
+      // a tracked schema, and reinitialize the log if needed.
+      if (trackingMetadataChange &&
+          initialState.snapshot.version >= readSnapshotDescriptor.version) {
+        updateMetadataTrackingLogAndFailTheStreamIfNeeded(
+          Some(initialState.snapshot.metadata),
+          Some(initialState.snapshot.protocol),
+          initialState.snapshot.version,
+          // The new schema should replace the previous initialized schema for initial snapshot
+          replace = true
+        )
+      }
+    }
+    val inCommitTimestampOpt =
+      Option.when(
+          DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(initialState.snapshot.metadata)) {
+        initialState.snapshot.timestamp
+      }
+    (addBeginAndEndIndexOffsetsForVersion(version, initialState.iterator()), inCommitTimestampOpt)
+  }
+
+  /** Releases the initial snapshot that [[getSnapshotAt]] holds. */
+  protected def cleanUpInitialSnapshot(): Unit = {
+    if (initialState != null) {
+      initialState.close(unpersistSnapshot = initialStateVersion < snapshotAtSourceInit.version)
+      initialState = null
+    }
   }
 
   // ---------------------------------------------------------------------------------------------

@@ -4106,22 +4106,9 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   @ValueSource(booleans = {false, true})
   void logInitializationTranslatesAMissingStartSnapshotFile(
       boolean plannedEndVersion, @TempDir File tempDir) {
-    String tablePath = tempDir.getAbsolutePath();
-    createEmptyTestTable(tablePath, "missing_start_snapshot_" + System.nanoTime());
-    // Inject a raw file error at the backend boundary, after the stream captures its snapshot.
-    DeltaV2TableManager manager =
-        spy(
-            DeltaV2TableManagerCache$.MODULE$.forTable(
-                spark, tablePath, Collections.emptyMap(), Option.empty()));
-    Snapshot snapshot = manager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
-    DeltaV2MicroBatchStream stream = createTestStream(manager, snapshot);
     FileNotFoundException missing = new FileNotFoundException("missing commit file");
-    doAnswer(
-            invocation -> {
-              throw missing;
-            })
-        .when(manager)
-        .loadSnapshotAt(eq(0L), any());
+    DeltaV2MicroBatchStream stream =
+        streamWithFailingSnapshotLoad(tempDir, "missing_start_snapshot_", missing);
     try {
       Option<Object> endVersion = plannedEndVersion ? Option.apply(0L) : Option.empty();
       DeltaFileNotFoundException error =
@@ -4133,6 +4120,49 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     } finally {
       stream.stop();
     }
+  }
+
+  /**
+   * Like V1: a missing log file while the initial snapshot loads fails with
+   * DELTA_LOG_FILE_NOT_FOUND_FOR_STREAMING_SOURCE, caused by the file error.
+   */
+  @Test
+  void initialSnapshotTranslatesAMissingSnapshotFile(@TempDir File tempDir) {
+    FileNotFoundException missing = new FileNotFoundException("missing commit file");
+    DeltaV2MicroBatchStream stream =
+        streamWithFailingSnapshotLoad(tempDir, "missing_initial_snapshot_", missing);
+    try {
+      DeltaFileNotFoundException error =
+          assertThrows(DeltaFileNotFoundException.class, () -> stream.getSnapshotAt(0L));
+      checkError(error, "DELTA_LOG_FILE_NOT_FOUND_FOR_STREAMING_SOURCE", "42K03", Map.of());
+      assertSame(missing, error.getCause());
+    } finally {
+      stream.stop();
+    }
+  }
+
+  /**
+   * Returns a stream over a new empty table whose table manager throws {@code missing} when it
+   * loads the snapshot at version 0, after the stream has captured its snapshot.
+   */
+  private DeltaV2MicroBatchStream streamWithFailingSnapshotLoad(
+      File tempDir, String tableNamePrefix, FileNotFoundException missing) {
+    String tablePath = tempDir.getAbsolutePath();
+    createEmptyTestTable(tablePath, tableNamePrefix + System.nanoTime());
+    // Inject a raw file error at the backend boundary, after the stream captures its snapshot.
+    DeltaV2TableManager manager =
+        spy(
+            DeltaV2TableManagerCache$.MODULE$.forTable(
+                spark, tablePath, Collections.emptyMap(), Option.empty()));
+    Snapshot snapshot = manager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
+    DeltaV2MicroBatchStream stream = createTestStream(manager, snapshot);
+    doAnswer(
+            invocation -> {
+              throw missing;
+            })
+        .when(manager)
+        .loadSnapshotAt(eq(0L), any());
+    return stream;
   }
 
   private static void checkError(
@@ -5927,11 +5957,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     }
   }
 
-  private static DeltaSourceSnapshot getInitialSnapshot(DeltaV2MicroBatchStream stream)
-      throws Exception {
-    java.lang.reflect.Field field =
-        DeltaV2MicroBatchStream.class.getDeclaredField("initialSnapshot");
-    field.setAccessible(true);
-    return (DeltaSourceSnapshot) field.get(stream);
+  private static DeltaSourceSnapshot getInitialSnapshot(DeltaV2MicroBatchStream stream) {
+    return (DeltaSourceSnapshot) stream.initialSnapshot();
   }
 }

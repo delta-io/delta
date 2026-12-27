@@ -51,6 +51,12 @@ trait DeltaStreamingBackend {
   def getSnapshotAt(version: Long): Snapshot
 
   /**
+   * Returns the files of `snapshot`, which the source reads as its initial snapshot. The caller
+   * closes the result.
+   */
+  def getSnapshotFiles(snapshot: Snapshot): DeltaStreamingBackend.SnapshotFiles
+
+  /**
    * Throws a version-not-found error if `version` is not in the available history.
    *
    * @param mustBeRecreatable if true, the snapshot at `version` must be recreatable.
@@ -113,4 +119,20 @@ trait DeltaStreamingBackend {
   def closeCommitsWithFiles(
       files: ClosableIterator[IndexedFile],
       commits: ClosableIterator[DeltaSingleCommit]): ClosableIterator[IndexedFile]
+}
+
+object DeltaStreamingBackend {
+
+  /** The files of a snapshot that a source reads as its initial snapshot. */
+  trait SnapshotFiles {
+
+    /** The snapshot that the files belong to. */
+    def snapshot: Snapshot
+
+    /** Returns the files of [[snapshot]], without BEGIN and END markers. */
+    def iterator(): Iterator[IndexedFile]
+
+    /** Releases the files. Also uncaches [[snapshot]] if `unpersistSnapshot` is true. */
+    def close(unpersistSnapshot: Boolean): Unit
+  }
 }

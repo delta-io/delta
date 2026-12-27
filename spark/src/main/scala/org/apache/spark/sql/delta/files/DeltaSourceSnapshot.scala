@@ -21,7 +21,7 @@ import scala.collection.JavaConverters._
 import org.apache.spark.sql.delta.{DeltaLogUtils, DeltaTableUtils, Snapshot}
 import org.apache.spark.sql.delta.actions.SingleAction
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
-import org.apache.spark.sql.delta.sources.IndexedFile
+import org.apache.spark.sql.delta.sources.{DeltaStreamingBackend, IndexedFile}
 import org.apache.spark.sql.delta.stats.DataSkippingReader
 import org.apache.spark.sql.delta.util.StateCache
 
@@ -42,7 +42,8 @@ class DeltaSourceSnapshot(
     val spark: SparkSession,
     val snapshot: Snapshot,
     val filters: Seq[Expression])
-  extends StateCache {
+  extends StateCache
+  with DeltaStreamingBackend.SnapshotFiles {
 
   protected val version = snapshot.version
   protected val path = snapshot.path

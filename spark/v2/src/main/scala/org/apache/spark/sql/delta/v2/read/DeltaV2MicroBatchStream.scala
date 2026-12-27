@@ -27,7 +27,6 @@ import scala.jdk.javaapi.CollectionConverters
 import scala.util.Using
 import scala.util.matching.Regex
 
-import org.apache.spark.sql.delta.DeltaConfigs
 import org.apache.spark.sql.delta.DeltaErrors
 import org.apache.spark.sql.delta.DeltaOptions
 import org.apache.spark.sql.delta.DeltaSingleCommit
@@ -42,7 +41,6 @@ import org.apache.spark.sql.delta.actions.Protocol
 import org.apache.spark.sql.delta.actions.RemoveFile
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
-import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.sources.DeltaSource
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog
@@ -58,7 +56,6 @@ import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorCloseOps
 import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorFlatMapCloseOp
 import org.apache.spark.sql.delta.v2.CDCDeletionVectorHelper
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext
-import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot
 import org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamInterruptUtils._
 import org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamUtils._
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
@@ -122,10 +119,6 @@ private[read] class DeltaV2MicroBatchStream(
 
   /** One-shot flag for {@link #validateCDFEnabledOnTable}. */
   @volatile private var cdfEnabledOnStreamStartValidated: Boolean = false
-
-  // A metadata snapshot when starting the query.
-  private var initialSnapshot: DeltaSourceSnapshot = null
-  private var initialSnapshotVersion: Long = -1L
 
   Objects.requireNonNull(tableManager, "tableManager is null")
   Objects.requireNonNull(originalStreamingQueryContext, "originalStreamingQueryContext is null")
@@ -191,8 +184,6 @@ private[read] class DeltaV2MicroBatchStream(
 
   override protected val shouldValidateOffsets: Boolean =
       spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
-  private val initialSnapshotMaxFiles: Int =
-      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_STREAMING_INITIAL_SNAPSHOT_MAX_FILES)
   private val excludeRegex: Option[Regex] = options.excludeRegex
 
   /**
@@ -467,21 +458,13 @@ private[read] class DeltaV2MicroBatchStream(
     val offset: DeltaSourceOffset = DeltaSourceOffset.apply(tableId, end)
     if (!offset.isInitialSnapshot) {
       // Release snapshot resources after initial snapshot processing has completed.
-      cleanUpSnapshotResources()
+      cleanUpInitialSnapshot()
     }
     updateMetadataTrackingLogAndFailTheStreamIfNeeded(offset)
   }
 
   override def stop(): Unit = {
-    cleanUpSnapshotResources()
-  }
-
-  private def cleanUpSnapshotResources(): Unit = {
-    if (initialSnapshot != null) {
-      initialSnapshot.close(
-          /* unpersistSnapshot= */ initialSnapshotVersion < snapshotAtSourceInit.version)
-      initialSnapshot = null
-    }
+    cleanUpInitialSnapshot()
   }
 
   // Match the V1 description so streaming listeners can identify the same Delta table.
@@ -742,65 +725,6 @@ private[read] class DeltaV2MicroBatchStream(
     // Check for column mapping + streaming incompatible schema changes
     checkReadIncompatibleSchemaChangeOnStreamStartOnce(
         startVersion, Some(endVersionForMetadataLogInit))
-  }
-
-  /**
-   * This method computes the initial snapshot to read when Delta Source was initialized on a fresh
-   * stream.
-   *
-   * @return the files of the initial snapshot and its in-commit timestamp, if it has one
-   */
-  override protected def getSnapshotAt(version: Long): (Iterator[IndexedFile], Option[Long]) = {
-    if (initialSnapshot == null || version != initialSnapshotVersion) {
-      cleanUpSnapshotResources()
-      val snapshot: Snapshot = streamingBackend.getSnapshotAt(version)
-
-      // This handles a special case for schema tracking log when it's initialized but the initial
-      // snapshot's schema has changed, suppose:
-      // 1. The stream starts and looks at the initial snapshot to compute the starting offset, say
-      //    at version 0 with schema <a>
-      // 2. User renames a column, creates version 1 with schema <b>
-      // 3. The read compatibility check fails during scanning version 1, initializes schema log
-      //    using the initial snapshot's schema (<a>, because that's the safest thing to do as we
-      //    have not served any data from initial snapshot yet) and exits stream.
-      // 4. Stream restarts, since no starting offset was generated, it will retry loading the
-      //    initial snapshot, which is now at version 1, but the tracked schema <a> is now different
-      //    from the "new" initial snapshot schema! Worse, since schema tracking ignores any schema
-      //    changes inside initial snapshot, we will then be reading the files using a wrong schema!
-      // The below logic allows us to detect any discrepancies when reading initial snapshot using
-      // a tracked schema, and reinitialize the log if needed.
-      if (trackingMetadataChange
-          && snapshot.version >= readSnapshotDescriptor.version) {
-        updateMetadataTrackingLogAndFailTheStreamIfNeeded(
-            Some(snapshot.metadata),
-            Some(snapshot.protocol),
-            snapshot.version,
-            // The new schema should replace the previous initialized schema for initial snapshot
-            replace = true)
-      }
-
-      // The V2 snapshot collects its files on the driver, so the stream bounds their number. The
-      // check runs before initialSnapshot is set, so a failed check is run again on the next call.
-      // The V2 snapshot managers always return a DeltaV2Snapshot, so any other type is a bug.
-      snapshot match {
-        case v2Snapshot: DeltaV2Snapshot => v2Snapshot.failIfMoreFilesThan(initialSnapshotMaxFiles)
-        case other =>
-          throw new IllegalStateException(
-            s"Expected a DeltaV2Snapshot for the initial snapshot, got ${other.getClass.getName}")
-      }
-      initialSnapshot = new DeltaSourceSnapshot(spark, snapshot, Seq.empty)
-      initialSnapshotVersion = version
-    }
-
-    // TODO: Add range-aware iteration to DeltaSourceSnapshot so V1 and V2 can filter the
-    // already-processed prefix before decoding files.
-    val snapshotFiles: Iterator[IndexedFile] = initialSnapshot.iterator()
-    val inCommitTimestampOpt: Option[Long] =
-        if (DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(
-            initialSnapshot.snapshot.metadata)) {
-          Some(initialSnapshot.snapshot.timestamp)
-        } else None
-    (addBeginAndEndIndexOffsetsForVersion(version, snapshotFiles), inCommitTimestampOpt)
   }
 
   /**
