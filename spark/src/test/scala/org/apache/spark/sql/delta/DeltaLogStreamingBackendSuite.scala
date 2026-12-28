@@ -31,7 +31,10 @@ import org.apache.spark.sql.delta.util.FileNames
 import com.fasterxml.jackson.core.JsonParseException
 
 import org.apache.spark.sql.QueryTest
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Literal}
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.LongType
 
 class DeltaLogStreamingBackendSuite
   extends QueryTest
@@ -47,7 +50,7 @@ class DeltaLogStreamingBackendSuite
       val path = dir.getCanonicalPath
       spark.range(1).write.format(writeFormat).save(path)
       val backend = new DeltaLogStreamingBackend(
-        DeltaLog.forTable(spark, path), () => None, spark, defaultOptions)
+        DeltaLog.forTable(spark, path), () => None, spark, defaultOptions, filters = Nil)
       val snapshot = backend.update()
 
       backend.protocolRead(Protocol(1, 2), snapshot)
@@ -77,7 +80,8 @@ class DeltaLogStreamingBackendSuite
           None
         },
         spark,
-        options = defaultOptions)
+        options = defaultOptions,
+        filters = Nil)
 
       def assertCatalogTableReads(expected: Int)(read: => Any): Unit = {
         val before = catalogTableReads
@@ -112,12 +116,32 @@ class DeltaLogStreamingBackendSuite
       val path = dir.getCanonicalPath
       spark.range(1).write.format(writeFormat).save(path)
       val deltaLog = DeltaLog.forTable(spark, path)
-      val backend = new DeltaLogStreamingBackend(deltaLog, () => None, spark, defaultOptions)
+      val backend = new DeltaLogStreamingBackend(
+        deltaLog, () => None, spark, defaultOptions, filters = Nil)
 
       // The source writes this id into the metadata tracking log, so it must be the same string
       // that DeltaLog.unsafeVolatileTableId returns.
       assert(backend.unsafeVolatileTableId eq deltaLog.unsafeVolatileTableId)
       assert(backend.unsafeVolatileTableId == deltaLog.update().metadata.id)
+    }
+  }
+
+  test("getSnapshotFiles applies the source's partition filters") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      spark.range(4).withColumn("part", col("id") % 2)
+        .write.format(writeFormat).partitionBy("part").save(path)
+      val partitionFilter = EqualTo(AttributeReference("part", LongType)(), Literal(0L))
+      val backend = new DeltaLogStreamingBackend(
+        DeltaLog.forTable(spark, path), () => None, spark, defaultOptions,
+        filters = Seq(partitionFilter))
+
+      val files = backend.getSnapshotFiles(backend.update())
+      try {
+        assert(files.iterator().map(_.add.partitionValues("part")).toSet === Set("0"))
+      } finally {
+        files.close(unpersistSnapshot = false)
+      }
     }
   }
 
@@ -129,7 +153,8 @@ class DeltaLogStreamingBackendSuite
         spark.range(1).write.format(writeFormat).mode("append").save(path)
       }
       val backend = new DeltaLogStreamingBackend(
-        DeltaLog.forTable(spark, path), () => None, spark, options = defaultOptions)
+        DeltaLog.forTable(spark, path), () => None, spark, options = defaultOptions,
+        filters = Nil)
 
       def versions(startVersion: Long): Seq[Long] =
         backend.getSingleCommitIterator(startVersion, failOnDataLoss = true).map(_.version).toList
@@ -146,7 +171,7 @@ class DeltaLogStreamingBackendSuite
       val path = dir.getCanonicalPath
       spark.range(1).write.format(writeFormat).save(path)
       val backend = new DeltaLogStreamingBackend(
-        DeltaLog.forTable(spark, path), () => None, spark, defaultOptions)
+        DeltaLog.forTable(spark, path), () => None, spark, defaultOptions, filters = Nil)
       val files: ClosableIterator[IndexedFile] = Iterator[IndexedFile]().toClosable
       val commits = backend.getSingleCommitIterator(0, failOnDataLoss = true)
       // A DeltaLog commit iterator holds nothing to close, so the files need no wrapper.
@@ -164,7 +189,8 @@ class DeltaLogStreamingBackendSuite
         val deltaLog = DeltaLog.forTable(spark, path)
         deltaLog.checkpoint()
         assert(new File(FileNames.unsafeDeltaFile(deltaLog.logPath, 2).toUri).delete())
-        val backend = new DeltaLogStreamingBackend(deltaLog, () => None, spark, defaultOptions)
+        val backend = new DeltaLogStreamingBackend(
+          deltaLog, () => None, spark, defaultOptions, filters = Nil)
 
         def versions(failOnDataLoss: Boolean): Seq[Long] =
           backend.getSingleCommitIterator(startVersion = 0, failOnDataLoss).map(_.version).toList
@@ -186,7 +212,8 @@ class DeltaLogStreamingBackendSuite
       spark.range(1).write.format(writeFormat).mode("append").save(path)
       sql(s"ALTER TABLE delta.`$path` ADD COLUMNS (value STRING)")
       val deltaLog = DeltaLog.forTable(spark, path)
-      val backend = new DeltaLogStreamingBackend(deltaLog, () => None, spark, defaultOptions)
+      val backend = new DeltaLogStreamingBackend(
+        deltaLog, () => None, spark, defaultOptions, filters = Nil)
 
       val changes = collectMetadataActions(backend, 0, Some(2))
       assert(changes.map(_._1) === Seq(0, 2))
@@ -207,7 +234,8 @@ class DeltaLogStreamingBackendSuite
       spark.range(1).write.format(writeFormat).save(path)
       spark.range(1).write.format(writeFormat).mode("append").save(path)
       val deltaLog = DeltaLog.forTable(spark, path)
-      val backend = new DeltaLogStreamingBackend(deltaLog, () => None, spark, defaultOptions)
+      val backend = new DeltaLogStreamingBackend(
+        deltaLog, () => None, spark, defaultOptions, filters = Nil)
 
       val changes = collectProtocolActions(backend, 0, Some(1))
       assert(changes === Seq(0L -> deltaLog.getSnapshotAt(0).protocol))
@@ -226,7 +254,8 @@ class DeltaLogStreamingBackendSuite
         val deltaLog = DeltaLog.forTable(spark, path)
         deltaLog.checkpoint()
         assert(new File(FileNames.unsafeDeltaFile(deltaLog.logPath, 1).toUri).delete())
-        val backend = new DeltaLogStreamingBackend(deltaLog, () => None, spark, defaultOptions)
+        val backend = new DeltaLogStreamingBackend(
+          deltaLog, () => None, spark, defaultOptions, filters = Nil)
 
         intercept[DeltaIllegalStateException] {
           collectMetadataActions(backend, 0, Some(2))
@@ -236,7 +265,8 @@ class DeltaLogStreamingBackendSuite
         }
         val tolerantBackend = new DeltaLogStreamingBackend(
           deltaLog, () => None, spark,
-          new DeltaOptions(Map("failOnDataLoss" -> "false"), spark.sessionState.conf))
+          new DeltaOptions(Map("failOnDataLoss" -> "false"), spark.sessionState.conf),
+          filters = Nil)
         assert(collectMetadataActions(tolerantBackend, 0, Some(2))
           .map(_._1) === Seq(0))
         assert(collectProtocolActions(tolerantBackend, 0, Some(2))
@@ -255,7 +285,8 @@ class DeltaLogStreamingBackendSuite
         val deltaLog = DeltaLog.forTable(spark, path)
         deltaLog.checkpoint()
         assert(new File(FileNames.unsafeDeltaFile(deltaLog.logPath, 2).toUri).delete())
-        val backend = new DeltaLogStreamingBackend(deltaLog, () => None, spark, defaultOptions)
+        val backend = new DeltaLogStreamingBackend(
+          deltaLog, () => None, spark, defaultOptions, filters = Nil)
 
         // Preserve the existing lookahead, which can fail on a gap beyond the requested range.
         intercept[DeltaIllegalStateException] {
@@ -285,7 +316,8 @@ class DeltaLogStreamingBackendSuite
       val actions = Seq(metadata, secondMetadata) ++ protocols
       Files.write(new File(FileNames.unsafeDeltaFile(deltaLog.logPath, 1).toUri).toPath,
         actions.map(_.json).mkString("\n").getBytes(UTF_8))
-      val backend = new DeltaLogStreamingBackend(deltaLog, () => None, spark, defaultOptions)
+      val backend = new DeltaLogStreamingBackend(
+        deltaLog, () => None, spark, defaultOptions, filters = Nil)
 
       assert(collectMetadataActions(backend, 1, Some(1)).map(_._2) ===
         Seq(metadata, secondMetadata))
@@ -305,7 +337,8 @@ class DeltaLogStreamingBackendSuite
         val actions = Seq(snapshot.metadata.json, snapshot.protocol.json, "invalid JSON")
         Files.write(new File(FileNames.unsafeDeltaFile(deltaLog.logPath, 1).toUri).toPath,
           actions.mkString("\n").getBytes(UTF_8))
-        val backend = new DeltaLogStreamingBackend(deltaLog, () => None, spark, defaultOptions)
+        val backend = new DeltaLogStreamingBackend(
+          deltaLog, () => None, spark, defaultOptions, filters = Nil)
 
         assert(collectMetadataAtVersion(backend, 1).contains(snapshot.metadata))
         assert(collectProtocolAtVersion(backend, 1).contains(snapshot.protocol))

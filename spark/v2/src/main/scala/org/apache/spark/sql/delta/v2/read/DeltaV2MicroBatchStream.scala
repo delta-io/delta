@@ -25,7 +25,6 @@ import scala.collection.Iterator
 import scala.collection.immutable.Seq
 import scala.jdk.javaapi.CollectionConverters
 import scala.util.Using
-import scala.util.matching.Regex
 
 import org.apache.spark.sql.delta.DeltaConfigs
 import org.apache.spark.sql.delta.DeltaErrors
@@ -58,7 +57,6 @@ import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorCloseOps
 import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorFlatMapCloseOp
 import org.apache.spark.sql.delta.v2.CDCDeletionVectorHelper
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext
-import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot
 import org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamInterruptUtils._
 import org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamUtils._
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
@@ -138,12 +136,6 @@ private[read] class DeltaV2MicroBatchStream(
   Objects.requireNonNull(hadoopConf, "hadoopConf is null")
   Objects.requireNonNull(spark, "spark is null")
   Objects.requireNonNull(options, "options is null")
-  override protected val ignoreFileDeletion: Boolean = this.options.ignoreFileDeletion
-  // Deprecated. Please use `skipChangeCommits` from now on.
-  if (this.ignoreFileDeletion) {
-    logConsole(DeltaErrors.ignoreStreamingUpdatesAndDeletesWarning(spark))
-  }
-  override protected val skipChangeCommits: Boolean = this.options.skipChangeCommits
   // Normalize tablePath to ensure it ends with "/" for consistent path construction
   private val tablePath: String = {
     val normalizedTablePath = Objects.requireNonNull(inputTablePath, "tablePath is null")
@@ -159,8 +151,6 @@ private[read] class DeltaV2MicroBatchStream(
           inputDataFilters.length)
   private val sqlConf: SQLConf = SQLConf.get
   Objects.requireNonNull(scalaOptions, "scalaOptions is null")
-
-  override protected val tableId: String = this.snapshotAtSourceInit.metadata.id
 
   /** Use the source table for attribution even when the query also writes to Delta. */
   private val loggingProvider =
@@ -191,9 +181,6 @@ private[read] class DeltaV2MicroBatchStream(
 
   override protected val shouldValidateOffsets: Boolean =
       spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
-  private val initialSnapshotMaxFiles: Int =
-      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_STREAMING_INITIAL_SNAPSHOT_MAX_FILES)
-  private val excludeRegex: Option[Regex] = options.excludeRegex
 
   /**
    * Configuration options for handling schema changes behavior. Controls unsafe operations like
@@ -779,16 +766,7 @@ private[read] class DeltaV2MicroBatchStream(
             replace = true)
       }
 
-      // The V2 snapshot collects its files on the driver, so the stream bounds their number. The
-      // check runs before initialSnapshot is set, so a failed check is run again on the next call.
-      // The V2 snapshot managers always return a DeltaV2Snapshot, so any other type is a bug.
-      snapshot match {
-        case v2Snapshot: DeltaV2Snapshot => v2Snapshot.failIfMoreFilesThan(initialSnapshotMaxFiles)
-        case other =>
-          throw new IllegalStateException(
-            s"Expected a DeltaV2Snapshot for the initial snapshot, got ${other.getClass.getName}")
-      }
-      initialSnapshot = new DeltaSourceSnapshot(spark, snapshot, Seq.empty)
+      initialSnapshot = streamingBackend.getSnapshotFiles(snapshot)
       initialSnapshotVersion = version
     }
 

@@ -20,7 +20,6 @@ package org.apache.spark.sql.delta.sources
 import java.sql.Timestamp
 
 import scala.util.control.NonFatal
-import scala.util.matching.Regex
 
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions._
@@ -303,29 +302,12 @@ case class DeltaSource(
   protected val shouldValidateOffsets =
     spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
 
-  // Deprecated. Please use `skipChangeCommits` from now on.
-  protected val ignoreFileDeletion = {
-    if (options.ignoreFileDeletion) {
-      logConsole(DeltaErrors.ignoreStreamingUpdatesAndDeletesWarning(spark))
-      recordDeltaEvent(snapshotAtSourceInit, "delta.deprecation.ignoreFileDeletion")
-    }
-    options.ignoreFileDeletion
-  }
-
-  /** A check on the source table that skips commits that contain removes from the
-   * set of files. */
-  protected val skipChangeCommits = options.skipChangeCommits
-
-  protected val excludeRegex: Option[Regex] = options.excludeRegex
-
   // This was checked before creating ReservoirSource
   assert(schema.nonEmpty)
 
-  override protected val tableId = snapshotAtSourceInit.metadata.id
-
   /** The Delta log operations that compute offsets. */
   protected lazy val streamingBackend: DeltaStreamingBackend =
-    new DeltaLogStreamingBackend(deltaLog, () => catalogTableOpt, spark, options)
+    new DeltaLogStreamingBackend(deltaLog, () => catalogTableOpt, spark, options, filters)
 
   // A metadata snapshot when starting the query.
   protected var initialState: DeltaSourceSnapshot = null
@@ -345,7 +327,7 @@ case class DeltaSource(
       super[DeltaSourceBase].cleanUpSnapshotResources()
       val snapshot = getSnapshotFromDeltaBackend(version)
 
-      initialState = new DeltaSourceSnapshot(spark, snapshot, filters)
+      initialState = streamingBackend.getSnapshotFiles(snapshot)
       initialStateVersion = version
 
       // This handle a special case for schema tracking log when it's initialized but the initial
