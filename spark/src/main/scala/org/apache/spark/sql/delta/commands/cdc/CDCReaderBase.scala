@@ -146,6 +146,10 @@ abstract class DeltaCDFRelationBase(
 
   override def unhandledFilters(filters: Array[Filter]): Array[Filter] = Array.empty
 
+  // constructRDD returns internal Catalyst rows via queryExecution.toRdd, bypassing
+  // external Row (java.sql.Date / java.sql.Timestamp) conversion and calendar rebasing.
+  override def needConversion: Boolean = false
+
   protected def constructRDD(
       df: DataFrame,
       requiredColumns: Seq[Attribute],
@@ -167,7 +171,7 @@ abstract class DeltaCDFRelationBase(
         .getOrElse(Literal.TrueLiteral)
     )
 
-    df.filter(filter).select(projections: _*).rdd
+    df.filter(filter).select(projections: _*).queryExecution.toRdd.asInstanceOf[RDD[Row]]
   }
 }
 
