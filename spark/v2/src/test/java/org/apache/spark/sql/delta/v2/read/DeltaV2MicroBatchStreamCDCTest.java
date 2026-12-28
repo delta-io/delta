@@ -32,11 +32,14 @@ import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.Expression;
+import org.apache.spark.sql.connector.read.streaming.ReadLimit;
 import org.apache.spark.sql.delta.DeltaIllegalStateException;
 import org.apache.spark.sql.delta.DeltaLog;
 import org.apache.spark.sql.delta.DeltaOptions;
+import org.apache.spark.sql.delta.DeltaRuntimeException;
 import org.apache.spark.sql.delta.DeltaSingleCommit;
 import org.apache.spark.sql.delta.DeltaUnsupportedTableFeatureException;
+import org.apache.spark.sql.delta.DomainMetadataTableFeature$;
 import org.apache.spark.sql.delta.InvalidProtocolVersionException;
 import org.apache.spark.sql.delta.Snapshot;
 import org.apache.spark.sql.delta.actions.Action;
@@ -1206,8 +1209,15 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
               DeltaV2TableManagerCache$.MODULE$.forTable(
                   spark, tablePath, Collections.emptyMap(), Option.empty());
           PersistedMetadata merged =
-              MetadataEvolutionHandler.getMergedConsecutiveMetadataChanges(
-                      current, tableManager, DeltaV2QueryContext$.MODULE$.empty())
+              DeltaSourceMetadataEvolutionSupport$.MODULE$
+                  .getMergedConsecutiveMetadataChanges(
+                      spark,
+                      current,
+                      tableManager.getSingleCommitIterator(
+                          current.deltaCommitVersion(),
+                          Option.empty(),
+                          DeltaV2QueryContext$.MODULE$.empty(),
+                          /* failOnDataLoss= */ false))
                   .get();
           assertEquals(4L, merged.deltaCommitVersion());
           assertEquals(trackedSnapshot.metadata().schema(), merged.dataSchema());
@@ -1258,6 +1268,66 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
             stream.stop();
           }
         });
+  }
+
+  @Test
+  public void cdcCommitPersistsProtocolOnlyChange(@TempDir File tempDir) throws Exception {
+    withSQLConf(
+        "spark.databricks.delta.streaming.schemaTracking.enabled",
+        "true",
+        () ->
+            withSQLConf(
+                "spark.databricks.delta.streaming."
+                    + "unsafeReadOnIncompatibleColumnMappingSchemaChanges.enabled",
+                "false",
+                () -> checkProtocolOnlyCommit(tempDir)));
+  }
+
+  private void checkProtocolOnlyCommit(File tempDir) throws Exception {
+    String path = new File(tempDir, "table").getAbsolutePath();
+    String table = "cdc_protocol_only_" + System.nanoTime();
+    try {
+      createCDFEnabledTable(path, table);
+      sql("INSERT INTO %s VALUES (1, 'a')", table);
+      DeltaLog log = DeltaLog.forTable(spark, new Path(path));
+      Snapshot initial = log.snapshot();
+      // Add only a writer feature so both Kernel backends can read the upgraded table.
+      Protocol feature = Protocol$.MODULE$.forTableFeature(DomainMetadataTableFeature$.MODULE$);
+      Protocol upgraded =
+          initial.protocol().merge(ScalaUtils.toScalaList(new Protocol[] {feature}));
+      assertNotEquals(initial.protocol(), upgraded);
+      log.upgradeProtocol(Option.empty(), initial, upgraded);
+
+      DeltaV2MicroBatchStream stream =
+          createStreamWithSeededTrackingLog(
+              path, new File(tempDir, "schema_log").getAbsolutePath(), initial.version());
+      try {
+        DeltaSourceOffset start =
+            DeltaSourceOffset$.MODULE$.apply(
+                initial.metadata().id(),
+                initial.version(),
+                DeltaSourceOffset.BASE_INDEX(),
+                false);
+        DeltaSourceOffset barrier =
+            (DeltaSourceOffset) stream.latestOffset(start, ReadLimit.allAvailable());
+        assertEquals(initial.version() + 1, barrier.reservoirVersion());
+        assertEquals(DeltaSourceOffset.METADATA_CHANGE_INDEX(), barrier.index());
+
+        DeltaRuntimeException error =
+            assertThrows(DeltaRuntimeException.class, () -> stream.commit(barrier));
+        assertEquals("DELTA_STREAMING_METADATA_EVOLUTION", error.getCondition());
+        assertEquals("22000", error.getSqlState());
+        assertEquals(upgraded.simpleString(), error.getMessageParameters().get("protocol"));
+        PersistedMetadata current = stream.metadataTrackingLog().get().getLatestMetadata().get();
+        assertEquals(barrier.reservoirVersion(), current.deltaCommitVersion());
+        assertEquals(upgraded, current.protocol().get());
+        assertEquals(initial.metadata().schema(), current.dataSchema());
+      } finally {
+        stream.stop();
+      }
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + table);
+    }
   }
 
   /**

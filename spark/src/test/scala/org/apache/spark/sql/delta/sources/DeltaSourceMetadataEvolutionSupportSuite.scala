@@ -726,6 +726,33 @@ class DeltaSourceMetadataEvolutionSupportSuite
     )
   }
 
+  test("read descriptor uses the snapshot for fields absent from older tracking entries") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      spark.sql(s"CREATE TABLE delta.`$path` (id BIGINT) USING DELTA " +
+        "TBLPROPERTIES ('snapshot.marker' = 'base')")
+      val snapshot = DeltaLog.forTable(spark, path).update()
+      assert(snapshot.metadata.configuration("snapshot.marker") == "base")
+      val tracked = snapshot.metadata.copy(
+        schemaString = StructType.fromDDL("tracked STRING").json,
+        configuration = Map("persisted.marker" -> "yes"))
+      val trackedProtocol = Protocol(2, 5)
+      val entry = PersistedMetadata(tracked.id, 42L, tracked, trackedProtocol, dir.getPath)
+
+      def read(metadata: PersistedMetadata): SnapshotDescriptor =
+        DeltaSourceMetadataEvolutionSupport.buildReadSnapshotDescriptor(snapshot, metadata)
+
+      val descriptor = read(entry)
+      assert(descriptor.version == entry.deltaCommitVersion)
+      assert(descriptor.schema == tracked.schema)
+      assert(descriptor.metadata.configuration == tracked.configuration)
+      assert(descriptor.protocol == trackedProtocol)
+      assert(read(entry.copy(protocolJson = None)).protocol == snapshot.protocol)
+      assert(read(entry.copy(tableConfigurations = None)).metadata.configuration ==
+        snapshot.metadata.configuration)
+    }
+  }
+
   test("detects metadata/protocol changes through the AbstractMetadata/AbstractProtocol " +
       "surface") {
     // Anonymous trait impls (not V1 Metadata/Protocol) prove the static actually relies on
