@@ -28,7 +28,7 @@ import scala.jdk.CollectionConverters._
 import scala.language.implicitConversions
 
 import org.apache.spark.sql.delta.DataFrameUtils
-import org.apache.spark.sql.delta.DeltaTestUtils.{modifyCommitTimestamp, modifyCommitTimestamps}
+import org.apache.spark.sql.delta.DeltaTestUtils.{collectUsageLogs, modifyCommitTimestamp, modifyCommitTimestamps}
 import org.apache.spark.sql.delta.Relocated
 import org.apache.spark.sql.delta.actions.{AddFile, Protocol}
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedMaintenanceIncompatible
@@ -2539,6 +2539,25 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
       options = Map(DeltaOptions.IGNORE_FILE_DELETION_OPTION -> "true"),
       expectedAfterDeleteAppend = Seq(1, 2, 3, 4, 5),
       expectedAfterOverwriteAppend = Right(Seq(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)))
+  }
+
+  test("read options [ignoreFileDeletion] (deprecated): records its deprecation event") {
+    def deprecationEventCount(options: Map[String, String]): Int =
+      collectUsageLogs("delta.deprecation.ignoreFileDeletion") {
+        withTempDir { dir =>
+          val path = dir.getCanonicalPath
+          Seq(1).toDF("value").write.format(writeFormat).save(path)
+          val query = loadStreamWithOptions(path, options).writeStream.format("noop").start()
+          try {
+            query.processAllAvailable()
+            assertReadsWithExpectedSource(query, s"options=$options")
+          } finally {
+            query.stop()
+          }
+        }
+      }.size
+    assert(deprecationEventCount(Map(DeltaOptions.IGNORE_FILE_DELETION_OPTION -> "true")) === 1)
+    assert(deprecationEventCount(Map.empty) === 0)
   }
 
   // --- Combination tests ---
