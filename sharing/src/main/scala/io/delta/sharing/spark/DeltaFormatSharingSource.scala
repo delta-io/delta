@@ -567,13 +567,14 @@ case class DeltaFormatSharingSource(
         startDeltaSourceOffsetOpt.get.reservoirVersion).latestOffset(startOffset, limit)
     }
 
-    // The engine always calls getBatch for priming on restart, so
-    // latestProcessedEndOffsetOption is normally valid here and points to the last processed end
-    // offset in legacy format.
-    // As a safeguard in case the engine changes behavior, fall back to
-    // the starting offset from the legacy offset. This matters when DVs are enabled on a shared
-    // table with an existing LegacySource streaming query: the query fails, and on restart we
-    // must use the legacy offset to fetch files.
+    // On restart the engine normally calls getBatch for priming, so
+    // latestProcessedEndOffsetOption is usually valid here and points to the last processed end
+    // offset (except when a planned-but-uncommitted batch had no offset change for this source,
+    // in which case runBatch skips priming getBatch for this source).
+    // As a safeguard when latestProcessedEndOffsetOption is empty, fall back to the starting
+    // offset from the legacy offset. This matters when DVs are enabled on a shared table with an
+    // existing LegacySource streaming query: the query fails, and on restart we must use the
+    // legacy offset to fetch files.
     val deltaSourceOffset = startDeltaSourceOffsetOpt match {
       case Some(offset) if latestProcessedEndOffsetOption.isEmpty && wasConvertedFromLegacy =>
         offset

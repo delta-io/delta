@@ -50,8 +50,14 @@ import io.delta.sharing.spark.test.shims.SharingStreamingTestShims.{
   StreamMetadata
 }
 import org.apache.spark.sql.execution.streaming.sources.MemorySink
-import org.apache.spark.sql.functions.{col, lit}
-import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamTest, Trigger}
+import org.apache.spark.sql.functions.{col, count, lit, min, window}
+import org.apache.spark.sql.streaming.{
+  OutputMode,
+  StreamingQuery,
+  StreamingQueryException,
+  StreamTest,
+  Trigger
+}
 import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types.{
   DateType,
@@ -1789,7 +1795,9 @@ class DeltaFormatSharingSourceSuite
         val profileFile = prepareProfileFile(inputDir)
         val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
 
-        withSQLConf(getDeltaSharingClassesSQLConf.toSeq: _*) {
+        val confs = getDeltaSharingClassesSQLConf ++
+          Map("spark.delta.sharing.streaming.queryTableVersionIntervalSeconds" -> "10s")
+        withSQLConf(confs.toSeq: _*) {
           // The shared table stays at version 1 until the last step.
           prepareMockedClientAndFileSystemResult(
             deltaTableName, sharedTableName, versionAsOf = Some(1L))
@@ -1814,22 +1822,178 @@ class DeltaFormatSharingSourceSuite
             ProcessAllAvailable(),
             CheckAnswer("v1a", "v1b", "m1", "m2"),
             StopStream,
-            // Restart while the table is still at version 1.
+            // Restart while the table is still at version 1: latestOffset returns null.
             StartStream(checkpointLocation = checkpoint),
             AddData(memStream, "m3"),
             ProcessAllAvailable(),
             CheckAnswer("v1a", "v1b", "m1", "m2", "m3"),
-            StopStream,
-            // The table gets version 2: its rows are read once, with no duplicates.
+            // Commit version 2 while the restarted stream is still running so the live source
+            // re-reads latestTableVersion and advances with no duplicates.
             Execute { _ =>
               sql(s"INSERT INTO $deltaTableName VALUES ('v2a'), ('v2b')")
               prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
               prepareMockedClientAndFileSystemResultForStreaming(
                 deltaTableName, sharedTableName, 2L, 2L)
+              // Wait past the 10s minimum getTableVersion RPC throttle so the running source
+              // re-reads latestTableVersion from the server rather than returning cached v1.
+              Thread.sleep(11000)
             },
-            StartStream(checkpointLocation = checkpoint),
             ProcessAllAvailable(),
             CheckAnswer("v1a", "v1b", "m1", "m2", "m3", "v2a", "v2b"),
+            StopStream
+          )
+        }
+      }
+    }
+  }
+
+  test("single-source stateful query restarts after no-data micro-batch at next-version boundary") {
+    withTempDirs { (inputDir, _, checkpointDir) =>
+      val deltaTableName = "delta_table_stateful_no_data_restart"
+      withTable(deltaTableName) {
+        sql(s"CREATE TABLE $deltaTableName (id INT, ts TIMESTAMP) USING DELTA")
+        sql(
+          s"""INSERT INTO $deltaTableName VALUES
+             |(1, TIMESTAMP '2024-01-01 00:00:00'),
+             |(2, TIMESTAMP '2024-01-01 00:05:00')""".stripMargin)
+
+        val sharedTableName = "shared_streaming_table_stateful_no_data_restart"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        val profileFile = prepareProfileFile(inputDir)
+        val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+        val checkpoint = checkpointDir.getCanonicalPath
+
+        val confs = getDeltaSharingClassesSQLConf ++
+          Map(
+            "spark.sql.streaming.noDataMicroBatches.enabled" -> "true",
+            "spark.delta.sharing.streaming.queryTableVersionIntervalSeconds" -> "10s"
+          )
+        withSQLConf(confs.toSeq: _*) {
+          prepareMockedClientAndFileSystemResult(
+            deltaTableName, sharedTableName, versionAsOf = Some(1L))
+          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+          val df = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .load(tablePath)
+            .withWatermark("ts", "1 minute")
+            .groupBy(window(col("ts"), "1 minute"))
+            .agg(min(col("id")).as("min_id"), count(lit(1)).as("cnt"))
+            .select("min_id", "cnt")
+
+          testStream(df, OutputMode.Append())(
+            StartStream(checkpointLocation = checkpoint),
+            // Batch 0 reads v1 -> watermark moves to 00:04:00, offset moves to (2, -1).
+            // Batch 1 (no-data micro-batch) commits start == end == (2, -1) and emits window 1.
+            ProcessAllAvailable(),
+            AssertOnQuery { q =>
+              q.lastProgress != null && q.lastProgress.batchId >= 1L
+            },
+            CheckAnswer((1, 1L)),
+            StopStream,
+            // Restart while the server is still at v1: priming getBatch and latestOffset succeed.
+            StartStream(checkpointLocation = checkpoint),
+            ProcessAllAvailable(),
+            CheckAnswer((1, 1L)),
+            // Commit v2 while the stream is running so the live source advances and emits window 2.
+            Execute { _ =>
+              sql(s"INSERT INTO $deltaTableName VALUES (3, TIMESTAMP '2024-01-01 00:10:00')")
+              prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+              prepareMockedClientAndFileSystemResultForStreaming(
+                deltaTableName, sharedTableName, 2L, 2L)
+              // Wait past the 10s minimum getTableVersion RPC throttle so the running source
+              // re-reads latestTableVersion from the server rather than returning cached v1.
+              Thread.sleep(11000)
+            },
+            ProcessAllAvailable(),
+            CheckAnswer((1, 1L), (2, 1L)),
+            StopStream
+          )
+        }
+      }
+    }
+  }
+
+  test("multi-source CDF query restarts at a version boundary past the latest table version") {
+    withTempDirs { (inputDir, _, checkpointDir) =>
+      val deltaTableName = "delta_table_cdf_empty_recovery"
+      withTable(deltaTableName) {
+        sql(s"""CREATE TABLE $deltaTableName (c1 INT, c2 STRING) USING DELTA
+               |TBLPROPERTIES (delta.enableChangeDataFeed = true)""".stripMargin)
+        sql(s"INSERT INTO $deltaTableName VALUES (1, 'v1a'), (2, 'v1b')")
+
+        val sharedTableName = "shared_streaming_table_cdf_empty_recovery"
+        prepareMockedClientMetadata(deltaTableName, sharedTableName)
+        val profileFile = prepareProfileFile(inputDir)
+        val tablePath = profileFile.getCanonicalPath + s"#share1.default.$sharedTableName"
+        val checkpoint = checkpointDir.getCanonicalPath
+
+        val confs = getDeltaSharingClassesSQLConf ++
+          Map("spark.delta.sharing.streaming.queryTableVersionIntervalSeconds" -> "10s")
+        withSQLConf(confs.toSeq: _*) {
+          prepareMockedClientAndFileSystemResult(
+            deltaTableName, sharedTableName, versionAsOf = Some(1L))
+          prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+
+          val memStream = MemoryStream[(Int, String, String, Long)]
+          val sharedDf = spark.readStream
+            .format("deltaSharing")
+            .option("responseFormat", "delta")
+            .option("readChangeFeed", "true")
+            .load(tablePath)
+            .select("c1", "c2", "_change_type", "_commit_version")
+          val df = memStream.toDF().toDF("c1", "c2", "_change_type", "_commit_version")
+            .union(sharedDf)
+
+          testStream(df)(
+            StartStream(checkpointLocation = checkpoint),
+            AddData(memStream, (10, "m1", "mem", 0L)),
+            ProcessAllAvailable(),
+            CheckAnswer(
+              (1, "v1a", "insert", 1L),
+              (2, "v1b", "insert", 1L),
+              (10, "m1", "mem", 0L)
+            ),
+            // Batch 1 advances only MemoryStream, committing start == end == (2, -1) for CDF.
+            AddData(memStream, (11, "m2", "mem", 0L)),
+            ProcessAllAvailable(),
+            CheckAnswer(
+              (1, "v1a", "insert", 1L),
+              (2, "v1b", "insert", 1L),
+              (10, "m1", "mem", 0L),
+              (11, "m2", "mem", 0L)
+            ),
+            StopStream,
+            // Restart while server is still at v1; latestOffset returns null.
+            StartStream(checkpointLocation = checkpoint),
+            AddData(memStream, (12, "m3", "mem", 0L)),
+            ProcessAllAvailable(),
+            CheckAnswer(
+              (1, "v1a", "insert", 1L),
+              (2, "v1b", "insert", 1L),
+              (10, "m1", "mem", 0L),
+              (11, "m2", "mem", 0L),
+              (12, "m3", "mem", 0L)
+            ),
+            // Commit v2 while the restarted stream is running and verify CDF advances.
+            Execute { _ =>
+              sql(s"INSERT INTO $deltaTableName VALUES (3, 'v2a')")
+              prepareMockedClientGetTableVersion(deltaTableName, sharedTableName)
+              prepareMockedClientAndFileSystemResultForCdf(deltaTableName, sharedTableName, 2L)
+              // Wait past the 10s minimum getTableVersion RPC throttle so the running source
+              // re-reads latestTableVersion from the server rather than returning cached v1.
+              Thread.sleep(11000)
+            },
+            ProcessAllAvailable(),
+            CheckAnswer(
+              (1, "v1a", "insert", 1L),
+              (2, "v1b", "insert", 1L),
+              (3, "v2a", "insert", 2L),
+              (10, "m1", "mem", 0L),
+              (11, "m2", "mem", 0L),
+              (12, "m3", "mem", 0L)
+            ),
             StopStream
           )
         }
