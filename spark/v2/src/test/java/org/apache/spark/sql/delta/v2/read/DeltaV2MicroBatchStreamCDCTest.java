@@ -41,6 +41,7 @@ import org.apache.spark.sql.delta.InvalidProtocolVersionException;
 import org.apache.spark.sql.delta.Snapshot;
 import org.apache.spark.sql.delta.actions.Action;
 import org.apache.spark.sql.delta.actions.AddFile;
+import org.apache.spark.sql.delta.actions.CommitInfo;
 import org.apache.spark.sql.delta.actions.Protocol;
 import org.apache.spark.sql.delta.actions.Protocol$;
 import org.apache.spark.sql.delta.commands.cdc.CDCReader;
@@ -51,6 +52,7 @@ import org.apache.spark.sql.delta.sources.DeltaSourceOffset$;
 import org.apache.spark.sql.delta.sources.IndexedFile;
 import org.apache.spark.sql.delta.sources.PersistedMetadata;
 import org.apache.spark.sql.delta.storage.ClosableIterator;
+import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorCloseOps;
 import org.apache.spark.sql.delta.storage.HDFSLogStore;
 import org.apache.spark.sql.delta.storage.LogStore;
 import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
@@ -73,6 +75,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import scala.Option;
 import scala.Tuple2;
+import scala.Tuple3;
+import scala.collection.Iterator;
 import scala.collection.JavaConverters;
 import scala.collection.immutable.Map$;
 import scala.collection.immutable.Seq;
@@ -100,12 +104,13 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
             AnalysisException.class,
             () -> {
               try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-                  stream.getFileChangesWithRateLimitForCDC(
-                      /* fromVersion= */ 0L,
-                      /* fromIndex= */ DeltaSourceOffset.BASE_INDEX(),
-                      /* isInitialSnapshot= */ false,
-                      /* limits= */ Optional.empty(),
-                      /* endOffset= */ Optional.empty())) {
+                  flattenCDCFiles(
+                      stream.getFileChangesWithRateLimitForCDC(
+                          /* fromVersion= */ 0L,
+                          /* fromIndex= */ DeltaSourceOffset.BASE_INDEX(),
+                          /* isInitialSnapshot= */ false,
+                          /* limits= */ Optional.empty(),
+                          /* endOffset= */ Optional.empty()))) {
                 while (iter.hasNext()) iter.next();
               }
             });
@@ -236,13 +241,14 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
             IllegalArgumentException.class,
             () -> {
               try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-                  stream.processCommitToIndexedFilesForCDC(
-                      commit,
-                      /* startVersion= */ malformedVersion,
-                      /* limits= */ Optional.empty(),
-                      /* endOffsetOpt= */ Optional.empty(),
-                      /* lastProcessedVersion= */ malformedVersion,
-                      /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX())) {
+                  flattenCDCFiles(
+                      stream.processCommitToIndexedFilesForCDC(
+                          commit,
+                          /* startVersion= */ malformedVersion,
+                          /* limits= */ Optional.empty(),
+                          /* endOffsetOpt= */ Optional.empty(),
+                          /* lastProcessedVersion= */ malformedVersion,
+                          /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX()))) {
                 collectAll(iter);
               }
             });
@@ -394,7 +400,10 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     String tableName =
         "test_cdc_compare_" + (testDescription.hashCode() & 0x7fffffff) + "_" + System.nanoTime();
     createEmptyTestTable(tablePath, tableName);
-    sql("ALTER TABLE %s SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')", tableName);
+    sql(
+        "ALTER TABLE %s SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true', "
+            + "'delta.enableInCommitTimestamps' = 'true')",
+        tableName);
     setup.setup(tableName, tempDir);
 
     DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(tablePath));
@@ -402,19 +411,30 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     // For non-initial-snapshot, start from v2 (v0=CREATE, v1=ALTER CDF, v2+=INSERTs)
     long fromVersion = isInitialSnapshot ? latestVersion : 2;
 
-    // DSv1
+    // DSv1: consume each group's files before advancing its shared admission budget.
     scala.collection.immutable.Map<String, String> cdcOptionsMap =
         Map$.MODULE$.<String, String>empty().updated("readChangeFeed", "true");
     DeltaOptions cdcOptions = new DeltaOptions(cdcOptionsMap, spark.sessionState().conf());
     DeltaSource deltaSource = createDeltaSource(deltaLog, tablePath, cdcOptions);
     List<IndexedFile> dsv1Files = new ArrayList<>();
-    try (ClosableIterator<IndexedFile> iter =
-        deltaSource.getFileChangesWithRateLimit(
-            fromVersion,
-            DeltaSourceOffset.BASE_INDEX(),
-            isInitialSnapshot,
-            ScalaUtils.toScalaOption(createAdmissionLimits(maxFiles, maxBytes)))) {
-      while (iter.hasNext()) dsv1Files.add(iter.next());
+    Map<Long, Option<CommitInfo>> dsv1CommitInfos = new LinkedHashMap<>();
+    try {
+      Iterator<Tuple3<Object, Iterator<IndexedFile>, Option<CommitInfo>>> groups =
+          deltaSource.getFileChangesForCDC(
+              fromVersion,
+              DeltaSourceOffset.BASE_INDEX(),
+              isInitialSnapshot,
+              ScalaUtils.toScalaOption(createAdmissionLimits(maxFiles, maxBytes)),
+              Option.empty(),
+              /* verifyMetadataAction= */ true);
+      while (groups.hasNext()) {
+        Tuple3<Object, Iterator<IndexedFile>, Option<CommitInfo>> group = groups.next();
+        dsv1CommitInfos.put((long) group._1(), group._3());
+        Iterator<IndexedFile> files = group._2();
+        while (files.hasNext()) dsv1Files.add(files.next());
+      }
+    } finally {
+      deltaSource.stop();
     }
 
     // DSv2
@@ -424,20 +444,113 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     DeltaV2MicroBatchStream stream =
         createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
     List<Tuple2<IndexedFile, CDCDataFile>> dsv2Files = new ArrayList<>();
-    try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.getFileChangesWithRateLimitForCDC(
-            fromVersion,
-            DeltaSourceOffset.BASE_INDEX(),
-            isInitialSnapshot,
-            createAdmissionLimits(maxFiles, maxBytes),
-            Optional.empty())) {
-      while (iter.hasNext()) dsv2Files.add(iter.next());
+    try (ClosableIterator<
+            Tuple3<Object, Iterator<Tuple2<IndexedFile, CDCDataFile>>, Option<CommitInfo>>>
+        groups =
+            stream.getFileChangesWithRateLimitForCDC(
+                fromVersion,
+                DeltaSourceOffset.BASE_INDEX(),
+                isInitialSnapshot,
+                createAdmissionLimits(maxFiles, maxBytes),
+                Optional.empty())) {
+      long previous = fromVersion - 1;
+      while (groups.hasNext()) {
+        Tuple3<Object, Iterator<Tuple2<IndexedFile, CDCDataFile>>, Option<CommitInfo>> group =
+            groups.next();
+        long version = (long) group._1();
+        assertTrue(version > previous);
+        assertEquals(dsv1CommitInfos.get(version), group._3(), "CommitInfo at v" + version);
+        assertTrue(group._3().isDefined());
+        assertTrue(group._3().get().inCommitTimestamp().isDefined());
+        if (isInitialSnapshot && version == fromVersion) {
+          CommitInfo info = group._3().get();
+          assertEquals(-1L, info.version().get());
+          assertNull(info.timestamp());
+          assertNull(info.operation());
+        }
+        Iterator<Tuple2<IndexedFile, CDCDataFile>> files = group._2();
+        while (files.hasNext()) {
+          Tuple2<IndexedFile, CDCDataFile> entry = files.next();
+          assertEquals(version, entry._1().version());
+          dsv2Files.add(entry);
+        }
+        previous = version;
+      }
     }
 
     if (isInitialSnapshot) {
       assertCDCFileChangesMatch(dsv1Files, dsv2Files);
     } else {
       compareFileChanges(dsv1Files, dsv2Files);
+    }
+  }
+
+  private DeltaV2MicroBatchStream createStreamWithOneThenTwoFiles(File tempDir) {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "test_cdc_partial_group_" + System.nanoTime();
+    createCDFEnabledTable(tablePath, tableName);
+    sql("INSERT INTO %s VALUES (2, 'before')", tableName); // v2: one file
+    // v3: two files in a single commit.
+    spark
+        .range(2)
+        .selectExpr("CAST(id AS INT) AS id", "'row' AS name")
+        .coalesce(1)
+        .write()
+        .format("delta")
+        .mode("append")
+        .option("maxRecordsPerFile", 1)
+        .save(tablePath);
+    return createStream(tablePath);
+  }
+
+  @Test
+  void testGetFileChangesForCDC_snapshotSharesFileLimitWithLog(@TempDir File tempDir)
+      throws Exception {
+    DeltaV2MicroBatchStream stream = createStreamWithOneThenTwoFiles(tempDir);
+    try {
+      Map<Long, List<Tuple2<IndexedFile, CDCDataFile>>> groups =
+          collectCDCFilesByVersion(
+              stream.getFileChangesWithRateLimitForCDC(
+                  2L,
+                  DeltaSourceOffset.BASE_INDEX(),
+                  /* isInitialSnapshot= */ true,
+                  createAdmissionLimits(Optional.of(2), Optional.empty()),
+                  Optional.empty()));
+      assertEquals(List.of(2L, 3L), new ArrayList<>(groups.keySet()));
+      assertEquals(1L, groups.get(2L).stream().filter(file -> file._1().hasFileAction()).count());
+      // The snapshot spent one slot, so v3 cannot admit its second file or emit END_INDEX.
+      assertEquals(
+          List.of(DeltaSourceOffset.BASE_INDEX(), 0L),
+          groups.get(3L).stream().map(file -> file._1().index()).collect(Collectors.toList()));
+      assertTrue(groups.get(3L).get(1)._1().hasFileAction());
+    } finally {
+      stream.stop();
+    }
+  }
+
+  @Test
+  void testGetFileChangesForCDC_partialEndGroup(@TempDir File tempDir) throws Exception {
+    DeltaV2MicroBatchStream stream = createStreamWithOneThenTwoFiles(tempDir);
+    DeltaSourceOffset endOffset = DeltaSourceOffset$.MODULE$.apply("test-reservoir", 3L, 0L, false);
+    try {
+      Map<Long, List<Tuple2<IndexedFile, CDCDataFile>>> groups =
+          collectCDCFilesByVersion(
+              stream.getFileChangesWithRateLimitForCDC(
+                  2L,
+                  DeltaSourceOffset.BASE_INDEX(),
+                  false,
+                  Optional.empty(),
+                  Optional.of(endOffset)));
+      assertEquals(List.of(2L, 3L), new ArrayList<>(groups.keySet()));
+      assertEquals(
+          DeltaSourceOffset.END_INDEX(),
+          groups.get(2L).get(groups.get(2L).size() - 1)._1().index());
+      assertEquals(
+          List.of(DeltaSourceOffset.BASE_INDEX(), 0L),
+          groups.get(3L).stream().map(file -> file._1().index()).collect(Collectors.toList()));
+      assertTrue(groups.get(3L).get(1)._1().hasFileAction());
+    } finally {
+      stream.stop();
     }
   }
 
@@ -702,8 +815,13 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     store.closes = 0;
     List<Tuple2<IndexedFile, CDCDataFile>> files;
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.getFileChangesWithRateLimitForCDC(
-            1L, DeltaSourceOffset.BASE_INDEX(), false, Optional.empty(), Optional.of(endOffset))) {
+        flattenCDCFiles(
+            stream.getFileChangesWithRateLimitForCDC(
+                1L,
+                DeltaSourceOffset.BASE_INDEX(),
+                false,
+                Optional.empty(),
+                Optional.of(endOffset)))) {
       files = collectAll(iter);
     }
 
@@ -742,13 +860,14 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
 
     List<Tuple2<IndexedFile, CDCDataFile>> files;
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.processCommitToIndexedFilesForCDC(
-            commit,
-            /* startVersion= */ commitVersion,
-            /* limits= */ Optional.empty(),
-            /* endOffsetOpt= */ Optional.empty(),
-            /* lastProcessedVersion= */ commitVersion,
-            /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX())) {
+        flattenCDCFiles(
+            stream.processCommitToIndexedFilesForCDC(
+                commit,
+                /* startVersion= */ commitVersion,
+                /* limits= */ Optional.empty(),
+                /* endOffsetOpt= */ Optional.empty(),
+                /* lastProcessedVersion= */ commitVersion,
+                /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX()))) {
       files = collectAll(iter);
     }
 
@@ -787,13 +906,14 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
 
     List<Tuple2<IndexedFile, CDCDataFile>> files;
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.processCommitToIndexedFilesForCDC(
-            commit,
-            /* startVersion= */ commitVersion,
-            /* limits= */ Optional.empty(),
-            /* endOffsetOpt= */ Optional.empty(),
-            /* lastProcessedVersion= */ commitVersion,
-            /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX())) {
+        flattenCDCFiles(
+            stream.processCommitToIndexedFilesForCDC(
+                commit,
+                /* startVersion= */ commitVersion,
+                /* limits= */ Optional.empty(),
+                /* endOffsetOpt= */ Optional.empty(),
+                /* lastProcessedVersion= */ commitVersion,
+                /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX()))) {
       files = collectAll(iter);
     }
 
@@ -847,13 +967,14 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     DeltaSingleCommit commit = getCommit(tablePath, commitVersion);
     List<Tuple2<IndexedFile, CDCDataFile>> files;
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.processCommitToIndexedFilesForCDC(
-            commit,
-            /* startVersion= */ commitVersion,
-            /* limits= */ Optional.empty(),
-            /* endOffsetOpt= */ Optional.empty(),
-            /* lastProcessedVersion= */ commitVersion,
-            /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX())) {
+        flattenCDCFiles(
+            stream.processCommitToIndexedFilesForCDC(
+                commit,
+                /* startVersion= */ commitVersion,
+                /* limits= */ Optional.empty(),
+                /* endOffsetOpt= */ Optional.empty(),
+                /* lastProcessedVersion= */ commitVersion,
+                /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX()))) {
       files = collectAll(iter);
     }
 
@@ -945,15 +1066,23 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
             /* isInitialSnapshot= */ false);
 
     List<Tuple2<IndexedFile, CDCDataFile>> files;
-    try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.processCommitToIndexedFilesForCDC(
-            commit,
-            /* startVersion= */ commitVersion,
-            /* limits= */ Optional.empty(),
-            Optional.of(endOffset),
-            /* lastProcessedVersion= */ commitVersion,
-            /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX())) {
-      files = collectAll(iter);
+    try (ClosableIterator<
+            Tuple3<Object, Iterator<Tuple2<IndexedFile, CDCDataFile>>, Option<CommitInfo>>>
+        groups =
+            stream.processCommitToIndexedFilesForCDC(
+                commit,
+                /* startVersion= */ commitVersion,
+                /* limits= */ Optional.empty(),
+                Optional.of(endOffset),
+                /* lastProcessedVersion= */ commitVersion,
+                /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX())) {
+      assertTrue(groups.hasNext());
+      Tuple3<Object, Iterator<Tuple2<IndexedFile, CDCDataFile>>, Option<CommitInfo>> group =
+          groups.next();
+      assertEquals(commitVersion, (long) group._1());
+      assertTrue(group._3().isEmpty(), "A boundary-only group does not read CommitInfo");
+      files = collectAll(group._2());
+      assertFalse(groups.hasNext());
     }
 
     assertEquals(2, files.size(), "Expected exactly BEGIN + END sentinels");
@@ -1062,13 +1191,14 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     // lastProcessedVersion = commitVersion - 1: fresh process, the start-boundary filter
     // doesn't run, so the barrier (which has index < BASE_INDEX) is preserved.
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.processCommitToIndexedFilesForCDC(
-            commit,
-            /* startVersion= */ commitVersion,
-            /* limits= */ Optional.empty(),
-            /* endOffsetOpt= */ Optional.empty(),
-            /* lastProcessedVersion= */ commitVersion - 1,
-            /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX())) {
+        flattenCDCFiles(
+            stream.processCommitToIndexedFilesForCDC(
+                commit,
+                /* startVersion= */ commitVersion,
+                /* limits= */ Optional.empty(),
+                /* endOffsetOpt= */ Optional.empty(),
+                /* lastProcessedVersion= */ commitVersion - 1,
+                /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX()))) {
       files = collectAll(iter);
     }
 
@@ -1125,16 +1255,18 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     //   v2: CDC data + END
     //   v3: barrier at METADATA_CHANGE_INDEX
     //   v4: never read
-    List<Tuple2<IndexedFile, CDCDataFile>> result = new ArrayList<>();
-    try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.getFileChangesWithRateLimitForCDC(
-            /* fromVersion= */ 2L,
-            /* fromIndex= */ DeltaSourceOffset.BASE_INDEX(),
-            /* isInitialSnapshot= */ false,
-            limits,
-            /* endOffset= */ Optional.empty())) {
-      while (iter.hasNext()) result.add(iter.next());
-    }
+    Map<Long, List<Tuple2<IndexedFile, CDCDataFile>>> groups =
+        collectCDCFilesByVersion(
+            stream.getFileChangesWithRateLimitForCDC(
+                /* fromVersion= */ 2L,
+                /* fromIndex= */ DeltaSourceOffset.BASE_INDEX(),
+                /* isInitialSnapshot= */ false,
+                limits,
+                /* endOffset= */ Optional.empty()));
+    assertEquals(List.of(2L, 3L), new ArrayList<>(groups.keySet()));
+    assertEquals(1, groups.get(3L).size(), "The last group must contain only the barrier");
+    List<Tuple2<IndexedFile, CDCDataFile>> result =
+        groups.values().stream().flatMap(List::stream).collect(Collectors.toList());
 
     assertTrue(
         result.stream()
@@ -1231,12 +1363,13 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
             Executable readV2 =
                 () -> {
                   try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-                      stream.getFileChangesWithRateLimitForCDC(
-                          2L,
-                          DeltaSourceOffset.BASE_INDEX(),
-                          false,
-                          Optional.empty(),
-                          Optional.empty())) {
+                      flattenCDCFiles(
+                          stream.getFileChangesWithRateLimitForCDC(
+                              2L,
+                              DeltaSourceOffset.BASE_INDEX(),
+                              false,
+                              Optional.empty(),
+                              Optional.empty()))) {
                     assertTrue(
                         collectAll(iter).stream()
                             .map(Tuple2::_1)
@@ -1288,13 +1421,14 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     DeltaSingleCommit commit = getCommit(tablePath, commitVersion);
     List<Tuple2<IndexedFile, CDCDataFile>> files;
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.processCommitToIndexedFilesForCDC(
-            commit,
-            /* startVersion= */ commitVersion,
-            /* limits= */ Optional.empty(),
-            /* endOffsetOpt= */ Optional.empty(),
-            /* lastProcessedVersion= */ commitVersion - 1,
-            /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX())) {
+        flattenCDCFiles(
+            stream.processCommitToIndexedFilesForCDC(
+                commit,
+                /* startVersion= */ commitVersion,
+                /* limits= */ Optional.empty(),
+                /* endOffsetOpt= */ Optional.empty(),
+                /* lastProcessedVersion= */ commitVersion - 1,
+                /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX()))) {
       files = collectAll(iter);
     }
 
@@ -1334,13 +1468,14 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
 
     List<Tuple2<IndexedFile, CDCDataFile>> files;
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.processCommitToIndexedFilesForCDC(
-            commit,
-            /* startVersion= */ commitVersion,
-            /* limits= */ limits,
-            /* endOffsetOpt= */ Optional.empty(),
-            /* lastProcessedVersion= */ commitVersion - 1,
-            /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX())) {
+        flattenCDCFiles(
+            stream.processCommitToIndexedFilesForCDC(
+                commit,
+                /* startVersion= */ commitVersion,
+                /* limits= */ limits,
+                /* endOffsetOpt= */ Optional.empty(),
+                /* lastProcessedVersion= */ commitVersion - 1,
+                /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX()))) {
       files = collectAll(iter);
     }
 
@@ -1545,12 +1680,13 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
         createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
     List<Tuple2<IndexedFile, CDCDataFile>> files = new ArrayList<>();
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.getFileChangesWithRateLimitForCDC(
-            fromVersion,
-            fromIndex,
-            isInitialSnapshot,
-            createAdmissionLimits(maxFiles, maxBytes),
-            Optional.empty())) {
+        flattenCDCFiles(
+            stream.getFileChangesWithRateLimitForCDC(
+                fromVersion,
+                fromIndex,
+                isInitialSnapshot,
+                createAdmissionLimits(maxFiles, maxBytes),
+                Optional.empty()))) {
       while (iter.hasNext()) files.add(iter.next());
     }
     return files;
@@ -1720,8 +1856,36 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
     }
   }
 
+  private static ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> flattenCDCFiles(
+      ClosableIterator<
+              Tuple3<
+                  Object,
+                  scala.collection.Iterator<Tuple2<IndexedFile, CDCDataFile>>,
+                  Option<CommitInfo>>>
+          commits) {
+    return new IteratorCloseOps<>(commits).withClose(groups -> groups.flatMap(group -> group._2()));
+  }
+
+  private static Map<Long, List<Tuple2<IndexedFile, CDCDataFile>>> collectCDCFilesByVersion(
+      ClosableIterator<
+              Tuple3<Object, Iterator<Tuple2<IndexedFile, CDCDataFile>>, Option<CommitInfo>>>
+          groups)
+      throws IOException {
+    Map<Long, List<Tuple2<IndexedFile, CDCDataFile>>> result = new LinkedHashMap<>();
+    try (ClosableIterator<
+            Tuple3<Object, Iterator<Tuple2<IndexedFile, CDCDataFile>>, Option<CommitInfo>>>
+        commits = groups) {
+      while (commits.hasNext()) {
+        Tuple3<Object, Iterator<Tuple2<IndexedFile, CDCDataFile>>, Option<CommitInfo>> group =
+            commits.next();
+        assertNull(result.put((long) group._1(), collectAll(group._2())), "Duplicate commit group");
+      }
+    }
+    return result;
+  }
+
   private static List<Tuple2<IndexedFile, CDCDataFile>> collectAll(
-      ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter) {
+      Iterator<Tuple2<IndexedFile, CDCDataFile>> iter) {
     List<Tuple2<IndexedFile, CDCDataFile>> result = new ArrayList<>();
     while (iter.hasNext()) {
       result.add(iter.next());
@@ -1850,13 +2014,14 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
 
     List<Tuple2<IndexedFile, CDCDataFile>> files;
     try (ClosableIterator<Tuple2<IndexedFile, CDCDataFile>> iter =
-        stream.processCommitToIndexedFilesForCDC(
-            commit,
-            /* startVersion= */ commitVersion,
-            /* limits= */ Optional.empty(),
-            Optional.empty(),
-            /* lastProcessedVersion= */ commitVersion,
-            /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX())) {
+        flattenCDCFiles(
+            stream.processCommitToIndexedFilesForCDC(
+                commit,
+                /* startVersion= */ commitVersion,
+                /* limits= */ Optional.empty(),
+                Optional.empty(),
+                /* lastProcessedVersion= */ commitVersion,
+                /* lastProcessedIndex= */ DeltaSourceOffset.BASE_INDEX()))) {
       files = collectAll(iter);
     }
 
