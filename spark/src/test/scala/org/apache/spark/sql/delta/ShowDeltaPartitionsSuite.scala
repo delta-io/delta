@@ -19,13 +19,14 @@ package org.apache.spark.sql.delta
 import java.io.File
 import java.math.{BigDecimal => JBigDecimal}
 import java.sql.{Date, Timestamp}
-import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DummyCatalog, DummySessionCatalogInner, DummyV1TableCatalog}
 import org.apache.commons.io.FileUtils
 import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
 /**
@@ -618,22 +619,26 @@ class ShowDeltaPartitionsSuite extends QueryTest with SharedSparkSession with De
   }
 
   test("SHOW PARTITIONS honors time travel by timestamp in the path") {
-    withTempDir { dir =>
-      val path = dir.getCanonicalPath
-      sql(s"CREATE TABLE delta.`$path` (id INT, p STRING) USING delta PARTITIONED BY (p)") // v0
-      sql(s"INSERT INTO delta.`$path` VALUES (1, 'a')") // v1
-      sql(s"INSERT INTO delta.`$path` VALUES (2, 'b')") // v2
+    // Format and parse the timestamp suffix in UTC: in a time zone with daylight saving time, a
+    // local time in the repeated hour when DST ends can resolve to the wrong instant.
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        sql(s"CREATE TABLE delta.`$path` (id INT, p STRING) USING delta PARTITIONED BY (p)") // v0
+        sql(s"INSERT INTO delta.`$path` VALUES (1, 'a')") // v1
+        sql(s"INSERT INTO delta.`$path` VALUES (2, 'b')") // v2
 
-      val v1Timestamp = sql(s"DESCRIBE HISTORY delta.`$path`")
-        .where("version = 1")
-        .select("timestamp")
-        .head()
-        .getTimestamp(0)
-      val formatter = DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS")
-        .withZone(ZoneId.of(spark.sessionState.conf.sessionLocalTimeZone))
-      val v1TimestampString = formatter.format(v1Timestamp.toInstant)
+        val v1Timestamp = sql(s"DESCRIBE HISTORY delta.`$path`")
+          .where("version = 1")
+          .select("timestamp")
+          .head()
+          .getTimestamp(0)
+        val formatter = DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS")
+          .withZone(ZoneOffset.UTC)
+        val v1TimestampString = formatter.format(v1Timestamp.toInstant)
 
-      checkAnswer(sql(s"SHOW PARTITIONS delta.`$path@$v1TimestampString`"), Seq(Row("a")))
+        checkAnswer(sql(s"SHOW PARTITIONS delta.`$path@$v1TimestampString`"), Seq(Row("a")))
+      }
     }
   }
 
@@ -652,6 +657,16 @@ class ShowDeltaPartitionsSuite extends QueryTest with SharedSparkSession with De
       val atV1 = sql(s"SHOW PARTITIONS delta.`$path@v1`")
       assert(atV1.schema.fieldNames.toSeq == Seq("p"))
       checkAnswer(atV1, Seq(Row("a")))
+
+      // A PARTITION spec is validated against the partition columns of the requested version.
+      checkAnswer(sql(s"SHOW PARTITIONS delta.`$path@v1` PARTITION (p = 'a')"), Seq(Row("a")))
+      val e = intercept[DeltaAnalysisException] {
+        sql(s"SHOW PARTITIONS delta.`$path@v1` PARTITION (q = 10)")
+      }
+      checkError(
+        e,
+        "DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN",
+        parameters = Map("badCols" -> "[q]"))
     }
   }
 
@@ -670,14 +685,20 @@ class ShowDeltaPartitionsSuite extends QueryTest with SharedSparkSession with De
         val logDir = new File(dir, "_delta_log")
         FileUtils.copyFileToDirectory(
           new File(sourceDir, "_delta_log/00000000000000000000.json"), logDir)
-        assert(DeltaLog.forTable(spark, path).update().version == 0)
+        val log = DeltaLog.forTable(spark, path)
+        assert(log.update().version == 0)
 
         // Add v1 and v2 without going through the cached DeltaLog, as another writer would.
         FileUtils.copyDirectory(sourceDir, dir)
 
-        // With a stalenessLimit, a stale-tolerant read returns the cached, unpartitioned snapshot.
+        // With a stalenessLimit, a stale-tolerant read returns the cached, unpartitioned snapshot
+        // and starts a background refresh. Hold the snapshot lock so that refresh can't finish
+        // before the command runs and hide a regression. A synchronous update() on this thread
+        // can still take the lock, because it is reentrant.
         withSQLConf(DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key -> "1h") {
-          checkAnswer(sql(s"SHOW PARTITIONS delta.`$path`"), Seq(Row("a")))
+          log.withSnapshotLockInterruptibly {
+            checkAnswer(sql(s"SHOW PARTITIONS delta.`$path`"), Seq(Row("a")))
+          }
         }
       }
     }
