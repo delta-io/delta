@@ -326,8 +326,11 @@ private[read] class DeltaV2MicroBatchStream(
   /**
    * Spark supplies initialOffset() instead of a previous end for batch 0, including on replay.
    * Compare against that offset instead of isFirstBatch because latestOffset can clear the flag
-   * before Spark plans a fresh batch 0. If an explicit starting version makes a later offset
-   * equal initialOffset(), both resolve to the same start.
+   * before Spark plans a fresh batch 0.
+   *
+   * Without an explicit start, `(v, BASE_INDEX, true)` cannot be a batch end. A partial snapshot
+   * ends at a file index, and finishing it advances to `(v + 1, BASE_INDEX, false)`. With an
+   * explicit start, a later offset equal to initialOffset() resolves to the same start.
    *
    * @return None for the initial offset, or the previous batch's end otherwise
    */

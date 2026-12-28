@@ -52,6 +52,7 @@ import org.apache.hadoop.fs.Path;
 import org.apache.spark.SparkThrowable;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.catalog.CatalogTable;
 import org.apache.spark.sql.catalyst.expressions.Expression;
@@ -61,6 +62,7 @@ import org.apache.spark.sql.connector.read.PartitionReader;
 import org.apache.spark.sql.connector.read.PartitionReaderFactory;
 import org.apache.spark.sql.connector.read.streaming.Offset;
 import org.apache.spark.sql.connector.read.streaming.ReadLimit;
+import org.apache.spark.sql.connector.read.streaming.SupportsAdmissionControl;
 import org.apache.spark.sql.delta.*;
 import org.apache.spark.sql.delta.actions.Action;
 import org.apache.spark.sql.delta.actions.AddFile;
@@ -452,11 +454,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       assertFalse(((DeltaSourceOffset) end).isInitialSnapshot());
       assertEquals(DeltaSourceOffset.BASE_INDEX(), ((DeltaSourceOffset) end).index());
 
-      // V1 returns a streaming DataFrame. Read its planned relation as a batch to check the rows.
-      Dataset<Row> batch = source.getBatch(Option.empty(), (DeltaSourceOffset) v1End);
-      LogicalRelation relation =
-          (LogicalRelation) batch.queryExecution().analyzed().collectLeaves().head();
-      Dataset<Row> v1Rows = spark.baseRelationToDataFrame(relation.relation());
+      Dataset<Row> v1Rows = readSingleV1Scan(source, v1End);
       assertEquals(
           Arrays.asList(1, 2),
           v1Rows.collectAsList().stream()
@@ -471,8 +469,10 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     }
   }
 
-  @Test
-  public void testPlanInputPartitions_cdcFirstBatchUsesSnapshotAfterAppend(@TempDir File tempDir)
+  /** An append before the first offset request makes both rows inserts from snapshot 2. */
+  @ParameterizedTest(name = "useV2={0}")
+  @ValueSource(booleans = {false, true})
+  public void testCdfFirstBatchUsesSnapshotAfterAppend(boolean useV2, @TempDir File tempDir)
       throws Exception {
     String path = tempDir.getAbsolutePath();
     String name = "test_cdc_first_batch_" + System.nanoTime();
@@ -483,32 +483,55 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     sql("INSERT INTO %s VALUES (0)", name);
 
     Map<String, String> options = Collections.singletonMap("readChangeFeed", "true");
-    DeltaV2Table table = new DeltaV2Table(Identifier.of(new String[] {"default"}, name), path);
-    DeltaV2Scan scan =
-        asDeltaV2Scan(table.newScanBuilder(new CaseInsensitiveStringMap(options)).build());
-    DeltaV2MicroBatchStream stream =
-        (DeltaV2MicroBatchStream) scan.toMicroBatchStream(path + "/_checkpoint");
-    try {
-      Offset start = stream.initialOffset();
-      sql("INSERT INTO %s VALUES (1)", name);
-      DeltaSourceOffset end =
-          (DeltaSourceOffset) stream.latestOffset(start, ReadLimit.allAvailable());
-      assertFalse(end.isInitialSnapshot());
-      assertEquals(DeltaSourceOffset.BASE_INDEX(), end.index());
-
-      // V1 reads both rows as inserts from snapshot 2, not as two separate commits.
-      StructType schema = scan.readSchema();
-      List<Integer> ids = new ArrayList<>();
-      for (InternalRow row : readRowsBetweenOffsets(stream, start, end)) {
-        ids.add(row.getInt(schema.fieldIndex("id")));
-        assertEquals("insert", row.getUTF8String(schema.fieldIndex("_change_type")).toString());
-        assertEquals(2L, row.getLong(schema.fieldIndex("_commit_version")));
+    List<Row> rows = new ArrayList<>();
+    if (useV2) {
+      DeltaV2Table table = new DeltaV2Table(Identifier.of(new String[] {"default"}, name), path);
+      DeltaV2Scan scan =
+          asDeltaV2Scan(table.newScanBuilder(new CaseInsensitiveStringMap(options)).build());
+      DeltaV2MicroBatchStream stream =
+          (DeltaV2MicroBatchStream) scan.toMicroBatchStream(path + "/_checkpoint");
+      try {
+        Offset start = stream.initialOffset();
+        DeltaSourceOffset end = firstEndAfterAppend(name, stream, start);
+        StructType schema = scan.readSchema();
+        for (InternalRow row : readRowsBetweenOffsets(stream, start, end)) {
+          rows.add(
+              RowFactory.create(
+                  row.getInt(schema.fieldIndex("id")),
+                  row.getUTF8String(schema.fieldIndex("_change_type")).toString(),
+                  row.getLong(schema.fieldIndex("_commit_version"))));
+        }
+      } finally {
+        stream.stop();
       }
-      Collections.sort(ids);
-      assertEquals(Arrays.asList(0, 1), ids);
-    } finally {
-      stream.stop();
+    } else {
+      DeltaSource source =
+          createDeltaSource(
+              DeltaLog.forTable(spark, new Path(path)), path, createDeltaOptions(options));
+      try {
+        DeltaSourceOffset end = firstEndAfterAppend(name, source, /* start= */ null);
+        rows.addAll(
+            readSingleV1Scan(source, end)
+                .select("id", "_change_type", "_commit_version")
+                .collectAsList());
+      } finally {
+        source.stop();
+      }
     }
+    rows.sort(Comparator.comparingInt(row -> row.getInt(0)));
+    assertEquals(
+        Arrays.asList(RowFactory.create(0, "insert", 2L), RowFactory.create(1, "insert", 2L)),
+        rows);
+  }
+
+  private static DeltaSourceOffset firstEndAfterAppend(
+      String name, SupportsAdmissionControl source, Offset start) {
+    sql("INSERT INTO %s VALUES (1)", name);
+    DeltaSourceOffset end =
+        (DeltaSourceOffset) source.latestOffset(start, ReadLimit.allAvailable());
+    assertFalse(end.isInitialSnapshot());
+    assertEquals(DeltaSourceOffset.BASE_INDEX(), end.index());
+    return end;
   }
 
   @Test
@@ -5584,6 +5607,19 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   private StructType loadSparkSchemaAtVersion(
       PathBasedSnapshotManager snapshotManager, long version) {
     return snapshotManager.loadSnapshotAt(version).schema();
+  }
+
+  // V1 returns a streaming DataFrame. These batches have one file scan; the CDF plan also
+  // includes an empty relation that carries its schema, so the first leaf need not be the scan.
+  private Dataset<Row> readSingleV1Scan(DeltaSource source, Offset end) {
+    Dataset<Row> batch = source.getBatch(Option.empty(), (DeltaSourceOffset) end);
+    List<LogicalRelation> scans =
+        JavaConverters.seqAsJavaList(batch.queryExecution().analyzed().collectLeaves()).stream()
+            .filter(LogicalRelation.class::isInstance)
+            .map(LogicalRelation.class::cast)
+            .collect(Collectors.toList());
+    assertEquals(1, scans.size());
+    return spark.baseRelationToDataFrame(scans.get(0).relation());
   }
 
   private List<Integer> readIdsBetweenOffsets(
