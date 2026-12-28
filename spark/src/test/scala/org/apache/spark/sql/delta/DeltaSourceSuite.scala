@@ -583,6 +583,58 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
     }
   }
 
+  test("restart reruns a planned but uncommitted first batch after new commits") {
+    Seq(None, Some("1")).foreach { maxFilesPerTrigger =>
+      withTempDirs { (inputDir, _, checkpointDir) =>
+        val inputPath = inputDir.getCanonicalPath
+        val clue = s"maxFilesPerTrigger=$maxFilesPerTrigger"
+        val options = maxFilesPerTrigger.map(DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> _).toMap
+        def append(value: Int): Unit =
+          Seq(value.toString).toDF().write.mode("append").format("delta").save(inputPath)
+        def startQuery(sink: (DataFrame, Long) => Unit): StreamingQuery =
+          loadStreamWithOptions(inputPath, options).writeStream
+            .trigger(Trigger.AvailableNow())
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .foreachBatch(sink)
+            .start()
+
+        (0 until 3).foreach(append)
+        // Fail in the sink so Spark saves the end offset but not the commit for batch 0.
+        val plannedRows = new ConcurrentLinkedQueue[String]()
+        val failure = new IllegalStateException("stop before committing batch 0")
+        val first = startQuery { (batch, batchId) =>
+          assert(batchId === 0L)
+          batch.collect().foreach(row => plannedRows.add(row.getString(0)))
+          throw failure
+        }
+        try {
+          val error = intercept[StreamingQueryException] {
+            first.awaitTermination(streamingTimeout.toMillis)
+          }
+          assert(error.getCause eq failure, clue)
+        } finally {
+          first.stop()
+        }
+        assert(plannedRows.size() === maxFilesPerTrigger.map(_.toInt).getOrElse(3), clue)
+
+        append(3)
+        val rows = new ConcurrentLinkedQueue[String]()
+        val replayedRows = new ConcurrentLinkedQueue[String]()
+        val restarted = startQuery { (batch, batchId) =>
+          val values = batch.collect().map(_.getString(0))
+          values.foreach(rows.add)
+          if (batchId == 0) values.foreach(replayedRows.add)
+        }
+        try assert(restarted.awaitTermination(streamingTimeout.toMillis)) finally restarted.stop()
+        assertReadsWithExpectedSource(restarted, clue)
+        def sorted(q: ConcurrentLinkedQueue[String]): Seq[String] =
+          q.toArray(new Array[String](0)).toSeq.sorted
+        assert(sorted(rows) === Seq("0", "1", "2", "3"), clue)
+        assert(sorted(replayedRows) === sorted(plannedRows), clue)
+      }
+    }
+  }
+
   /** Fails unless `q` read its one source with the connector that this suite runs. */
   private def assertReadsWithExpectedSource(q: StreamingQuery, clue: String): Unit = {
     val expected = if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource"

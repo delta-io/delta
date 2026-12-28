@@ -55,6 +55,7 @@ import org.apache.spark.sql.Row;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.catalog.CatalogTable;
 import org.apache.spark.sql.catalyst.expressions.Expression;
+import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.PartitionReader;
 import org.apache.spark.sql.connector.read.PartitionReaderFactory;
@@ -80,15 +81,18 @@ import org.apache.spark.sql.delta.storage.ClosableIterator;
 import org.apache.spark.sql.delta.storage.LogStore;
 import org.apache.spark.sql.delta.util.JsonUtils;
 import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
+import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext$;
 import org.apache.spark.sql.delta.v2.snapshot.PathBasedSnapshotManager;
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManagerCache$;
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils;
 import org.apache.spark.sql.delta.v2.utils.SchemaUtils;
+import org.apache.spark.sql.execution.datasources.LogicalRelation;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
@@ -381,6 +385,130 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
 
     // With no new data, a subsequent batch returns its start offset rather than null.
     assertEquals(firstEndOffset, stream.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+  }
+
+  private static Stream<Arguments> firstBatchReadLimits() {
+    return Stream.of(
+        Arguments.of(ReadLimit.maxFiles(1), 1), Arguments.of(ReadLimit.allAvailable(), 3));
+  }
+
+  /** Spark reruns batch 0 with a fresh initial offset but the original end offset. */
+  @ParameterizedTest
+  @MethodSource("firstBatchReadLimits")
+  public void testPlanInputPartitions_rerunFirstBatchAfterNewCommits(
+      ReadLimit limit, int expectedRows, @TempDir File tempDir) throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "test_replay_first_batch_" + System.nanoTime();
+    createEmptyTestTable(tablePath, tableName);
+    insertVersions(
+        tableName, /* numVersions= */ 3, /* rowsPerVersion= */ 1, /* includeEmptyVersion= */ false);
+
+    DeltaV2MicroBatchStream stream = createStreamForReadingIds(tablePath, emptyDeltaOptions());
+    Offset start;
+    Offset end;
+    List<Integer> plannedIds;
+    try {
+      start = stream.initialOffset();
+      end = stream.latestOffset(start, limit);
+      plannedIds = readIdsBetweenOffsets(stream, start, end);
+      assertEquals(expectedRows, plannedIds.size());
+    } finally {
+      stream.stop();
+    }
+
+    sql("INSERT INTO %s VALUES (3, 'User3')", tableName);
+    DeltaV2MicroBatchStream restarted = createStreamForReadingIds(tablePath, emptyDeltaOptions());
+    try {
+      Offset newStart = restarted.initialOffset();
+      assertNotEquals(start, newStart);
+      assertEquals(plannedIds, readIdsBetweenOffsets(restarted, newStart, end));
+    } finally {
+      restarted.stop();
+    }
+  }
+
+  /** V1 reads the snapshot just before the end version, which already excludes the deleted row. */
+  @Test
+  public void testPlanInputPartitions_firstBatchMatchesV1AfterSkippedChangeCommits(
+      @TempDir File tempDir) throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "test_first_batch_skip_change_" + System.nanoTime();
+    createEmptyTestTable(tablePath, tableName);
+    insertVersions(
+        tableName, /* numVersions= */ 3, /* rowsPerVersion= */ 1, /* includeEmptyVersion= */ false);
+
+    DeltaOptions options = createDeltaOptions("skipChangeCommits", "true");
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(tablePath));
+    DeltaSource source = createDeltaSource(deltaLog, tablePath, options);
+    DeltaV2MicroBatchStream stream = createStreamForReadingIds(tablePath, options);
+    try {
+      Offset start = stream.initialOffset();
+      sql("OPTIMIZE %s", tableName);
+      sql("DELETE FROM %s WHERE id = 0", tableName);
+
+      Offset v1End = source.latestOffset(/* startOffset= */ null, ReadLimit.allAvailable());
+      Offset end = stream.latestOffset(start, ReadLimit.allAvailable());
+      compareOffsets(v1End, end, "firstBatchAfterSkippedChangeCommits");
+      assertFalse(((DeltaSourceOffset) end).isInitialSnapshot());
+      assertEquals(DeltaSourceOffset.BASE_INDEX(), ((DeltaSourceOffset) end).index());
+
+      // V1 returns a streaming DataFrame. Read its planned relation as a batch to check the rows.
+      Dataset<Row> batch = source.getBatch(Option.empty(), (DeltaSourceOffset) v1End);
+      LogicalRelation relation =
+          (LogicalRelation) batch.queryExecution().analyzed().collectLeaves().head();
+      Dataset<Row> v1Rows = spark.baseRelationToDataFrame(relation.relation());
+      assertEquals(
+          Arrays.asList(1, 2),
+          v1Rows.collectAsList().stream()
+              .map(row -> row.getInt(0))
+              .sorted()
+              .collect(Collectors.toList()));
+
+      assertEquals(Arrays.asList(1, 2), readIdsBetweenOffsets(stream, start, end));
+    } finally {
+      stream.stop();
+      source.stop();
+    }
+  }
+
+  @Test
+  public void testPlanInputPartitions_cdcFirstBatchUsesSnapshotAfterAppend(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String name = "test_cdc_first_batch_" + System.nanoTime();
+    sql(
+        "CREATE TABLE %s (id INT) USING delta LOCATION '%s' "
+            + "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')",
+        name, path);
+    sql("INSERT INTO %s VALUES (0)", name);
+
+    Map<String, String> options = Collections.singletonMap("readChangeFeed", "true");
+    DeltaV2Table table = new DeltaV2Table(Identifier.of(new String[] {"default"}, name), path);
+    DeltaV2Scan scan =
+        asDeltaV2Scan(table.newScanBuilder(new CaseInsensitiveStringMap(options)).build());
+    DeltaV2MicroBatchStream stream =
+        (DeltaV2MicroBatchStream) scan.toMicroBatchStream(path + "/_checkpoint");
+    try {
+      Offset start = stream.initialOffset();
+      sql("INSERT INTO %s VALUES (1)", name);
+      DeltaSourceOffset end =
+          (DeltaSourceOffset) stream.latestOffset(start, ReadLimit.allAvailable());
+      assertFalse(end.isInitialSnapshot());
+      assertEquals(DeltaSourceOffset.BASE_INDEX(), end.index());
+
+      // V1 reads both rows as inserts from snapshot 2, not as two separate commits.
+      StructType schema = scan.readSchema();
+      List<Integer> ids = new ArrayList<>();
+      for (InternalRow row : readRowsBetweenOffsets(stream, start, end)) {
+        ids.add(row.getInt(schema.fieldIndex("id")));
+        assertEquals("insert", row.getUTF8String(schema.fieldIndex("_change_type")).toString());
+        assertEquals(2L, row.getLong(schema.fieldIndex("_commit_version")));
+      }
+      Collections.sort(ids);
+      assertEquals(Arrays.asList(0, 1), ids);
+    } finally {
+      stream.stop();
+    }
   }
 
   @Test
@@ -5388,6 +5516,22 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         /* metadataTrackingLog= */ Option.empty(),
         /* metadataPath= */ tablePath + "/_checkpoint",
         DeltaV2QueryContext$.MODULE$.empty());
+  }
+
+  /** Unlike the offset-only tests, these reads need the data columns to verify the planned rows. */
+  private DeltaV2MicroBatchStream createStreamForReadingIds(
+      String tablePath, DeltaOptions options) {
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(tablePath, createKernelContext(hadoopConf));
+    return createSchemaTrackingTestStream(
+        snapshotManager,
+        hadoopConf,
+        options,
+        tablePath,
+        snapshotManager.loadLatestSnapshot().schema(),
+        /* metadataTrackingLog= */ Option.empty(),
+        tablePath + "/_checkpoint");
   }
 
   private DeltaV2MicroBatchStream createSchemaTrackingTestStream(
