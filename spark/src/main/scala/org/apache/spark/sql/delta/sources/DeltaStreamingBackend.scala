@@ -108,6 +108,14 @@ trait DeltaStreamingBackend {
       endOffset: Option[DeltaSourceOffset] = None): ClosableIterator[DeltaSingleCommit]
 
   /**
+   * Returns commits in version order with the actions used to assign CDC file indexes.
+   * The caller applies the end offset and closes the iterator when it stops reading.
+   */
+  def getCommitActionsForCDC(
+      startVersion: Long,
+      failOnDataLoss: Boolean): ClosableIterator[(Long, Seq[Action])]
+
+  /**
    * Collect all actions between start and end version, both inclusive
    */
   def collectActions(

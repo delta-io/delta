@@ -151,8 +151,8 @@ trait DeltaSourceBase extends Source
       // offset.
 
       // This method is only used to get the offset so we need to return an iterator of IndexedFile.
-      getFileChangesForCDC(fromVersion, fromIndex, isInitialSnapshot, limits, None).flatMap(_._2)
-        .toClosable
+      getFileChangesForCDC(fromVersion, fromIndex, isInitialSnapshot, limits, None)
+        .withClose(_.flatMap(_._2))
     } else {
       getFileChangesWithAdmissionLimits(
         fromVersion, fromIndex, isInitialSnapshot, limits
