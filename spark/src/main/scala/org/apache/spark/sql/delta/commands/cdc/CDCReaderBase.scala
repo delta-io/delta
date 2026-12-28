@@ -208,7 +208,7 @@ trait CDCReaderBase extends DeltaLogging {
           spark,
           new DeltaLogStreamingBackend(
             deltaLog, () => catalogTableOpt, spark,
-            new DeltaOptions(Map.empty[String, String], conf)),
+            new DeltaOptions(Map.empty[String, String], conf), filters = Nil),
           deltaLog.unsafeVolatileSnapshot,
           timestamp,
           allowOutOfRange)

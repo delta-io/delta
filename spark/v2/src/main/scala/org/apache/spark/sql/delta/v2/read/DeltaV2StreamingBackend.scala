@@ -22,11 +22,14 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.delta.{DeltaErrors, DeltaHistoryManager, DeltaOptions, DeltaSingleCommit, Snapshot, SnapshotDescriptor, VersionNotFoundException}
 import org.apache.spark.sql.delta.actions.{Action, Protocol}
+import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.sources.{DeltaSource, DeltaSourceOffset, DeltaStreamingBackend, IndexedFile}
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.ClosableIterator
 import org.apache.spark.sql.delta.storage.ClosableIterator._
 import org.apache.spark.sql.delta.v2.exception.{VersionNotFoundException => V2VersionNotFoundException}
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext
+import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot
 import org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamUtils.wrapIteratorWithCommitIteratorClose
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
 import org.apache.spark.sql.delta.v2.utils.StreamingHelper
@@ -55,6 +58,8 @@ private[read] class DeltaV2StreamingBackend(
   extends DeltaStreamingBackend {
 
   @volatile private var latestSnapshot: Snapshot = _
+  private val initialSnapshotMaxFiles: Int =
+    spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_STREAMING_INITIAL_SNAPSHOT_MAX_FILES)
 
   override def update(): Snapshot = {
     latestSnapshot = withV1ProtocolError(tableManager.loadLatestSnapshot(queryContext))
@@ -78,6 +83,19 @@ private[read] class DeltaV2StreamingBackend(
     try load catch {
       case e: Exception => throw StreamingHelper.toInvalidProtocolVersionError(e).orElse(e)
     }
+
+  override def getSnapshotFiles(snapshot: Snapshot): DeltaSourceSnapshot = {
+    // The V2 snapshot collects its files on the driver, so the stream bounds their number. The
+    // V2 snapshot managers always return a DeltaV2Snapshot, so any other type is a bug.
+    snapshot match {
+      case v2Snapshot: DeltaV2Snapshot => v2Snapshot.failIfMoreFilesThan(initialSnapshotMaxFiles)
+      case other =>
+        throw new IllegalStateException(
+          s"Expected a DeltaV2Snapshot for the initial snapshot, got ${other.getClass.getName}")
+    }
+    // The V2 source pushes no filters down into its initial snapshot read.
+    new DeltaSourceSnapshot(spark, snapshot, Seq.empty)
+  }
 
   override def checkVersionExists(
       version: Long,

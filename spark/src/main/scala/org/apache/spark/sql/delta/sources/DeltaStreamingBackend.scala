@@ -20,6 +20,7 @@ import java.sql.Timestamp
 
 import org.apache.spark.sql.delta.{DeltaHistoryManager, DeltaSingleCommit, Snapshot, SnapshotDescriptor}
 import org.apache.spark.sql.delta.actions.{Action, Protocol}
+import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.storage.ClosableIterator
 
 
@@ -49,6 +50,12 @@ trait DeltaStreamingBackend {
 
   /** Returns the snapshot at `version`. */
   def getSnapshotAt(version: Long): Snapshot
+
+  /**
+   * Returns the files of `snapshot`, which the source reads as its initial snapshot. The caller
+   * closes the result. If this throws, the caller keeps no result, so the next call checks again.
+   */
+  def getSnapshotFiles(snapshot: Snapshot): DeltaSourceSnapshot
 
   /**
    * Throws a version-not-found error if `version` is not in the available history.

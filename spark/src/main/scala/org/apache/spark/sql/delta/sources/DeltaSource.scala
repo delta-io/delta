@@ -307,7 +307,7 @@ case class DeltaSource(
 
   /** The Delta log operations that compute offsets. */
   protected lazy val streamingBackend: DeltaStreamingBackend =
-    new DeltaLogStreamingBackend(deltaLog, () => catalogTableOpt, spark, options)
+    new DeltaLogStreamingBackend(deltaLog, () => catalogTableOpt, spark, options, filters)
 
   // A metadata snapshot when starting the query.
   protected var initialState: DeltaSourceSnapshot = null
@@ -327,7 +327,7 @@ case class DeltaSource(
       super[DeltaSourceBase].cleanUpSnapshotResources()
       val snapshot = getSnapshotFromDeltaBackend(version)
 
-      initialState = new DeltaSourceSnapshot(spark, snapshot, filters)
+      initialState = streamingBackend.getSnapshotFiles(snapshot)
       initialStateVersion = version
 
       // This handle a special case for schema tracking log when it's initialized but the initial
