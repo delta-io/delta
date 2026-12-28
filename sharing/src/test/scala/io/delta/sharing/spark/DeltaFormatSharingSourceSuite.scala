@@ -670,6 +670,120 @@ class DeltaFormatSharingSourceSuite
     }
   }
 
+  // The provider adds or removes catalogManaged at v4, inside a running stream's next fetch. Only
+  // historical protocols stop the stream at v4; otherwise it stops at the fetch after v5.
+  for (added <- Seq(true, false); cdf <- Seq(false, true); historical <- Seq(true, false)) {
+    val change = if (added) "added" else "removed"
+    test(s"provider catalogManaged change mid-fetch: $change, cdf = $cdf, " +
+        s"historicalProtocol = $historical") {
+      try {
+        withTempDirs { (inputDir, outputDir, checkpointDir) =>
+          val suffix = s"${change}_${cdf}_$historical"
+          val deltaTableName = s"delta_table_cm_provider_$suffix"
+          withTable(deltaTableName) {
+            sql(s"""CREATE TABLE $deltaTableName (value STRING) USING DELTA
+                   |TBLPROPERTIES (delta.enableChangeDataFeed = true)""".stripMargin) // v0
+            val sharedTableName = s"shared_cm_provider_$suffix"
+            def insert(values: String*): Unit =
+              values.foreach(value => sql(s"INSERT INTO $deltaTableName VALUES ('$value')"))
+            // Mocks every response the stream or a restart may request up to latestVersion.
+            def prepareResponses(latestVersion: Long): Unit =
+              withProviderCatalogManagedChange(changeVersion = 4L, added) {
+                (None +: (0L to latestVersion).map(Some(_))).foreach { version =>
+                  prepareMockedClientMetadata(
+                    deltaTableName, sharedTableName, versionAsOf = version)
+                }
+                (1L to latestVersion).foreach { startingVersion =>
+                  if (cdf) {
+                    prepareMockedClientAndFileSystemResultForCdf(deltaTableName,
+                      sharedTableName, startingVersion, endingVersion = Some(latestVersion))
+                  } else {
+                    (startingVersion to latestVersion).foreach { endingVersion =>
+                      prepareMockedClientAndFileSystemResultForStreaming(
+                        deltaTableName, sharedTableName, startingVersion, endingVersion)
+                    }
+                  }
+                }
+                prepareMockedClientGetTableVersion(
+                  deltaTableName, sharedTableName, Some(latestVersion))
+              }
+
+            val tablePath = prepareProfileFile(inputDir).getCanonicalPath +
+              s"#share1.default.$sharedTableName"
+            def startStream(): StreamingQuery = {
+              val reader = spark.readStream
+                .format("deltaSharing")
+                .option("responseFormat", "delta")
+                .option("startingVersion", "1")
+                .option("schemaTrackingLocation", checkpointDir.toString)
+              val changes = if (cdf) reader.option("readChangeFeed", "true") else reader
+              val df = changes.load(tablePath)
+              val selected = if (cdf) df.select("value", "_change_type") else df
+              selected.writeStream
+                .format("delta")
+                .option("checkpointLocation", checkpointDir.toString)
+                .start(outputDir.toString)
+            }
+            def expected(values: String*): Dataset[Row] =
+              if (cdf) values.map((_, "insert")).toDF("value", "_change_type")
+              else values.toDF("value")
+            def output: Dataset[Row] = spark.read.format("delta").load(outputDir.getCanonicalPath)
+            def awaitProtocolChange(q: StreamingQuery): Unit = {
+              // The source re-reads the server version at most every 10 seconds.
+              val error = intercept[StreamingQueryException](q.awaitTermination(60000))
+              val condition = error.getCause match {
+                case e: SparkThrowable => e.getCondition
+                case other => fail(s"Expected a SparkThrowable, got $other", error)
+              }
+              assert(condition == "DELTA_STREAMING_METADATA_EVOLUTION", error)
+            }
+            def restartAndProcess(): Unit = {
+              val restarted = startStream()
+              try restarted.processAllAvailable() finally restarted.stop()
+            }
+
+            withSyntheticLogCoordinatorConf(spark, enabled = true) {
+              withConf((getDeltaSharingClassesSQLConf ++ Map[String, String](
+                  DeltaSQLConf.DELTA_SHARING_STREAMING_ENABLE_HISTORICAL_PROTOCOL.key ->
+                    historical.toString,
+                  DeltaSQLConf.DELTA_SHARING_CDF_ENABLE_HISTORICAL_PROTOCOL.key ->
+                    historical.toString
+              )).toSeq: _*) {
+                insert("a", "b") // v1, v2
+                prepareResponses(2L)
+                val q = startStream()
+                try {
+                  q.processAllAvailable()
+                  checkAnswer(output, expected("a", "b"))
+                  insert("c", "d", "e") // v3 to v5, the change commits at v4
+                  prepareResponses(5L)
+                  if (historical) {
+                    awaitProtocolChange(q)
+                    checkAnswer(output, expected("a", "b", "c"))
+                    restartAndProcess()
+                    checkAnswer(output, expected("a", "b", "c", "d", "e"))
+                  } else {
+                    // The source re-reads the server version at most every 10 seconds.
+                    eventually(timeout(streamingTimeout)) {
+                      checkAnswer(output, expected("a", "b", "c", "d", "e"))
+                    }
+                    assert(q.isActive && q.exception.isEmpty, q.exception)
+                    insert("f") // v6
+                    prepareResponses(6L)
+                    awaitProtocolChange(q)
+                    checkAnswer(output, expected("a", "b", "c", "d", "e"))
+                    restartAndProcess()
+                    checkAnswer(output, expected("a", "b", "c", "d", "e", "f"))
+                  }
+                } finally q.stop()
+              }
+            }
+          }
+        }
+      } finally cleanUpDeltaSharingBlocks()
+    }
+  }
+
   // CDF streams check path access from DeltaSourceCDCSupport, a separate call site.
   test("retained catalogManaged CDF stream reads through the synthetic coordinator") {
     try {
