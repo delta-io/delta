@@ -179,6 +179,11 @@ private[read] class DeltaV2StreamingBackend(
       startVersion, endVersionOpt, queryContext, failOnDataLoss)
   }
 
+  override def getCommitActionsForCDC(
+      startVersion: Long,
+      failOnDataLoss: Boolean): ClosableIterator[(Long, Seq[Action])] =
+    throw new UnsupportedOperationException("V2 CDC reads use getSingleCommitIterator.")
+
   override def collectActions(
       startVersion: Long,
       endVersionOpt: Option[Long]): ClosableIterator[(Long, Action)] = {
