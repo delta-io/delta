@@ -52,8 +52,9 @@ trait DeltaStreamingBackend {
   def getSnapshotAt(version: Long): Snapshot
 
   /**
-   * Returns the files of `snapshot`, which the source reads as its initial snapshot. The caller
-   * closes the result. If this throws, the caller keeps no result, so the next call checks again.
+   * Returns the files of `snapshot` that the source reads as its initial snapshot, leaving out
+   * files that the source's filters exclude. Throws if the backend cannot read `snapshot` as an
+   * initial snapshot. The caller closes the result.
    */
   def getSnapshotFiles(snapshot: Snapshot): DeltaSourceSnapshot
 
