@@ -57,7 +57,6 @@ import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorCloseOps
 import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorFlatMapCloseOp
 import org.apache.spark.sql.delta.v2.CDCDeletionVectorHelper
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext
-import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot
 import org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamInterruptUtils._
 import org.apache.spark.sql.delta.v2.read.DeltaV2MicroBatchStreamUtils._
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
@@ -182,8 +181,6 @@ private[read] class DeltaV2MicroBatchStream(
 
   override protected val shouldValidateOffsets: Boolean =
       spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
-  private val initialSnapshotMaxFiles: Int =
-      spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_STREAMING_INITIAL_SNAPSHOT_MAX_FILES)
 
   /**
    * Configuration options for handling schema changes behavior. Controls unsafe operations like
@@ -769,16 +766,7 @@ private[read] class DeltaV2MicroBatchStream(
             replace = true)
       }
 
-      // The V2 snapshot collects its files on the driver, so the stream bounds their number. The
-      // check runs before initialSnapshot is set, so a failed check is run again on the next call.
-      // The V2 snapshot managers always return a DeltaV2Snapshot, so any other type is a bug.
-      snapshot match {
-        case v2Snapshot: DeltaV2Snapshot => v2Snapshot.failIfMoreFilesThan(initialSnapshotMaxFiles)
-        case other =>
-          throw new IllegalStateException(
-            s"Expected a DeltaV2Snapshot for the initial snapshot, got ${other.getClass.getName}")
-      }
-      initialSnapshot = new DeltaSourceSnapshot(spark, snapshot, Seq.empty)
+      initialSnapshot = streamingBackend.getSnapshotFiles(snapshot)
       initialSnapshotVersion = version
     }
 
