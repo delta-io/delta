@@ -38,6 +38,7 @@ import org.apache.spark.sql.connector.write.streaming.StreamingWrite;
 import org.apache.spark.sql.delta.DeltaOptions;
 import org.apache.spark.sql.delta.Snapshot;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2OptimisticTransaction;
+import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2Snapshot;
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils;
@@ -102,7 +103,7 @@ class DeltaV2Write implements Write, RequiresDistributionAndOrdering {
    * @param initialSnapshot the batch's planned snapshot the write state is built from (and the
    *     streaming guard's schema/protocol baseline)
    * @param catalogTable the catalog table containing table metadata
-   * @param tableManager supplies the shared snapshot manager for batch and streaming commits
+   * @param tableManager loads the snapshots that batch and streaming commits build on
    * @param dataSchema the non-partition columns (the Parquet file body)
    * @param partitionSchema the partition columns in partition order (empty when unpartitioned)
    */
@@ -174,8 +175,9 @@ class DeltaV2Write implements Write, RequiresDistributionAndOrdering {
             partitionSchema,
             writeInfo,
             variantShreddingEnabled);
-    return new DeltaV2StreamingWrite(
-        tableManager.snapshotManager(ScalaUtils.toScalaOption(catalogTable)), context);
+    DeltaV2QueryContext queryContext =
+        new DeltaV2QueryContext(ScalaUtils.toScalaOption(catalogTable));
+    return new DeltaV2StreamingWrite(tableManager, context, queryContext);
   }
 
   /**
