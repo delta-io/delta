@@ -76,16 +76,15 @@ public class GCSLogStore extends HadoopFileSystemLogStore {
      * The fast path lists through the same GoogleHadoopFileSystem instance (same credentials
      * and configuration) used by all other operations of this LogStore and requires
      * gcs-connector 4.0.4+; with an older connector, a gs:// FileSystem that is not a
-     * GoogleHadoopFileSystem, a full-directory listing ({@code "\0"} / U+0000), or a bucket-root
-     * table, the default implementation is used even when the flag is enabled.
+     * GoogleHadoopFileSystem, a full-directory listing ({@code "\0"} / U+0000), or a listing
+     * directly under the bucket root, the default implementation is used even when the flag is
+     * enabled.
      *
-     * Because the fast path uses a flat object listing, it has two differences from
-     * {@code fs.listStatus} for subdirectories: empty directories (containing only a
-     * trailing-slash placeholder object) are not returned because the connector filters
-     * placeholder objects internally; and each non-empty directory is emitted in GCS UTF-8 key
-     * order (where its first child {@code <dir>/...} sorts), so it appears after any sibling
-     * whose name starts with the directory name followed by a character below {@code '/'} (for
-     * example {@code part-00000.parquet} or {@code part.crc} before {@code part/}).
+     * Entries are returned in sorted UTF-8 file-name order, matching {@code LogStore.listFrom}.
+     * UTF-8 order matches Java {@link String#compareTo} except for rare supplementary characters
+     * mixed with U+E000..U+FFFF. Because the fast path uses a flat object listing and the
+     * connector filters trailing-slash placeholder objects internally, empty directories
+     * (containing only a placeholder object) are not returned.
      */
     static final String ENABLE_FAST_GCS_LIST_FROM_CONF = "delta.enableFastGCSListFrom";
 

@@ -435,12 +435,12 @@ def run_dynamodb_commit_coordinator_integration_tests(root_dir, version, test_na
             print("Failed DynamoDB Commit Coordinator integration tests in %s%s" % (test_file, label))
             raise
 
-def run_s3_log_store_util_integration_tests():
-    print("\n\n##### Running S3LogStoreUtil tests #####")
+def run_log_store_util_integration_tests(provider, enabled_env_var, required_env_vars):
+    print("\n\n##### Running %sLogStoreUtil tests #####" % provider)
 
-    env = { "S3_LOG_STORE_UTIL_TEST_ENABLED": "true" }
-    assert os.environ.get("S3_LOG_STORE_UTIL_TEST_BUCKET") is not None, "S3_LOG_STORE_UTIL_TEST_BUCKET must be set"
-    assert os.environ.get("S3_LOG_STORE_UTIL_TEST_RUN_UID") is not None, "S3_LOG_STORE_UTIL_TEST_RUN_UID must be set"
+    env = {enabled_env_var: "true"}
+    for env_var in required_env_vars:
+        assert os.environ.get(env_var) is not None, "%s must be set" % env_var
 
     try:
         cmd = ["build/sbt", "project storage", "testOnly -- -n IntegrationTest"]
@@ -450,22 +450,20 @@ def run_s3_log_store_util_integration_tests():
     except:
         print("Failed IntegrationTests")
         raise
+
+def run_s3_log_store_util_integration_tests():
+    run_log_store_util_integration_tests(
+        "S3",
+        "S3_LOG_STORE_UTIL_TEST_ENABLED",
+        ("S3_LOG_STORE_UTIL_TEST_BUCKET", "S3_LOG_STORE_UTIL_TEST_RUN_UID"),
+    )
 
 def run_gcs_log_store_util_integration_tests():
-    print("\n\n##### Running GCSLogStoreUtil tests #####")
-
-    env = { "GCS_LOG_STORE_UTIL_TEST_ENABLED": "true" }
-    assert os.environ.get("GCS_LOG_STORE_UTIL_TEST_BUCKET") is not None, "GCS_LOG_STORE_UTIL_TEST_BUCKET must be set"
-    assert os.environ.get("GCS_LOG_STORE_UTIL_TEST_RUN_UID") is not None, "GCS_LOG_STORE_UTIL_TEST_RUN_UID must be set"
-
-    try:
-        cmd = ["build/sbt", "project storage", "testOnly -- -n IntegrationTest"]
-        print("\nRunning IntegrationTests of storage\n=====================")
-        print("Command: %s" % " ".join(cmd))
-        run_cmd(cmd, stream_output=True, env=env)
-    except:
-        print("Failed IntegrationTests")
-        raise
+    run_log_store_util_integration_tests(
+        "GCS",
+        "GCS_LOG_STORE_UTIL_TEST_ENABLED",
+        ("GCS_LOG_STORE_UTIL_TEST_BUCKET", "GCS_LOG_STORE_UTIL_TEST_RUN_UID"),
+    )
 
 def run_flink_integration_tests():
     print("\n\n##### Running Flink tests #####")

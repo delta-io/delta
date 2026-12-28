@@ -168,6 +168,7 @@ class GCSLogStoreUtilIntegrationTest extends AnyFunSuite with BeforeAndAfterAll 
   integrationTest("fast and default listFrom return the same files and subdirectories") {
     val table = "parity"
     setupTable(table, numKeys = 5)
+    touch(s"$testRunUID/$table/_delta_log/%020d/x".format(3))
     touch(s"$testRunUID/$table/_delta_log/_staged_commits/%020d.uuid.json".format(9))
 
     val fast = store.listFrom(path(table, 2), conf).asScala
@@ -178,6 +179,13 @@ class GCSLogStoreUtilIntegrationTest extends AnyFunSuite with BeforeAndAfterAll 
       .map(s => (s.getPath.toUri.getPath.stripPrefix("/"), s.isDirectory)).toSeq
 
     assert(fast == slow)
+    assert(fast == Seq(
+      (key(table, 2), false),
+      (s"$testRunUID/$table/_delta_log/%020d".format(3), true),
+      (key(table, 3), false),
+      (key(table, 4), false),
+      (key(table, 5), false),
+      (s"$testRunUID/$table/_delta_log/_staged_commits", true)))
   }
 
   integrationTest("results carry real object metadata") {

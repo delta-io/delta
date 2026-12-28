@@ -19,8 +19,10 @@ package io.delta.storage.internal;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayDeque;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
+import java.util.PriorityQueue;
 
 import com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem;
 import org.apache.hadoop.fs.FileStatus;
@@ -80,11 +82,20 @@ public final class GCSLogStoreUtil {
      * visible on this path; full-directory listings (NUL / U+0000) fall back to
      * {@code super.listFrom} in {@code GCSLogStore}.
      *
-     * The returned iterator holds at most one list page and emits entries lazily in GCS UTF-8
-     * key order (which matches name order for all direct files and for subdirectories whenever
-     * no sibling starts with a subdirectory name followed by a byte {@code < '/'}). The first
-     * page is fetched eagerly so IO, auth and linkage problems surface here; later pages wrap
-     * their {@link IOException} in {@link UncheckedIOException}.
+     * The returned iterator emits entries in sorted UTF-8 file-name order, matching
+     * {@code LogStore.listFrom}'s contract. UTF-8 order matches Java {@link String#compareTo}
+     * except for rare supplementary characters (see {@code compareUtf8}).
+     *
+     * Because a flat GCS listing places directory {@code p} at key {@code p/...}, any entry whose
+     * name starts with a proper prefix {@code p >= startName} followed by a character below
+     * {@code '/'} is held until the listing passes {@code p/} (or ends) and then released in
+     * file-name order. For {@code _delta_log}, at most one version's files share a prefix before
+     * {@code '.'} (typically 2-3 files, or one multi-part checkpoint version), so listing stays
+     * lazy and bounded to roughly one page plus one version. In the worst case where every entry
+     * shares a prefix followed by a character below {@code '/'} (for example {@code a.1..a.N}),
+     * all such entries must be held until passing {@code a/}. The first page (or enough pages to
+     * release the first entry) is fetched eagerly so IO, auth and linkage problems surface here;
+     * later pages wrap their {@link IOException} in {@link UncheckedIOException}.
      *
      * @throws UnsupportedOperationException when {@code fs} is not (and does not wrap) a
      *         {@link GoogleHadoopFileSystem}, or {@code parentPath} is a bucket root.
@@ -116,8 +127,59 @@ public final class GCSLogStoreUtil {
     }
 
     /**
-     * Lazily pages through {@code GoogleHadoopFileSystem.listStatusStartingFrom} results,
-     * holding at most one page in memory.
+     * Compares two strings in unsigned UTF-8 byte order (identical to Unicode code point order
+     * for valid UTF-16 strings) without allocating byte arrays. Matches {@link String#compareTo}
+     * for all BMP characters (U+0000..U+FFFF); differs only when comparing a supplementary
+     * character (U+10000..U+10FFFF, encoded as UTF-16 surrogates 0xD800..0xDFFF) against a
+     * character in U+E000..U+FFFF, where GCS's UTF-8 key order and {@code startOffset} place
+     * U+E000..U+FFFF before U+10000+ rather than after them as in UTF-16.
+     */
+    static int compareUtf8(String a, String b) {
+        final int len = Math.min(a.length(), b.length());
+        for (int i = 0; i < len; i++) {
+            final char c1 = a.charAt(i);
+            final char c2 = b.charAt(i);
+            if (c1 != c2) {
+                if (c1 < 0xD800 && c2 < 0xD800) {
+                    return c1 - c2;
+                }
+                final int r1 = c1 >= 0xE000 ? c1 - 0x0800 : (c1 >= 0xD800 ? c1 + 0x2000 : c1);
+                final int r2 = c2 >= 0xE000 ? c2 - 0x0800 : (c2 >= 0xD800 ? c2 + 0x2000 : c2);
+                return r1 - r2;
+            }
+        }
+        return a.length() - b.length();
+    }
+
+    private static final class PendingEntry {
+        final FileStatus status;
+        final String name;
+        /**
+         * Key (relative to {@code dirKey}) that the flat listing must pass before this entry can
+         * be emitted, or {@code null} when no later directory can sort before {@code name}.
+         */
+        final String barrier;
+
+        PendingEntry(FileStatus status, String name, String barrier) {
+            this.status = status;
+            this.name = name;
+            this.barrier = barrier;
+        }
+    }
+
+    private static final Comparator<PendingEntry> PENDING_ORDER = (a, b) -> {
+        final int cmp = compareUtf8(a.name, b.name);
+        if (cmp != 0) {
+            return cmp;
+        }
+        // Match GoogleHadoopFileSystem.listStatus ordering (file before same-name directory).
+        return Boolean.compare(a.status.isDirectory(), b.status.isDirectory());
+    };
+
+    /**
+     * Lazily pages through {@code GoogleHadoopFileSystem.listStatusStartingFrom} results and
+     * emits entries in sorted UTF-8 file-name order, holding only entries that could still be
+     * overtaken by a later direct subdirectory.
      */
     private static final class PagedListIterator implements Iterator<FileStatus> {
         private final GoogleHadoopFileSystem ghfs;
@@ -128,7 +190,10 @@ public final class GCSLogStoreUtil {
         /** Inclusive child-name lower bound, matching LogStore.listFrom. */
         private final String startName;
 
-        private final ArrayDeque<FileStatus> buffer = new ArrayDeque<>();
+        /** Entries proven safe to emit, in sorted file-name order. */
+        private final ArrayDeque<FileStatus> ready = new ArrayDeque<>();
+        /** Entries awaiting passage of their barrier key {@code prefix + "/"}. */
+        private final PriorityQueue<PendingEntry> held = new PriorityQueue<>(PENDING_ORDER);
         /** Inclusive start of the next page; null once the listing is exhausted. */
         private Path nextPageStart;
         /** Most recently seen direct subdirectory name, used to emit each subdir at most once. */
@@ -153,6 +218,50 @@ public final class GCSLogStoreUtil {
             return new Path(scheme, authority, "/" + key);
         }
 
+        /**
+         * Finds {@code p + "/"} for the shortest non-empty proper prefix {@code p} of {@code name}
+         * that is {@code >= startName} (in UTF-8 order) and followed in {@code name} by a char
+         * {@code < '/'}, or {@code null} if none exists: a longer such prefix {@code q} sorts
+         * earlier ({@code q/ < p/}), so passing the shortest one passes them all.
+         */
+        private String computeBarrier(String name) {
+            final int len = name.length();
+            for (int i = 1; i < len; i++) {
+                if (name.charAt(i) < '/') {
+                    final String prefix = name.substring(0, i);
+                    if (compareUtf8(prefix, startName) >= 0) {
+                        return prefix + "/";
+                    }
+                }
+            }
+            return null;
+        }
+
+        private void enqueue(FileStatus status, String name) {
+            final String barrier = computeBarrier(name);
+            if (barrier == null && held.isEmpty()) {
+                ready.add(status);
+            } else {
+                held.add(new PendingEntry(status, name, barrier));
+            }
+        }
+
+        private void releaseHeld(String curRest) {
+            while (!held.isEmpty()) {
+                final PendingEntry head = held.peek();
+                if (head.barrier != null && compareUtf8(head.barrier, curRest) >= 0) {
+                    break;
+                }
+                ready.add(held.poll().status);
+            }
+        }
+
+        private void drainHeld() {
+            while (!held.isEmpty()) {
+                ready.add(held.poll().status);
+            }
+        }
+
         @Override
         public boolean hasNext() {
             try {
@@ -160,7 +269,7 @@ public final class GCSLogStoreUtil {
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
-            return !buffer.isEmpty();
+            return !ready.isEmpty();
         }
 
         @Override
@@ -168,11 +277,11 @@ public final class GCSLogStoreUtil {
             if (!hasNext()) {
                 throw new NoSuchElementException();
             }
-            return buffer.poll();
+            return ready.poll();
         }
 
         void ensureLoaded() throws IOException {
-            while (buffer.isEmpty() && nextPageStart != null) {
+            while (ready.isEmpty() && nextPageStart != null) {
                 fetchPage();
             }
         }
@@ -183,6 +292,7 @@ public final class GCSLogStoreUtil {
                 // The connector pages past all-placeholder raw pages internally, so an empty
                 // result means the listing is done.
                 nextPageStart = null;
+                drainHeld();
                 return;
             }
             String lastRawKey = null;
@@ -193,27 +303,34 @@ public final class GCSLogStoreUtil {
                     // The flat listing has left the parent directory. Keys are returned in
                     // lexicographic order, so nothing after this can be inside it: done.
                     nextPageStart = null;
+                    drainHeld();
                     return;
                 }
                 lastRawKey = key;
-                final int slash = key.indexOf('/', dirKey.length());
+                final String rest = key.substring(dirKey.length());
+                final int slash = rest.indexOf('/');
                 if (slash >= 0) {
                     // Key under a direct subdirectory: all keys in dirKey + subDirName + "/"
                     // form one contiguous interval in UTF-8 key order, so tracking lastSubDir
                     // emits each direct subdirectory at most once (when >= startName).
-                    final String subDirName = key.substring(dirKey.length(), slash);
+                    final String subDirName = rest.substring(0, slash);
                     lastEntrySubDir = subDirName;
                     if (!subDirName.equals(lastSubDir)) {
                         lastSubDir = subDirName;
-                        if (subDirName.compareTo(startName) >= 0) {
-                            buffer.add(new FileStatus(
-                                0L, true, 1, 0L, 0L, keyToPath(dirKey + subDirName)));
+                        if (compareUtf8(subDirName, startName) >= 0) {
+                            enqueue(
+                                new FileStatus(
+                                    0L, true, 1, 0L, 0L, keyToPath(dirKey + subDirName)),
+                                subDirName);
                         }
                     }
-                    continue;
+                } else {
+                    lastEntrySubDir = null;
+                    enqueue(status, rest);
                 }
-                lastEntrySubDir = null;
-                buffer.add(status);
+                if (!held.isEmpty()) {
+                    releaseHeld(rest);
+                }
             }
             if (lastEntrySubDir != null) {
                 // Skip the rest of this subdirectory's subtree instead of paging through nested

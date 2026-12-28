@@ -116,13 +116,28 @@ class GCSLogStoreUtilTest extends AnyFunSuite {
   }
 
   test("pages are fetched lazily as the consumer advances") {
+    // Names with no character below '/' have no barrier, so all 3 items of page 1 are ready
+    // immediately without fetching page 2.
+    val plainKeys = (1 to 7).map(i => s"tbl/part=$i")
+    val plainFake = newFakeFs(plainKeys, pageSize = 3)
+    val plainIt = GCSLogStoreUtil.gcsListFrom(plainFake, p("tbl/part=1"), p("tbl"))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 1)
+    (1 to 3).foreach(_ => plainIt.next())
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 1)
+    plainIt.next() // element 4 needs page 2
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 2)
+
+    // In _delta_log, '.' < '/', so v1 (prefix < startName) and v2 (passed by v3.json) are ready
+    // from page 1, while only the trailing version on page 1 (v3.json) waits for page 2 to see
+    // whether a directory named v3 exists.
     val fake = newFakeFs((1 to 7).map(v), pageSize = 3)
     val it = GCSLogStoreUtil.gcsListFrom(fake, p(v(1)), p(logDir))
-    // The first page is fetched eagerly at construction.
     assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 1)
-    (1 to 3).foreach(_ => it.next())
+    (1 to 2).foreach(_ => it.next())
     assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 1)
-    it.next() // element 4 needs page 2
+    it.next() // v3.json needs page 2 to pass v3/
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 2)
+    (4 to 5).foreach(_ => it.next())
     assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 2)
   }
 
@@ -218,24 +233,192 @@ class GCSLogStoreUtilTest extends AnyFunSuite {
       "tbl/part=20"))
   }
 
-  test("direct subdirectory is emitted in key order after siblings with bytes below '/'") {
+  test("direct subdirectory sorts before siblings below '/' even on a later page") {
     // In UTF-8, '-' (0x2D) and '.' (0x2E) sort before '/' (0x2F), so keys under tbl/part/ sort
-    // after tbl/part-00000.parquet and tbl/part.crc. Because gcsListFrom streams lazily in
-    // key order without buffering across pages, directory "part" is emitted after those
-    // siblings rather than before them.
+    // after tbl/part-00000.parquet and tbl/part.crc. Holding entries whose prefix has a byte
+    // below '/' until passing part/ preserves sorted-by-file-name order across page boundaries.
     val keys = Seq(
       "tbl/part-00000.parquet",
+      "tbl/part-00001.parquet",
       "tbl/part.crc",
       "tbl/part/f1.parquet",
       "tbl/part/f2.parquet",
-      "tbl/zz.parquet")
+      "tbl/zz.parquet",
+      "tbl/zzz.parquet")
+    val expected = Seq(
+      ("tbl/part", true),
+      ("tbl/part-00000.parquet", false),
+      ("tbl/part-00001.parquet", false),
+      ("tbl/part.crc", false),
+      ("tbl/zz.parquet", false),
+      ("tbl/zzz.parquet", false))
     for (pageSize <- Seq(1, 2, 1000)) {
       val fake = newFakeFs(keys, pageSize = pageSize)
-      assert(listEntries(fake, "tbl/part", "tbl") == Seq(
-        ("tbl/part-00000.parquet", false),
-        ("tbl/part.crc", false),
-        ("tbl/part", true),
-        ("tbl/zz.parquet", false)))
+      assert(listEntries(fake, "tbl/part", "tbl") == expected)
+    }
+
+    // With pageSize = 2, page 1 is [part-00000, part-00001] (both held behind part/) and
+    // page 2 is [part.crc, part/f1], releasing all 4 part* entries; page 3 (zz) is not fetched
+    // until those 4 entries are consumed.
+    val lazyFake = newFakeFs(keys, pageSize = 2)
+    val it = GCSLogStoreUtil.gcsListFrom(lazyFake, p("tbl/part"), p("tbl"))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 2)
+    val firstFour = (1 to 4).map { _ =>
+      val s = it.next()
+      (GCSLogStoreUtil.pathToKey(s.getPath), s.isDirectory)
+    }
+    assert(firstFour == expected.take(4))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 2)
+    assert(GCSLogStoreUtil.pathToKey(it.next().getPath) == "tbl/zz.parquet")
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 3)
+  }
+
+  test("_delta_log version files sort after a sibling directory with the same version prefix") {
+    val v1 = f"$logDir/${1}%020d"
+    val v2 = f"$logDir/${2}%020d"
+    val v3 = f"$logDir/${3}%020d"
+    val keys = Seq(
+      s"$v1.crc",
+      s"$v1.json",
+      s"$v2.checkpoint.parquet",
+      s"$v2.crc",
+      s"$v2.json",
+      s"$v2/extra.tmp",
+      s"$v3.crc",
+      s"$v3.json")
+    val expected = Seq(
+      (s"$v1.crc", false),
+      (s"$v1.json", false),
+      (v2, true),
+      (s"$v2.checkpoint.parquet", false),
+      (s"$v2.crc", false),
+      (s"$v2.json", false),
+      (s"$v3.crc", false),
+      (s"$v3.json", false))
+    for (pageSize <- Seq(1, 2, 3, 1000)) {
+      val fake = newFakeFs(keys, pageSize = pageSize)
+      assert(listEntries(fake, s"$v1.crc", logDir) == expected)
+    }
+  }
+
+  test("nested prefixes with directories sort strictly by file name") {
+    val keys = Seq(
+      "tbl/a-1",
+      "tbl/a.b-1",
+      "tbl/a.b.c",
+      "tbl/a.b.c-1",
+      "tbl/a.b.c/f1",
+      "tbl/a.b/f1",
+      "tbl/a/f1",
+      "tbl/b")
+    val expected = Seq(
+      ("tbl/a", true),
+      ("tbl/a-1", false),
+      ("tbl/a.b", true),
+      ("tbl/a.b-1", false),
+      ("tbl/a.b.c", false),
+      ("tbl/a.b.c", true),
+      ("tbl/a.b.c-1", false),
+      ("tbl/b", false))
+    for (pageSize <- Seq(1, 2, 3, 1000)) {
+      val fake = newFakeFs(keys, pageSize = pageSize)
+      assert(listEntries(fake, "tbl/a", "tbl") == expected)
+    }
+  }
+
+  test("subtree jump preserves sorted order for held nested prefixes") {
+    val keys = Seq(
+      "tbl/a.b-1",
+      "tbl/a.b/f1",
+      "tbl/a.b/f2",
+      "tbl/a.b/f3",
+      "tbl/a/f1",
+      "tbl/a/f2",
+      "tbl/a/f3",
+      "tbl/b")
+    val fake = newFakeFs(keys, pageSize = 1)
+    assert(listEntries(fake, "tbl/a", "tbl") == Seq(
+      ("tbl/a", true),
+      ("tbl/a.b", true),
+      ("tbl/a.b-1", false),
+      ("tbl/b", false)))
+    // Jumps past a.b/* via tbl/a.b0 without losing tbl/a/f1, then jumps past a/* via tbl/a0.
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.toSeq == Seq(
+      "tbl/a",
+      "tbl/a.b-1" + Nul,
+      "tbl/a.b0",
+      "tbl/a0",
+      "tbl/b" + Nul))
+  }
+
+  test("startName bounds both directory emission and barrier holding") {
+    val keys = Seq(
+      "tbl/a-1",
+      "tbl/a.b-1",
+      "tbl/a.b/f1",
+      "tbl/a/f1",
+      "tbl/b")
+
+    val fake1 = newFakeFs(keys, pageSize = 1)
+    assert(listEntries(fake1, "tbl/a", "tbl") == Seq(
+      ("tbl/a", true),
+      ("tbl/a-1", false),
+      ("tbl/a.b", true),
+      ("tbl/a.b-1", false),
+      ("tbl/b", false)))
+
+    // startName = "a-1" excludes directory "a", so "a-1" has no eligible barrier and is
+    // released on page 1 without waiting for "a/".
+    val fake2 = newFakeFs(keys, pageSize = 1)
+    val it2 = GCSLogStoreUtil.gcsListFrom(fake2, p("tbl/a-1"), p("tbl"))
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 1)
+    val first = it2.next()
+    assert(GCSLogStoreUtil.pathToKey(first.getPath) == "tbl/a-1")
+    assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.size == 1)
+    val rest2 = it2.asScala.map(s => (GCSLogStoreUtil.pathToKey(s.getPath), s.isDirectory)).toSeq
+    assert(rest2 == Seq(
+      ("tbl/a.b", true),
+      ("tbl/a.b-1", false),
+      ("tbl/b", false)))
+
+    // startName = "a.a" excludes "a" but keeps "a.b", which must still sort before "a.b-1".
+    val fake3 = newFakeFs(keys, pageSize = 1)
+    assert(listEntries(fake3, "tbl/a.a", "tbl") == Seq(
+      ("tbl/a.b", true),
+      ("tbl/a.b-1", false),
+      ("tbl/b", false)))
+
+    // startName = "a\u0000" excludes "a" but keeps "a-1" and "a.b".
+    val fake4 = newFakeFs(keys, pageSize = 1)
+    assert(listEntries(fake4, "tbl/a\u0000", "tbl") == Seq(
+      ("tbl/a-1", false),
+      ("tbl/a.b", true),
+      ("tbl/a.b-1", false),
+      ("tbl/b", false)))
+  }
+
+  test("held entries flush in sorted order at listing end without barrier directory") {
+    val baseKeys = Seq(
+      "tbl/a-1",
+      "tbl/a.b-1",
+      "tbl/a.b/f1")
+    val expected = Seq(
+      ("tbl/a-1", false),
+      ("tbl/a.b", true),
+      ("tbl/a.b-1", false))
+
+    // Listing ends on an empty page while entries are held behind non-existent "a/".
+    for (pageSize <- Seq(1, 2, 1000)) {
+      val fake = newFakeFs(baseKeys, pageSize = pageSize)
+      assert(listEntries(fake, "tbl/a", "tbl") == expected)
+    }
+
+    // Listing ends by leaving the parent directory while entries are held behind "a/".
+    val keysWithOutside = baseKeys :+ "zzz/other.parquet"
+    for (pageSize <- Seq(1, 2, 1000)) {
+      val fake = newFakeFs(keysWithOutside, pageSize = pageSize)
+      assert(listEntries(fake, "tbl/a", "tbl") == expected)
+      assert(FakeGoogleHadoopFileSystem.listStartingFromCalls.forall(_ < "zzz/other.parquet"))
     }
   }
 
@@ -310,6 +493,39 @@ class GCSLogStoreUtilTest extends AnyFunSuite {
     // Unfiltered walk also matches (including _delta_log and _delta_log/_staged_commits).
     assert(walk(p("tbl"), fastWalk, skipHidden = false) ==
       walk(p("tbl"), slowWalk, skipHidden = false))
+  }
+
+  test("compareUtf8 matches unsigned UTF-8 byte order including supplementary characters") {
+    def cp(codePoint: Int): String = new String(Character.toChars(codePoint))
+    val samples = Seq(
+      "",
+      "\u0000",
+      " ",
+      "-",
+      ".",
+      "/",
+      "0",
+      "a",
+      "a-1",
+      "a.b",
+      "a/",
+      cp(0x00E9),   // Latin small letter e with acute
+      cp(0xD7FF),   // highest BMP before surrogates
+      cp(0xE000),   // first BMP after surrogates (PUA)
+      cp(0xFF5E),   // fullwidth tilde
+      cp(0xFFFF),   // highest BMP
+      cp(0x10000),  // lowest supplementary code point
+      cp(0x1F600),  // supplementary emoji
+      cp(0x1F601),  // adjacent supplementary emoji
+      cp(0x10FFFF)  // highest Unicode code point
+    )
+    for (a <- samples; b <- samples) {
+      val expected = java.util.Arrays.compareUnsigned(
+        a.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+        b.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      val actual = GCSLogStoreUtil.compareUtf8(a, b)
+      assert(Integer.signum(actual) == Integer.signum(expected), s"mismatch for ($a, $b)")
+    }
   }
 
   test("results carry the connector's FileStatus metadata") {

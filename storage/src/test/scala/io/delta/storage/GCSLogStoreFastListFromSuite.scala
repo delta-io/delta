@@ -127,6 +127,29 @@ class GCSLogStoreFastListFromSuite extends AnyFunSuite {
     assert(fast.contains((s"$logDir/_staged_commits", true)))
   }
 
+  test("fast path matches default order for subdirectories with siblings below '/'") {
+    val keys = Seq(
+      "tbl/a-1",
+      "tbl/a.b-1",
+      "tbl/a.b/f1",
+      "tbl/a/f1",
+      "tbl/part-00000.parquet",
+      "tbl/part.crc",
+      "tbl/part/f1.parquet",
+      "tbl/zz.parquet")
+    FakeGoogleHadoopFileSystem.reset(keys, newPageSize = 2)
+
+    val fastConf = newConf(fastListFrom = true)
+    val slowConf = newConf(fastListFrom = false)
+    val store = new GCSLogStore(slowConf)
+
+    for (start <- Seq("tbl/a", "tbl/part")) {
+      val fast = listedEntries(store, fastConf, gs(start))
+      val slow = listedEntries(store, slowConf, gs(start))
+      assert(fast == slow)
+    }
+  }
+
   test("flag is read per call so session-level overrides take effect without a new LogStore") {
     FakeGoogleHadoopFileSystem.reset((1 to 3).map(v))
     val offConf = newConf(fastListFrom = false)
