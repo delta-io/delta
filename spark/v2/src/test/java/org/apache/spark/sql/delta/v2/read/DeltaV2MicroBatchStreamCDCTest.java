@@ -1304,10 +1304,7 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
       try {
         DeltaSourceOffset start =
             DeltaSourceOffset$.MODULE$.apply(
-                initial.metadata().id(),
-                initial.version(),
-                DeltaSourceOffset.BASE_INDEX(),
-                false);
+                initial.metadata().id(), initial.version(), DeltaSourceOffset.BASE_INDEX(), false);
         DeltaSourceOffset barrier =
             (DeltaSourceOffset) stream.latestOffset(start, ReadLimit.allAvailable());
         assertEquals(initial.version() + 1, barrier.reservoirVersion());
