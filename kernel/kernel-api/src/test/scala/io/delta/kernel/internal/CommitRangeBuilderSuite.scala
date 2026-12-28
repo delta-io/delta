@@ -23,7 +23,7 @@ import scala.collection.mutable.ArrayBuffer
 import io.delta.kernel.{CommitFileStatus, CommitRange, TableManager}
 import io.delta.kernel.CommitRangeBuilder.CommitBoundary
 import io.delta.kernel.engine.Engine
-import io.delta.kernel.exceptions.{InvalidTableException, KernelException, StartVersionNotFoundException}
+import io.delta.kernel.exceptions.{CommitVersionGapException, InvalidTableException, KernelException, StartVersionNotFoundException}
 import io.delta.kernel.internal.commitrange.{CommitRangeBuilderImpl, CommitRangeImpl}
 import io.delta.kernel.internal.files.{ParsedCatalogCommitData, ParsedDeltaData, ParsedLogData}
 import io.delta.kernel.internal.fs.Path
@@ -891,25 +891,26 @@ class CommitRangeBuilderSuite extends AnyFunSuite with MockFileSystemClientUtils
     assert(!iterator.hasNext)
   }
 
-  private type ExpectedError = (Class[_ <: Throwable], Seq[String])
+  private type ExpectedError = Throwable => Unit
 
   private def assertError(error: Option[Throwable], expected: Option[ExpectedError]): Unit = {
     assert(error.isDefined == expected.isDefined, error)
-    expected.foreach { case (errorClass, messageParts) =>
-      assert(errorClass.isInstance(error.get), error.get)
-      messageParts.foreach(part => assert(error.get.getMessage.contains(part), error.get))
-    }
+    expected.foreach(check => check(error.get))
   }
 
-  private def startVersionError(start: Long, earliest: Long): ExpectedError =
-    classOf[StartVersionNotFoundException] -> Seq(
-      s"startVersion=$start",
-      s"Earliest available version is $earliest")
+  private def startVersionError(start: Long, earliest: Long): ExpectedError = {
+    case e: StartVersionNotFoundException =>
+      assert(e.getStartVersionRequested == start)
+      assert(e.getEarliestAvailableVersion.get() == earliest)
+    case other => fail(s"Expected a missing start version, got $other")
+  }
 
-  private def gapError(missing: Long): ExpectedError =
-    classOf[InvalidTableException] -> Seq(
-      "versions are not contiguous",
-      s"Table version $missing is missing or unavailable for this log operation.")
+  private def gapError(expected: Long, observed: Long): ExpectedError = {
+    case e: CommitVersionGapException =>
+      assert(e.getExpectedVersion == expected)
+      assert(e.getObservedVersion == observed)
+    case other => fail(s"Expected a commit version gap, got $other")
+  }
 
   /**
    * Drains getCommitFiles into its versions and the error that ended iteration, if any. Data loss
@@ -975,7 +976,7 @@ class CommitRangeBuilderSuite extends AnyFunSuite with MockFileSystemClientUtils
       5,
       VersionBoundaryDef(7),
       Seq(5L),
-      Some(gapError(6)),
+      Some(gapError(6, 7)),
       lenient = Some(Seq(5L, 7L))),
     RelaxedCommitFilesTestCase(
       "[5,7] with a missing end proven by a later commit",
@@ -983,7 +984,7 @@ class CommitRangeBuilderSuite extends AnyFunSuite with MockFileSystemClientUtils
       5,
       VersionBoundaryDef(7),
       Seq(5L, 6L),
-      Some(gapError(7))),
+      Some(gapError(7, 8))),
     RelaxedCommitFilesTestCase(
       "[5,7] does not report a missing end without a later commit",
       Seq(5L, 6L),
@@ -1010,7 +1011,7 @@ class CommitRangeBuilderSuite extends AnyFunSuite with MockFileSystemClientUtils
       5,
       DefaultBoundaryDef(7),
       Seq(5L),
-      Some(gapError(6)),
+      Some(gapError(6, 7)),
       lenient = Some(Seq(5L, 7L))),
     RelaxedCommitFilesTestCase(
       "unbounded from 5 with no commit at or after the start",
@@ -1052,7 +1053,7 @@ class CommitRangeBuilderSuite extends AnyFunSuite with MockFileSystemClientUtils
       5,
       VersionBoundaryDef(8),
       Seq(5L),
-      Some(gapError(6)),
+      Some(gapError(6, 7)),
       lenient = Some(Seq(5L, 7L, 8L)),
       staged = Seq(7L, 8L)),
     RelaxedCommitFilesTestCase(
@@ -1061,7 +1062,7 @@ class CommitRangeBuilderSuite extends AnyFunSuite with MockFileSystemClientUtils
       5,
       VersionBoundaryDef(7),
       Seq(5L, 6L),
-      Some(gapError(7)),
+      Some(gapError(7, 8)),
       staged = Seq(8L, 9L)),
     RelaxedCommitFilesTestCase(
       "catalog: a staged commit right after the end proves nothing",
@@ -1654,7 +1655,7 @@ class CommitRangeBuilderSuite extends AnyFunSuite with MockFileSystemClientUtils
       // (listed versions, yielded versions, expected error, expected files listed)
       (0L to 1000L, 2L to 5L, None, 4),
       // Versions 2, 3, 4 and version 7, which proves the end version 5 is missing
-      (Seq(2L, 3L, 4L) ++ (7L to 1000L), Seq(2L, 3L, 4L), Some(gapError(5)), 4)).foreach {
+      (Seq(2L, 3L, 4L) ++ (7L to 1000L), Seq(2L, 3L, 4L), Some(gapError(5, 7)), 4)).foreach {
       case (listed, yielded, expectedError, expectedFilesListed) =>
         val fileList = deltaFileStatuses(listed)
         val (engine, filesListed) = countingListFromEngine(fileList)
