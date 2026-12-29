@@ -24,13 +24,11 @@ import scala.util.control.NonFatal
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
-import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.storage.{ClosableIterator, SupportsRewinding}
 import org.apache.spark.sql.delta.storage.ClosableIterator._
 import org.apache.spark.sql.delta.util.{DateTimeUtils, TimestampFormatter}
-import org.apache.spark.sql.util.ScalaExtensions._
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.MDC
@@ -269,12 +267,7 @@ trait DeltaSourceBase extends Source
     getFileChangesAndCreateDataFrame(startVersion, startIndex, isInitialSnapshot, endOffset)
   }
 
-  protected def cleanUpSnapshotResources(): Unit = {
-    if (initialState != null) {
-      initialState.close(unpersistSnapshot = initialStateVersion < snapshotAtSourceInit.version)
-      initialState = null
-    }
-  }
+  protected def cleanUpSnapshotResources(): Unit = cleanUpInitialSnapshot()
 }
 
 /**
@@ -309,59 +302,9 @@ case class DeltaSource(
   protected lazy val streamingBackend: DeltaStreamingBackend =
     new DeltaLogStreamingBackend(deltaLog, () => catalogTableOpt, spark, options, filters)
 
-  // A metadata snapshot when starting the query.
-  protected var initialState: DeltaSourceSnapshot = null
-  protected var initialStateVersion: Long = -1L
 
   logInfo(log"Filters being pushed down: ${MDC(DeltaLogKeys.FILTER, filters)}")
 
-
-  /**
-   * This method computes the initial snapshot to read when Delta Source was initialized on a fresh
-   * stream.
-   * @return A tuple where the first element is an iterator of IndexedFiles and the second element
-   *         is the in-commit timestamp of the initial snapshot if available.
-   */
-  protected def getSnapshotAt(version: Long): (Iterator[IndexedFile], Option[Long]) = {
-    if (initialState == null || version != initialStateVersion) {
-      super[DeltaSourceBase].cleanUpSnapshotResources()
-      val snapshot = getSnapshotFromDeltaBackend(version)
-
-      initialState = streamingBackend.getSnapshotFiles(snapshot)
-      initialStateVersion = version
-
-      // This handle a special case for schema tracking log when it's initialized but the initial
-      // snapshot's schema has changed, suppose:
-      // 1. The stream starts and looks at the initial snapshot to compute the starting offset, say
-      //    at version 0 with schema <a>
-      // 2. User renames a column, creates version 1 with schema <b>
-      // 3. The read compatibility check fails during scanning version 1, initializes schema log
-      //    using the initial snapshot's schema (<a>, because that's the safest thing to do as we
-      //    have not served any data from initial snapshot yet) and exits stream.
-      // 4. Stream restarts, since no starting offset was generated, it will retry loading the
-      //    initial snapshot, which is now at version 1, but the tracked schema <a> is now different
-      //    from the "new" initial snapshot schema! Worse, since schema tracking ignores any schema
-      //    changes inside initial snapshot, we will then be reading the files using a wrong schema!
-      // The below logic allows us to detect any discrepancies when reading initial snapshot using
-      // a tracked schema, and reinitialize the log if needed.
-      if (trackingMetadataChange &&
-          initialState.snapshot.version >= readSnapshotDescriptor.version) {
-        updateMetadataTrackingLogAndFailTheStreamIfNeeded(
-          Some(initialState.snapshot.metadata),
-          Some(initialState.snapshot.protocol),
-          initialState.snapshot.version,
-          // The new schema should replace the previous initialized schema for initial snapshot
-          replace = true
-        )
-      }
-    }
-    val inCommitTimestampOpt =
-      Option.when(
-          DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(initialState.snapshot.metadata)) {
-        initialState.snapshot.timestamp
-      }
-    (addBeginAndEndIndexOffsetsForVersion(version, initialState.iterator()), inCommitTimestampOpt)
-  }
 
   override def getDefaultReadLimit: ReadLimit = {
     DeltaSource.AdmissionLimits.toReadLimit(options)

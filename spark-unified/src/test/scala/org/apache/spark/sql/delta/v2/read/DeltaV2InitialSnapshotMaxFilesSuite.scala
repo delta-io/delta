@@ -19,7 +19,7 @@ package org.apache.spark.sql.delta.v2.read
 import java.io.File
 
 import org.apache.spark.sql.delta.{DeltaLog, DeltaUnsupportedOperationException}
-import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.sources.{DeltaSourceMetadataTrackingLog, DeltaSQLConf, PersistedMetadata}
 import org.apache.spark.sql.delta.storage.LogStore
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.shims.StreamingTestShims.StreamingQueryWrapper
@@ -287,6 +287,41 @@ class DeltaV2InitialSnapshotMaxFilesSuite extends StreamTest with DeltaSQLComman
         withSQLConf(maxFilesKey -> "100") {
           assert(readAll(dir, path, "V2", fileSinkDir = Some(output)) == numFiles)
         }
+      }
+    }
+  }
+
+  test("a schema-tracked restart over the limit fails before it replaces the schema log entry") {
+    withManyFileTable() { (dir, path) =>
+      val log = DeltaLog.forTable(spark, path)
+      val seedSnapshot = log.update()
+      val schemaLocation = new File(dir, "checkpoint-V2/_schema_location").getCanonicalPath
+      def schemaLog: DeltaSourceMetadataTrackingLog = DeltaSourceMetadataTrackingLog.create(
+        spark, schemaLocation, log.unsafeVolatileTableId, log.dataPath.toString, Map.empty)
+      // The seed has no source metadata path, so the stream must not check it.
+      withSQLConf(
+          DeltaSQLConf.DELTA_STREAMING_SCHEMA_TRACKING_METADATA_PATH_CHECK_ENABLED.key -> "false") {
+        // The entry of a stream that failed before it committed a batch: the schema of version 0.
+        schemaLog.writeNewMetadata(PersistedMetadata(
+          log.unsafeVolatileTableId,
+          seedSnapshot.version,
+          seedSnapshot.schema.json,
+          seedSnapshot.metadata.partitionSchema.json,
+          sourceMetadataPath = ""))
+        val trackedEntry = schemaLog.getCurrentTrackedMetadata
+        assert(trackedEntry.map(_.deltaCommitVersion).contains(seedSnapshot.version))
+        // A newer schema, so the initial snapshot of the restart no longer matches the entry.
+        withConnector("V1") {
+          sql(s"ALTER TABLE delta.`$path` ADD COLUMNS (extra STRING)")
+        }
+        withSQLConf(maxFilesKey -> "10") {
+          withConnector("V2") {
+            assertStreamTooLarge(
+              dir, path, maxFiles = 10, Map("schemaTrackingLocation" -> schemaLocation))
+          }
+        }
+        // The limit fails the load of the initial snapshot before the entry can be replaced.
+        assert(schemaLog.getCurrentTrackedMetadata == trackedEntry)
       }
     }
   }
