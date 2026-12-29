@@ -16,6 +16,8 @@
 
 package io.delta.sharing.spark
 
+import java.util.concurrent.ConcurrentHashMap
+
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.delta._
@@ -99,12 +101,21 @@ private[spark] class TestClientForDeltaFormatSharing(
 
   override def listAllTables(): Seq[Table] = throw new UnsupportedOperationException("not needed")
 
+  // As the server does, retain catalogManaged only for a delta-format client that advertises it.
+  private def responseTable(table: Table): String = {
+    val retained = catalogManagedProviderTables.contains(table.name) &&
+      serverRetainsCatalogManaged &&
+      readerFeatures.split(",").contains(CatalogManagedTableFeature.name) &&
+      responseFormat.split(",").contains(DeltaSharingRestClient.RESPONSE_FORMAT_DELTA)
+    if (retained) retainedResponseTable(table.name) else table.name
+  }
+
   override def getMetadata(
       table: Table,
       versionAsOf: Option[Long] = None,
       timestampAsOf: Option[String] = None): DeltaTableMetadata = {
     val iterator = SparkEnv.get.blockManager
-      .get[String](getBlockId(table.name, "getMetadata", versionAsOf, timestampAsOf))
+      .get[String](getBlockId(responseTable(table), "getMetadata", versionAsOf, timestampAsOf))
       .map(_.data.asInstanceOf[Iterator[String]])
       .getOrElse {
         throw new IllegalStateException(
@@ -174,7 +185,7 @@ private[spark] class TestClientForDeltaFormatSharing(
 
     val iterator = SparkEnv.get.blockManager
       .get[String](getBlockId(
-        table.name,
+        responseTable(table),
         "getFiles",
         versionAsOf = versionAsOf,
         timestampAsOf = timestampAsOf,
@@ -247,7 +258,8 @@ private[spark] class TestClientForDeltaFormatSharing(
         ((table.name, s"getFiles_streaming_${startingVersion}_${endingVersion.get}", fileIdHash))
     }
     val iterator = SparkEnv.get.blockManager
-      .get[String](getBlockId(table.name, s"getFiles_${startingVersion}_${endingVersion.get}"))
+      .get[String](getBlockId(
+        responseTable(table), s"getFiles_${startingVersion}_${endingVersion.get}"))
       .map(_.data.asInstanceOf[Iterator[String]])
       .getOrElse {
         throw new IllegalStateException(
@@ -284,7 +296,7 @@ private[spark] class TestClientForDeltaFormatSharing(
     val iterator = SparkEnv.get.blockManager
       .get[String](
         getBlockId(
-          table.name,
+          responseTable(table),
           s"getCDFFiles_$suffix"
         )
       )
@@ -352,6 +364,13 @@ private[spark] class TestClientForDeltaFormatSharing(
 }
 
 object TestClientForDeltaFormatSharing {
+  // Mirrors the server flag databricks.delta.sharing.retainCatalogManagedProtocol.
+  @volatile var serverRetainsCatalogManaged = true
+  // Shared tables prepared with responses both with and without catalogManaged.
+  val catalogManagedProviderTables = ConcurrentHashMap.newKeySet[String]()
+
+  def retainedResponseTable(sharedTable: String): String = s"${sharedTable}_retainedCatalogManaged"
+
   // Mimics a delta-sharing server's handling of includeHistoricalProtocol on a delta-format
   // response. When the client opts in, the server streams a Protocol for each protocol change in
   // the range (the mocked lines already contain them). When the client does NOT opt in (or the

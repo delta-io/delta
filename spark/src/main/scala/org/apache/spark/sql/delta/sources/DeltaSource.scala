@@ -20,7 +20,6 @@ package org.apache.spark.sql.delta.sources
 import java.sql.Timestamp
 
 import scala.util.control.NonFatal
-import scala.util.matching.Regex
 
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions._
@@ -150,8 +149,8 @@ trait DeltaSourceBase extends Source
       // offset.
 
       // This method is only used to get the offset so we need to return an iterator of IndexedFile.
-      getFileChangesForCDC(fromVersion, fromIndex, isInitialSnapshot, limits, None).flatMap(_._2)
-        .toClosable
+      getFileChangesForCDC(fromVersion, fromIndex, isInitialSnapshot, limits, None)
+        .withClose(_.flatMap(_._2))
     } else {
       getFileChangesWithAdmissionLimits(
         fromVersion, fromIndex, isInitialSnapshot, limits
@@ -296,25 +295,8 @@ case class DeltaSource(
   protected val shouldValidateOffsets =
     spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_OFFSET_VALIDATION)
 
-  // Deprecated. Please use `skipChangeCommits` from now on.
-  protected val ignoreFileDeletion = {
-    if (options.ignoreFileDeletion) {
-      logConsole(DeltaErrors.ignoreStreamingUpdatesAndDeletesWarning(spark))
-      recordDeltaEvent(snapshotAtSourceInit, "delta.deprecation.ignoreFileDeletion")
-    }
-    options.ignoreFileDeletion
-  }
-
-  /** A check on the source table that skips commits that contain removes from the
-   * set of files. */
-  protected val skipChangeCommits = options.skipChangeCommits
-
-  protected val excludeRegex: Option[Regex] = options.excludeRegex
-
   // This was checked before creating ReservoirSource
   assert(schema.nonEmpty)
-
-  override protected val tableId = snapshotAtSourceInit.metadata.id
 
   /** The Delta log operations that compute offsets. */
   protected lazy val streamingBackend: DeltaStreamingBackend =

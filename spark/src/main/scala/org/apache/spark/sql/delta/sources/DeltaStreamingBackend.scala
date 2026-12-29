@@ -20,6 +20,7 @@ import java.sql.Timestamp
 
 import org.apache.spark.sql.delta.{DeltaHistoryManager, DeltaSingleCommit, Snapshot, SnapshotDescriptor}
 import org.apache.spark.sql.delta.actions.{Action, Protocol}
+import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.storage.ClosableIterator
 
 
@@ -51,10 +52,11 @@ trait DeltaStreamingBackend {
   def getSnapshotAt(version: Long): Snapshot
 
   /**
-   * Returns the files of `snapshot`, which the source reads as its initial snapshot. The caller
-   * closes the result.
+   * Returns the files of `snapshot` that the source reads as its initial snapshot, leaving out
+   * files that the source's filters exclude. Throws if the backend cannot read `snapshot` as an
+   * initial snapshot. The caller closes the result.
    */
-  def getSnapshotFiles(snapshot: Snapshot): DeltaStreamingBackend.SnapshotFiles
+  def getSnapshotFiles(snapshot: Snapshot): DeltaSourceSnapshot
 
   /**
    * Throws a version-not-found error if `version` is not in the available history.
@@ -106,6 +108,14 @@ trait DeltaStreamingBackend {
       endOffset: Option[DeltaSourceOffset] = None): ClosableIterator[DeltaSingleCommit]
 
   /**
+   * Returns commits in version order with the actions used to assign CDC file indexes.
+   * The caller applies the end offset and closes the iterator when it stops reading.
+   */
+  def getCommitActionsForCDC(
+      startVersion: Long,
+      failOnDataLoss: Boolean): ClosableIterator[(Long, Seq[Action])]
+
+  /**
    * Collect all actions between start and end version, both inclusive
    */
   def collectActions(
@@ -119,20 +129,4 @@ trait DeltaStreamingBackend {
   def closeCommitsWithFiles(
       files: ClosableIterator[IndexedFile],
       commits: ClosableIterator[DeltaSingleCommit]): ClosableIterator[IndexedFile]
-}
-
-object DeltaStreamingBackend {
-
-  /** The files of a snapshot that a source reads as its initial snapshot. */
-  trait SnapshotFiles {
-
-    /** The snapshot that the files belong to. */
-    def snapshot: Snapshot
-
-    /** Returns the files of [[snapshot]], without BEGIN and END markers. */
-    def iterator(): Iterator[IndexedFile]
-
-    /** Releases the files. Also uncaches [[snapshot]] if `unpersistSnapshot` is true. */
-    def close(unpersistSnapshot: Boolean): Unit
-  }
 }

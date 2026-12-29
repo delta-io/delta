@@ -84,10 +84,9 @@ private[read] class DeltaV2StreamingBackend(
       case e: Exception => throw StreamingHelper.toInvalidProtocolVersionError(e).orElse(e)
     }
 
-  override def getSnapshotFiles(snapshot: Snapshot): DeltaStreamingBackend.SnapshotFiles = {
+  override def getSnapshotFiles(snapshot: Snapshot): DeltaSourceSnapshot = {
     // The V2 snapshot collects its files on the driver, so the stream bounds their number. The
-    // check runs before the source caches the files, so a failed check runs again on the next
-    // call. The V2 snapshot managers always return a DeltaV2Snapshot, so any other type is a bug.
+    // V2 snapshot managers always return a DeltaV2Snapshot, so any other type is a bug.
     snapshot match {
       case v2Snapshot: DeltaV2Snapshot => v2Snapshot.failIfMoreFilesThan(initialSnapshotMaxFiles)
       case other =>
@@ -179,6 +178,11 @@ private[read] class DeltaV2StreamingBackend(
     tableManager.getSingleCommitIterator(
       startVersion, endVersionOpt, queryContext, failOnDataLoss)
   }
+
+  override def getCommitActionsForCDC(
+      startVersion: Long,
+      failOnDataLoss: Boolean): ClosableIterator[(Long, Seq[Action])] =
+    throw new UnsupportedOperationException("V2 CDC reads use getSingleCommitIterator.")
 
   override def collectActions(
       startVersion: Long,

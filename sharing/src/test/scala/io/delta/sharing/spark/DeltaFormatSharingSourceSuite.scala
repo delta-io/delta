@@ -33,7 +33,7 @@ import io.delta.sharing.client.model.{Table => DeltaSharingTable}
 import org.apache.hadoop.fs.Path
 import org.scalatest.concurrent.Eventually.{eventually, timeout}
 
-import org.apache.spark.SparkEnv
+import org.apache.spark.{SparkEnv, SparkThrowable}
 import org.apache.spark.sql.Dataset
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.Row
@@ -531,6 +531,256 @@ class DeltaFormatSharingSourceSuite
           }
         }
       }
+    }
+  }
+
+  // Flags before and after a change that adds or drops catalogManaged in the served protocol.
+  private case class CatalogManagedFlagChange(
+      name: String,
+      clientBefore: Boolean,
+      clientAfter: Boolean,
+      serverBefore: Boolean,
+      serverAfter: Boolean) {
+    // The client flag is a cluster conf, so only a restarted query reads its new value.
+    def needsRestart: Boolean = clientBefore != clientAfter
+  }
+
+  private val catalogManagedFlagChanges = Seq(
+    CatalogManagedFlagChange("client flag turned off", true, false, true, true),
+    CatalogManagedFlagChange("client flag turned on", false, true, true, true),
+    CatalogManagedFlagChange("server flag turned off", true, true, true, false),
+    CatalogManagedFlagChange("server flag turned on", true, true, false, true))
+
+  // The schema log records the protocol, so a schema-tracked stream stops once at the first
+  // changed protocol past its tracked version. A stream without a schema log keeps running.
+  for ((change, changeIndex) <- catalogManagedFlagChanges.zipWithIndex;
+      schemaTracked <- Seq(true, false)) {
+    test(s"catalogManaged protocol change: ${change.name}, schemaTracked = $schemaTracked") {
+      try {
+        withTempDirs { (inputDir, outputDir, checkpointDir) =>
+          val deltaTableName = s"delta_table_cm_flag_change_${changeIndex}_$schemaTracked"
+          withTable(deltaTableName) {
+            createTableForStreaming(deltaTableName) // v0
+            val sharedTableName = s"shared_cm_flag_change_${changeIndex}_$schemaTracked"
+            // Mocks every response a restart may request: metadata and changes up to latestVersion.
+            def prepareResponses(latestVersion: Long): Unit =
+              prepareCatalogManagedProviderResponses {
+                (None +: (1L to latestVersion).map(Some(_))).foreach { version =>
+                  prepareMockedClientMetadata(
+                    deltaTableName, sharedTableName, versionAsOf = version)
+                }
+                (1L to latestVersion).foreach { startingVersion =>
+                  prepareMockedClientAndFileSystemResultForStreaming(
+                    deltaTableName, sharedTableName, startingVersion, latestVersion)
+                }
+                prepareMockedClientGetTableVersion(
+                  deltaTableName, sharedTableName, Some(latestVersion))
+              }
+            def insert(values: String*): Unit =
+              values.foreach(value => sql(s"INSERT INTO $deltaTableName VALUES ('$value')"))
+
+            val tablePath = prepareProfileFile(inputDir).getCanonicalPath +
+              s"#share1.default.$sharedTableName"
+            def startStream(): StreamingQuery = {
+              val reader = spark.readStream
+                .format("deltaSharing")
+                .option("responseFormat", "delta")
+                .option("startingVersion", "1")
+              val trackedReader = if (schemaTracked) {
+                reader.option("schemaTrackingLocation", checkpointDir.toString)
+              } else reader
+              trackedReader.load(tablePath)
+                .writeStream
+                .format("delta")
+                .option("checkpointLocation", checkpointDir.toString)
+                .start(outputDir.toString)
+            }
+            def output: Dataset[Row] = spark.read.format("delta").load(outputDir.getCanonicalPath)
+            def awaitProtocolChange(q: StreamingQuery, expectedRows: String*): Unit = {
+              if (schemaTracked) {
+                // The source re-reads the server version at most every 10 seconds.
+                val error = intercept[StreamingQueryException](q.awaitTermination(60000))
+                val condition = error.getCause match {
+                  case e: SparkThrowable => e.getCondition
+                  case other => fail(s"Expected a SparkThrowable, got $other", error)
+                }
+                assert(condition == "DELTA_STREAMING_METADATA_EVOLUTION", error)
+                checkAnswer(output, expectedRows.dropRight(1).toDF())
+                // The schema log now records the changed protocol, so the restart continues.
+                val restarted = startStream()
+                try restarted.processAllAvailable() finally restarted.stop()
+              } else {
+                eventually(timeout(streamingTimeout)) {
+                  checkAnswer(output, expectedRows.toDF())
+                }
+                assert(q.isActive && q.exception.isEmpty, q.exception)
+              }
+              checkAnswer(output, expectedRows.toDF())
+            }
+
+            withCatalogManagedProviderTable(sharedTableName) {
+              withConf((getDeltaSharingClassesSQLConf ++ Map[String, String](
+              )).toSeq: _*) {
+                insert("a", "b") // v1, v2
+                prepareResponses(2L)
+                if (change.needsRestart) {
+                  withServerRetainingCatalogManaged(change.serverBefore) {
+                    withSyntheticLogCoordinatorConf(spark, change.clientBefore) {
+                      val q = startStream()
+                      try q.processAllAvailable() finally q.stop()
+                    }
+                    checkAnswer(output, Seq("a", "b").toDF())
+                    withSyntheticLogCoordinatorConf(spark, change.clientAfter) {
+                      insert("c") // v3
+                      prepareResponses(3L)
+                      val q = startStream()
+                      try {
+                        // The restart's replay fetch writes the changed protocol at v1, which
+                        // the schema log already covers, so v3 is read before the stream stops.
+                        q.processAllAvailable()
+                        checkAnswer(output, Seq("a", "b", "c").toDF())
+                        insert("d") // v4
+                        prepareResponses(4L)
+                        awaitProtocolChange(q, "a", "b", "c", "d")
+                      } finally q.stop()
+                    }
+                  }
+                } else {
+                  withSyntheticLogCoordinatorConf(spark, change.clientBefore) {
+                    withServerRetainingCatalogManaged(change.serverBefore) {
+                      val q = startStream()
+                      try {
+                        q.processAllAvailable()
+                        checkAnswer(output, Seq("a", "b").toDF())
+                        // The server reads its flag per request, so the running query sees it.
+                        withServerRetainingCatalogManaged(change.serverAfter) {
+                          insert("c") // v3
+                          prepareResponses(3L)
+                          awaitProtocolChange(q, "a", "b", "c")
+                        }
+                      } finally q.stop()
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } finally cleanUpDeltaSharingBlocks()
+    }
+  }
+
+  // The provider adds or removes catalogManaged at v4, inside a running stream's next fetch. Only
+  // historical protocols stop the stream at v4; otherwise it stops at the fetch after v5.
+  for (added <- Seq(true, false); cdf <- Seq(false, true); historical <- Seq(true, false)) {
+    val change = if (added) "added" else "removed"
+    test(s"provider catalogManaged change mid-fetch: $change, cdf = $cdf, " +
+        s"historicalProtocol = $historical") {
+      try {
+        withTempDirs { (inputDir, outputDir, checkpointDir) =>
+          val suffix = s"${change}_${cdf}_$historical"
+          val deltaTableName = s"delta_table_cm_provider_$suffix"
+          withTable(deltaTableName) {
+            sql(s"""CREATE TABLE $deltaTableName (value STRING) USING DELTA
+                   |TBLPROPERTIES (delta.enableChangeDataFeed = true)""".stripMargin) // v0
+            val sharedTableName = s"shared_cm_provider_$suffix"
+            def insert(values: String*): Unit =
+              values.foreach(value => sql(s"INSERT INTO $deltaTableName VALUES ('$value')"))
+            // Mocks every response the stream or a restart may request up to latestVersion.
+            def prepareResponses(latestVersion: Long): Unit =
+              withProviderCatalogManagedChange(changeVersion = 4L, added) {
+                (None +: (0L to latestVersion).map(Some(_))).foreach { version =>
+                  prepareMockedClientMetadata(
+                    deltaTableName, sharedTableName, versionAsOf = version)
+                }
+                (1L to latestVersion).foreach { startingVersion =>
+                  if (cdf) {
+                    prepareMockedClientAndFileSystemResultForCdf(deltaTableName,
+                      sharedTableName, startingVersion, endingVersion = Some(latestVersion))
+                  } else {
+                    (startingVersion to latestVersion).foreach { endingVersion =>
+                      prepareMockedClientAndFileSystemResultForStreaming(
+                        deltaTableName, sharedTableName, startingVersion, endingVersion)
+                    }
+                  }
+                }
+                prepareMockedClientGetTableVersion(
+                  deltaTableName, sharedTableName, Some(latestVersion))
+              }
+
+            val tablePath = prepareProfileFile(inputDir).getCanonicalPath +
+              s"#share1.default.$sharedTableName"
+            def startStream(): StreamingQuery = {
+              val reader = spark.readStream
+                .format("deltaSharing")
+                .option("responseFormat", "delta")
+                .option("startingVersion", "1")
+                .option("schemaTrackingLocation", checkpointDir.toString)
+              val changes = if (cdf) reader.option("readChangeFeed", "true") else reader
+              val df = changes.load(tablePath)
+              val selected = if (cdf) df.select("value", "_change_type") else df
+              selected.writeStream
+                .format("delta")
+                .option("checkpointLocation", checkpointDir.toString)
+                .start(outputDir.toString)
+            }
+            def expected(values: String*): Dataset[Row] =
+              if (cdf) values.map((_, "insert")).toDF("value", "_change_type")
+              else values.toDF("value")
+            def output: Dataset[Row] = spark.read.format("delta").load(outputDir.getCanonicalPath)
+            def awaitProtocolChange(q: StreamingQuery): Unit = {
+              // The source re-reads the server version at most every 10 seconds.
+              val error = intercept[StreamingQueryException](q.awaitTermination(60000))
+              val condition = error.getCause match {
+                case e: SparkThrowable => e.getCondition
+                case other => fail(s"Expected a SparkThrowable, got $other", error)
+              }
+              assert(condition == "DELTA_STREAMING_METADATA_EVOLUTION", error)
+            }
+            def restartAndProcess(): Unit = {
+              val restarted = startStream()
+              try restarted.processAllAvailable() finally restarted.stop()
+            }
+
+            withSyntheticLogCoordinatorConf(spark, enabled = true) {
+              withConf((getDeltaSharingClassesSQLConf ++ Map[String, String](
+                  DeltaSQLConf.DELTA_SHARING_STREAMING_ENABLE_HISTORICAL_PROTOCOL.key ->
+                    historical.toString,
+                  DeltaSQLConf.DELTA_SHARING_CDF_ENABLE_HISTORICAL_PROTOCOL.key ->
+                    historical.toString
+              )).toSeq: _*) {
+                insert("a", "b") // v1, v2
+                prepareResponses(2L)
+                val q = startStream()
+                try {
+                  q.processAllAvailable()
+                  checkAnswer(output, expected("a", "b"))
+                  insert("c", "d", "e") // v3 to v5, the change commits at v4
+                  prepareResponses(5L)
+                  if (historical) {
+                    awaitProtocolChange(q)
+                    checkAnswer(output, expected("a", "b", "c"))
+                    restartAndProcess()
+                    checkAnswer(output, expected("a", "b", "c", "d", "e"))
+                  } else {
+                    // The source re-reads the server version at most every 10 seconds.
+                    eventually(timeout(streamingTimeout)) {
+                      checkAnswer(output, expected("a", "b", "c", "d", "e"))
+                    }
+                    assert(q.isActive && q.exception.isEmpty, q.exception)
+                    insert("f") // v6
+                    prepareResponses(6L)
+                    awaitProtocolChange(q)
+                    checkAnswer(output, expected("a", "b", "c", "d", "e"))
+                    restartAndProcess()
+                    checkAnswer(output, expected("a", "b", "c", "d", "e", "f"))
+                  }
+                } finally q.stop()
+              }
+            }
+          }
+        }
+      } finally cleanUpDeltaSharingBlocks()
     }
   }
 

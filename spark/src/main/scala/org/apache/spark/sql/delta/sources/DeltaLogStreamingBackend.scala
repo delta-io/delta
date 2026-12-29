@@ -51,7 +51,7 @@ private[delta] class DeltaLogStreamingBackend(
   override def getSnapshotAt(version: Long): Snapshot =
     deltaLog.getSnapshotAt(version, catalogTableOpt = catalogTableOpt())
 
-  override def getSnapshotFiles(snapshot: Snapshot): DeltaStreamingBackend.SnapshotFiles =
+  override def getSnapshotFiles(snapshot: Snapshot): DeltaSourceSnapshot =
     new DeltaSourceSnapshot(spark, snapshot, filters)
 
   override def checkVersionExists(
@@ -87,6 +87,12 @@ private[delta] class DeltaLogStreamingBackend(
       failOnDataLoss: Boolean,
       endOffset: Option[DeltaSourceOffset]): ClosableIterator[DeltaSingleCommit] =
     deltaLog.getSingleCommitIterator(startVersion, catalogTableOpt(), failOnDataLoss).toClosable
+
+  override def getCommitActionsForCDC(
+      startVersion: Long,
+      failOnDataLoss: Boolean): ClosableIterator[(Long, Seq[Action])] =
+    deltaLog.getChanges(startVersion, catalogTableOpt(), failOnDataLoss,
+      skipNoDataChangeFileActions = true).toClosable
 
   override def collectActions(
       startVersion: Long,
