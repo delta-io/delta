@@ -17,7 +17,7 @@
 package org.apache.spark.sql.delta.v2
 
 import java.net.URI
-import java.util.{HashMap => JHashMap}
+import java.util.{HashMap => JHashMap, Locale}
 
 import scala.jdk.CollectionConverters._
 
@@ -430,6 +430,33 @@ class ApplyV2ReadOptionsSuite extends DeltaSQLCommandTest {
         val result = applyReadOptions(plan)
         assert(result eq plan, "no rebuild expected when table already carries the option")
       }
+    }
+  }
+
+  test("shouldPropagateSchemaTrackingToTable: true iff only the read options set the location") {
+    val canonical = DeltaOptions.SCHEMA_TRACKING_LOCATION
+    val alias = DeltaOptions.SCHEMA_TRACKING_LOCATION_ALIAS
+    Seq(
+      // (read option key, table option key, expected)
+      // Neither side carries the option -> no propagation needed.
+      (None, None, false),
+      // Read side has the option, table side does not -> propagate. Both option keys are
+      // recognized on the read side.
+      (Some(canonical), None, true),
+      (Some(alias), None, true),
+      // Table side carries the option (canonical or alias) -> already propagated.
+      (Some(canonical), Some(canonical), false),
+      (Some(canonical), Some(alias), false),
+      // Option lookups on both sides are case-insensitive.
+      (Some(canonical.toUpperCase(Locale.ROOT)), None, true),
+      (Some(canonical), Some(canonical.toUpperCase(Locale.ROOT)), false)
+    ).foreach { case (readKey, tableKey, expected) =>
+      val readOptions = new CaseInsensitiveStringMap(readKey.map(_ -> "/some/path").toMap.asJava)
+      val tableOptions = tableKey.map(_ -> "/some/path").toMap.asJava
+      assert(
+        ApplyV2ReadOptions.shouldPropagateSchemaTrackingToTable(readOptions, tableOptions) ===
+          expected,
+        s"read key: $readKey, table key: $tableKey")
     }
   }
 

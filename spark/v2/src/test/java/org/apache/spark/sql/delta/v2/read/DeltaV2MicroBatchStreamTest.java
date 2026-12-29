@@ -4337,6 +4337,71 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
         tableManager, tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false));
   }
 
+  @Test
+  public void initialSnapshotReplacesStaleTrackedSchema(@TempDir File tempDir) throws Exception {
+    String unsafeRead =
+        DeltaSQLConf.DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES()
+            .key();
+    withSQLConf(unsafeRead, "false", () -> checkInitialSnapshotReplacement(tempDir));
+  }
+
+  private void checkInitialSnapshotReplacement(File tempDir) throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String table = "initial_snapshot_" + System.nanoTime();
+    try {
+      createSchemaEvolutionTestTable(path, table);
+      Configuration conf = new Configuration();
+      PathBasedSnapshotManager manager =
+          new PathBasedSnapshotManager(path, createKernelContext(conf));
+      Snapshot initial = manager.loadLatestSnapshot();
+      String checkpoint = new File(tempDir, "checkpoint").getAbsolutePath();
+      DeltaSourceMetadataTrackingLog log =
+          createTrackingLog(
+              manager,
+              new File(tempDir, "schema_tracking").getAbsolutePath(),
+              checkpoint,
+              Collections.emptyMap());
+      // The first attempt persisted a schema but never returned a starting offset.
+      log.writeNewMetadata(
+          PersistedMetadata.apply(
+              initial.metadata().id(),
+              initial.version(),
+              initial.metadata(),
+              initial.protocol(),
+              checkpoint),
+          /* replaceCurrent= */ false);
+
+      spark.sql("ALTER TABLE " + table + " RENAME COLUMN id TO userId");
+      Snapshot renamed = manager.loadLatestSnapshot();
+      DeltaV2MicroBatchStream stream =
+          createSchemaTrackingTestStream(
+              manager,
+              conf,
+              emptyDeltaOptions(),
+              path,
+              initial.schema(),
+              Option.apply(log),
+              checkpoint);
+      try {
+        Offset start = stream.initialOffset();
+        assertTrue(((DeltaSourceOffset) start).isInitialSnapshot());
+        DeltaRuntimeException error =
+            assertThrows(
+                DeltaRuntimeException.class,
+                () -> stream.latestOffset(start, ReadLimit.allAvailable()));
+        assertMetadataEvolutionException(error, "when restarting on a changed initial snapshot");
+        PersistedMetadata current = log.getCurrentTrackedMetadata().get();
+        assertEquals(renamed.version(), current.deltaCommitVersion());
+        assertEquals(renamed.metadata().schema(), current.dataSchema());
+        assertTrue(log.getPreviousTrackedMetadata().isEmpty());
+      } finally {
+        stream.stop();
+      }
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + table);
+    }
+  }
+
   /**
    * Forward counterpart: schema change is applied AFTER stream construction, so the source's
    * snapshot-at-init is pre-change. Only one restart is needed:
