@@ -22,7 +22,7 @@ import java.nio.file.attribute.FileTime
 
 import scala.collection.JavaConverters._
 
-import io.delta.kernel.{CommitRange, TableManager}
+import io.delta.kernel.{CommitRange, SnapshotBuilder, TableManager}
 import io.delta.kernel.CommitRangeBuilder.CommitBoundary
 import io.delta.kernel.Snapshot.ChecksumWriteMode
 import io.delta.kernel.defaults.MetricsEngine
@@ -529,7 +529,7 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
           history.checkSnapshot(snapshot, 2)
 
           val downgradeTimestamp = snapshot.getTimestamp(defaultEngine)
-          def atDowngradeTimestamp() = TableManager.loadSnapshot(history.tablePath)
+          def atDowngradeTimestamp(): SnapshotBuilder = TableManager.loadSnapshot(history.tablePath)
             .atTimestamp(downgradeTimestamp, snapshot)
 
           if (published) {
