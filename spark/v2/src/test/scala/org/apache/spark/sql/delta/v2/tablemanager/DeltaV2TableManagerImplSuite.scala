@@ -26,6 +26,7 @@ import org.apache.spark.sql.delta.v2.exception.VersionNotFoundException
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext
 import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager.GetTableChangesParam
 import io.delta.kernel.exceptions.{
+  CommitVersionGapException,
   InvalidTableException => KernelInvalidTableException,
   StartVersionNotFoundException => KernelStartVersionNotFoundException
 }
@@ -303,7 +304,7 @@ class DeltaV2TableManagerImplSuite
                     if (missingVersion == 0L) {
                       assert(error.getCause.isInstanceOf[KernelStartVersionNotFoundException])
                     } else {
-                      assert(error.getCause.isInstanceOf[KernelInvalidTableException])
+                      assert(error.getCause.isInstanceOf[CommitVersionGapException])
                     }
                   } else {
                     val expected = (0L to endVersion.getOrElse(3L)).filterNot(missingVersions)
