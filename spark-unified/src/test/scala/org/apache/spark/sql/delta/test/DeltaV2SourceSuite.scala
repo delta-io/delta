@@ -106,15 +106,12 @@ object DeltaV2SourceSuite {
       "equivalent to skipChangeCommits",
 
     // === Commit/Checkpoint file missing detection ===
-    // With failOnDataLoss=true, a later commit proves the gap and supplies earliestVersion.
     "failOnDataLoss=true: plan new batch, missing commits=[1], commit 4 exists",
     "failOnDataLoss=true: plan new batch, missing commits=[2], commit 4 exists",
     "failOnDataLoss=true: plan new batch, missing commits=[3], commit 4 exists",
     "failOnDataLoss=true: plan new batch, missing commits=[1, 2, 3], commit 4 exists",
     "failOnDataLoss=true: retry uncommitted batch, missing commits=[1], commit 4 exists",
     "failOnDataLoss=true: retry uncommitted batch, missing commits=[2], commit 4 exists",
-    // These two retries request commits through version 3. V1 uses the next surviving
-    // commit (4) as earliestVersion in the gap error.
     "failOnDataLoss=true: retry uncommitted batch, missing commits=[3], commit 4 exists",
     "failOnDataLoss=true: retry uncommitted batch, missing commits=[1, 2, 3], commit 4 exists",
     "failOnDataLoss=true: plan new batch, missing commits=[3], no later commit",
