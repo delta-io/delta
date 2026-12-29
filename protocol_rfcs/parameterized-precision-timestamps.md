@@ -37,13 +37,14 @@ When Parameterized-Precision Timestamps are supported, writers must:
 - Floor each value to the declared precision `p` before writing, so that a value stored in a wider physical unit carries zeros in the positions below `p`.
 - Record per-column statistics at the declared precision (see [Per-file Statistics](#per-file-statistics)).
 - Serialize partition values at the declared precision (see [Partition Value Serialization](#partition-value-serialization)).
-- Reject on overflow: every value must fit inside its Parquet physical time unit representation, and writers must error rather than silently wrap.
+- Reject on overflow: every value must fit inside its Parquet physical time unit representation, and writers must error rather than silently wrap. For `p` 7 to 9, a value outside the `int64` range may instead be stored as `fixed_len_byte_array(12)`, as in the [nanosecond timestamps RFC](nanosecond-timestamps.md).
 
 | Precision `p` | Physical unit | Representable range (approx.)                          |
   |-|-|--------------------------------------------------------|
 | `0` to `3` | `int64` milliseconds | ~292 million years                                     |
 | `4` to `6` | `int64` microseconds | ~292,000 years               |
 | `7` to `9` | `int64` nanoseconds | ~1677 to 2262 |
+| `7` to `9` | `fixed_len_byte_array(12)` nanoseconds | ~2.5 trillion years |
 
 > ***Update the [Primitive Types](#primitive-types) table in the [Schema Serialization Format](#schema-serialization-format) section***
 
@@ -74,10 +75,10 @@ Add the following rows:
 ```
 `timestamp(p)`, `p ∈ {0,1,2,3}` | `int64` | `TIMESTAMP(isAdjustedToUTC = true, units = milliseconds)`
 `timestamp(p)`, `p ∈ {4,5}` | `int64` | `TIMESTAMP(isAdjustedToUTC = true, units = microseconds)`
-`timestamp(p)`, `p ∈ {7,8,9}` | `int64` | `TIMESTAMP(isAdjustedToUTC = true, units = nanoseconds)`
+`timestamp(p)`, `p ∈ {7,8,9}` | `int64` or `fixed_len_byte_array(12)` | `TIMESTAMP(isAdjustedToUTC = true, units = nanoseconds)`
 `timestamp without time zone(p)`, `p ∈ {0,1,2,3}` | `int64` | `TIMESTAMP(isAdjustedToUTC = false, units = milliseconds)`
 `timestamp without time zone(p)`, `p ∈ {4,5}` | `int64` | `TIMESTAMP(isAdjustedToUTC = false, units = microseconds)`
-`timestamp without time zone(p)`, `p ∈ {7,8,9}` | `int64` | `TIMESTAMP(isAdjustedToUTC = false, units = nanoseconds)`
+`timestamp without time zone(p)`, `p ∈ {7,8,9}` | `int64` or `fixed_len_byte_array(12)` | `TIMESTAMP(isAdjustedToUTC = false, units = nanoseconds)`
 ```
 
 > ***Add a row to the [Valid Feature Names in Table Features](#valid-feature-names-in-table-features) table***
