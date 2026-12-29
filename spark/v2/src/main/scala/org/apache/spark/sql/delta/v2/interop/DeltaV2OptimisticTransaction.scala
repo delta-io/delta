@@ -29,7 +29,7 @@ import org.apache.spark.sql.delta.{CurrentTransactionInfo, DeltaLog, LogSegment,
 import org.apache.spark.sql.delta.WinningCommitSummary
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, Protocol}
 import org.apache.spark.sql.delta.amt.AMTCheckpointProvider
-import org.apache.spark.sql.delta.hooks.{CheckpointHook, ChecksumHook, HudiConverterHook, IcebergConverterHook, PostCommitHook}
+import org.apache.spark.sql.delta.hooks.{CheckpointHook, ChecksumHook, HudiConverterHook, IcebergConverterHook, LogCompactionHook, PostCommitHook}
 import org.apache.spark.sql.delta.util.{DeltaFileOperations, FileNames}
 import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager.GetTableChangesParam
 import org.apache.spark.sql.delta.v2.kernel.KernelActionUtils
@@ -119,6 +119,7 @@ private[v2] class DeltaV2OptimisticTransaction(
     val isUnsupported =
         hook == ChecksumHook ||
         hook == CheckpointHook ||
+        hook == LogCompactionHook ||
         hook == IcebergConverterHook ||
         hook == HudiConverterHook
     if (!isUnsupported) {

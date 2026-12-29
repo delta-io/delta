@@ -221,15 +221,17 @@ class DeltaV2OptimisticTransactionSuite
   test("consecutive kernel commits advance the version") {
     withTempDir { dir =>
       seedTable(dir)
-      (1 to 3).foreach { i =>
+      // Cross the default log compaction boundary without invoking the V1-only hook.
+      val numCommits = 5
+      (1 to numCommits).foreach { i =>
         val txn = startTestTransaction(new Path(dir.getCanonicalPath))
         assert(txn.readVersion === (i - 1).toLong)
         val add = AddFile(s"synthetic-$i", Map.empty, 1L, 1L, dataChange = true)
         txn.commit(add :: Nil, DeltaOperations.ManualUpdate)
       }
       val post = latestKernelSnapshot(dir)
-      assert(post.version === 3L)
-      assert(post.allFiles.collect().map(_.path).count(_.startsWith("synthetic-")) === 3)
+      assert(post.version === numCommits.toLong)
+      assert(post.allFiles.collect().map(_.path).count(_.startsWith("synthetic-")) === numCommits)
     }
   }
 

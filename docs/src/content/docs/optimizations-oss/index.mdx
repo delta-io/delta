@@ -202,9 +202,11 @@ Delta Lake protocol allows [splitting the checkpoint](https://github.com/delta-i
 
 An optional [log compaction file](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#log-compaction-files) named `<x>.<y>.compacted.json` combines the actions from commits `x` through `y`. Readers can use it instead of opening each commit file to build a snapshot. Compaction does not replace the original commits or require a protocol upgrade.
 
-Delta Lake on Apache Spark writes compaction files by default. The table property `delta.logCompactionInterval` controls how often Spark attempts compaction. With the default interval of `5` and checkpoint interval of `10`, Spark compacts versions `1` through `5`, checkpoints at version `10`, and compacts versions `11` through `15`. Spark skips compaction when it schedules a checkpoint or when fewer than two commits remain after the latest checkpoint.
+The Delta Lake V1 connector for Apache Spark writes compaction files by default. The table property `delta.logCompactionInterval` controls how often Spark attempts compaction. With the default interval of `5` and checkpoint interval of `10`, Spark compacts versions `1` through `5`, checkpoints at version `10`, and compacts versions `11` through `15`. Spark skips compaction when it schedules a checkpoint or when fewer than two commits remain after the latest checkpoint.
 
-Compaction runs on the driver after a commit. Spark skips a window if its commit files exceed `spark.databricks.delta.deltaLog.minorCompaction.maxWindowSizeBytes` (default `1 GiB`). Set `spark.databricks.delta.deltaLog.minorCompaction.useForWrites=false` to disable automatic writes. Reading compaction files is supported since Delta Lake 3.0.0 and enabled independently by default. To disable it, set `spark.databricks.delta.deltaLog.minorCompaction.useForReads=false`.
+Compaction runs on the driver after a commit. Spark skips a window if its commit files exceed `spark.databricks.delta.deltaLog.minorCompaction.maxWindowSizeBytes` (default `1 GiB`) or if different encodings of the same deletion vector would make replay ambiguous. Readers can still use the original commits.
+
+Set `spark.databricks.delta.deltaLog.minorCompaction.useForWrites=false` to disable automatic writes. Spark has supported reading compaction files since Delta Lake 3.0.0. Reads are enabled independently by default. To disable them, set `spark.databricks.delta.deltaLog.minorCompaction.useForReads=false`.
 
 ## Optimized Write
 

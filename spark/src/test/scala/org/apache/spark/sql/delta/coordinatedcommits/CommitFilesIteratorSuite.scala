@@ -324,7 +324,10 @@ class CommitFilesIteratorSuite extends AMTCheckpointTestBase {
           tableName,
           startVersion = 0,
           expected = expectedCommitFiles(deltaLog, versions = 0L to 4L, lastBackfilledVersion = 3))
-        appendCommits(tableName, numCommits = 2)
+        // Leave v4 through v6 staged until the explicit backfill below.
+        withSQLConf(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "false") {
+          appendCommits(tableName, numCommits = 2)
+        }
         assertCommitFiles(
           readerDeltaLog,
           tableName,

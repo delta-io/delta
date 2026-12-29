@@ -18,6 +18,8 @@ package org.apache.spark.sql.delta
 
 import java.nio.file.FileAlreadyExistsException
 
+import scala.collection.mutable
+
 import org.apache.spark.sql.delta.actions.{Action, FileAction, InMemoryLogReplay}
 import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
@@ -57,6 +59,7 @@ object LogCompaction extends DeltaLogging {
   private[delta] val SKIP_REASON_TARGET_EXISTS = "targetAlreadyExists"
   private[delta] val SKIP_REASON_CONCURRENT_WRITE = "concurrentlyCreated"
   private[delta] val SKIP_REASON_WINDOW_TOO_LARGE = "windowTooLarge"
+  private[delta] val SKIP_REASON_AMBIGUOUS_DV = "ambiguousDeletionVectorIdentity"
 
   /**
    * Creates a log compaction file for the table covering commits `[startVersion, endVersion]`
@@ -74,6 +77,7 @@ object LogCompaction extends DeltaLogging {
    * It is also a no-op if the combined size of the window's commit files exceeds
    * `deltaLog.minorCompaction.maxWindowSizeBytes`: reconciliation happens in a single in-memory log
    * replay on the driver, so this bounds the driver memory a single compaction can consume.
+   * Windows with ambiguous deletion vector identities are skipped to preserve replay order.
    *
    * Each invocation emits a `delta.logCompaction.stats` telemetry event (see
    * [[LogCompactionMetrics]]) capturing the outcome (completed / skipped with a reason), duration,
@@ -151,25 +155,51 @@ object LogCompaction extends DeltaLogging {
 
     snapshot.ensureCommitFilesBackfilled(catalogTableOpt)
 
+    val canonicalPath = new DeltaLog.CanonicalPathFunction(() => hadoopConf)
+    val supportsAMT = AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)
     val logReplay = new InMemoryLogReplay(
       minFileRetentionTimestamp = None,
       minSetTransactionRetentionTimestamp = None,
       tableRoot = deltaLog.dataPath,
-      useDeletionVectorObjectIdentity = FileAction.useDeletionVectorObjectIdentity(
-        snapshot, SparkSession.active),
+      // Persist protocol identities, not the writer session's choice of DV comparison.
+      useDeletionVectorObjectIdentity = supportsAMT,
       // Existing AMT leaf references still matter after AMT writes have been turned off.
-      retainFirstBackreference =
-        AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true),
+      retainFirstBackreference = supportsAMT,
       // A compaction file incrementally replaces its commit range, so (unlike a checkpoint) it
       // must retain `removed = true` DomainMetadata tombstones to suppress earlier adds.
       retainDomainMetadataTombstones = true)
 
-    (startVersion to endVersion).foreach { version =>
+    // Non-AMT readers can compare descriptors or physical DV objects. If two encodings of the
+    // same DV occur for one file, collapsing them can lose a removal, while keeping both loses
+    // their commit order. Leave that window to the original commits.
+    val descriptorIds = mutable.HashMap.empty[FileAction.UniqueFileActionTuple, String]
+    def consistentDVIdentity(action: Action): Boolean = action match {
+      case f: FileAction if !supportsAMT && f.deletionVector != null && f.deletionVector.isOnDisk =>
+        val key = f.toUniqueFileActionTuple(deltaLog.dataPath, useObjectIdentity = true)
+        val id = f.deletionVector.legacyUniqueId
+        descriptorIds.getOrElseUpdate(key, id) == id
+      case _ => true
+    }
+
+    val ambiguousDV = (startVersion to endVersion).exists { version =>
       // Backfill guarantees the published path exists; the snapshot may still point at staging.
       val file = FileNames.unsafeDeltaFile(deltaLog.logPath, version)
       deltaLog.store.readAsIterator(file, hadoopConf).processAndClose { lines =>
-        logReplay.append(version, lines.map(Action.fromJson))
+        val actions = lines.map(Action.fromJson).map(canonicalPath.normalizeFileAction)
+        val (compatible, conflicting) = actions.span(consistentDVIdentity)
+        logReplay.append(version, compatible)
+        conflicting.hasNext
       }
+    }
+    if (ambiguousDV) {
+      recordCompactionStats(deltaLog, LogCompactionMetrics(
+        startVersion = startVersion,
+        endVersion = endVersion,
+        status = STATUS_SKIPPED,
+        durationMs = elapsedMs,
+        skipReason = Some(SKIP_REASON_AMBIGUOUS_DV),
+        windowSizeBytes = windowSizeBytes))
+      return
     }
 
     // Count the reconciled actions as a side effect while the store consumes the iterator below.
@@ -260,8 +290,7 @@ object LogCompaction extends DeltaLogging {
  *
  * @param startVersion The (inclusive) start version of the compaction range.
  * @param endVersion The (inclusive) end version of the compaction range.
- * @param status `completed` if a file was written, `skipped` if it already existed or the window
- *               exceeded the size limit.
+ * @param status `completed` if a file was written, `skipped` otherwise (see `skipReason`).
  * @param durationMs Wall-clock time spent in `compact`, in milliseconds.
  * @param skipReason When `status == skipped`, why it was skipped (see `SKIP_REASON_*`).
  * @param numCommitsCompacted Number of commit files reconciled into the compaction file.

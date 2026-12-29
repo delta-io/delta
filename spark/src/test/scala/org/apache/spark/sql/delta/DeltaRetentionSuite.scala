@@ -422,6 +422,43 @@ class DeltaRetentionSuite extends QueryTest
     }
   }
 
+  test(
+      "log compaction files used by retained time travel snapshots survive cleanup",
+      CatalogManagedMaintenanceIncompatible) {
+    withTempDir { dir =>
+      val clock = new ManualClock(getStartTimeForRetentionTest)
+      val log = DeltaLog.forTable(spark, new Path(dir.getCanonicalPath), clock)
+      val fs = log.logPath.getFileSystem(log.newDeltaHadoopConf())
+      val visited = scala.collection.mutable.Set.empty[String]
+      val pastRetention = intervalStringToMillis(DeltaConfigs.LOG_RETENTION.defaultValue) +
+        intervalStringToMillis("interval 1 day")
+
+      startTxnWithManualLogCleanup(log).commit(Seq(createTestAddFile("0")), testOp)
+      log.checkpoint()
+      (1 to 10).foreach { version =>
+        if (version == 6) clock.advance(pastRetention)
+        clock.advance(1000L)
+        log.startTransaction().commit(Seq(createTestAddFile(version.toString)), testOp)
+        if (version == 5) LogCompaction.compact(log, log.update(), 1, 5)
+        setModificationTimeOfNewFiles(log, clock, visited)
+      }
+
+      // Only commits through v5 are old. The latest checkpoint (v10) cannot serve v6.
+      val compacted = FileNames.compactedDeltaFile(log.logPath, 1, 5)
+      assert(log.readLastCheckpointFile().exists(_.version == 10L))
+      val retained = log.getSnapshotAt(6)
+      assert(retained.logSegment.deltas.exists(_.getPath == compacted))
+      log.cleanUpExpiredLogs(log.update())
+      assert(fs.exists(compacted))
+      assert(retained.allFilesViaStateReconstruction.count() === 7L)
+
+      // Once the retention boundary reaches v10, the same compaction is safe to delete.
+      clock.advance(pastRetention)
+      log.cleanUpExpiredLogs(log.update())
+      assert(!fs.exists(compacted))
+    }
+  }
+
   test("allow users to expire transaction identifiers from checkpoints") {
     withTempDir { dir =>
       val clock = new ManualClock(getStartTimeForRetentionTest)

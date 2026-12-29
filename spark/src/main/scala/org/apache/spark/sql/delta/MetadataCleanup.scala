@@ -133,9 +133,9 @@ trait MetadataCleanup extends DeltaLogging {
       val fs = logPath.getFileSystem(newDeltaHadoopConf())
       var numDeleted = 0
       // Collect compactions from the same listing without affecting commit retention decisions.
-      val expiredCompactions = ArrayBuffer.empty[Path]
+      val compactionCandidates = ArrayBuffer.empty[Path]
       val expiredDeltaLogs = listExpiredDeltaLogs(
-        fileCutOffTime.getTime, onExpiredCompactionFile = expiredCompactions += _)
+        fileCutOffTime.getTime, onCompactionCandidate = compactionCandidates += _)
       if (expiredDeltaLogs.hasNext) {
         // Trigger compatibility checkpoint creation logic only when this round of metadata cleanup
         // is going to delete any deltas/checkpoint files.
@@ -162,7 +162,15 @@ trait MetadataCleanup extends DeltaLogging {
           }
         }
       }
-      numDeleted += expiredCompactions.count(path => fs.delete(path, false))
+      // The deletion iterator releases commits only up to a complete checkpoint. A retained
+      // snapshot can still depend on compactions after that checkpoint, even if they are old
+      // and a newer checkpoint exists in _last_checkpoint.
+      if (maxBackfilledVersionDeleted >= 0) {
+        val cutoffCheckpointVersion = maxBackfilledVersionDeleted + 1
+        numDeleted += compactionCandidates.count { path =>
+          compactedDeltaVersions(path)._1 <= cutoffCheckpointVersion && fs.delete(path, false)
+        }
+      }
       val commitDirPath = FileNames.commitDirPath(logPath)
       // Commit Directory might not exist on tables created in older versions and
       // never updated since.
@@ -208,22 +216,20 @@ trait MetadataCleanup extends DeltaLogging {
    *  - be older than `fileCutOffTime`
    *
    * A compaction spans multiple versions and must not influence timestamp adjustments in
-   * [[BufferingLogDeletionIterator]]. Report old compactions separately if they start at or
-   * before the latest checkpoint: replay from that checkpoint cannot use them, even if they
-   * end after it. If the iterator stops early, a later cleanup can collect the remaining files.
+   * [[BufferingLogDeletionIterator]]. Collect old compactions separately and check their start
+   * versions only after the iterator has established the retention boundary.
    */
   private def listExpiredDeltaLogs(
       fileCutOffTime: Long,
-      onExpiredCompactionFile: Path => Unit = _ => ()): Iterator[FileStatus] = {
+      onCompactionCandidate: Path => Unit = _ => ()): Iterator[FileStatus] = {
     val latestCheckpoint = readLastCheckpointFile()
     if (latestCheckpoint.isEmpty) return Iterator.empty
-    val checkpointVersion = latestCheckpoint.get.version
-    val threshold = checkpointVersion - 1L
+    val threshold = latestCheckpoint.get.version - 1L
     val files = store.listFrom(listingPrefix(logPath, 0), newDeltaHadoopConf())
       .filter {
-        case CompactedDeltaFile(file, startVersion, _) =>
-          if (file.getModificationTime <= fileCutOffTime && startVersion <= checkpointVersion) {
-            onExpiredCompactionFile(file.getPath)
+        case file if isCompactedDeltaFile(file) =>
+          if (file.getModificationTime <= fileCutOffTime) {
+            onCompactionCandidate(file.getPath)
           }
           false
         case file => isCheckpointFile(file) || isDeltaFile(file) || isChecksumFile(file)

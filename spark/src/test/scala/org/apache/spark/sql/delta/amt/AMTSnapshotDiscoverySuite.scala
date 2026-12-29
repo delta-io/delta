@@ -389,7 +389,7 @@ class AMTSnapshotDiscoverySuite
     val (_, snapshot) = coldLoad(tableName)
     assert(snapshot.version == version)
     assert(snapshot.logSegment.version == version)
-    assert(snapshot.logSegment.deltas.map(FileNames.deltaVersion) == trailingDeltas)
+    assert(segmentDeltaVersions(snapshot) == trailingDeltas)
     assert(snapshot.lastManifestCommitOpt == lastManifestCommit)
     assert(amtProvider(snapshot).map(_.version) == amtCheckpointVersion)
     // The AMT checkpoint is trusted once the manifest-commit reference corroborates it. With a CRC
@@ -740,9 +740,12 @@ class AMTSnapshotDiscoverySuite
   // deltaLog.update()
   ///////////////////////////
 
-  /** The delta versions of the deltas kept in the snapshot's log segment. */
+  /** Versions covered by the selected replay files, including every commit in a compaction. */
   private def segmentDeltaVersions(snapshot: Snapshot): Seq[Long] =
-    snapshot.logSegment.deltas.map(FileNames.deltaVersion)
+    snapshot.logSegment.deltas.flatMap {
+      case FileNames.CompactedDeltaFile(_, start, end) => start to end
+      case FileNames.DeltaFile(_, version) => Seq(version)
+    }
 
   /**
    * The master equivalence oracle for the warm-update path. It checks two independent things:

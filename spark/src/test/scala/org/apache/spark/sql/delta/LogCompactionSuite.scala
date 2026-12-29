@@ -16,6 +16,8 @@
 
 package org.apache.spark.sql.delta
 
+import java.nio.file.{Files, Paths}
+
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, DomainMetadata, SetTransaction}
 import org.apache.spark.sql.delta.hooks.LogCompactionHook
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -152,6 +154,74 @@ class LogCompactionSuite extends QueryTest
     }
   }
 
+  test("compaction reconciles an add and remove with equivalent paths") {
+    withSQLConf(
+      DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key -> "false",
+      DeltaSQLConf.INCREMENTAL_COMMIT_ENABLED.key -> "false",
+      DeltaConfigs.LOG_COMPACTION_INTERVAL.defaultTablePropertyKey -> "2") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(20).coalesce(1).write.format("delta").save(path)
+        val log = DeltaLog.forTable(spark, path)
+        val original = log.update().allFiles.head()
+        Files.copy(Paths.get(original.absolutePath(log).toUri), dir.toPath.resolve("copy.parquet"))
+        val add = original.copy(path = "z/../copy.parquet", dataChange = true)
+        log.startTransaction().commit(Seq(add), DeltaOperations.ManualUpdate)
+
+        // Snapshot reconstruction returns the canonical path, which sorts before the original.
+        val canonical = log.update().allFiles.collect().find(_.path == "copy.parquet")
+          .getOrElse(fail("Expected the newly added file at its canonical path"))
+        log.startTransaction().commit(Seq(canonical.remove), DeltaOperations.ManualUpdate)
+        DeltaLog.clearCache()
+        val snapshot = DeltaLog.forTable(spark, path).update()
+        assert(snapshot.logSegment.deltas.exists(FileNames.isCompactedDeltaFile))
+        checkAnswer(spark.read.format("delta").load(path), spark.range(20).toDF())
+      }
+    }
+  }
+
+  test("non-AMT compaction skips conflicting encodings of the same deletion vector") {
+    withSQLConf(
+      DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key -> "false",
+      DeltaSQLConf.INCREMENTAL_COMMIT_ENABLED.key -> "false",
+      DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "false") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(100).coalesce(1).write.format("delta")
+          .option("delta.enableDeletionVectors", "true").save(path)
+        sql(s"DELETE FROM delta.`$path` WHERE id = 33")
+        val log = DeltaLog.forTable(spark, path)
+        val original = log.update().allFiles.head()
+        assert(original.deletionVector != null && original.deletionVector.isUuidRelative)
+        log.checkpoint()
+
+        // The checkpoint has a UUID-relative DV. A descriptor-based reader needs its removal
+        // even though the re-add refers to the same physical DV by absolute path.
+        val readd = original.copy(
+          dataChange = true,
+          deletionVector = original.deletionVector.copyWithAbsolutePath(log.dataPath))
+        log.startTransaction().commit(Seq(original.remove), DeltaOperations.ManualUpdate)
+        log.startTransaction().commit(Seq(readd), DeltaOperations.ManualUpdate)
+        val snapshot = log.update()
+        for (objectIdentity <- DeltaTestUtils.BOOLEAN_DOMAIN) {
+          withSQLConf(DeltaSQLConf.DELETION_VECTORS_USE_OBJECT_IDENTITY_FOR_NON_AMT.key ->
+              objectIdentity.toString) {
+            val logs = DeltaTestUtils.collectUsageLogs("delta.logCompaction.stats") {
+              LogCompaction.compact(log, snapshot, 2, 3)
+            }
+            assert(compactedRanges(log).isEmpty)
+            assert(logs.size === 1)
+            val stats = JsonUtils.mapper.readValue[LogCompactionMetrics](logs.head.blob)
+            assert(stats.skipReason.contains(LogCompaction.SKIP_REASON_AMBIGUOUS_DV))
+            DeltaLog.clearCache()
+            checkAnswer(
+              spark.read.format("delta").load(path), spark.range(100).where("id != 33").toDF())
+          }
+        }
+      }
+    }
+  }
+
   test("a checkpoint subsumes compaction and bounds the next window") {
     withSQLConf(
       DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "true",
@@ -194,7 +264,7 @@ class LogCompactionSuite extends QueryTest
     }
   }
 
-  test("hook is registered on every transaction") {
+  test("hook is registered on V1 transactions") {
     withTempDir { dir =>
       val path = dir.getCanonicalPath
       appendRow(path, 0)

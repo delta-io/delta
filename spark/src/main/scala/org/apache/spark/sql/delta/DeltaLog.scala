@@ -1471,6 +1471,13 @@ object DeltaLog extends DeltaLogging {
       // scalastyle:on FileSystemGet
     }
 
+    /** Use the same file keys as snapshot reconstruction when replaying actions on the driver. */
+    def normalizeFileAction(action: Action): Action = action match {
+      case add: AddFile => add.copy(path = apply(add.path))
+      case remove: RemoveFile => remove.copy(path = apply(remove.path))
+      case other => other
+    }
+
     override def apply(path: String): String = {
       // scalastyle:off pathfromuri
       val hadoopPath = new Path(new URI(path))
