@@ -63,10 +63,8 @@ object LogCompaction extends DeltaLogging {
    * (both inclusive). The resulting file contains the reconciled actions for the range (following
    * the same rules as checkpoint creation) without `commitInfo`.
    *
-   * The individual commit files in the range are read using the path resolution of the provided
-   * `snapshot`, so this works for both regular tables and coordinated-commits / catalog-managed
-   * tables (where recent commits may live under `_delta_log/_staged_commits`). Before writing,
-   * commits are backfilled so that the compaction only covers published versions.
+   * For catalog-managed tables, recent commits may still be staged. Backfill them before
+   * reading the published commits so the compaction only covers published versions.
    *
    * This is a no-op if a compaction file for the exact `[startVersion, endVersion]` range already
    * exists (idempotent): the common case is short-circuited by an existence check that avoids
@@ -153,29 +151,24 @@ object LogCompaction extends DeltaLogging {
 
     snapshot.ensureCommitFilesBackfilled(catalogTableOpt)
 
-    val fileProvider = DeltaCommitFileProvider(snapshot)
     val logReplay = new InMemoryLogReplay(
       minFileRetentionTimestamp = None,
       minSetTransactionRetentionTimestamp = None,
       tableRoot = deltaLog.dataPath,
       useDeletionVectorObjectIdentity = FileAction.useDeletionVectorObjectIdentity(
-        snapshot.metadata, snapshot.protocol, SparkSession.active),
-      // Later actions may omit the back reference that invalidates an earlier AMT leaf entry.
-      retainFirstBackreference = AMTUtils.amtEnabled(snapshot),
+        snapshot, SparkSession.active),
+      // Existing AMT leaf references still matter after AMT writes have been turned off.
+      retainFirstBackreference =
+        AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true),
       // A compaction file incrementally replaces its commit range, so (unlike a checkpoint) it
       // must retain `removed = true` DomainMetadata tombstones to suppress earlier adds.
       retainDomainMetadataTombstones = true)
 
     (startVersion to endVersion).foreach { version =>
-      val file = fileProvider.deltaFile(version)
-      // `readAsIterator` returns a ClosableIterator backed by an open input stream. Keep a
-      // reference to it (rather than chaining `.map`, which discards the close handle) and close
-      // it explicitly so the stream is released even if reconciliation is interrupted mid-file.
-      val actions = deltaLog.store.readAsIterator(file, hadoopConf)
-      try {
-        logReplay.append(version, actions.map(Action.fromJson))
-      } finally {
-        actions.close()
+      // Backfill guarantees the published path exists; the snapshot may still point at staging.
+      val file = FileNames.unsafeDeltaFile(deltaLog.logPath, version)
+      deltaLog.store.readAsIterator(file, hadoopConf).processAndClose { lines =>
+        logReplay.append(version, lines.map(Action.fromJson))
       }
     }
 
@@ -240,9 +233,9 @@ object LogCompaction extends DeltaLogging {
       startVersion: Long,
       endVersion: Long): Long = {
     val segment = snapshot.logSegment
-    val commitFiles = segment.deltaAtCheckpointVersionOpt.toSeq ++
-      segment.nonCompactedDeltasOpt.getOrElse(segment.deltas)
-    val knownSizes = commitFiles.iterator.collect {
+    val commitFiles = segment.deltaAtCheckpointVersionOpt.iterator ++
+      segment.nonCompactedDeltasOpt.getOrElse(segment.deltas).iterator
+    val knownSizes = commitFiles.collect {
       case DeltaFile(fileStatus, version) if version >= startVersion && version <= endVersion =>
         version -> fileStatus.getLen
     }.toMap

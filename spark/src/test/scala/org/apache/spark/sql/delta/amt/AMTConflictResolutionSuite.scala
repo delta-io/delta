@@ -1249,7 +1249,10 @@ class AMTConflictResolutionSuite
   Seq(true, false).foreach { compactionBeforeLoserStarts =>
     test("inline AMT retry uses individual deltas when compaction spans the winning root " +
         s"compactionBeforeLoserStarts=$compactionBeforeLoserStarts") {
-      runInlineRetryWithCompactedDelta(compactionBeforeLoserStarts)
+      // The automatic [1, 5] window would take precedence over the span created by this test.
+      withSQLConf(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "false") {
+        runInlineRetryWithCompactedDelta(compactionBeforeLoserStarts)
+      }
     }
   }
 

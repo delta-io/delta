@@ -42,9 +42,8 @@ import org.apache.spark.sql.SparkSession
  * already subsumes the commits a compaction would cover.
  *
  * Per the protocol, compaction files (like checkpoints) may only be produced for commit versions
- * already published in `_delta_log`. On catalog-managed / coordinated-commits tables the hook
- * therefore synchronously backfills the window's commits before compacting, mirroring how
- * checkpoint writing publishes commits via `Snapshot.ensureCommitFilesBackfilled`.
+ * already published in `_delta_log`. On catalog-managed tables the writer therefore backfills
+ * the commits before compacting, just as checkpoint writing does.
  *
  * Log compaction files are optional and do not require any protocol or table-feature upgrade.
  * Readers that support compacted deltas (`deltaLog.minorCompaction.useForReads`) use them to speed

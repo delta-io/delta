@@ -36,11 +36,10 @@ import org.apache.spark.sql.delta.redirect.{
 }
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
-import org.apache.spark.sql.delta.util.JsonUtils
+import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.commons.text.StringEscapeUtils
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.SparkConf
 import org.apache.spark.sql.{QueryTest, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
@@ -52,13 +51,6 @@ class TableRedirectSuite extends QueryTest
   with CatalogManagedTestBaseSuite
   with DeltaCheckpointTestUtils
   with DeltaSQLTestUtils {
-
-  // Several tests assert on the exact set/count of `_delta_log` files. The log-compaction
-  // post-commit hook is on by default and, at the default interval (5), writes
-  // `<x>.<y>.compacted.json` files (which also end in `.json`) that would inflate those counts.
-  // Disable the write hook here; compaction writing is covered by LogCompactionSuite.
-  override protected def sparkConf: SparkConf =
-    super.sparkConf.set(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key, "false")
 
   private def validateState(
       deltaLog: DeltaLog,
@@ -387,10 +379,10 @@ class TableRedirectSuite extends QueryTest
           val root = new Path(catalogTable.location)
           val fs = root.getFileSystem(deltaLog.newDeltaHadoopConf)
           var files = fs.listStatus(new Path(srcPath + "/_delta_log"))
-            .filter(_.getPath.toString.endsWith(".json"))
+            .filter(FileNames.isDeltaFile)
           assert(files.length == 3)
           files = fs.listStatus(new Path(destPath + "/_delta_log"))
-            .filter(_.getPath.toString.endsWith(".json"))
+            .filter(FileNames.isDeltaFile)
           assert(files.length == 8)
           // Drop redirection by moving both redirect destination table and redirect source table to
           // DropRedirectInProgress.

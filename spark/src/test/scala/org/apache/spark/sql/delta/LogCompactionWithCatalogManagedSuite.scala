@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.delta
 
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.util.FileNames
@@ -30,19 +30,19 @@ import org.apache.spark.sql.test.SharedSparkSession
  * (backfilled) in `_delta_log` (see PROTOCOL.md, "Maintenance Operations on Catalog-managed
  * Tables").
  *
- * On catalog-managed (catalog-owned / coordinated-commits) tables, committed versions can still be
+ * On catalog-managed tables, committed versions can still be
  * staged under `_delta_log/_staged_commits`. The hook synchronously backfills the window's commits
  * before compacting (the same way checkpoint writing publishes commits via
  * `Snapshot.ensureCommitFilesBackfilled`), so every produced compaction covers only published
  * versions.
  */
-class LogCompactionWithCatalogOwnedSuite extends QueryTest
+class LogCompactionWithCatalogManagedSuite extends QueryTest
   with SharedSparkSession
   with DeltaSQLCommandTest
-  with CatalogOwnedTestBaseSuite {
+  with CatalogManagedTestBaseSuite {
 
   // Batched backfill so committed versions would otherwise be staged when the hook runs.
-  override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
+  override def catalogManagedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
 
   test("hook backfills then compacts, producing compactions over published versions") {
     withSQLConf(

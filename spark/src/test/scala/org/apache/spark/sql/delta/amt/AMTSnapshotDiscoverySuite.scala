@@ -2325,6 +2325,28 @@ class AMTSnapshotDiscoveryWithoutCRCSuite extends AMTSnapshotDiscoverySuite {
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key, "false")
 
+  test("[minor compaction] a compacted tail preserves the manifest reference on the next write") {
+    val name = "amt_compacted_tail_without_crc"
+    withTable(name) {
+      createAMTTable(name, checkpointInterval = 100)
+      sql(s"INSERT INTO $name VALUES (1)")
+      commitCheckpoint(deltaLogForName(name), incremental = false) // v2, content root at v1
+      (3 to 5).foreach(v => sql(s"INSERT INTO $name VALUES ($v)"))
+
+      val (_, snapshot) = coldLoad(name)
+      assert(snapshot.version == 5L)
+      assert(snapshot.checksumOpt.isEmpty)
+      assert(FileNames.isCompactedDeltaFile(snapshot.logSegment.deltas.last))
+      val expected = LastManifestCommit(version = 2L, contentRootVersion = 1L)
+      assert(snapshot.lastManifestCommitOpt.contains(expected))
+
+      sql(s"INSERT INTO $name VALUES (6)")
+      val (_, next) = coldLoad(name)
+      assert(next.lastManifestCommitOpt.contains(expected))
+      assert(amtProvider(next).exists(_.version == 1L))
+    }
+  }
+
   test("[cold init] refuses an AMT provider when neither CRC nor CommitInfo carries a reference") {
     val name = "amt_no_reference_refused"
     withTable(name) {
