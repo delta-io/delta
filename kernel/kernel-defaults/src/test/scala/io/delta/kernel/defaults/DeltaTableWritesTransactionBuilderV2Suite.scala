@@ -34,10 +34,10 @@ import io.delta.kernel.internal.actions.{AddFile, SingleAction}
 import io.delta.kernel.internal.commit.DefaultFileSystemManagedTableOnlyCommitter
 import io.delta.kernel.internal.table.SnapshotBuilderImpl
 import io.delta.kernel.internal.tablefeatures.TableFeatures
-import io.delta.kernel.internal.util.ColumnMapping
+import io.delta.kernel.internal.util.{ColumnMapping, VectorUtils}
 import io.delta.kernel.internal.util.Utils.toCloseableIterator
 import io.delta.kernel.transaction.UpdateTableTransactionBuilder
-import io.delta.kernel.types.IntegerType
+import io.delta.kernel.types.{IntegerType, StringType}
 import io.delta.kernel.utils.CloseableIterable.{emptyIterable, inMemoryIterable}
 import io.delta.kernel.utils.CloseableIterator
 
@@ -501,6 +501,54 @@ class DeltaTableWritesTransactionBuilderV2Suite extends DeltaTableWritesSuite
         .build(engine)
       // Check the txn returns the correct committer
       assert(txn.getCommitter == DefaultFileSystemManagedTableOnlyCommitter.INSTANCE)
+    }
+  }
+
+  test("UpdateTableTransactionBuilder commits the clusteringProvider of an add") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      // Version 0: Kernel's own append writes a new, unclustered file
+      appendData(
+        engine,
+        tablePath,
+        isNewTable = true,
+        testSchema,
+        data = seqOfUnpartitionedDataBatch1)
+
+      // Version 1: a connector commits an add that another engine's clustering wrote, parsed with
+      // Kernel's add schema
+      val clusteredAddJson = """{"path":"clustered.parquet","partitionValues":{},"size":100,""" +
+        """"modificationTime":1,"dataChange":false,"clusteringProvider":"liquid"}"""
+      val clusteredAdd = engine.getJsonHandler
+        .parseJson(
+          VectorUtils.buildColumnVector(Seq(clusteredAddJson).asJava, StringType.STRING),
+          AddFile.FULL_SCHEMA,
+          Optional.empty())
+        .getRows
+        .next()
+      TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .buildUpdateTableTransaction(testEngineInfo, Operation.MANUAL_UPDATE)
+        .build(engine)
+        .commit(
+          engine,
+          inMemoryIterable(toCloseableIterator(
+            Seq(SingleAction.createAddFileSingleAction(clusteredAdd)).asJava.iterator())))
+
+      // Kernel and Delta Spark read the field of each file back from the log
+      val kernelProviders = collectScanFileRows(
+        TableManager.loadSnapshot(tablePath).build(engine).getScanBuilder.build(),
+        engine)
+        .map { scanFile =>
+          val add = new AddFile(scanFile.getStruct(scanFile.getSchema.indexOf("add")))
+          add.getPath.endsWith("clustered.parquet") -> add.getClusteringProvider
+        }
+      assert(kernelProviders.toSet === Set(
+        true -> Optional.of("liquid"),
+        false -> Optional.empty[String]()))
+      val sparkProviders = DeltaLog.forTable(spark, new Path(tablePath)).update().allFiles
+        .collect()
+        .map(add => add.path.endsWith("clustered.parquet") -> add.clusteringProvider)
+      assert(sparkProviders.toSet === Set(true -> Some("liquid"), false -> None))
     }
   }
 

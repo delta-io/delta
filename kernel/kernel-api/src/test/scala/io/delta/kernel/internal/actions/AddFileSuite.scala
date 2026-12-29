@@ -21,6 +21,7 @@ import java.util.Optional
 import scala.collection.JavaConverters._
 
 import io.delta.kernel.data.Row
+import io.delta.kernel.internal.data.DelegateRow
 import io.delta.kernel.internal.util.VectorUtils
 import io.delta.kernel.internal.util.VectorUtils.stringStringMapValue
 import io.delta.kernel.statistics.DataFileStatistics
@@ -63,6 +64,15 @@ class AddFileSuite extends AnyFunSuite with Matchers {
       DataFileStatistics.deserializeFromJson(stats.getOrElse(""), null))
   }
 
+  /**
+   * Returns the given AddFile row with its clusteringProvider set. createAddFileRow has no
+   * clusteringProvider argument, since Kernel never sets the field itself.
+   */
+  private def withClusteringProvider(row: Row, clusteringProvider: String): Row = {
+    val ordinal: Integer = AddFile.FULL_SCHEMA.indexOf("clusteringProvider")
+    new DelegateRow(row, Map[Integer, AnyRef](ordinal -> clusteringProvider).asJava)
+  }
+
   test("getters can read AddFile's fields from the backing row") {
     val addFileRow = generateTestAddFileRow(
       path = "test/path",
@@ -76,7 +86,7 @@ class AddFileSuite extends AnyFunSuite with Matchers {
       defaultRowCommitVersion = Option(40L),
       stats = Option("{\"numRecords\":100}"))
 
-    val addFile = new AddFile(addFileRow)
+    val addFile = new AddFile(withClusteringProvider(addFileRow, "liquid"))
     assert(addFile.getPath === "test/path")
     assert(VectorUtils.toJavaMap(addFile.getPartitionValues).asScala.equals(Map("a" -> "1")))
     assert(addFile.getSize === 1L)
@@ -86,6 +96,8 @@ class AddFileSuite extends AnyFunSuite with Matchers {
     assert(VectorUtils.toJavaMap(addFile.getTags.get()).asScala.equals(Map("tag1" -> "value1")))
     assert(addFile.getBaseRowId === Optional.of(30L))
     assert(addFile.getDefaultRowCommitVersion === Optional.of(40L))
+    assert(addFile.getClusteringProvider === Optional.of("liquid"))
+    assert(new AddFile(generateTestAddFileRow()).getClusteringProvider === Optional.empty())
     // DataFileStatistics doesn't have an equals() override, so we need to compare the string
     assert(addFile.getStats(null).get().serializeAsJson(null) === "{\"numRecords\":100}")
     assert(addFile.getNumRecords === Optional.of(100L))
@@ -146,7 +158,7 @@ class AddFileSuite extends AnyFunSuite with Matchers {
         stats = Option("{\"numRecords\":10000}"),
         deletionVector = deletionVector)
 
-      val addFile = new AddFile(addFileRow)
+      val addFile = new AddFile(withClusteringProvider(addFileRow, "liquid"))
 
       val deletionVectorString = if (dvPresent) {
         "Optional[DeletionVectorDescriptor(storageType=storage," +
@@ -165,6 +177,7 @@ class AddFileSuite extends AnyFunSuite with Matchers {
         "tags=Optional[{tag1=value1}], " +
         "baseRowId=Optional[12345], " +
         "defaultRowCommitVersion=Optional[67890], " +
+        "clusteringProvider=Optional[liquid], " +
         "stats={\"numRecords\":10000}}"
 
       assert(addFile.toString == expectedString)
@@ -218,11 +231,15 @@ class AddFileSuite extends AnyFunSuite with Matchers {
           35)),
       stats = Option("{\"numRecords\":100}"))
 
+    // Create a AddFile that only differs by its clusteringProvider
+    val addFileRowClustered = withClusteringProvider(addFileRow1, "liquid")
+
     val addFile1 = new AddFile(addFileRow1)
     val addFile2 = new AddFile(addFileRow2)
     val addFileDiffPath = new AddFile(addFileRowDiffPath)
     val addFileDiffPartition = new AddFile(addFileRowDiffPartition)
     val addFileDeletionVector = new AddFile(addFileRowDeletionVector)
+    val addFileClustered = new AddFile(addFileRowClustered)
 
     // Test equality
     assert(addFile1 === addFile2)
@@ -232,6 +249,7 @@ class AddFileSuite extends AnyFunSuite with Matchers {
     assert(addFile2 != addFileDiffPartition)
     assert(addFileDiffPath != addFileDiffPartition)
     assert(addFileDeletionVector != addFileDiffPartition)
+    assert(addFile1 != addFileClustered)
 
     // Test null and different type
     assert(!addFile1.equals(null))

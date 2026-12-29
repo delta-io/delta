@@ -435,6 +435,27 @@ class CreateCheckpointSuite extends CheckpointBase with GeoTestUtils with Parque
     }
   }
 
+  test("checkpoint keeps the clusteringProvider of the files that Delta Spark's OPTIMIZE " +
+    "clustered") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      spark.sql(s"CREATE TABLE delta.`$tablePath` (id INT) USING delta CLUSTER BY (id)")
+      spark.sql(s"INSERT INTO delta.`$tablePath` VALUES (1), (2)")
+      spark.sql(s"INSERT INTO delta.`$tablePath` VALUES (3)")
+      spark.sql(s"OPTIMIZE delta.`$tablePath`")
+      val version = DeltaLog.forTable(spark, tablePath).update().version
+
+      kernelCheckpoint(engine, tablePath, version)
+
+      val checkpointedProviders = spark.read.parquet(checkpointFilePath(tablePath, version))
+        .where("add IS NOT NULL")
+        .select("add.clusteringProvider")
+        .collect()
+        .map(_.getString(0))
+        .toSeq
+      assert(checkpointedProviders === Seq("liquid"))
+    }
+  }
+
   test("log cleanup: non-latest snapshot can NOT trigger log cleanup") {
     withTempDirAndEngine { (tablePath, engine) =>
       val commits = 3
