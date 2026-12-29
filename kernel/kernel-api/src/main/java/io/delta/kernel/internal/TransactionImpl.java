@@ -35,6 +35,7 @@ import io.delta.kernel.hook.PostCommitHook;
 import io.delta.kernel.internal.actions.*;
 import io.delta.kernel.internal.annotation.VisibleForTesting;
 import io.delta.kernel.internal.checksum.CRCInfo;
+import io.delta.kernel.internal.checksum.ChecksumUtils;
 import io.delta.kernel.internal.clustering.ClusteringUtils;
 import io.delta.kernel.internal.compaction.LogCompactionWriter;
 import io.delta.kernel.internal.data.TransactionStateRow;
@@ -163,6 +164,10 @@ public class TransactionImpl implements Transaction {
   private final Clock clock;
   private final DomainMetadataState domainMetadataState = new DomainMetadataState();
   private Optional<CRCInfo> currentCrcInfo;
+  // The SetTransactions that the current commit attempt writes, in the order it writes them: the
+  // one from withTransactionId and any txn rows among the data actions. Each attempt writes its
+  // actions again, so doCommit collects them again.
+  private final List<SetTransaction> attemptSetTransactions = new ArrayList<>();
   private Optional<Long> providedRowIdHighWatermark = Optional.empty();
   private Supplier<Map<String, String>> committerProperties = Collections::emptyMap;
   private boolean closed; // To avoid trying to commit the same transaction again.
@@ -515,6 +520,7 @@ public class TransactionImpl implements Transaction {
       CloseableIterable<Row> dataActions,
       TransactionMetrics transactionMetrics)
       throws CommitFailedException {
+    attemptSetTransactions.clear();
     List<Row> metadataActions = new ArrayList<>();
     metadataActions.add(createCommitInfoSingleAction(attemptCommitInfo.toRow()));
     if (shouldUpdateMetadata) {
@@ -566,6 +572,10 @@ public class TransactionImpl implements Transaction {
               .map(
                   action -> {
                     incrementMetricsForFileActionRow(transactionMetrics, action);
+                    if (!action.isNullAt(TXN_ORDINAL)) {
+                      attemptSetTransactions.add(
+                          SetTransaction.fromRow(action.getStruct(TXN_ORDINAL)));
+                    }
                     // Connectors can commit AddFiles for data files written without
                     // transformLogicalData or getWriteContext, so the VOID check is repeated here.
                     // Conservative: every AddFile is treated as a new data file. A future DV-update
@@ -901,6 +911,7 @@ public class TransactionImpl implements Transaction {
                     metricsResult
                         .getDeletedRecordCountsHistogramDelta()
                         .map(delta -> new DeletedRecordCountsHistogram(delta).applyToBase(base)));
+    Optional<List<SetTransaction>> setTransactions = postCommitSetTransactions(commitAtVersion);
     if (isCreateOrReplace) {
       // We don't need to worry about conflicting transaction here since new tables always commit
       // metadata (and thus fail any conflicts)
@@ -917,7 +928,7 @@ public class TransactionImpl implements Transaction {
                   .getTableFileSizeHistogram()
                   .map(FileSizeHistogram::fromFileSizeHistogramResult),
               Optional.empty(), // inCommitTimestamp
-              Optional.empty(), // setTransactions
+              setTransactions,
               numDeletedRecords,
               numDeletionVectors,
               Optional.empty(), // allFiles
@@ -945,11 +956,33 @@ public class TransactionImpl implements Transaction {
                         .getTableFileSizeHistogram()
                         .map(FileSizeHistogram::fromFileSizeHistogramResult),
                     Optional.empty(), // inCommitTimestamp
-                    Optional.empty(), // setTransactions
+                    setTransactions,
                     numDeletedRecords,
                     numDeletionVectors,
                     Optional.empty(), // allFiles
                     deletedRecordCountsHistogram));
+  }
+
+  /**
+   * The setTransactions of the post-commit CRC: this attempt's SetTransactions applied to the list
+   * in the CRC at the version before the commit, which after a conflict is the CRC of the last
+   * winning commit. A new table starts from no SetTransactions. Empty when that CRC is missing or
+   * {@link ChecksumUtils#setTransactionsAfterCommit} leaves the list unknown.
+   */
+  private Optional<List<SetTransaction>> postCommitSetTransactions(long commitAtVersion) {
+    if (!readSnapshotOpt.isPresent()) {
+      return ChecksumUtils.setTransactionsAfterCommit(
+          Optional.of(Collections.emptyList()), Optional.empty(), metadata, attemptSetTransactions);
+    }
+    return currentCrcInfo
+        .filter(crcInfo -> commitAtVersion == crcInfo.getVersion() + 1)
+        .flatMap(
+            base ->
+                ChecksumUtils.setTransactionsAfterCommit(
+                    base.getSetTransactions(),
+                    Optional.of(base.getMetadata()),
+                    metadata,
+                    attemptSetTransactions));
   }
 
   private <T> Optional<T> baseDvMetric(
