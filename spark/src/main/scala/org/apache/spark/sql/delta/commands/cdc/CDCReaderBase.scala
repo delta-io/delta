@@ -34,6 +34,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession, SQLContext}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, Expression, Literal}
+import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, CatalystScan, Filter}
 import org.apache.spark.sql.types.{LongType, StringType, StructType, TimestampType}
@@ -171,7 +172,10 @@ abstract class DeltaCDFRelationBase(
         .getOrElse(Literal.TrueLiteral)
     )
 
-    df.filter(filter).select(projections: _*).queryExecution.toRdd.asInstanceOf[RDD[Row]]
+    val qe = df.filter(filter).select(projections: _*).queryExecution
+    SQLExecution.withNewExecutionId(qe, Some("rdd")) {
+      qe.toRdd.asInstanceOf[RDD[Row]]
+    }
   }
 }
 
