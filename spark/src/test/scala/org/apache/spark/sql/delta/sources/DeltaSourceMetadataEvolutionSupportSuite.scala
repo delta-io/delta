@@ -47,15 +47,23 @@ class DeltaSourceMetadataEvolutionSupportSuite
       .set(DeltaSQLConf.DELTA_ALLOW_TYPE_WIDENING_STREAMING_SOURCE.key, "true")
       .set(DeltaSQLConf.DELTA_TYPE_WIDENING_BYPASS_STREAMING_TYPE_CHANGE_CHECK.key, "false")
 
-  test("buildReadSnapshotDescriptor defers direct access to base.deltaLog") {
-    // The stubbed paths isolate direct calls to base.deltaLog. V1 Snapshot gets both paths from it.
+  private def baseSnapshotDescriptor(): SnapshotDescriptor = {
+    // Supply snapshot properties directly so descriptor tests need no catalog or table.
     val base = mock(classOf[SnapshotDescriptor])
-    val baseLog = mock(classOf[DeltaLog])
-    val baseMetadata = Metadata(configuration = Map(DeltaConfigs.CHECKPOINT_INTERVAL.key -> "10"))
-    when(base.metadata).thenReturn(baseMetadata)
-    when(base.deltaLog).thenReturn(baseLog)
+    val metadata = Metadata(configuration = Map(DeltaConfigs.CHECKPOINT_INTERVAL.key -> "10"))
+    when(base.metadata).thenReturn(metadata)
+    when(base.protocol).thenReturn(Protocol(1, 2))
     when(base.dataPath).thenReturn(new Path("/table"))
     when(base.logPath).thenReturn(new Path("/table/_delta_log"))
+    base
+  }
+
+  test("buildReadSnapshotDescriptor defers direct access to base.deltaLog") {
+    // The stubbed paths isolate direct calls to base.deltaLog. V1 Snapshot gets both paths from it.
+    val base = baseSnapshotDescriptor()
+    val baseLog = mock(classOf[DeltaLog])
+    val baseMetadata = base.metadata
+    when(base.deltaLog).thenReturn(baseLog)
     when(base.numOfFilesIfKnown).thenReturn(Some(3L))
     when(base.sizeInBytesIfKnown).thenReturn(Some(120L))
     when(base.getCommonTags).thenReturn(Map(TAG_TAHOE_PATH -> "/table"))
@@ -79,6 +87,27 @@ class DeltaSourceMetadataEvolutionSupportSuite
     assert(read.getCommonTags == base.getCommonTags)
     verify(base, never()).deltaLog
     assert(read.deltaLog eq baseLog)
+  }
+
+  test("read descriptor uses the snapshot for fields absent from older tracking entries") {
+    val snapshot = baseSnapshotDescriptor()
+    val tracked = snapshot.metadata.copy(
+      schemaString = StructType.fromDDL("tracked STRING").json,
+      configuration = Map("persisted.marker" -> "yes"))
+    val trackedProtocol = Protocol(2, 5)
+    val entry = PersistedMetadata(tracked.id, 42L, tracked, trackedProtocol, "/source")
+
+    def read(metadata: PersistedMetadata): SnapshotDescriptor =
+      DeltaSourceMetadataEvolutionSupport.buildReadSnapshotDescriptor(snapshot, metadata)
+
+    val descriptor = read(entry)
+    assert(descriptor.version == entry.deltaCommitVersion)
+    assert(descriptor.schema == tracked.schema)
+    assert(descriptor.metadata.configuration == tracked.configuration)
+    assert(descriptor.protocol == trackedProtocol)
+    assert(read(entry.copy(protocolJson = None)).protocol == snapshot.protocol)
+    assert(read(entry.copy(tableConfigurations = None)).metadata.configuration ==
+      snapshot.metadata.configuration)
   }
 
   private def persistedMetadata(
@@ -724,33 +753,6 @@ class DeltaSourceMetadataEvolutionSupportSuite
       currentSchema = persistedMetadata("a int", Map.empty),
       previousSchema = persistedMetadata("a byte", Map.empty)
     )
-  }
-
-  test("read descriptor uses the snapshot for fields absent from older tracking entries") {
-    withTempDir { dir =>
-      val path = dir.getCanonicalPath
-      spark.sql(s"CREATE TABLE delta.`$path` (id BIGINT) USING DELTA " +
-        "TBLPROPERTIES ('snapshot.marker' = 'base')")
-      val snapshot = DeltaLog.forTable(spark, path).update()
-      assert(snapshot.metadata.configuration("snapshot.marker") == "base")
-      val tracked = snapshot.metadata.copy(
-        schemaString = StructType.fromDDL("tracked STRING").json,
-        configuration = Map("persisted.marker" -> "yes"))
-      val trackedProtocol = Protocol(2, 5)
-      val entry = PersistedMetadata(tracked.id, 42L, tracked, trackedProtocol, dir.getPath)
-
-      def read(metadata: PersistedMetadata): SnapshotDescriptor =
-        DeltaSourceMetadataEvolutionSupport.buildReadSnapshotDescriptor(snapshot, metadata)
-
-      val descriptor = read(entry)
-      assert(descriptor.version == entry.deltaCommitVersion)
-      assert(descriptor.schema == tracked.schema)
-      assert(descriptor.metadata.configuration == tracked.configuration)
-      assert(descriptor.protocol == trackedProtocol)
-      assert(read(entry.copy(protocolJson = None)).protocol == snapshot.protocol)
-      assert(read(entry.copy(tableConfigurations = None)).metadata.configuration ==
-        snapshot.metadata.configuration)
-    }
   }
 
   test("detects metadata/protocol changes through the AbstractMetadata/AbstractProtocol " +
