@@ -83,8 +83,12 @@ public interface SnapshotBuilder {
    * <p>This method is mutually exclusive with {@link #atVersion(long)}. If both are called, an
    * {@link IllegalArgumentException} will be thrown.
    *
+   * <p>If the timestamp resolves to the version of the supplied snapshot and its end commit is
+   * still staged, Kernel can reuse that snapshot's log segment when no new tail is supplied.
+   *
    * @param millisSinceEpochUTC timestamp to resolve the snapshot for in milliseconds since the unix
    *     epoch
+   * @param latestSnapshot the latest snapshot in the requested view of this table
    * @return a new builder instance configured for the specified timestamp
    */
   SnapshotBuilder atTimestamp(long millisSinceEpochUTC, Snapshot latestSnapshot);
@@ -115,6 +119,10 @@ public interface SnapshotBuilder {
    * <p>Without a catalog bound, a published-only tail can determine the version for a latest read.
    * A complete checkpoint after the tail can resolve a newer version. If a timestamp query without
    * a bound resolves beyond the end of a published-only tail, Kernel replays from the filesystem.
+   *
+   * <p>Without a bound, an explicit version after the tail requires a complete checkpoint at the
+   * requested version. Omit the published-only tail to replay later published commits for an
+   * explicit version.
    *
    * <p>A {@link CommitRangeBuilder} can include published commits after the tail. Supply the
    * catalog's ratified version to both builders when they need to use the same catalog view.

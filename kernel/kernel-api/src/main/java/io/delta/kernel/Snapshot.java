@@ -161,9 +161,11 @@ public interface Snapshot {
   UpdateTableTransactionBuilder buildUpdateTableTransaction(String engineInfo, Operation operation);
 
   /**
-   * Publishes all catalog commits at this table version. Applicable only to catalog-managed tables.
-   * This method is a no-op for filesystem-managed tables, if the committer doesn't support
-   * publishing, or if there's no catalog commits to publish.
+   * Publishes all catalog commits at this table version for a catalog-managed table.
+   *
+   * <p>A filesystem-managed snapshot can still need staged commits to replay a ratified downgrade.
+   * In that case, publish the downgrade through the catalog and reload the snapshot. This method is
+   * a no-op for a filesystem-managed snapshot whose replay contains no staged commits.
    *
    * <p>Publishing copies ratified catalog commits to the Delta log as published Delta files,
    * reducing catalog storage requirements and enabling some table maintenance operations, like
@@ -172,6 +174,7 @@ public interface Snapshot {
    * @param engine the engine to use for publishing commits
    * @see io.delta.kernel.commit.CatalogCommitter#publish
    * @throws PublishFailedException if the publish operation fails
+   * @throws IllegalStateException if a filesystem-managed snapshot replays staged commits
    * @return a new Snapshot reflecting the published state
    */
   Snapshot publish(Engine engine) throws PublishFailedException;
@@ -212,8 +215,7 @@ public interface Snapshot {
    * @param engine The execution engine used to write the checkpoint and, if necessary, read log
    *     entries required to compute it.
    * @throws IOException If an I/O error occurs while computing or writing the checkpoint.
-   * @throws IllegalStateException If attempting to create a checkpoint on an unpublished catalog
-   *     managed commit.
+   * @throws KernelException If the snapshot's staged end commit has not been published.
    * @throws CheckpointAlreadyExistsException If a checkpoint already exists for the target snapshot
    *     version.
    */

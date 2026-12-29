@@ -80,9 +80,9 @@ public interface CommitRangeBuilder {
    * provided, the log data must include commits up to at least the end version (i.e., the tail of
    * the log data must have a version greater than or equal to the end version).
    *
-   * <p>The range can include published filesystem commits after the supplied tail when its end
-   * boundary and version bounds allow it. Supply {@link #withMaxCatalogVersion(long)} when reading
-   * a catalog's ratified view.
+   * <p>To include published filesystem commits after the tail, leave the end boundary unset or use
+   * {@link #withMaxEndVersion(long)}. Supply {@link #withMaxCatalogVersion(long)} to cap the range
+   * at the catalog's ratified version.
    *
    * @param logData the list of pre-parsed log data, must not be null
    * @return this builder instance configured with the specified log data

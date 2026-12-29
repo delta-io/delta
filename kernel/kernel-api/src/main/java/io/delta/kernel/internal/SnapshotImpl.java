@@ -103,6 +103,8 @@ public class SnapshotImpl implements Snapshot {
    */
   private final boolean wasBuiltAsLatest;
 
+  private final boolean hasCatalogContext;
+
   // TODO: Do not take in LogReplay as a constructor argument.
   // TODO: Also take in clustering columns for post-commit snapshot
   public SnapshotImpl(
@@ -115,6 +117,30 @@ public class SnapshotImpl implements Snapshot {
       Committer committer,
       SnapshotQueryContext snapshotContext,
       Optional<Long> inCommitTimestampOpt) {
+    this(
+        dataPath,
+        version,
+        lazyLogSegment,
+        logReplay,
+        protocol,
+        metadata,
+        committer,
+        snapshotContext,
+        inCommitTimestampOpt,
+        false /* hasCatalogContext */);
+  }
+
+  public SnapshotImpl(
+      Path dataPath,
+      long version,
+      Lazy<LogSegment> lazyLogSegment,
+      LogReplay logReplay,
+      Protocol protocol,
+      Metadata metadata,
+      Committer committer,
+      SnapshotQueryContext snapshotContext,
+      Optional<Long> inCommitTimestampOpt,
+      boolean hasCatalogContext) {
     checkArgument(version >= 0, "A snapshot cannot have version < 0");
     this.logPath = new Path(dataPath, "_delta_log");
     this.dataPath = dataPath;
@@ -125,6 +151,7 @@ public class SnapshotImpl implements Snapshot {
     this.metadata = requireNonNull(metadata);
     this.committer = committer;
     this.inCommitTimestampOpt = inCommitTimestampOpt;
+    this.hasCatalogContext = hasCatalogContext;
     // TODO: Post-commit snapshots build a version-based SnapshotQueryContext
     // (see TransactionImpl.buildPostCommitSnapshotOpt), so isLatestQuery() may be false even
     // when this snapshot is intended to be the latest version.
@@ -238,7 +265,7 @@ public class SnapshotImpl implements Snapshot {
 
     if (!allCatalogCommits.isEmpty()) {
       if (isFileSystemBasedTable) {
-        throw new IllegalStateException( // This case should be impossible
+        throw new IllegalStateException(
             "Cannot have catalog commits on a filesystem-managed table");
       }
 
@@ -370,6 +397,11 @@ public class SnapshotImpl implements Snapshot {
    */
   public boolean wasBuiltAsLatest() {
     return wasBuiltAsLatest;
+  }
+
+  /** Whether the snapshot was loaded with a catalog bound or a ratified log tail. */
+  public boolean hasCatalogContext() {
+    return hasCatalogContext;
   }
 
   public Protocol getProtocol() {

@@ -215,8 +215,8 @@ public class SnapshotManager {
    *
    * @param timeTravelVersionOpt the version to time-travel to for a time-travel query
    * @param parsedLogDatas the parsed log data from the catalog
-   * @param maxCatalogVersionOpt the maximum version ratified by the catalog for catalog managed
-   *     tables. Empty for file-system managed tables.
+   * @param maxCatalogVersionOpt the maximum version ratified by the catalog, when supplied. Selects
+   *     the target for a latest read, including a ratified downgrade to filesystem management.
    */
   public LogSegment getLogSegmentForVersion(
       Engine engine,
@@ -585,12 +585,20 @@ public class SnapshotManager {
     // Step 11: Calculate the remaining LogSegment params //
     ////////////////////////////////////////////////////////
 
-    // If our LogSegment has deltas (allDeltasAfterCheckpoint), we use the last delta.
-    // Else, our LogSegment only has a checkpoint, and we have checked above that if there's a
-    // checkpoint then the `deltaAtCheckpointVersionOpt` exists.
+    // A checkpoint covers table state but does not carry the endpoint commit's provenance.
+    // Use the catalog's commit for that version when supplied. The canonical copy is still
+    // required above as evidence of publication.
     final FileStatus deltaAtEndVersion =
         allDeltasAfterCheckpoint.isEmpty()
-            ? deltaAtCheckpointVersionOpt.get().getFileStatus()
+            ? parsedLogDatas.stream()
+                .filter(
+                    data ->
+                        data.getVersion() == newVersion
+                            && data instanceof ParsedCatalogCommitData
+                            && data.isFile())
+                .findFirst()
+                .map(ParsedLogData::getFileStatus)
+                .orElseGet(() -> deltaAtCheckpointVersionOpt.get().getFileStatus())
             : ListUtils.getLast(allDeltasAfterCheckpoint).getFileStatus();
 
     final Optional<Long> maxPublishedDeltaVersion =

@@ -1210,7 +1210,10 @@ timestamp query without a bound resolves past such a tail, Kernel replays the pu
 the resolved version. Commit ranges can include published commits beyond a supplied tail. Pass
 `maxCatalogVersion` to both builders when they need to use the same ratified view.
 
-Publish the downgrade through the catalog before starting filesystem writes from that snapshot.
+A timestamp query can also reuse the supplied latest snapshot's log segment when it selects the
+exact staged downgrade version and the caller supplies no new tail. Publish the downgrade through
+the catalog before starting filesystem writes from that snapshot. Checkpointing a snapshot loaded
+with a catalog bound or tail skips automatic log cleanup.
 
 ### Migration from Delta Lake version 4.4.0 to 4.5.0
 

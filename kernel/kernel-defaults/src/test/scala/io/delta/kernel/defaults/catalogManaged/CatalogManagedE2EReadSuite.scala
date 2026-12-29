@@ -18,6 +18,7 @@ package io.delta.kernel.defaults.catalogManaged
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
+import java.nio.file.attribute.FileTime
 
 import scala.collection.JavaConverters._
 
@@ -527,6 +528,10 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
           assert(engine.getParquetHandler.getVersionsRead === (if (checkpointed) Seq(1L) else Nil))
           history.checkSnapshot(snapshot, 2)
 
+          val downgradeTimestamp = snapshot.getTimestamp(defaultEngine)
+          def atDowngradeTimestamp() = TableManager.loadSnapshot(history.tablePath)
+            .atTimestamp(downgradeTimestamp, snapshot)
+
           if (published) {
             history.checkSnapshot(history.snapshot(bound = Some(2)), 2)
             history.checkSnapshot(
@@ -545,11 +550,45 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
               .build(defaultEngine).asInstanceOf[SnapshotImpl]
             history.checkSnapshot(timestampSnapshot, 1)
 
+            // The supplied snapshot can resolve the exact staged version without a new tail.
+            val exact = atDowngradeTimestamp().build(defaultEngine).asInstanceOf[SnapshotImpl]
+            assert(exact.getLogSegment eq segment)
+            history.checkSnapshot(exact, 2)
+            history.checkSnapshot(
+              atDowngradeTimestamp().withMaxCatalogVersion(2)
+                .build(defaultEngine).asInstanceOf[SnapshotImpl],
+              2)
+
+            val withStagedPath = atDowngradeTimestamp().withLogData(List(staged).asJava)
+            intercept[MaxCatalogVersionException](withStagedPath.build(defaultEngine))
+            history.checkSnapshot(
+              withStagedPath.withMaxCatalogVersion(2).build(defaultEngine)
+                .asInstanceOf[SnapshotImpl],
+              2)
+
             val error = intercept[KernelException](snapshot.writeCheckpoint(defaultEngine))
             assert(error.getMessage.contains("has unpublished commits"))
             history.publish(staged)
             history.snapshot(bound = Some(2), tail = List(staged)).writeCheckpoint(defaultEngine)
           }
+
+          val reloaded = history.snapshot(Some(2))
+          assert(reloaded.getLogSegment.getCheckpointVersionOpt.get() === 2L)
+          history.checkSnapshot(reloaded, 2)
+
+          val withCatalogEndpoint = history.snapshot(bound = Some(2), tail = List(staged))
+          assert(withCatalogEndpoint.getLogSegment.getCheckpointVersionOpt.get() === 2L)
+          assert(
+            withCatalogEndpoint.getLogSegment.getDeltaFileAtEndVersion.getPath ===
+              staged.getFileStatus.getPath)
+          assert(withCatalogEndpoint.getTimestamp(defaultEngine) === downgradeTimestamp)
+
+          // A published copy can still serve an exact read after staged-file cleanup.
+          Files.delete(Paths.get(new Path(staged.getFileStatus.getPath).toUri))
+          val afterCleanup = atDowngradeTimestamp().build(defaultEngine).asInstanceOf[SnapshotImpl]
+          assert(FileNames.isPublishedDeltaFile(
+            afterCleanup.getLogSegment.getDeltaFileAtEndVersion.getPath))
+          history.checkSnapshot(afterCleanup, 2)
       }
     }
   }
@@ -572,6 +611,32 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
       history.publish(reupgrade)
       intercept[MaxCatalogVersionException](history.snapshot())
       history.checkSnapshot(history.snapshot(Some(3)), 3)
+    }
+  }
+
+  for (withBound <- Seq(false, true)) {
+    test(s"checkpointing a catalog downgrade leaves expired history intact: withBound=$withBound") {
+      withTransitionHistory(Seq(false, true, false, true)) { history =>
+        // Given an expired commit and checkpoint, with the re-upgrade already published.
+        history.snapshot(Some(1)).writeCheckpoint(defaultEngine)
+        val logPath = new Path(history.tablePath, "_delta_log")
+        val checkpoint = Paths.get(FileNames.checkpointFileSingular(logPath, 1).toString)
+        val expired = FileTime.fromMillis(0)
+        Seq(history.commitFile(0), history.commitFile(1), checkpoint).foreach { file =>
+          Files.setLastModifiedTime(file, expired)
+        }
+
+        val downgrade = if (withBound) {
+          history.snapshot(bound = Some(2))
+        } else {
+          history.snapshot(tail = List(history.publishedCatalogCommit(2)))
+        }
+        assert(downgrade.wasBuiltAsLatest())
+        downgrade.writeCheckpoint(defaultEngine)
+
+        assert(Files.exists(Paths.get(FileNames.checkpointFileSingular(logPath, 2).toString)))
+        assert(Files.exists(history.commitFile(0)))
+      }
     }
   }
 

@@ -144,6 +144,7 @@ public class SnapshotBuilderImpl implements SnapshotBuilder {
     validateRequiredMaxCatalogVersion();
     validateMaxCatalogVersionCompatibleWithTimeTravelParams();
     validateLogTailEndsWithMaxCatalogVersionOrVersionToLoad();
+    // Reading the latest snapshot's timestamp can open a staged commit.
     validateTimestampNotGreaterThanLatestSnapshot(engine);
   }
 

@@ -128,6 +128,7 @@ public class Checkpointer {
    *
    * <ul>
    *   <li>Snapshot was built as "latest" by intent (not time-traveled)
+   *   <li>The snapshot was loaded without a catalog bound or a ratified log tail
    *   <li>checkpointProtection feature is not enabled
    *   <li>delta.enableExpiredLogCleanup table property is set to true
    * </ul>
@@ -138,7 +139,9 @@ public class Checkpointer {
             .getProtocol()
             .getWriterFeatures()
             .contains(CHECKPOINT_PROTECTION_W_FEATURE.featureName());
+    // A catalog view can resolve an earlier version even when the filesystem log has advanced.
     return snapshot.wasBuiltAsLatest()
+        && !snapshot.hasCatalogContext()
         && EXPIRED_LOG_CLEANUP_ENABLED.fromMetadata(snapshot.getMetadata())
         && !hasCheckpointProtection;
   }

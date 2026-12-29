@@ -20,6 +20,7 @@ import static io.delta.kernel.internal.util.Utils.resolvePath;
 
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.VersionToLoadAfterLatestCommitException;
 import io.delta.kernel.internal.DeltaErrors;
 import io.delta.kernel.internal.DeltaHistoryManager;
 import io.delta.kernel.internal.SnapshotImpl;
@@ -40,6 +41,7 @@ import io.delta.kernel.internal.replay.ProtocolMetadataLogReplay;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.snapshot.SnapshotManager;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
+import io.delta.kernel.internal.util.FileNames;
 import io.delta.kernel.utils.FileStatus;
 import java.util.Collections;
 import java.util.List;
@@ -229,7 +231,8 @@ public class SnapshotFactory {
         metadata,
         ctx.committerOpt.orElse(DefaultFileSystemManagedTableOnlyCommitter.INSTANCE),
         snapshotCtx,
-        Optional.empty() /* inCommitTimestampOpt */);
+        Optional.empty() /* inCommitTimestampOpt */,
+        ctx.maxCatalogVersion.isPresent() || !ctx.logDatas.isEmpty());
   }
 
   private SnapshotQueryContext getSnapshotQueryContext() {
@@ -261,21 +264,40 @@ public class SnapshotFactory {
               snapshotCtx
                   .getSnapshotMetrics()
                   .loadLogSegmentTotalDurationTimer
-                  .time(
-                      () ->
-                          new SnapshotManager(tablePath)
-                              .getLogSegmentForVersion(
-                                  engine,
-                                  timeTravelVersion,
-                                  replayLogData,
-                                  ctx.maxCatalogVersion,
-                                  ctx.checkpointSearchBatchSize));
+                  .time(() -> loadLogSegment(engine, timeTravelVersion, replayLogData));
 
           snapshotCtx.setResolvedVersion(logSegment.getVersion());
           snapshotCtx.setCheckpointVersion(logSegment.getCheckpointVersionOpt());
 
           return logSegment;
         });
+  }
+
+  private LogSegment loadLogSegment(
+      Engine engine, Optional<Long> timeTravelVersion, List<ParsedLogData> replayLogData) {
+    try {
+      return new SnapshotManager(tablePath)
+          .getLogSegmentForVersion(
+              engine,
+              timeTravelVersion,
+              replayLogData,
+              ctx.maxCatalogVersion,
+              ctx.checkpointSearchBatchSize);
+    } catch (VersionToLoadAfterLatestCommitException e) {
+      // Prefer fresh replay so publication and cleanup can replace the staged path. If the
+      // target is still unpublished, the supplied snapshot can replay its own version.
+      return ctx.timestampQueryContextOpt
+          .map(query -> query._1)
+          .filter(
+              latestSnapshot ->
+                  ctx.logDatas.isEmpty()
+                      && latestSnapshot.getVersion() == timeTravelVersion.get()
+                      && tablePath.equals(latestSnapshot.getDataPath()))
+          .map(SnapshotImpl::getLogSegment)
+          .filter(
+              segment -> FileNames.isStagedDeltaFile(segment.getDeltaFileAtEndVersion().getPath()))
+          .orElseThrow(() -> e);
+    }
   }
 
   private Optional<Long> getTargetTimeTravelVersion(
