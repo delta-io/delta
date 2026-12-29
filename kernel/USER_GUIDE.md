@@ -39,6 +39,7 @@ Delta Kernel is a library for operating on Delta tables. Specifically, it provid
          * [Step 4.4: Tasks write the data to data files and send the data file info to the driver.](#step-44-tasks-write-the-data-to-data-files-and-send-the-data-file-info-to-the-driver)
          * [Step 4.5: Finalize the query.](#step-45-finalize-the-query)
    * [Migration guide](#migration-guide)
+      * [Migration from Delta Lake version 4.5.0 to 4.6.0](#migration-from-delta-lake-version-450-to-460)
       * [Migration from Delta Lake version 4.4.0 to 4.5.0](#migration-from-delta-lake-version-440-to-450)
       * [Migration from Delta Lake version 3.1.0 to 3.2.0](#migration-from-delta-lake-version-310-to-320)
 
@@ -1186,6 +1187,24 @@ Thats it. Now you should be able to append data to Delta tables using the Kernel
 Kernel APIs are still evolving and new features are being added. Kernel authors try to make the API changes backward compatible as much as they can with each new release, but sometimes it is hard to maintain the backward compatibility for a project that is evolving rapidly.
 
 This section provides guidance on how to migrate your connector to the latest version of Delta Kernel. With each new release the [examples](https://github.com/delta-io/delta/tree/master/kernel/examples) are kept up-to-date with the latest API changes. You can refer to the examples to understand how to use the new APIs.
+
+### Migration from Delta Lake version 4.5.0 to 4.6.0
+
+#### Catalog-managed snapshot errors
+
+`SnapshotBuilder.build` throws `MaxCatalogVersionException` when a catalog bound is required:
+
+- A latest read resolves to a catalog-managed snapshot.
+- A timestamp query is given a catalog-managed latest snapshot.
+- The caller supplies a staged commit path, even if that commit also has a published copy.
+
+A supplied `maxCatalogVersion` selects the version for a latest read, including a ratified
+downgrade. An explicit version request uses the requested version's history and must stay at or
+below any supplied bound. Connectors should supply the bound and ratified tail while the table is
+catalog-managed. Once a downgrade is published, a path-based latest read can discover subsequent
+filesystem commits. From its first version onward, a supplied catalog tail provides the commit
+files used for snapshot replay. A tail containing only canonical published paths does not require
+a catalog bound on its own.
 
 ### Migration from Delta Lake version 4.4.0 to 4.5.0
 

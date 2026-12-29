@@ -32,6 +32,7 @@ import io.delta.kernel.internal.files.LogDataUtils;
 import io.delta.kernel.internal.files.ParsedLogData;
 import io.delta.kernel.internal.lang.ListUtils;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
+import io.delta.kernel.internal.util.FileNames;
 import io.delta.kernel.internal.util.Tuple2;
 import java.util.Collections;
 import java.util.List;
@@ -134,15 +135,34 @@ public class SnapshotBuilderImpl implements SnapshotBuilder {
   ////////////////////////////
 
   private void validateInputOnBuild(Engine engine) {
-    validateTimestampNotGreaterThanLatestSnapshot(engine);
     validateVersionAndTimestampMutuallyExclusive();
     validateProtocolAndMetadataOnlyIfVersionProvided();
     validateProtocolRead();
     // TODO: delta-io/delta#4765 support other types
     LogDataUtils.validateLogDataContainsOnlyRatifiedCatalogCommits(ctx.logDatas);
     LogDataUtils.validateLogDataIsSortedContiguous(ctx.logDatas);
+    validateRequiredMaxCatalogVersion();
     validateMaxCatalogVersionCompatibleWithTimeTravelParams();
     validateLogTailEndsWithMaxCatalogVersionOrVersionToLoad();
+    validateTimestampNotGreaterThanLatestSnapshot(engine);
+  }
+
+  private void validateRequiredMaxCatalogVersion() {
+    if (ctx.maxCatalogVersion.isPresent()) {
+      return;
+    }
+    if (ctx.logDatas.stream()
+        .anyMatch(logData -> FileNames.isStagedDeltaFile(logData.getFileStatus().getPath()))) {
+      throw DeltaErrors.maxCatalogVersionError(
+          "Must provide maxCatalogVersion when providing staged catalog commits");
+    }
+    ctx.timestampQueryContextOpt.ifPresent(
+        query -> {
+          if (TableFeatures.isCatalogManagedSupported(query._1.getProtocol())) {
+            throw DeltaErrors.maxCatalogVersionError(
+                "Must provide maxCatalogVersion for a catalogManaged latest snapshot");
+          }
+        });
   }
 
   /**
@@ -184,9 +204,8 @@ public class SnapshotBuilderImpl implements SnapshotBuilder {
   }
 
   /**
-   * For catalog managed tables we cannot time-travel to a version after the max catalog version. We
-   * also require that the latestSnapshot provided for timestamp-based queries has the max catalog
-   * version.
+   * A supplied catalog bound caps version time travel and must match the latest snapshot provided
+   * for timestamp time travel.
    */
   private void validateMaxCatalogVersionCompatibleWithTimeTravelParams() {
     ctx.maxCatalogVersion.ifPresent(

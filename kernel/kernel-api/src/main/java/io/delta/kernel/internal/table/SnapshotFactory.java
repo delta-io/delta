@@ -208,9 +208,12 @@ public class SnapshotFactory {
       metadata = result.metadata;
     }
 
-    // We require maxCatalogVersion to be provided for catalogManaged tables. We cannot validate
-    // this earlier since we need to first load the protocol.
-    validateMaxCatalogVersionPresence(protocol);
+    if (snapshotCtx.isLatestQuery()
+        && !ctx.maxCatalogVersion.isPresent()
+        && TableFeatures.isCatalogManagedSupported(protocol)) {
+      throw DeltaErrors.maxCatalogVersionError(
+          "Must provide maxCatalogVersion for catalogManaged tables");
+    }
 
     // TODO: When LogReplay becomes static utilities, we can create it inside of SnapshotImpl
     final LogReplay logReplay = new LogReplay(engine, tablePath, lazyLogSegment, lazyCrcInfo);
@@ -277,17 +280,5 @@ public class SnapshotFactory {
       return ctx.versionOpt;
     }
     return Optional.empty();
-  }
-
-  private void validateMaxCatalogVersionPresence(Protocol protocol) {
-    boolean isCatalogManaged = TableFeatures.isCatalogManagedSupported(protocol);
-    if (isCatalogManaged && !ctx.maxCatalogVersion.isPresent()) {
-      throw DeltaErrors.maxCatalogVersionError(
-          "Must provide maxCatalogVersion for catalogManaged tables");
-    }
-    if (!isCatalogManaged && ctx.maxCatalogVersion.isPresent()) {
-      throw DeltaErrors.maxCatalogVersionError(
-          "Should not provide maxCatalogVersion for file-system managed tables");
-    }
   }
 }

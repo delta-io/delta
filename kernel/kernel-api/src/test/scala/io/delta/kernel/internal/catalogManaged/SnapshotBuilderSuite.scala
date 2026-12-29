@@ -25,6 +25,7 @@ import io.delta.kernel.commit.{CommitMetadata, CommitResponse, Committer}
 import io.delta.kernel.data.Row
 import io.delta.kernel.engine.Engine
 import io.delta.kernel.exceptions.{KernelException, MaxCatalogVersionException, UnsupportedProtocolVersionException, UnsupportedTableFeatureException}
+import io.delta.kernel.internal.SnapshotImpl
 import io.delta.kernel.internal.actions.Protocol
 import io.delta.kernel.internal.commit.DefaultFileSystemManagedTableOnlyCommitter
 import io.delta.kernel.internal.files.{ParsedCatalogCommitData, ParsedLogData, ParsedPublishedDeltaData}
@@ -450,28 +451,48 @@ class SnapshotBuilderSuite extends AnyFunSuite
       .build(emptyMockEngine)
   }
 
-  test("validateMaxCatalogVersionPresence: catalogManaged table requires maxCatalogVersion") {
-    val error = intercept[MaxCatalogVersionException] {
-      TableManager.loadSnapshot(dataPath.toString)
-        .atVersion(1)
-        .withProtocolAndMetadata(protocolWithCatalogManagedSupport, metadata)
-        .build(emptyMockEngine)
-    }
+  for {
+    (label, tail) <- Seq(
+      "staged" -> List(parsedRatifiedStagedCommit(1)),
+      "mixed" -> List(
+        ParsedCatalogCommitData.forCatalogFileStatus(logPath.toString, 0, deltaFileStatus(0)),
+        parsedRatifiedStagedCommit(1)))
+    version <- Seq(None, Some(0L), Some(1L))
+  } {
+    test(s"${label} catalog tail requires a bound for version=$version") {
+      // Given: the tail still names a staged path even though a published copy exists.
+      val fileSystemClient = new MockListFromFileSystemClient(
+        listFromProvider(Seq(deltaFileStatus(0), deltaFileStatus(1))))
+      val engine = mockEngine(fileSystemClient = fileSystemClient)
+      val builder = TableManager.loadSnapshot(dataPath.toString).withLogData(tail.asJava)
+      version.foreach(builder.atVersion(_))
 
-    assert(error.getMessage === "Must provide maxCatalogVersion for catalogManaged tables")
+      // Then: validation fails before discovering or replaying the table.
+      val error = intercept[MaxCatalogVersionException] {
+        builder.build(engine)
+      }
+      assert(
+        error.getMessage === "Must provide maxCatalogVersion when providing staged catalog commits")
+      assert(fileSystemClient.getListFromCalls.isEmpty)
+    }
   }
 
-  test(
-    "validateMaxCatalogVersionPresence: non-catalogManaged table cannot have maxCatalogVersion") {
-    val error = intercept[MaxCatalogVersionException] {
-      TableManager.loadSnapshot(dataPath.toString)
+  for (
+    (label, readProtocol, bound) <- Seq(
+      ("catalog-managed with no bound", protocolWithCatalogManagedSupport, None),
+      ("filesystem-managed with a bound", protocol, Some(2L)))
+  ) {
+    test(s"explicit $label read with supplied protocol and metadata stays lazy") {
+      val builder = TableManager.loadSnapshot(dataPath.toString)
         .atVersion(1)
-        .withProtocolAndMetadata(protocol, metadata) // protocol without catalogManaged
-        .withMaxCatalogVersion(1)
-        .build(emptyMockEngine)
-    }
+        .withProtocolAndMetadata(readProtocol, metadata)
+      bound.foreach(builder.withMaxCatalogVersion(_))
 
-    assert(error.getMessage ===
-      "Should not provide maxCatalogVersion for file-system managed tables")
+      val snapshot =
+        builder.build(emptyMockEngine).asInstanceOf[SnapshotImpl]
+      assert(snapshot.getVersion === 1L)
+      assert(snapshot.getProtocol === readProtocol)
+      assert(!snapshot.getLazyLogSegment.isPresent)
+    }
   }
 }

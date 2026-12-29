@@ -331,12 +331,12 @@ public class SnapshotImpl implements Snapshot {
   }
 
   public void writeCheckpoint(Engine engine) throws IOException {
-    // Refuse to create a checkpoint if the table is CatalogManaged but the current snapshot is not
-    // published
-    if (TableFeatures.isCatalogManagedSupported(protocol)
-        && getLogSegment().getMaxPublishedDeltaVersion().orElse(-1L) < version) {
-      throw DeltaErrors.checkpointOnUnpublishedCommits(
-          getPath(), version, getLogSegment().getMaxPublishedDeltaVersion().orElse(-1L));
+    // A ratified downgrade can have a filesystem-managed protocol while its commit is staged.
+    final LogSegment logSegment = getLogSegment();
+    final long maxPublishedVersion = logSegment.getMaxPublishedDeltaVersion().orElse(-1L);
+    if (FileNames.isStagedDeltaFile(logSegment.getDeltaFileAtEndVersion().getPath())
+        && maxPublishedVersion < version) {
+      throw DeltaErrors.checkpointOnUnpublishedCommits(getPath(), version, maxPublishedVersion);
     }
     Checkpointer.checkpoint(engine, System::currentTimeMillis, this);
   }
