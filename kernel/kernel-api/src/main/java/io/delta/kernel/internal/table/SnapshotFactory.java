@@ -32,6 +32,7 @@ import io.delta.kernel.internal.files.ParsedCatalogCommitData;
 import io.delta.kernel.internal.files.ParsedLogData;
 import io.delta.kernel.internal.fs.Path;
 import io.delta.kernel.internal.lang.Lazy;
+import io.delta.kernel.internal.lang.ListUtils;
 import io.delta.kernel.internal.metrics.SnapshotMetrics;
 import io.delta.kernel.internal.metrics.SnapshotQueryContext;
 import io.delta.kernel.internal.replay.LogReplay;
@@ -40,6 +41,7 @@ import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.snapshot.SnapshotManager;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
 import io.delta.kernel.utils.FileStatus;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -243,6 +245,16 @@ public class SnapshotFactory {
 
   private Lazy<LogSegment> getLazyLogSegment(
       Engine engine, SnapshotQueryContext snapshotCtx, Optional<Long> timeTravelVersion) {
+    // An unbounded timestamp lookup can resolve past a published-only tail. Replay the published
+    // log to that target. The builder requires a catalog bound whenever the tail has staged paths.
+    final boolean timestampAfterPublishedTail =
+        ctx.timestampQueryContextOpt.isPresent()
+            && !ctx.maxCatalogVersion.isPresent()
+            && !ctx.logDatas.isEmpty()
+            && timeTravelVersion.get() > ListUtils.getLast(ctx.logDatas).getVersion();
+    final List<ParsedLogData> replayLogData =
+        timestampAfterPublishedTail ? Collections.emptyList() : ctx.logDatas;
+
     return new Lazy<>(
         () -> {
           final LogSegment logSegment =
@@ -255,7 +267,7 @@ public class SnapshotFactory {
                               .getLogSegmentForVersion(
                                   engine,
                                   timeTravelVersion,
-                                  ctx.logDatas,
+                                  replayLogData,
                                   ctx.maxCatalogVersion,
                                   ctx.checkpointSearchBatchSize));
 

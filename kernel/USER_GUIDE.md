@@ -1202,9 +1202,15 @@ A supplied `maxCatalogVersion` selects the version for a latest read, including 
 downgrade. An explicit version request uses the requested version's history and must stay at or
 below any supplied bound. Connectors should supply the bound and ratified tail while the table is
 catalog-managed. Once a downgrade is published, a path-based latest read can discover subsequent
-filesystem commits. From its first version onward, a supplied catalog tail provides the commit
-files used for snapshot replay. A tail containing only canonical published paths does not require
-a catalog bound on its own.
+filesystem commits.
+
+For a latest read without a catalog bound, a tail containing only published paths can resolve the
+snapshot at the end of the tail. A newer complete checkpoint can resolve a later version. If a
+timestamp query without a bound resolves past such a tail, Kernel replays the published log through
+the resolved version. Commit ranges can include published commits beyond a supplied tail. Pass
+`maxCatalogVersion` to both builders when they need to use the same ratified view.
+
+Publish the downgrade through the catalog before starting filesystem writes from that snapshot.
 
 ### Migration from Delta Lake version 4.4.0 to 4.5.0
 

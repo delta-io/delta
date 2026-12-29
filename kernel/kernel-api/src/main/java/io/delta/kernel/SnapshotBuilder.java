@@ -33,9 +33,9 @@ import java.util.List;
  * Kernel will automatically fill any missing information needed to construct the {@link Snapshot}
  * by reading from the filesystem as needed.
  *
- * <p>If no version is specified, the builder will resolve to the latest version. Depending on the
- * {@link ParsedLogData} provided, Kernel can avoid expensive filesystem operations to improve
- * performance.
+ * <p>Specify a version or timestamp to read historical state. For a latest read, a supplied catalog
+ * bound selects the version. Without a bound, Kernel uses the filesystem and any supplied catalog
+ * tail to resolve the version.
  */
 @Experimental
 public interface SnapshotBuilder {
@@ -106,16 +106,20 @@ public interface SnapshotBuilder {
   SnapshotBuilder withCommitter(Committer committer);
 
   /**
-   * Provides parsed log data to optimize table resolution.
+   * Supplies a tail of file-based ratified catalog commits, sorted and contiguous by version.
    *
-   * <p>When log data is provided, Kernel can avoid reading from the filesystem for information that
-   * is already available in the parsed data, improving performance. Currently, only file-based
-   * ratified catalog commits are supported, sorted and contiguous by version. The supplied tail
-   * replaces filesystem commits from its first version onward during replay. A tail containing a
-   * staged path requires {@link #withMaxCatalogVersion(long)}, even if that commit has a published
-   * copy.
+   * <p>The tail replaces filesystem commits from its first version onward during replay. A tail
+   * containing a staged path requires {@link #withMaxCatalogVersion(long)}, even if that commit has
+   * a published copy.
    *
-   * @param logData the parsed log data to use for optimization
+   * <p>Without a catalog bound, a published-only tail can determine the version for a latest read.
+   * A complete checkpoint after the tail can resolve a newer version. If a timestamp query without
+   * a bound resolves beyond the end of a published-only tail, Kernel replays from the filesystem.
+   *
+   * <p>A {@link CommitRangeBuilder} can include published commits after the tail. Supply the
+   * catalog's ratified version to both builders when they need to use the same catalog view.
+   *
+   * @param logData the file-based ratified catalog commits
    * @return a new builder instance with the provided log data
    */
   SnapshotBuilder withLogData(List<ParsedLogData> logData);

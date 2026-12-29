@@ -577,8 +577,23 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
 
   test("published-only catalog tail is authoritative for snapshot replay") {
     withTransitionHistory(Seq(false, true, true, true, true, false, false)) { history =>
+      // Given a published filesystem successor to the catalog tail at v5.
       val tail = List(history.publishedCatalogCommit(5))
-      history.checkSnapshot(history.snapshot(), 6)
+      val latest = history.snapshot()
+      history.checkSnapshot(latest, 6)
+
+      val timestampSnapshot = TableManager.loadSnapshot(history.tablePath)
+        .atTimestamp(latest.getTimestamp(defaultEngine), latest)
+        .withLogData(tail.asJava)
+        .build(defaultEngine).asInstanceOf[SnapshotImpl]
+      history.checkSnapshot(timestampSnapshot, 6)
+
+      val rangeBuilder =
+        TableManager.loadCommitRange(history.tablePath, CommitBoundary.atVersion(5))
+          .withLogData(tail.asJava)
+      assert(rangeBuilder.build(defaultEngine).getEndVersion === 6L)
+      assert(rangeBuilder.withMaxCatalogVersion(5).build(defaultEngine).getEndVersion === 5L)
+
       for (version <- Seq(5L, 6L)) {
         history.snapshot(Some(version)).writeChecksum(defaultEngine, ChecksumWriteMode.FULL)
       }
@@ -597,6 +612,7 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
       intercept[IllegalArgumentException](history.snapshot(Some(6), Some(5)))
 
       Files.delete(laterCompaction)
+      // A complete checkpoint can advance a latest snapshot past the published-only tail.
       history.snapshot(Some(6)).writeCheckpoint(defaultEngine)
       history.checkSnapshot(history.snapshot(tail = tail), 6)
       history.checkSnapshot(history.snapshot(bound = Some(5), tail = tail), 5)

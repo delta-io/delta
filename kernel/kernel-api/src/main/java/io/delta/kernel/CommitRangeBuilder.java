@@ -80,6 +80,10 @@ public interface CommitRangeBuilder {
    * provided, the log data must include commits up to at least the end version (i.e., the tail of
    * the log data must have a version greater than or equal to the end version).
    *
+   * <p>The range can include published filesystem commits after the supplied tail when its end
+   * boundary and version bounds allow it. Supply {@link #withMaxCatalogVersion(long)} when reading
+   * a catalog's ratified view.
+   *
    * @param logData the list of pre-parsed log data, must not be null
    * @return this builder instance configured with the specified log data
    */
@@ -93,8 +97,8 @@ public interface CommitRangeBuilder {
    * the latest ratified version of the table. This ensures that any commit range operations respect
    * the catalog's view of the table state.
    *
-   * <p>Important: This method is required for catalog-managed tables and must not be used for
-   * file-system managed tables.
+   * <p>Provide the bound when reading catalog-managed tables, including the catalog's ratified view
+   * after a downgrade to filesystem management.
    *
    * <p>When specified, the following additional constraints are enforced:
    *
