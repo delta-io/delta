@@ -91,11 +91,10 @@ private[tablemanager] class DeltaV2TableManagerImpl(
       queryContext: DeltaV2QueryContext,
       failOnDataLoss: Boolean)
       : ClosableIterator[DeltaSingleCommit] = {
-    def open() = openSingleCommitIterator(startVersion, endVersion, queryContext, failOnDataLoss)
-    if (!failOnDataLoss) return open()
+    val commits = openSingleCommitIterator(startVersion, endVersion, queryContext, failOnDataLoss)
+    if (!failOnDataLoss) return commits
 
-    // Kernel can discover a gap while opening the range or while advancing its lazy iterator.
-    val commits = withDataLossError(open())
+    // Keep V1's lazy data-loss timing when advancing the Kernel iterator.
     new ClosableIterator[DeltaSingleCommit] {
       override def hasNext: Boolean = withDataLossError(commits.hasNext)
       override def next(): DeltaSingleCommit = withDataLossError(commits.next())
