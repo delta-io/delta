@@ -16,6 +16,7 @@
 
 package io.delta.kernel.defaults.catalogManaged
 
+import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
 import java.nio.file.attribute.FileTime
@@ -26,6 +27,7 @@ import io.delta.kernel.{CommitRange, SnapshotBuilder, TableManager}
 import io.delta.kernel.CommitRangeBuilder.CommitBoundary
 import io.delta.kernel.Snapshot.ChecksumWriteMode
 import io.delta.kernel.defaults.MetricsEngine
+import io.delta.kernel.defaults.engine.fileio.InputFile
 import io.delta.kernel.defaults.engine.hadoopio.HadoopFileIO
 import io.delta.kernel.defaults.internal.json.JsonUtils
 import io.delta.kernel.defaults.utils.{TestRow, TestUtilsWithTableManagerAPIs, WriteUtilsWithV2Builders}
@@ -584,15 +586,84 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
           assert(
             withCatalogEndpoint.getLogSegment.getDeltaFileAtEndVersion.getPath ===
               staged.getFileStatus.getPath)
-          assert(withCatalogEndpoint.getTimestamp(defaultEngine) === downgradeTimestamp)
 
           // A published copy can still serve an exact read after staged-file cleanup.
           Files.delete(Paths.get(new Path(staged.getFileStatus.getPath).toUri))
+          assert(withCatalogEndpoint.getTimestamp(defaultEngine) === downgradeTimestamp)
           val afterCleanup = atDowngradeTimestamp().build(defaultEngine).asInstanceOf[SnapshotImpl]
           assert(FileNames.isPublishedDeltaFile(
             afterCleanup.getLogSegment.getDeltaFileAtEndVersion.getPath))
           history.checkSnapshot(afterCleanup, 2)
       }
+    }
+  }
+
+  for {
+    checkpointAtEndpoint <- Seq(false, true)
+    publishedBeforeLoad <- Seq(false, true)
+    // A checkpoint at the endpoint requires that commit to have been published already.
+    if !checkpointAtEndpoint || publishedBeforeLoad
+  } {
+    test(s"cold staged endpoint timestamp after cleanup: checkpoint=$checkpointAtEndpoint, " +
+      s"publishedBeforeLoad=$publishedBeforeLoad") {
+      withTransitionHistory(Seq(true, true, false)) { history =>
+        // Given: a cold snapshot retaining an authoritative staged endpoint.
+        val expected = history.snapshot(Some(2)).getTimestamp(defaultEngine)
+        if (checkpointAtEndpoint) history.snapshot(Some(2)).writeCheckpoint(defaultEngine)
+        val staged = history.stageCommit(2)
+        if (publishedBeforeLoad) history.publish(staged)
+        val snapshot = history.snapshot(bound = Some(2), tail = List(staged))
+        assert(snapshot.getLogSegment.getCheckpointVersionOpt.isPresent === checkpointAtEndpoint)
+        assert(snapshot.getLogSegment.getDeltaFileAtEndVersion === staged.getFileStatus)
+
+        // When: publication and a checkpoint make the staged endpoint eligible for cleanup.
+        if (!publishedBeforeLoad) history.publish(staged)
+        if (!checkpointAtEndpoint) history.snapshot(Some(2)).writeCheckpoint(defaultEngine)
+        Files.delete(Paths.get(new Path(staged.getFileStatus.getPath).toUri))
+
+        // Then: the first timestamp read uses the immutable published copy, even if listing at
+        // snapshot construction preceded publication.
+        val lengthCheckingFileIO = new HadoopFileIO(new Configuration()) {
+          override def newInputFile(path: String, size: Long): InputFile = {
+            if (FileNames.isPublishedDeltaFile(path)) {
+              assert(size === Files.size(Paths.get(new Path(path).toUri)))
+            }
+            super.newInputFile(path, size)
+          }
+        }
+        assert(snapshot.getTimestamp(new MetricsEngine(lengthCheckingFileIO)) === expected)
+      }
+    }
+  }
+
+  test("staged timestamp failures do not silently switch to the published endpoint") {
+    withTransitionHistory(Seq(true, true, false)) { history =>
+      val expected = history.snapshot(Some(2)).getTimestamp(defaultEngine)
+      val staged = history.stageCommit(2)
+      history.publish(staged)
+      val snapshot = history.snapshot(bound = Some(2), tail = List(staged))
+      val stagedPath = staged.getFileStatus.getPath
+
+      // An arbitrary IO failure must propagate even when the canonical copy is available.
+      val failure = new IOException("injected staged read failure")
+      val failingFileIO = new HadoopFileIO(new Configuration()) {
+        override def newInputFile(path: String, size: Long): InputFile = {
+          if (path == stagedPath) throw failure
+          super.newInputFile(path, size)
+        }
+      }
+      val error = intercept[KernelEngineException] {
+        snapshot.getTimestamp(new MetricsEngine(failingFileIO))
+      }
+      assert(error.getCause eq failure)
+
+      // A present but malformed staged file remains authoritative; do not mask data errors.
+      val stagedFile = Paths.get(new Path(stagedPath).toUri)
+      val contents = Files.readAllLines(stagedFile, UTF_8).asScala.toList
+      history.overwriteCommit(stagedFile, Seq("invalid json"))
+      intercept[RuntimeException](snapshot.getTimestamp(defaultEngine))
+      history.overwriteCommit(stagedFile, contents)
+      assert(snapshot.getTimestamp(defaultEngine) === expected)
     }
   }
 
@@ -617,10 +688,15 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
     }
   }
 
-  for (withBound <- Seq(false, true)) {
-    test(s"checkpointing a catalog downgrade leaves expired history intact: withBound=$withBound") {
-      withTransitionHistory(Seq(false, true, false, true)) { history =>
-        // Given an expired commit and checkpoint, with the re-upgrade already published.
+  for {
+    managedAtTip <- Seq(false, true)
+    withTail <- Seq(false, true)
+  } {
+    test(s"checkpointing catalog context leaves expired history intact: " +
+      s"managedAtTip=$managedAtTip, withTail=$withTail") {
+      val versions = if (managedAtTip) Seq(false, true, true) else Seq(false, true, false, true)
+      withTransitionHistory(versions) { history =>
+        // Given: cleanup is enabled, and earlier commits and a checkpoint have expired.
         history.snapshot(Some(1)).writeCheckpoint(defaultEngine)
         val logPath = new Path(history.tablePath, "_delta_log")
         val checkpoint = Paths.get(FileNames.checkpointFileSingular(logPath, 1).toString)
@@ -629,14 +705,16 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
           Files.setLastModifiedTime(file, expired)
         }
 
-        val downgrade = if (withBound) {
-          history.snapshot(bound = Some(2))
-        } else {
-          history.snapshot(tail = List(history.publishedCatalogCommit(2)))
-        }
-        assert(downgrade.wasBuiltAsLatest())
-        downgrade.writeCheckpoint(defaultEngine)
+        // When: checkpointing either the catalog-managed tip or a bounded downgrade view.
+        val snapshot = history.snapshot(
+          bound = if (managedAtTip || !withTail) Some(2) else None,
+          tail = if (withTail) List(history.publishedCatalogCommit(2)) else Nil)
+        assert(snapshot.wasBuiltAsLatest())
+        assert(snapshot.getTableProperties.getOrDefault("delta.enableExpiredLogCleanup", "true")
+          === "true")
+        snapshot.writeCheckpoint(defaultEngine)
 
+        // Then: catalog context suppresses automatic cleanup for both kinds of snapshot.
         assert(Files.exists(Paths.get(FileNames.checkpointFileSingular(logPath, 2).toString)))
         assert(Files.exists(history.commitFile(0)))
       }
@@ -774,7 +852,37 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
     def versions(range: CommitRange): Seq[Long] = {
       val actions =
         range.getCommitActions(defaultEngine, Set(DeltaAction.ADD, DeltaAction.PROTOCOL).asJava)
-      try actions.asScala.map(_.getVersion).toList
+      try actions.asScala.map { commit =>
+          try {
+            val batches = commit.getActions()
+            var adds = 0
+            var protocols = List.empty[Protocol]
+            try batches.asScala.foreach { batch =>
+                val rows = batch.getRows()
+                try rows.asScala.foreach { row =>
+                    val addIndex = row.getSchema.indexOf("add")
+                    val protocolIndex = row.getSchema.indexOf("protocol")
+                    if (!row.isNullAt(addIndex)) {
+                      assert(row.getStruct(addIndex).getString(0).nonEmpty)
+                      adds += 1
+                    }
+                    if (!row.isNullAt(protocolIndex)) {
+                      protocols :+= Protocol.fromRow(row.getStruct(protocolIndex))
+                    }
+                  }
+                finally {
+                  rows.close()
+                  (0 until batch.getSchema.length()).foreach(batch.getColumnVector(_).close())
+                }
+              }
+            finally batches.close()
+            assert(adds === (if (commit.getVersion == 0) 0 else 1))
+            assert(protocols.size === 1)
+            assert(isCatalogManagedSupported(protocols.head) ===
+              Set(1L, 2L).contains(commit.getVersion))
+            commit.getVersion
+          } finally commit.close()
+        }.toList
       finally actions.close()
     }
 

@@ -1212,8 +1212,11 @@ the resolved version. Commit ranges can include published commits beyond a suppl
 
 A timestamp query can also reuse the supplied latest snapshot's log segment when it selects the
 exact staged downgrade version and the caller supplies no new tail. Publish the downgrade through
-the catalog before starting filesystem writes from that snapshot. Checkpointing a snapshot loaded
-with a catalog bound or tail skips automatic log cleanup.
+the catalog, then load a fresh snapshot before retrying checkpointing or starting filesystem writes.
+The original snapshot retains the publication watermark observed when it was loaded. Omit the old
+staged tail when reloading, or replace it with current catalog information and the appropriate
+catalog bound. Checkpointing a snapshot loaded with a catalog bound or tail skips automatic log
+cleanup.
 
 ### Migration from Delta Lake version 4.4.0 to 4.5.0
 

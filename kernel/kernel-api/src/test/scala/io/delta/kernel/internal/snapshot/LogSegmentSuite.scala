@@ -87,6 +87,21 @@ class LogSegmentSuite extends AnyFunSuite with MockFileSystemClientUtils with Ve
       checkpoints = checkpointFs10List)
   }
 
+  for (foreignLogPath <- Seq(logPath2, new Path(logPath.toString + "-other"))) {
+    test(s"constructor -- checkpoint-only endpoint must belong to the table: $foreignLogPath") {
+      // Given: a checkpoint covers the target, leaving the endpoint outside the replay deltas.
+      val foreignEndpoint = FileStatus.of(FileNames.stagedCommitFile(foreignLogPath, 10))
+      // Then: a matching-version staged commit from another table is rejected.
+      val error = intercept[RuntimeException] {
+        createLogSegmentForTest(
+          version = 10,
+          checkpoints = checkpointFs10List,
+          deltaAtEndVersion = Some(foreignEndpoint))
+      }
+      assert(error.getMessage.contains("doesn't belong in the transaction log"))
+    }
+  }
+
   test("constructor -- null arguments => throw") {
     // logPath is null
     intercept[NullPointerException] {

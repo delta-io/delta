@@ -29,6 +29,7 @@ import io.delta.kernel.commit.Committer;
 import io.delta.kernel.commit.PublishFailedException;
 import io.delta.kernel.commit.PublishMetadata;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.KernelEngineException;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.internal.actions.CommitInfo;
 import io.delta.kernel.internal.actions.DomainMetadata;
@@ -57,7 +58,11 @@ import io.delta.kernel.statistics.TableStats;
 import io.delta.kernel.transaction.ReplaceTableTransactionBuilder;
 import io.delta.kernel.transaction.UpdateTableTransactionBuilder;
 import io.delta.kernel.types.StructType;
+import io.delta.kernel.utils.FileStatus;
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.NoSuchFileException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -211,9 +216,7 @@ public class SnapshotImpl implements Snapshot {
   public long getTimestamp(Engine engine) {
     if (IN_COMMIT_TIMESTAMPS_ENABLED.fromMetadata(metadata)) {
       if (!inCommitTimestampOpt.isPresent()) {
-        final Optional<CommitInfo> commitInfoOpt =
-            CommitInfo.tryReadCommitInfoFromDeltaFile(
-                engine, getLogSegment().getDeltaFileAtEndVersion());
+        final Optional<CommitInfo> commitInfoOpt = readEndCommitInfo(engine);
         inCommitTimestampOpt =
             Optional.of(
                 CommitInfo.extractRequiredIctFromCommitInfoOpt(commitInfoOpt, version, dataPath));
@@ -221,6 +224,32 @@ public class SnapshotImpl implements Snapshot {
       return inCommitTimestampOpt.get();
     } else {
       return getLogSegment().getDeltaFileAtEndVersion().getModificationTime();
+    }
+  }
+
+  private Optional<CommitInfo> readEndCommitInfo(Engine engine) {
+    final FileStatus endpoint = getLogSegment().getDeltaFileAtEndVersion();
+    try {
+      return CommitInfo.tryReadCommitInfoFromDeltaFile(engine, endpoint);
+    } catch (KernelEngineException | UncheckedIOException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof UncheckedIOException) {
+        cause = cause.getCause();
+      }
+      if (!FileNames.isStagedDeltaFile(endpoint.getPath())
+          || !(cause instanceof FileNotFoundException || cause instanceof NoSuchFileException)) {
+        throw e;
+      }
+      // Cleanup can remove the staged endpoint after publication and checkpointing. The published
+      // file at the same version contains the same immutable commit.
+      final String publishedPath = FileNames.deltaFile(logPath, version);
+      try {
+        final FileStatus publishedFile = engine.getFileSystemClient().getFileStatus(publishedPath);
+        return CommitInfo.tryReadCommitInfoFromDeltaFile(engine, publishedFile);
+      } catch (IOException ioe) {
+        throw new UncheckedIOException(
+            "Could not get file status for published commit " + publishedPath, ioe);
+      }
     }
   }
 
