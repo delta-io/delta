@@ -420,41 +420,6 @@ case class DeltaSource(
     (startVersion, startIndex, isInitialSnapshot)
   }
 
-  /**
-   * Centralized place for validating and initializing schema log for all pending batch(es).
-   * This is called only during stream start.
-   *
-   * @param startVersion Start version of the pending batch range
-   * @param endOffset End offset for the pending batch range. end offset >= start offset
-   */
-  private def validateAndInitMetadataLogForPlannedBatchesDuringStreamStart(
-      startVersion: Long,
-      endOffset: DeltaSourceOffset): Unit = {
-    // We don't have to include the end reservoir version when the end offset is a base index, i.e.
-    // no data commit has been marked within a constructed batch, we can simply ignore end offset
-    // version. This can help us avoid overblocking a potential ending offset right at a schema
-    // change.
-    val endVersionForMetadataLogInit = if (endOffset.index == DeltaSourceOffset.BASE_INDEX) {
-      endOffset.reservoirVersion - 1
-    } else {
-      endOffset.reservoirVersion
-    }
-    // For eager initialization, we initialize the log right now.
-    if (readyToInitializeMetadataTrackingEagerly) {
-      initializeMetadataTrackingAndExitStream(startVersion, Some(endVersionForMetadataLogInit))
-    }
-
-    // Check for column mapping + streaming incompatible schema changes
-    // Note for initial snapshot, the startVersion should be the same as the latestOffset's
-    // version and therefore this check won't have any effect.
-    // This method would also handle read-compatibility checks against the pending batch(es)
-    // as well as lazy metadata log initialization.
-    checkReadIncompatibleSchemaChangeOnStreamStartOnce(
-      startVersion,
-      Some(endVersionForMetadataLogInit)
-    )
-  }
-
   override def stop(): Unit = {
     cleanUpSnapshotResources()
   }

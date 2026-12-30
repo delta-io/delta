@@ -284,6 +284,42 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
     }
   }
 
+  /**
+   * Validates the schema over the planned batch range, and initializes an empty schema log from it.
+   * Safe to call for every batch: it does nothing after the first call that succeeds.
+   *
+   * @param startVersion Start version of the pending batch range
+   * @param endOffset End offset for the pending batch range. end offset >= start offset
+   */
+  protected def validateAndInitMetadataLogForPlannedBatchesDuringStreamStart(
+      startVersion: Long,
+      endOffset: DeltaSourceOffset): Unit = {
+    // We don't have to include the end reservoir version when the end offset is a base index, i.e.
+    // no data commit has been marked within a constructed batch, we can simply ignore end offset
+    // version. This can help us avoid overblocking a potential ending offset right at a schema
+    // change.
+    val endVersionForMetadataLogInit = if (endOffset.index == DeltaSourceOffset.BASE_INDEX) {
+      endOffset.reservoirVersion - 1
+    } else {
+      endOffset.reservoirVersion
+    }
+    // For eager initialization, we initialize the log right now.
+    if (readyToInitializeMetadataTrackingEagerly) {
+      initializeMetadataTrackingAndExitStream(startVersion, Some(endVersionForMetadataLogInit))
+    }
+
+    // Check for column mapping + streaming incompatible schema changes
+    // A fresh stream that reads the initial snapshot starts at the version of
+    // `snapshotAtSourceInit`, so this check finds no change. A batch replayed after a restart can
+    // start at an older version, so the check can fail.
+    // This method would also handle read-compatibility checks against the pending batch(es)
+    // as well as lazy metadata log initialization.
+    checkReadIncompatibleSchemaChangeOnStreamStartOnce(
+      startVersion,
+      Some(endVersionForMetadataLogInit)
+    )
+  }
+
 
   // ---------------------------------------------------------------------------------------------
   // Schema checks
@@ -884,13 +920,20 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
     endOffset
   }
 
+  /**
+   * The version from the `startingVersion` or `startingTimestamp` option, else the version of the
+   * snapshot at source init, and whether the first batch reads that snapshot instead of its
+   * changes (true when no starting option is set).
+   */
+  protected def startingVersionAndIsInitialSnapshot: (Long, Boolean) = getStartingVersion match {
+    case Some(v) => (v, false)
+    case None => (snapshotAtSourceInit.version, true)
+  }
+
   private def getStartingOffset(
       limits: Option[DeltaSource.AdmissionLimits]): Option[DeltaSourceOffset] = {
 
-    val (version, isInitialSnapshot) = getStartingVersion match {
-      case Some(v) => (v, false)
-      case None => (snapshotAtSourceInit.version, true)
-    }
+    val (version, isInitialSnapshot) = startingVersionAndIsInitialSnapshot
     if (version < 0) {
       return None
     }
