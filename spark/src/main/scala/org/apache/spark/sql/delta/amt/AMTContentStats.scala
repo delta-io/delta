@@ -189,19 +189,36 @@ private[amt] object AMTContentStats extends DeltaLogging {
     collect(statCollectionPhysicalSchema, Nil, Nil).sortBy(_.fieldId)
   }
 
+  /** Whether data entries carry the partition columns' stats, which dev readers then require. */
+  private[amt] def writesPartitionStats(protocol: Protocol): Boolean =
+    AMTUtils.amtSupported(protocol, isPreviewCompatible = false)
+
   private def partitionStatsColumns(metadata: Metadata, protocol: Protocol): Seq[StatsColumn] =
-    if (AMTUtils.amtSupported(protocol, isPreviewCompatible = false)) {
-      metadata.partitionSchema.fields.toSeq.map { field =>
-        StatsColumn(
-          fieldId = DeltaColumnMapping.getColumnId(field).toLong,
-          name = field.name,
-          path = Seq(DeltaColumnMapping.getPhysicalName(field)),
-          // A partition value is exact, so isSupportedBoundType's data-column limits do not apply.
-          boundType = Some(field.dataType))
-      }
+    if (writesPartitionStats(protocol)) {
+      metadata.partitionSchema.fields.toSeq.map(partitionStatsColumn)
     } else {
       Nil
     }
+
+  private def partitionStatsColumn(field: StructField): StatsColumn =
+    StatsColumn(
+      fieldId = DeltaColumnMapping.getColumnId(field).toLong,
+      name = field.name,
+      path = Seq(DeltaColumnMapping.getPhysicalName(field)),
+      // A partition value is exact, so isSupportedBoundType's data-column limits do not apply.
+      boundType = Some(field.dataType))
+
+  /**
+   * The typed value of partition column `field` as a data entry's `content_stats` carries it: the
+   * sub-struct's `lower_bound` (see [[partitionStatsColumns]]), null when the entry has no such
+   * stats. Plain field accesses, so a filter on the value is pushed into the manifest scan.
+   */
+  private[amt] def partitionLowerBound(field: StructField): Column =
+    partitionStats(field).getField(LOWER_BOUND)
+
+  /** The `content_stats` sub-struct of partition column `field`; null when the entry lacks it. */
+  private[amt] def partitionStats(field: StructField): Column =
+    col(CONTENT_STATS_FIELD).getField(partitionStatsColumn(field).fieldName)
 
   private case class ContentStatsColumns(
       stats: StatisticsCollection,
@@ -247,8 +264,8 @@ private[amt] object AMTContentStats extends DeltaLogging {
 
   /**
    * The persisted `content_stats` struct for a table: one sub-struct per statistics-collected
-   * column and, on `adaptiveMetadata-dev` tables, per partition column, named by that column's
-   * logical name. Empty when the table has neither, in which case
+   * column and, on `adaptiveMetadata-dev` tables, per partition column, named by its
+   * [[StatsColumn.fieldName]]. Empty when the table has neither, in which case
    * `AMTSingleAction.persistedSchema` drops the whole `content_stats` field (a struct
    * with no fields is not Parquet-writable) -- the same way it drops `partition` when the table is
    * unpartitioned.

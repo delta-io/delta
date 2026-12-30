@@ -841,7 +841,10 @@ object AMTCheckpointProvider extends DeltaLogging {
       metadata: Metadata,
       protocol: Protocol): Dataset[AMTSingleAction] = {
     import org.apache.spark.sql.delta.implicits._
-    val withPartition = AMTPartitionValues.forRead(persisted, metadata.partitionSchema)
+    val withPartition = AMTPartitionValues.forRead(
+      AMTPartitionValues.fromContentStats(
+        persisted, metadata.partitionSchema, protocol, nullForNonDataRows = true),
+      metadata.partitionSchema)
     AMTContentStats.forRead(withPartition, metadata, protocol)
       .as[AMTSingleAction]
   }
