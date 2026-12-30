@@ -71,10 +71,8 @@ object LogCompaction extends DeltaLogging {
    * For catalog-managed tables, backfill through `endVersion` before reading the commits.
    * A racing writer may have advanced the supplied snapshot beyond the compaction window.
    *
-   * This is a no-op if a compaction file for the exact `[startVersion, endVersion]` range already
-   * exists (idempotent): the common case is short-circuited by an existence check that avoids
-   * redundant reconciliation, and the write itself uses `overwrite = false` so a concurrent writer
-   * that produced the same (deterministic) file cannot be clobbered.
+   * An existing compaction for the same range is skipped before replay. If writers race, they
+   * reconcile the same published commits, so either complete file can be used.
    *
    * It is also a no-op if the combined size of the window's commit files exceeds
    * `deltaLog.minorCompaction.maxWindowSizeBytes`. This limits the raw input to the driver's
@@ -141,8 +139,12 @@ object LogCompaction extends DeltaLogging {
             numActions += 1
             action.json
           }
+          // Like V2 JSON checkpoints, write directly only where partial writes are hidden.
+          // This keeps compactions out of S3DynamoDBLogStore's commit recovery, which only
+          // repairs the latest entry. A compaction sorts before the commits it covers.
+          val overwrite = !deltaLog.store.isPartialWriteVisible(compactedFilePath, hadoopConf)
           try {
-            deltaLog.store.write(compactedFilePath, jsonActions, overwrite = false, hadoopConf)
+            deltaLog.store.write(compactedFilePath, jsonActions, overwrite, hadoopConf)
             None
           } catch {
             // Another writer may have published the same range after our existence check.

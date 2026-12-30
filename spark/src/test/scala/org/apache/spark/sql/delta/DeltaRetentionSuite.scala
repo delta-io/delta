@@ -419,6 +419,11 @@ class DeltaRetentionSuite extends QueryTest
       assert(compactedRanges() === Set((1L, 3L), (5L, 6L)))
       assert(getDeltaVersions(logPath) === Set(4L, 5L, 6L))
 
+      // A stream resuming at v3 sees only the compaction, not a usable commit or checkpoint.
+      val error = intercept[DeltaFileNotFoundException] { log.getSnapshotAt(3L) }
+      checkError(error, "DELTA_LOG_FILE_NOT_FOUND", Some("42K03"),
+        Map("version" -> "3", "checkpointVersion" -> "-1", "logPath" -> log.logPath.toString))
+
       // No further commits can be deleted, but [1, 3] has now expired. The retained checkpoint
       // at v4 still needs [5, 6] for replay.
       clock.advance(pastRetention)
