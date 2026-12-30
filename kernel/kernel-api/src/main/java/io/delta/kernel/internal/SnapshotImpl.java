@@ -240,6 +240,10 @@ public class SnapshotImpl implements Snapshot {
           || !(cause instanceof FileNotFoundException || cause instanceof NoSuchFileException)) {
         throw e;
       }
+      if (cause instanceof FileNotFoundException
+          && stagedCommitExists(engine, endpoint.getPath())) {
+        throw e;
+      }
       // Cleanup can remove the staged endpoint after publication and checkpointing. The published
       // file at the same version contains the same immutable commit.
       final String publishedPath = FileNames.deltaFile(logPath, version);
@@ -250,6 +254,18 @@ public class SnapshotImpl implements Snapshot {
         throw new UncheckedIOException(
             "Could not get file status for published commit " + publishedPath, ioe);
       }
+    }
+  }
+
+  /** Some filesystems also report an open failure as {@link FileNotFoundException}. */
+  private static boolean stagedCommitExists(Engine engine, String path) {
+    try {
+      engine.getFileSystemClient().getFileStatus(path);
+      return true;
+    } catch (FileNotFoundException | NoSuchFileException e) {
+      return false;
+    } catch (IOException e) {
+      throw new UncheckedIOException("Could not get file status for staged commit " + path, e);
     }
   }
 

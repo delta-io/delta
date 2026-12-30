@@ -22,10 +22,12 @@ import scala.collection.JavaConverters._
 
 import io.delta.kernel.exceptions.KernelException
 import io.delta.kernel.internal.checkpoints.Checkpointer.DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE
-import io.delta.kernel.internal.files.ParsedCatalogCommitData
+import io.delta.kernel.internal.files.{ParsedCatalogCommitData, ParsedLogData}
+import io.delta.kernel.internal.fs.Path
 import io.delta.kernel.internal.snapshot.SnapshotManager
 import io.delta.kernel.internal.util.FileNames
 import io.delta.kernel.test.MockFileSystemClientUtils
+import io.delta.kernel.utils.FileStatus
 
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -172,6 +174,37 @@ class CatalogManagedLogSegmentSuite extends AnyFunSuite with MockFileSystemClien
     deltaVersions = 10L to 12L,
     ratifiedCommitVersions = 8L to 9L,
     expectedDeltaAndCommitVersionsOpt = Some(Nil))
+
+  test("retain a checkpoint endpoint with an equivalent catalog URI scheme") {
+    // Given: listing finds a checkpoint and its published commit under the resolved log directory.
+    val version = 10L
+    val tablePath = new Path("file:" + dataPath)
+    val tableLogPath = new Path(tablePath, "_delta_log")
+    val checkpoint = singularCheckpointFileStatuses(Seq(version), tableLogPath).head
+    val published = deltaFileStatus(version, tableLogPath)
+    val catalogFile = FileStatus.of(
+      published.getPath.replaceFirst("^file:", "FILE:"),
+      published.getSize,
+      published.getModificationTime)
+    val tail = List[ParsedLogData](ParsedCatalogCommitData.forCatalogFileStatus(
+      tableLogPath.toString,
+      version,
+      catalogFile))
+    val engine = createMockFSListFromEngine(Seq(checkpoint, published))
+
+    // When: the catalog supplies an equivalent spelling of the checkpoint's endpoint.
+    val segment = new SnapshotManager(tablePath).getLogSegmentForVersion(
+      engine,
+      Optional.of(version),
+      tail.asJava,
+      Optional.empty(),
+      DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE)
+
+    // Then: the catalog endpoint is retained and publication comes from the filesystem listing.
+    assert(segment.getDeltas.isEmpty)
+    assert(segment.getDeltaFileAtEndVersion === catalogFile)
+    assert(segment.getMaxPublishedDeltaVersion.get() === version)
+  }
 
   // _delta_log: [          10.checkpoint+json, 11.json, 12.json, 13.json]
   // catalog:    [9.uuid.json, 10.uuid.json, 11.uuid.json                ]

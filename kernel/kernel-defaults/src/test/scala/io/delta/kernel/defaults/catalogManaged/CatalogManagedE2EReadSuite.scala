@@ -16,10 +16,11 @@
 
 package io.delta.kernel.defaults.catalogManaged
 
-import java.io.IOException
+import java.io.{FileNotFoundException, IOException}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
 import java.nio.file.attribute.FileTime
+import java.util.ArrayList
 
 import scala.collection.JavaConverters._
 
@@ -32,7 +33,7 @@ import io.delta.kernel.defaults.engine.hadoopio.HadoopFileIO
 import io.delta.kernel.defaults.internal.json.JsonUtils
 import io.delta.kernel.defaults.utils.{TestRow, TestUtilsWithTableManagerAPIs, WriteUtilsWithV2Builders}
 import io.delta.kernel.engine.Engine
-import io.delta.kernel.exceptions.{KernelEngineException, KernelException, MaxCatalogVersionException, UnsupportedProtocolVersionException, UnsupportedTableFeatureException}
+import io.delta.kernel.exceptions.{KernelEngineException, KernelException, MaxCatalogVersionException, UnsupportedProtocolVersionException, UnsupportedTableFeatureException, VersionToLoadAfterLatestCommitException}
 import io.delta.kernel.expressions.Literal
 import io.delta.kernel.internal.{DeltaHistoryManager, SnapshotImpl}
 import io.delta.kernel.internal.DeltaLogActionUtils.DeltaAction
@@ -644,18 +645,23 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
       val snapshot = history.snapshot(bound = Some(2), tail = List(staged))
       val stagedPath = staged.getFileStatus.getPath
 
-      // An arbitrary IO failure must propagate even when the canonical copy is available.
-      val failure = new IOException("injected staged read failure")
-      val failingFileIO = new HadoopFileIO(new Configuration()) {
-        override def newInputFile(path: String, size: Long): InputFile = {
-          if (path == stagedPath) throw failure
-          super.newInputFile(path, size)
+      // A staged file can still have readable metadata when its open fails.
+      for (
+        failure <- Seq(
+          new IOException("injected staged read failure"),
+          new FileNotFoundException("injected staged open failure"))
+      ) {
+        val failingFileIO = new HadoopFileIO(new Configuration()) {
+          override def newInputFile(path: String, size: Long): InputFile = {
+            if (path == stagedPath) throw failure
+            super.newInputFile(path, size)
+          }
         }
+        val error = intercept[KernelEngineException] {
+          snapshot.getTimestamp(new MetricsEngine(failingFileIO))
+        }
+        assert(error.getCause eq failure)
       }
-      val error = intercept[KernelEngineException] {
-        snapshot.getTimestamp(new MetricsEngine(failingFileIO))
-      }
-      assert(error.getCause eq failure)
 
       // A present but malformed staged file remains authoritative; do not mask data errors.
       val stagedFile = Paths.get(new Path(stagedPath).toUri)
@@ -664,6 +670,48 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
       intercept[RuntimeException](snapshot.getTimestamp(defaultEngine))
       history.overwriteCommit(stagedFile, contents)
       assert(snapshot.getTimestamp(defaultEngine) === expected)
+    }
+  }
+
+  test("lazy version reads use the catalog tail validated by build") {
+    withTransitionHistory(Seq(true, true, false)) { history =>
+      val staged = history.stageCommit(2)
+      history.publish(staged)
+      val published = history.snapshot(Some(2))
+      val tail = new ArrayList[ParsedLogData]()
+      // Given: an explicit snapshot with injected metadata, whose replay starts on first use.
+      val snapshot = TableManager.loadSnapshot(history.tablePath)
+        .atVersion(2)
+        .withProtocolAndMetadata(published.getProtocol, published.getMetadata)
+        .withLogData(tail)
+        .build(defaultEngine).asInstanceOf[SnapshotImpl]
+
+      // When: the caller adds a staged entry to the original list after build.
+      tail.add(staged)
+
+      // Then: replay still uses the published path selected by the validated empty tail.
+      assert(
+        FileNames.isPublishedDeltaFile(snapshot.getLogSegment.getDeltaFileAtEndVersion.getPath))
+      history.checkSnapshot(snapshot, 2)
+    }
+  }
+
+  test("a later timestamp setter cannot redirect a lazy version read to a staged snapshot") {
+    withTransitionHistory(Seq(true, true, false)) { history =>
+      val staged = history.stageCommit(2)
+      val latest = history.snapshot(bound = Some(2), tail = List(staged))
+      val builder = TableManager.loadSnapshot(history.tablePath)
+        .atVersion(2)
+        .withProtocolAndMetadata(latest.getProtocol, latest.getMetadata)
+      val versionSnapshot = builder.build(defaultEngine)
+
+      // When: the builder is reconfigured after the explicit snapshot was created.
+      builder.atTimestamp(latest.getTimestamp(defaultEngine), latest)
+
+      // Then: the explicit snapshot still uses a fresh version load.
+      intercept[VersionToLoadAfterLatestCommitException] {
+        versionSnapshot.getTimestamp(defaultEngine)
+      }
     }
   }
 

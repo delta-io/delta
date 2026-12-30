@@ -623,10 +623,13 @@ public class LogSegment {
    */
   @VisibleForTesting
   static void assertLogFilesBelongToTable(Path logPath, List<FileStatus> allFiles) {
-    final String logPathPrefix = logPath + Path.SEPARATOR;
     for (FileStatus fileStatus : allFiles) {
-      String filePath = new Path(fileStatus.getPath()).toString();
-      if (!filePath.startsWith(logPathPrefix)) {
+      final Path filePath = new Path(fileStatus.getPath());
+      Path parent = filePath.getParent();
+      while (parent != null && !logPath.equals(parent)) {
+        parent = parent.getParent();
+      }
+      if (parent == null) {
         throw new RuntimeException(
             String.format(
                 "File (%s) doesn't belong in the transaction log at %s.", filePath, logPath));

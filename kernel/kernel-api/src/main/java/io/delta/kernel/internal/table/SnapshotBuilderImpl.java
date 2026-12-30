@@ -34,6 +34,7 @@ import io.delta.kernel.internal.lang.ListUtils;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
 import io.delta.kernel.internal.util.FileNames;
 import io.delta.kernel.internal.util.Tuple2;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -59,6 +60,20 @@ public class SnapshotBuilderImpl implements SnapshotBuilder {
 
     public Context(String unresolvedPath) {
       this.unresolvedPath = requireNonNull(unresolvedPath, "unresolvedPath is null");
+    }
+
+    private Context(Context source) {
+      this.unresolvedPath = source.unresolvedPath;
+      this.versionOpt = source.versionOpt;
+      this.timestampQueryContextOpt = source.timestampQueryContextOpt;
+      this.committerOpt = source.committerOpt;
+      this.logDatas =
+          source.logDatas.isEmpty()
+              ? Collections.emptyList()
+              : Collections.unmodifiableList(new ArrayList<>(source.logDatas));
+      this.protocolAndMetadataOpt = source.protocolAndMetadataOpt;
+      this.maxCatalogVersion = source.maxCatalogVersion;
+      this.checkpointSearchBatchSize = source.checkpointSearchBatchSize;
     }
   }
 
@@ -126,30 +141,32 @@ public class SnapshotBuilderImpl implements SnapshotBuilder {
 
   @Override
   public SnapshotImpl build(Engine engine) {
-    validateInputOnBuild(engine);
-    return new SnapshotFactory(engine, ctx).create(engine);
+    // Deferred replay must use the same inputs that build validates.
+    final Context request = new Context(ctx);
+    validateInputOnBuild(engine, request);
+    return new SnapshotFactory(engine, request).create(engine);
   }
 
   ////////////////////////////
   // Private Helper Methods //
   ////////////////////////////
 
-  private void validateInputOnBuild(Engine engine) {
-    validateVersionAndTimestampMutuallyExclusive();
-    validateProtocolAndMetadataOnlyIfVersionProvided();
-    validateProtocolRead();
+  private static void validateInputOnBuild(Engine engine, Context ctx) {
+    validateVersionAndTimestampMutuallyExclusive(ctx);
+    validateProtocolAndMetadataOnlyIfVersionProvided(ctx);
+    validateProtocolRead(ctx);
     // TODO: delta-io/delta#4765 support other types
     LogDataUtils.validateLogDataContainsOnlyRatifiedCatalogCommits(ctx.logDatas);
     LogDataUtils.validateLogDataIsSortedContiguous(ctx.logDatas);
-    validateRequiredMaxCatalogVersion();
-    validateMaxCatalogVersionCompatibleWithTimeTravelParams();
-    validateLogTailEndsWithMaxCatalogVersionOrVersionToLoad();
+    validateRequiredMaxCatalogVersion(ctx);
+    validateMaxCatalogVersionCompatibleWithTimeTravelParams(ctx);
+    validateLogTailEndsWithMaxCatalogVersionOrVersionToLoad(ctx);
     // Reject invalid catalog inputs before reading the latest snapshot's timestamp, which can
     // open a staged commit.
-    validateTimestampNotGreaterThanLatestSnapshot(engine);
+    validateTimestampNotGreaterThanLatestSnapshot(engine, ctx);
   }
 
-  private void validateRequiredMaxCatalogVersion() {
+  private static void validateRequiredMaxCatalogVersion(Context ctx) {
     if (ctx.maxCatalogVersion.isPresent()) {
       return;
     }
@@ -171,7 +188,7 @@ public class SnapshotBuilderImpl implements SnapshotBuilder {
    * Recall the semantics of time-travel by timestamp: "If the provided timestamp is after (strictly
    * greater than) the timestamp of the latest version of the table, snapshot resolution will fail."
    */
-  private void validateTimestampNotGreaterThanLatestSnapshot(Engine engine) {
+  private static void validateTimestampNotGreaterThanLatestSnapshot(Engine engine, Context ctx) {
     ctx.timestampQueryContextOpt.ifPresent(
         x -> {
           final long latestSnapshotVersion = x._1.getVersion();
@@ -188,19 +205,19 @@ public class SnapshotBuilderImpl implements SnapshotBuilder {
         });
   }
 
-  private void validateVersionAndTimestampMutuallyExclusive() {
+  private static void validateVersionAndTimestampMutuallyExclusive(Context ctx) {
     checkArgument(
         !ctx.timestampQueryContextOpt.isPresent() || !ctx.versionOpt.isPresent(),
         "timestamp and version cannot be provided together");
   }
 
-  private void validateProtocolAndMetadataOnlyIfVersionProvided() {
+  private static void validateProtocolAndMetadataOnlyIfVersionProvided(Context ctx) {
     checkArgument(
         ctx.versionOpt.isPresent() || !ctx.protocolAndMetadataOpt.isPresent(),
         "protocol and metadata can only be provided if a version is provided");
   }
 
-  private void validateProtocolRead() {
+  private static void validateProtocolRead(Context ctx) {
     ctx.protocolAndMetadataOpt.ifPresent(
         x -> TableFeatures.validateKernelCanReadTheTable(x._1, ctx.unresolvedPath));
   }
@@ -209,7 +226,7 @@ public class SnapshotBuilderImpl implements SnapshotBuilder {
    * A supplied catalog bound caps version time travel and must match the latest snapshot provided
    * for timestamp time travel.
    */
-  private void validateMaxCatalogVersionCompatibleWithTimeTravelParams() {
+  private static void validateMaxCatalogVersionCompatibleWithTimeTravelParams(Context ctx) {
     ctx.maxCatalogVersion.ifPresent(
         maxVersion -> {
           ctx.versionOpt.ifPresent(
@@ -235,7 +252,7 @@ public class SnapshotBuilderImpl implements SnapshotBuilder {
    * that the catalog has queried and provided sufficient catalog commits to correctly read the
    * table.
    */
-  private void validateLogTailEndsWithMaxCatalogVersionOrVersionToLoad() {
+  private static void validateLogTailEndsWithMaxCatalogVersionOrVersionToLoad(Context ctx) {
     ctx.maxCatalogVersion.ifPresent(
         maxVersion -> {
           if (!ctx.logDatas.isEmpty()) {
