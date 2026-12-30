@@ -22,7 +22,7 @@ import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.commands.{DeltaOptimizeContext, OptimizeExecutor}
 import org.apache.spark.sql.delta.commands.optimize._
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
-import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.metering.{DeltaLogging, DeltaLoggingProvider}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.AutoCompactPartitionStats
 
@@ -144,7 +144,8 @@ trait AutoCompactBase extends PostCommitHook with DeltaLogging {
             txn.catalogTable,
             autoCompactRequest.targetPartitionsPredicate,
             opType,
-            maxDeletedRowsRatio
+            maxDeletedRowsRatio,
+            Some(txn.loggingProvider)
           )
         val partitionsStats = AutoCompactPartitionStats.instance(spark)
         // Mark partitions as compacted before releasing them.
@@ -160,7 +161,7 @@ trait AutoCompactBase extends PostCommitHook with DeltaLogging {
         case e: Throwable =>
           logError(log"Auto Compaction failed with: ${MDC(DeltaLogKeys.ERROR, e.getMessage)}")
           recordDeltaEvent(
-            txn.deltaLog,
+            txn.loggingProvider,
             opType = "delta.autoCompaction.error",
             data = getErrorData(e))
           throw e
@@ -182,6 +183,7 @@ trait AutoCompactBase extends PostCommitHook with DeltaLogging {
    * Launch Auto Compaction jobs if there is sufficient capacity.
    * @param spark The spark session of the parent transaction that triggers this Auto Compaction.
    * @param deltaLog The delta log of the parent transaction.
+   * @param loggingProvider Tags the usage logs; defaults to `deltaLog` when there is one.
    * @return the optimize metrics of this compaction job.
    */
   private[delta] def compact(
@@ -190,13 +192,14 @@ trait AutoCompactBase extends PostCommitHook with DeltaLogging {
       catalogTable: Option[CatalogTable],
       partitionPredicates: Seq[Expression] = Nil,
       opType: String = OP_TYPE,
-      maxDeletedRowsRatio: Option[Double] = None)
-  : Seq[OptimizeMetrics] = recordDeltaOperation(deltaLog, opType) {
+      maxDeletedRowsRatio: Option[Double] = None,
+      loggingProvider: Option[DeltaLoggingProvider] = None)
+  : Seq[OptimizeMetrics] = recordCompactionOperation(loggingProvider, deltaLog, opType) {
     val maxFileSize = spark.conf.get(DeltaSQLConf.DELTA_AUTO_COMPACT_MAX_FILE_SIZE)
     val minFileSizeOpt = Some(spark.conf.get(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_FILE_SIZE)
       .getOrElse(maxFileSize / 2))
     val maxFileSizeOpt = Some(maxFileSize)
-    recordDeltaOperation(deltaLog, s"$opType.execute") {
+    recordCompactionOperation(loggingProvider, deltaLog, s"$opType.execute") {
       val optimizeContext = DeltaOptimizeContext(
         reorg = None,
         minFileSizeOpt,
@@ -214,10 +217,31 @@ trait AutoCompactBase extends PostCommitHook with DeltaLogging {
       )
       .optimize()
       val metrics = rows.map(_.getAs[OptimizeMetrics](1))
-      recordDeltaEvent(deltaLog, s"$opType.execute.metrics", data = metrics.head)
+      recordCompactionEvent(
+        loggingProvider, deltaLog, s"$opType.execute.metrics", data = metrics.head)
       metrics
     }
   }
+
+  /**
+   * Records `opType` around `thunk` with `loggingProvider`, else `deltaLog`. Runs `thunk` without
+   * a usage log when neither exists, such as on a Kernel-backed transaction with no DeltaLog.
+   */
+  private[delta] def recordCompactionOperation[A](
+      loggingProvider: Option[DeltaLoggingProvider],
+      deltaLog: DeltaLog,
+      opType: String)(thunk: => A): A =
+    loggingProvider.orElse(Option(deltaLog))
+      .fold(thunk)(provider => recordDeltaOperation(provider, opType)(thunk))
+
+  /** Records `opType` with `loggingProvider`, else `deltaLog`; logs nothing when neither exists. */
+  private[delta] def recordCompactionEvent(
+      loggingProvider: Option[DeltaLoggingProvider],
+      deltaLog: DeltaLog,
+      opType: String,
+      data: AnyRef): Unit =
+    loggingProvider.orElse(Option(deltaLog))
+      .foreach(provider => recordDeltaEvent(provider, opType, data = data))
 
 }
 

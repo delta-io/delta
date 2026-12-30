@@ -25,6 +25,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 import scala.collection.mutable.HashMap
 
+import com.databricks.spark.util.TagDefinition
 import org.apache.spark.sql.delta.{CurrentTransactionInfo, DeltaLog, LogSegment, OptimisticTransaction, RowId, Snapshot, VersionChecksum}
 import org.apache.spark.sql.delta.WinningCommitSummary
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, Protocol}
@@ -109,6 +110,8 @@ private[v2] class DeltaV2OptimisticTransaction(
   /** A Kernel-backed transaction has no V1 DeltaLog to source a clock from; use a system clock. */
   override def clock: Clock = new SystemClock
 
+  // This transaction has no DeltaLog from which to derive usage-log tags, so emit none.
+  override def getCommonTags: Map[TagDefinition, String] = Map.empty
 
   /** No log store implemented, emit empty. */
   override protected def commitLogStoreClassName: String = ""

@@ -30,6 +30,7 @@ import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, 
 import org.apache.spark.sql.delta.hooks.PostCommitHook
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.metering.DeltaLoggingProvider
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.{FileSizeHistogram, FileSizeHistogramUtils}
 import org.apache.spark.sql.util.ScalaExtensions._
@@ -226,11 +227,11 @@ trait TransactionHelper extends DeltaLogging {
         logWarning(log"Error when executing post-commit hook " +
           log"${MDC(DeltaLogKeys.HOOK_NAME, hook.name)} " +
           log"for commit ${MDC(DeltaLogKeys.VERSION, version)}", e)
-        recordDeltaEvent(deltaLog, "delta.commit.hook.failure", data = Map(
-          "hook" -> hook.name,
-          "version" -> version,
-          "exception" -> e.toString
-        ))
+        recordDeltaEvent(committedTransaction.loggingProvider, "delta.commit.hook.failure",
+          data = Map(
+            "hook" -> hook.name,
+            "version" -> version,
+            "exception" -> e.toString))
         hook.handleError(spark, e, version)
     }
   }
@@ -447,8 +448,16 @@ trait TransactionHelper extends DeltaLogging {
           numDeletionVectorsBytesAdded),
         numDeletionVectorsBytesRemoved = Option.when(dvAwareFileMetricsEnabled)(
           numDeletionVectorsBytesRemoved))
-      recordDeltaEvent(deltaLog, DeltaLogging.DELTA_COMMIT_STATS_OPTYPE, data = stats)
+      recordDeltaEvent(postCommitLoggingProvider(postCommitSnapshot),
+        DeltaLogging.DELTA_COMMIT_STATS_OPTYPE, data = stats)
     }
+
+    /**
+     * Tags commit stats with the post-commit snapshot. The logger reads the tags inside its own
+     * error handling.
+     */
+    private def postCommitLoggingProvider(postCommitSnapshot: Snapshot): DeltaLoggingProvider =
+      postCommitSnapshot
 
     /**
      * Returns the partitions that were added in this transaction.

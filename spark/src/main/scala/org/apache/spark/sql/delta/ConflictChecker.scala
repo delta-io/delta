@@ -27,7 +27,7 @@ import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
-import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.metering.{DeltaLogging, DeltaLoggingProvider}
 import org.apache.spark.sql.delta.sources.DeltaSourceUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.DeltaSparkPlanUtils.CheckDeterministicOptions
@@ -1611,7 +1611,7 @@ private[delta] object ConflictChecker extends DeltaLogging {
   def trackDataChange(
       spark: SparkSession,
       actions: Iterator[Action],
-      deltaLog: DeltaLog,
+      loggingProvider: DeltaLoggingProvider,
       op: DeltaOperations.Operation,
       callerContext: String): Iterator[Action] = {
     val consistentMode = DeltaSQLConf.DataChangeValidationMode.consistentDataChangeMode(
@@ -1664,7 +1664,7 @@ private[delta] object ConflictChecker extends DeltaLogging {
             "dataChange value, but this commit mixes dataChange = true and " +
             "dataChange = false actions."
           recordDeltaEvent(
-            deltaLog,
+            loggingProvider,
             "delta.commit.inconsistentDataChange",
             data = Map(
               "callerContext" -> callerContext,
@@ -1680,7 +1680,7 @@ private[delta] object ConflictChecker extends DeltaLogging {
           commitInfoMismatchReported = true
           val declared = declaredDataChange.get
           recordDeltaEvent(
-            deltaLog,
+            loggingProvider,
             "delta.commit.commitInfoDataChangeMismatch",
             data = Map(
               "callerContext" -> callerContext,
@@ -1700,7 +1700,7 @@ private[delta] object ConflictChecker extends DeltaLogging {
             val error = DeltaErrors.unexpectedCommittedDataChange(
               op.name, f.getClass.getSimpleName, f.dataChange, expected)
             recordDeltaEvent(
-              deltaLog,
+              loggingProvider,
               "delta.commit.unexpectedDataChange",
               data = Map(
                 "callerContext" -> callerContext,

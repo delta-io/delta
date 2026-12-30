@@ -21,7 +21,7 @@ import scala.collection.mutable
 // scalastyle:off import.ordering.noEmptyLine
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.CommittedTransaction
-import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.metering.{DeltaLogging, DeltaLoggingProvider}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.sources.DeltaSQLConf._
 import org.apache.spark.sql.delta.stats.AutoCompactPartitionStats
@@ -114,12 +114,13 @@ object AutoCompactUtils extends DeltaLogging {
       spark: SparkSession,
       deltaLog: DeltaLog,
       postCommitSnapshot: Snapshot,
+      loggingProvider: DeltaLoggingProvider,
       partitionsAddedToOpt: Option[PartitionKeySet],
       opType: String,
       maxDeletedRowsRatio: Option[Double]): (Boolean, PartitionKeySet) = {
     import AutoCompactPartitionReserve._
     if (partitionsAddedToOpt.isEmpty) {
-      recordDeltaEvent(deltaLog, opType, data = Map(STATUS_NAME -> "skipEmptyIngestion"))
+      recordDeltaEvent(loggingProvider, opType, data = Map(STATUS_NAME -> "skipEmptyIngestion"))
       // If partitionsAddedToOpt is empty, then just skip compact since it means there is no file
       // added in parent transaction and we do not want to hook AC on empty commits.
       return (false, Set.empty[PartitionKey])
@@ -143,7 +144,7 @@ object AutoCompactUtils extends DeltaLogging {
 
     // Early abort if all partitions are reserved.
     if (freePartitions.isEmpty) {
-      recordDeltaEvent(deltaLog, opType,
+      recordDeltaEvent(loggingProvider, opType,
         data = Map(STATUS_NAME -> "skipAllPartitionsAlreadyReserved"))
       return (false, Set.empty[PartitionKey])
     }
@@ -162,7 +163,7 @@ object AutoCompactUtils extends DeltaLogging {
       // Note: this outcome of [choosePartitionsBasedOnMinNumSmallFiles]
       // is also only possible if partitions reservation is turned off,
       // so we do not need to reserve partitions.
-      recordDeltaEvent(deltaLog, opType, data = Map(STATUS_NAME -> "runOnAllPartitions"))
+      recordDeltaEvent(loggingProvider, opType, data = Map(STATUS_NAME -> "runOnAllPartitions"))
       return (shouldCompactBasedOnNumFiles, chosenPartitionsBasedOnNumFiles)
     }
 
@@ -188,7 +189,7 @@ object AutoCompactUtils extends DeltaLogging {
     }
     // Abort if all chosen partitions were reserved by a concurrent thread.
     if (numChosenPartitions > 0 && finalPartitions.isEmpty) {
-      recordDeltaEvent(deltaLog, opType,
+      recordDeltaEvent(loggingProvider, opType,
         data = Map(STATUS_NAME -> "skipAllPartitionsAlreadyReserved"))
       return (false, Set.empty[PartitionKey])
     }
@@ -208,7 +209,7 @@ object AutoCompactUtils extends DeltaLogging {
     if (finalPartitions.nonEmpty) {
       logData += ("partitions" -> finalPartitions.size.toString)
     }
-    recordDeltaEvent(deltaLog, opType, data = logData)
+    recordDeltaEvent(loggingProvider, opType, data = logData)
 
     (shouldCompactBasedOnNumFiles || shouldCompactBasedOnDVs, finalPartitions)
   }
@@ -319,6 +320,7 @@ object AutoCompactUtils extends DeltaLogging {
       spark,
       txn.deltaLog,
       txn.postCommitSnapshot,
+      txn.loggingProvider,
       partitionsAddedToOpt,
       opType,
       maxDeletedRowsRatio)

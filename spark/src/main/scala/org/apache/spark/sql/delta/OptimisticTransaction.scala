@@ -1115,7 +1115,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       } catch {
         case e: AnalysisException =>
           recordDeltaEvent(
-            deltaLog,
+            this,
             "delta.schema.invalidPartitionColumn",
             data = Map(
               "checkEnabled" -> partitionColCheckIsFatal,
@@ -1129,10 +1129,10 @@ trait OptimisticTransactionImpl extends TransactionHelper
     }
 
     if (GeneratedColumn.hasGeneratedColumns(metadata.schema)) {
-      recordDeltaOperation(deltaLog, "delta.generatedColumns.check") {
+      recordDeltaOperation(this, "delta.generatedColumns.check") {
         GeneratedColumn.validateGeneratedColumns(spark, metadata.schema)
       }
-      recordDeltaEvent(deltaLog, "delta.generatedColumns.definition")
+      recordDeltaEvent(this, "delta.generatedColumns.definition")
     }
 
     if (checkUnsupportedDataType) {
@@ -1485,7 +1485,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       case NonFatal(e) =>
         val opTypeSuffix = PartitionUtils.classifyPartitionValueParsingError(e)
         recordDeltaEvent(
-          deltaLog,
+          this,
           opType = "delta.dynamicPartitionOverwrite.partitionValueParsingError" + opTypeSuffix,
           data = getErrorData(e) ++ Map(
             "readSnapshotMetadata" -> snapshot.metadata,
@@ -1593,7 +1593,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
   }
 
   def reportAutoCompactStatsError(e: Throwable): Unit = {
-    recordDeltaEvent(deltaLog, "delta.collectStats", data = Map("message" -> e.getMessage))
+    recordDeltaEvent(this, "delta.collectStats", data = Map("message" -> e.getMessage))
     logError(e.getMessage)
   }
 
@@ -1706,7 +1706,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
   protected def validateAddFileNotEmpty(addFile: AddFile): Unit = {
     if (addFile.size == 0) {
       emptyFileCheckEventLogger.recordThrottledDeltaEvent(
-        deltaLog,
+        this,
         "delta.sanityCheck.emptyParquetFile",
         data = Map(
           "addFile" -> addFile.json,
@@ -1733,7 +1733,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       addFile.partitionValues.get(col) match {
         case None | Some(null) =>
           nullPartitionCheckEventLogger.recordThrottledDeltaEvent(
-            deltaLog,
+            this,
             "delta.constraints.nullPartitionViolation",
             data = Map(
               "addFile" -> addFile.json,
@@ -1896,7 +1896,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
 
         if (illegalColChange) {
           recordDeltaEvent(
-            provider = deltaLog,
+            provider = this,
             opType = "delta.metadataCheck.illegalPartitionColumnChange",
             data = Map(
               "operation" -> op.name,
@@ -2045,7 +2045,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       .orElse(oldFormatPattern.findFirstMatchIn(e.getMessage).map(_.group(1)))
       .getOrElse("Unknown Operation")
     recordDeltaEvent(
-      deltaLog,
+      this,
       opType = "delta.commit.conflict." + e.conflictType,
       data = Map("winningTxnOperation" -> winningTxnOperation))
   }
@@ -2055,7 +2055,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       actions: Seq[Action],
       op: DeltaOperations.Operation,
       canSkipEmptyCommits: Boolean,
-      tags: Map[String, String]): Option[Long] = recordDeltaOperation(deltaLog, "delta.commit") {
+      tags: Map[String, String]): Option[Long] = recordDeltaOperation(this, "delta.commit") {
     commitStartNano = System.nanoTime()
 
     val version = try {
@@ -2190,7 +2190,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
         throw e
       case NonFatal(e) =>
         recordDeltaEvent(
-          deltaLog, "delta.commit.failure", data = Map("exception" -> Utils.exceptionString(e)))
+          this, "delta.commit.failure", data = Map("exception" -> Utils.exceptionString(e)))
         executionObserver.transactionAborted()
         throw e
     }
@@ -2261,7 +2261,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       dataChange: Boolean,
       samePathPairMetrics: SamePathFileActionMetrics.SamePathPairMetrics =
         SamePathFileActionMetrics.empty
-  ): (Long, Snapshot) = recordDeltaOperation(deltaLog, "delta.commit.large") {
+  ): (Long, Snapshot) = recordDeltaOperation(this, "delta.commit.large") {
     assert(committed.isEmpty, "Transaction already committed.")
     commitStartNano = System.nanoTime()
     val attemptVersion = getFirstAttemptVersion
@@ -2298,7 +2298,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
           coordinatedCommitsExceptionOpt.map(_.getConflict).getOrElse(""),
         "fromCoordinatedCommitsRetryable" ->
           coordinatedCommitsExceptionOpt.map(_.getRetryable).getOrElse(""))
-      recordDeltaEvent(deltaLog, "delta.commitLarge.failure", data = data)
+      recordDeltaEvent(this, "delta.commitLarge.failure", data = data)
     }
 
     try {
@@ -2389,7 +2389,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       val commitStatsComputer = new CommitStatsComputer(samePathPairMetrics)
       allActions = commitStatsComputer.addToCommitStats(allActions)
       allActions = ConflictChecker.trackDataChange(
-        spark, allActions, deltaLog, op, callerContext = "commitLarge")
+        spark, allActions, this, op, callerContext = "commitLarge")
       executionObserver.beginDoCommit()
       if (readVersion < 0) {
         deltaLog.createLogDirectoriesIfNotExists()
@@ -2637,7 +2637,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
     val metadataChanges =
       newMetadata.toSeq ++ metadatasAndProtocols.collect { case m: Metadata => m }
     if (metadataChanges.length > 1) {
-      recordDeltaEvent(deltaLog, "delta.metadataCheck.multipleMetadataActions", data = Map(
+      recordDeltaEvent(this, "delta.metadataCheck.multipleMetadataActions", data = Map(
         "metadataChanges" -> metadataChanges
       ))
       assert(
@@ -2658,7 +2658,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
     // it is likely that it is due to a mix of explicit and implicit changes.
     val protocolChanges = newProtocol.toSeq ++ protocolActions
     if (protocolChanges.length > 1) {
-      recordDeltaEvent(deltaLog, "delta.protocolCheck.multipleProtocolActions", data = Map(
+      recordDeltaEvent(this, "delta.protocolCheck.multipleProtocolActions", data = Map(
         "protocolChanges" -> protocolChanges
       ))
       assert(protocolChanges.length <= 1, "Cannot change the protocol more than once in a " +
@@ -2731,7 +2731,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       // If this is the first commit and no metadata is specified, throw an exception
       if (!finalActions.exists(_.isInstanceOf[Metadata])) {
         recordDeltaEvent(
-          deltaLog,
+          this,
           opType = "delta.metadataCheck.noMetadataInInitialCommit",
           data =
             Map("stacktrace" -> Thread.currentThread.getStackTrace.toSeq.take(20).mkString("\n\t"))
@@ -2762,7 +2762,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
 
       case a: AddFile if partitionColumns != a.partitionValues.keySet =>
         // If the partitioning in metadata does not match the partitioning in the AddFile
-        recordDeltaEvent(deltaLog, "delta.metadataCheck.partitionMismatch", data = Map(
+        recordDeltaEvent(this, "delta.metadataCheck.partitionMismatch", data = Map(
           "tablePartitionColumns" -> metadata.partitionColumns,
           "filePartitionValues" -> a.partitionValues
         ))
@@ -2875,7 +2875,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
             check = false,
             name = AMTUsageLogs.ALERT_COMMIT_MISSING_DATA_CHANGE,
             msg = s"Manifest commit $attemptVersion has no dataChange in its CommitInfo.",
-            deltaLog = deltaLog)
+            deltaLog = this)
           return
       }
     // A metadata-only re-add (a dataChange=false commit without removes, e.g. a stats backfill)
@@ -2909,7 +2909,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
           s"disagree with the committed ones. Only in the tree (${onlyInTree.size}): " +
           s"${onlyInTree.take(maxFilesToReport)}. Only in the commit (${onlyInCommit.size}): " +
           s"${onlyInCommit.take(maxFilesToReport)}.",
-        deltaLog = deltaLog,
+        deltaLog = this,
         data = Map(
           "manifestCommitVersion" -> attemptVersion,
           "numOnlyInTree" -> onlyInTree.size,
@@ -2945,7 +2945,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
         "toProtocol" -> toProtocol.fieldsForLogging,
         "operationName" -> operationNameOpt.orNull)
     }
-    recordDeltaEvent(deltaLog, opType, data = payload)
+    recordDeltaEvent(this, opType, data = payload)
   }
 
   private[delta] def isCommitLockEnabled: Boolean = {
@@ -2977,7 +2977,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       currentTransactionInfo: CurrentTransactionInfo,
       isolationLevel: IsolationLevel)
     : (Long, Snapshot, CurrentTransactionInfo) = recordDeltaOperation(
-      deltaLog, "delta.commit.allAttempts") {
+      this, "delta.commit.allAttempts") {
     lockCommitIfEnabled {
       var commitVersion = attemptVersion
       // The [[CurrentTransactionInfo]] with everything except the prepareCommit (Uniform/AMT)
@@ -3018,7 +3018,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
               prepareCommitResult.prepMetrics,
               attemptNumber,
               isolationLevel)
-          } else recordDeltaOperation(deltaLog, "delta.commit.retry") {
+          } else recordDeltaOperation(this, "delta.commit.retry") {
             val rebaseResult = rebaseCurrentTransactionInfo(
               commitVersion,
               updatedUnpreparedCurrentTransactionInfo,
@@ -3164,7 +3164,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       name = "idempotentCommitPreparedActionsMismatch",
       msg = msg,
       throwable = new IllegalStateException(msg),
-      deltaLog = deltaLog)
+      deltaLog = this)
   }
 
   /**
@@ -3185,7 +3185,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
     ConflictChecker.trackDataChange(
       spark,
       currentTransactionInfo.finalActionsToCommit.iterator,
-      deltaLog,
+      this,
       currentTransactionInfo.op,
       callerContext = "doCommit").foreach(_ => ())
     // DefaultRowCommitVersion is assigned while building CurrentTransactionInfo and updated by
@@ -3397,7 +3397,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
         s"${dataPath} was ${snapshot.metadata.id} when the txn was created and " +
         s"is now changed to ${metadata.id}."
       logWarning(msg)
-      recordDeltaEvent(deltaLog, "delta.metadataCheck.commit", data = Map(
+      recordDeltaEvent(this, "delta.metadataCheck.commit", data = Map(
         "readSnapshotVersion" -> snapshot.version,
         "readSnapshotMetadata" -> snapshot.metadata,
         "txnMetadata" -> metadata,
@@ -3714,7 +3714,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       commitIsolationLevel: IsolationLevel,
       amtWriterManager: AMTWriterManager)
     : (Long, CurrentTransactionInfo, Seq[WinningCommitMetrics]) = recordDeltaOperation(
-        deltaLog,
+        this,
         "delta.commit.retry.conflictCheck",
         tags = Map(TAG_LOG_STORE_CLASS -> commitLogStoreClassNameForTag)) {
 
@@ -3865,7 +3865,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
       spark.conf.get(DeltaSQLConf.DELTA_COMMIT_IDEMPOTENCY_CHECK_ENABLED) &&
       winningCommitSummary.commitInfo.flatMap(_.txnId).contains(txnId)) {
       recordDeltaEvent(
-        deltaLog,
+        this,
         "delta.commit.idempotentSelfCommitDetected",
         data = Map(
           "txnId" -> txnId,
