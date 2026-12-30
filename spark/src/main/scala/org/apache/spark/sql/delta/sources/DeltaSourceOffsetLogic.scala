@@ -320,6 +320,18 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
     )
   }
 
+  /**
+   * Restores the schema tracking state at `committedSchemaVersion`, the schema version the stream
+   * continues from, and checks for read-incompatible schema changes at that version.
+   */
+  protected def restoreSchemaTrackingAtCommittedVersion(committedSchemaVersion: Long): Unit = {
+    if (readyToInitializeMetadataTrackingEagerly) {
+      initializeMetadataTrackingAndExitStream(committedSchemaVersion)
+    }
+    checkReadIncompatibleSchemaChangeOnStreamStartOnce(
+      committedSchemaVersion, batchEndVersionOpt = None)
+  }
+
 
   // ---------------------------------------------------------------------------------------------
   // Schema checks
@@ -853,9 +865,9 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
    * Return the next offset when previous offset exists.
    *
    * On a restart, each source does its own setup before it calls this: it initializes the metadata
-   * tracking log and checks the read schema when needed (V1 in the recovery `getBatch`, V2 in
-   * `initMetadataTrackingAndCheckSchemaOnRestart`). The schema check in this method covers only the
-   * version of `previousOffset`, so it does not replace that setup.
+   * tracking log and checks the read schema when needed (V1 in the recovery `getBatch`, V2 with
+   * `restoreSchemaTrackingAtCommittedVersion` before its first next offset). The schema check in
+   * this method covers only the version of `previousOffset`, so it does not replace that setup.
    */
   protected def getNextOffsetFromPreviousOffset(
       previousOffset: DeltaSourceOffset,
