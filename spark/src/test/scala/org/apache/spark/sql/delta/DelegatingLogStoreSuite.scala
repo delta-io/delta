@@ -50,19 +50,27 @@ class DelegatingLogStoreSuite
    * @param scheme The scheme to be used for testing.
    * @param sparkConf The spark configuration to use.
    * @param expClassName Expected LogStore class name resolved by DelegatingLogStore.
+   * @param expAdaptor True if DelegatingLogStore is expected to resolve to LogStore adaptor, for
+   *                   which the actual implementation inside will be checked. This happens when
+   *                   LogStore is set to subclass of the new [[io.delta.storage.LogStore]] API.
    */
   private def testDelegatingLogStore(
       scheme: String,
       sparkConf: SparkConf,
-      expClassName: String): Unit = {
+      expClassName: String,
+      expAdaptor: Boolean): Unit = {
     withSparkSession(SparkSession.builder.config(sparkConf).getOrCreate()) { spark =>
       val sc = spark.sparkContext
       val delegatingLogStore = new DelegatingLogStore(sc.hadoopConfiguration)
       val actualLogStore = delegatingLogStore.getDelegate(
         new Path(s"${scheme}://dummy"))
-      assert(actualLogStore.isInstanceOf[LogStoreAdaptor])
-      assert(actualLogStore.asInstanceOf[LogStoreAdaptor]
-        .logStoreImpl.getClass.getName == expClassName)
+      if (expAdaptor) {
+        assert(actualLogStore.isInstanceOf[LogStoreAdaptor])
+        assert(actualLogStore.asInstanceOf[LogStoreAdaptor]
+          .logStoreImpl.getClass.getName == expClassName)
+      } else {
+        assert(actualLogStore.getClass.getName == expClassName)
+      }
     }
   }
 
@@ -71,36 +79,36 @@ class DelegatingLogStoreSuite
     testDelegatingLogStore(
       scheme,
       constructSparkConf(Seq.empty), // we set no custom LogStore confs
-      expClassName
+      expClassName,
+      expAdaptor = true // all default implementations are from delta-storage
     )
   }
 
   /** Test LogStore resolution with a customized scheme conf */
-  private def testCustomSchemeResolution(scheme: String, className: String): Unit = {
-
-    // Deprecated Scala class names are redirected to Java implementations.
-    val expectedClassName =
-      LogStore.deprecatedLogStoreClassNames.getOrElse(className, className)
-
+  private def testCustomSchemeResolution(
+      scheme: String, className: String, expAdaptor: Boolean): Unit = {
     val sparkPrefixKey = LogStore.logStoreSchemeConfKey(scheme)
     val nonSparkPrefixKey = sparkPrefixKey.stripPrefix("spark.")
     // only set spark-prefixed key
     testDelegatingLogStore(
       scheme,
       constructSparkConf(Seq((sparkPrefixKey, className))),
-      expectedClassName // we expect our custom-set LogStore class
+      className, // we expect our custom-set LogStore class
+      expAdaptor
     )
     // only set non-spark-prefixed key
     testDelegatingLogStore(
       scheme,
       constructSparkConf(Seq((nonSparkPrefixKey, className))),
-      expectedClassName // we expect our custom-set LogStore class
+      className, // we expect our custom-set LogStore class
+      expAdaptor
     )
     // set both
     testDelegatingLogStore(
       scheme,
       constructSparkConf(Seq((nonSparkPrefixKey, className), (sparkPrefixKey, className))),
-      expectedClassName // we expect our custom-set LogStore class
+      className, // we expect our custom-set LogStore class
+      expAdaptor
     )
   }
 
@@ -133,7 +141,7 @@ class DelegatingLogStoreSuite
   test("an explicit native S3 LogStore override wins even on an unsupported filesystem") {
     for (scheme <- DelegatingLogStore.s3Schemes) {
       testDefaultSchemeResolution(scheme, "io.delta.storage.S3SingleDriverLogStore")
-      testCustomSchemeResolution(scheme, "io.delta.storage.S3LogStore")
+      testCustomSchemeResolution(scheme, "io.delta.storage.S3LogStore", expAdaptor = true)
     }
   }
 
@@ -146,16 +154,17 @@ class DelegatingLogStoreSuite
         "io.delta.storage.S3SingleDriverLogStore",
         "io.delta.storage.AzureLogStore",
         "io.delta.storage.HDFSLogStore",
-        // deprecated Scala class names (redirected to Java implementations)
-        "org.apache.spark.sql.delta.storage.S3SingleDriverLogStore",
-        "org.apache.spark.sql.delta.storage.AzureLogStore",
-        "org.apache.spark.sql.delta.storage.HDFSLogStore",
+        // deprecated (scala) classes
+        classOf[org.apache.spark.sql.delta.storage.S3SingleDriverLogStore].getName,
+        classOf[org.apache.spark.sql.delta.storage.AzureLogStore].getName,
+        classOf[org.apache.spark.sql.delta.storage.HDFSLogStore].getName,
         customLogStoreClassName)) {
 
         // we set spark.delta.logStore.${scheme}.impl -> $store
         testCustomSchemeResolution(
           scheme,
-          store)
+          store,
+          expAdaptor = store.contains("io.delta.storage") || store == customLogStoreClassName)
       }
     }
   }
