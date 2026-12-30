@@ -214,25 +214,13 @@ private[read] class DeltaV2MicroBatchStream(
    * checkpointed offset).
    */
   override def initialOffset(): Offset = {
+    // Return the same offset on each call: latestOffset compares its start offset with it.
     if (cachedInitialOffset != null) {
       return cachedInitialOffset
     }
 
-    val startingVersionOpt: Option[Long] = getStartingVersion
-    var version: Long = 0L
-    var isInitialSnapshot: Boolean = false
+    val (version, isInitialSnapshot) = startingVersionAndIsInitialSnapshot
     isFirstBatch = true
-
-    if (startingVersionOpt.isDefined) {
-      version = startingVersionOpt.get
-      isInitialSnapshot = false
-    } else {
-      // No starting version specified in the options, use snapshot captured
-      // at source initialization.
-      version = snapshotAtSourceInit.version
-      isInitialSnapshot = true
-    }
-
     cachedInitialOffset =
         DeltaSourceOffset.apply(
             tableId, version, DeltaSourceOffset.BASE_INDEX, isInitialSnapshot)
@@ -327,7 +315,7 @@ private[read] class DeltaV2MicroBatchStream(
     val isInitialSnapshot: Boolean = startOffset.isInitialSnapshot
 
     // Validate and lazily initialize the metadata tracking log for planned batches during
-    // stream (re)start. Mirrors v1's validateAndInitMetadataLogForPlannedBatchesDuringStreamStart.
+    // stream (re)start.
     validateAndInitMetadataLogForPlannedBatchesDuringStreamStart(fromVersion, endOffset)
 
     val partitionedFiles: List[PartitionedFile] = new ArrayList[PartitionedFile]()
@@ -710,29 +698,6 @@ private[read] class DeltaV2MicroBatchStream(
                         lastProcessedVersion,
                         lastProcessedIndex))
     wrapIteratorWithCommitIteratorClose(files, commits)
-  }
-
-  /**
-   * Validate and lazily initialize the metadata tracking log for planned batches during stream
-   * (re)start. Mirrors v1's {@code validateAndInitMetadataLogForPlannedBatchesDuringStreamStart}.
-   *
-   * <p>Called from {@code planInputPartitions} (the v2 equivalent of v1's {@code getBatch}).
-   */
-  private def validateAndInitMetadataLogForPlannedBatchesDuringStreamStart(
-      startVersion: Long, endOffset: DeltaSourceOffset): Unit = {
-    val endVersionForMetadataLogInit: Long =
-        if (endOffset.index == DeltaSourceOffset.BASE_INDEX) {
-            endOffset.reservoirVersion - 1
-        } else endOffset.reservoirVersion
-
-    // For eager initialization, we initialize the log right now.
-    if (readyToInitializeMetadataTrackingEagerly) {
-      initializeMetadataTrackingAndExitStream(startVersion, Some(endVersionForMetadataLogInit))
-    }
-
-    // Check for column mapping + streaming incompatible schema changes
-    checkReadIncompatibleSchemaChangeOnStreamStartOnce(
-        startVersion, Some(endVersionForMetadataLogInit))
   }
 
   /**

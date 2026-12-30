@@ -355,7 +355,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   }
 
   @Test
-  public void testInitialOffset_doesNotResetFirstBatchState(@TempDir File tempDir)
+  public void testInitialOffset_returnsTheSameOffsetOnEachCall(@TempDir File tempDir)
       throws Exception {
     String testTablePath = tempDir.getAbsolutePath();
     String testTableName = "test_idempotent_initial_offset_" + System.nanoTime();
@@ -381,6 +381,14 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
 
     // With no new data, a subsequent batch returns its start offset rather than null.
     assertEquals(firstEndOffset, stream.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+
+    // A new commit does not move the initial offset.
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+    assertEquals(initialOffset, stream.initialOffset());
   }
 
   @Test
@@ -4010,6 +4018,65 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     List<String> committedBatchColumns = Arrays.asList(e.readSchema().fieldNames());
     assertTrue(committedBatchColumns.contains("id") && !committedBatchColumns.contains("userId"));
     assertTrue(Arrays.asList(e.incompatibleSchema().fieldNames()).contains("userId"));
+  }
+
+  /**
+   * Pass the offsets of an initial snapshot planned before a column rename to a source opened after
+   * the rename. The planner must reject the range because the snapshot still has the old column
+   * name.
+   */
+  @Test
+  public void testPlanInputPartitions_checksSchemaAtPlannedBatchStart(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_planned_batch_check_" + System.nanoTime();
+    createSchemaEvolutionTestTable(testTablePath, testTableName);
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
+    long plannedVersion = deltaLog.unsafeVolatileSnapshot().version();
+    // The planned batch read the initial snapshot at plannedVersion and ended at the next version.
+    DeltaSourceOffset plannedStart =
+        new DeltaSourceOffset(
+            deltaLog.tableId(),
+            plannedVersion,
+            DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ true);
+    DeltaSourceOffset plannedEnd =
+        new DeltaSourceOffset(
+            deltaLog.tableId(),
+            plannedVersion + 1,
+            DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ false);
+    // Rename the column before constructing the source.
+    spark.sql(String.format("ALTER table %s RENAME COLUMN id TO userId", testTableName));
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    try {
+      DeltaStreamingNonAdditiveSchemaIncompatibleException e =
+          assertThrows(
+              DeltaStreamingNonAdditiveSchemaIncompatibleException.class,
+              () -> stream.planInputPartitions(plannedStart, plannedEnd));
+      // The error class depends on the schema-tracking config; both variants have this SQLSTATE.
+      assertTrue(
+          Arrays.asList(
+                  "DELTA_STREAMING_INCOMPATIBLE_SCHEMA_CHANGE",
+                  "DELTA_STREAMING_INCOMPATIBLE_SCHEMA_CHANGE_USE_SCHEMA_LOG")
+              .contains(e.getErrorClass()),
+          "Unexpected error class: " + e.getErrorClass());
+      assertEquals("42KD4", e.getSqlState());
+      List<String> plannedBatchColumns = Arrays.asList(e.readSchema().fieldNames());
+      assertTrue(
+          plannedBatchColumns.contains("id") && !plannedBatchColumns.contains("userId"),
+          "Planned batch columns: " + plannedBatchColumns);
+      List<String> incompatibleColumns = Arrays.asList(e.incompatibleSchema().fieldNames());
+      assertTrue(
+          incompatibleColumns.contains("userId"), "Incompatible columns: " + incompatibleColumns);
+    } finally {
+      stream.stop();
+    }
   }
 
   /** Both tracking-log write paths load the latest table id before writing an entry. */
