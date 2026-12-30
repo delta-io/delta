@@ -103,7 +103,7 @@ public class SnapshotImpl implements Snapshot {
    */
   private final boolean wasBuiltAsLatest;
 
-  private final boolean hasCatalogContext;
+  private final boolean hasCatalogProvidedContext;
 
   // TODO: Do not take in LogReplay as a constructor argument.
   // TODO: Also take in clustering columns for post-commit snapshot
@@ -127,7 +127,7 @@ public class SnapshotImpl implements Snapshot {
         committer,
         snapshotContext,
         inCommitTimestampOpt,
-        false /* hasCatalogContext */);
+        false /* hasCatalogProvidedContext */);
   }
 
   public SnapshotImpl(
@@ -140,7 +140,7 @@ public class SnapshotImpl implements Snapshot {
       Committer committer,
       SnapshotQueryContext snapshotContext,
       Optional<Long> inCommitTimestampOpt,
-      boolean hasCatalogContext) {
+      boolean hasCatalogProvidedContext) {
     checkArgument(version >= 0, "A snapshot cannot have version < 0");
     this.logPath = new Path(dataPath, "_delta_log");
     this.dataPath = dataPath;
@@ -151,7 +151,7 @@ public class SnapshotImpl implements Snapshot {
     this.metadata = requireNonNull(metadata);
     this.committer = committer;
     this.inCommitTimestampOpt = inCommitTimestampOpt;
-    this.hasCatalogContext = hasCatalogContext;
+    this.hasCatalogProvidedContext = hasCatalogProvidedContext;
     // TODO: Post-commit snapshots build a version-based SnapshotQueryContext
     // (see TransactionImpl.buildPostCommitSnapshotOpt), so isLatestQuery() may be false even
     // when this snapshot is intended to be the latest version.
@@ -400,8 +400,8 @@ public class SnapshotImpl implements Snapshot {
   }
 
   /** Whether the snapshot was loaded with a catalog bound or a ratified log tail. */
-  public boolean hasCatalogContext() {
-    return hasCatalogContext;
+  public boolean hasCatalogProvidedContext() {
+    return hasCatalogProvidedContext;
   }
 
   public Protocol getProtocol() {

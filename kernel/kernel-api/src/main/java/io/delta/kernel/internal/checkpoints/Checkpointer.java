@@ -139,9 +139,10 @@ public class Checkpointer {
             .getProtocol()
             .getWriterFeatures()
             .contains(CHECKPOINT_PROTECTION_W_FEATURE.featureName());
-    // A catalog view can resolve an earlier version even when the filesystem log has advanced.
+    // The catalog can limit a latest read to v5 even when v6 is published.
+    // Catalog-managed tables also require catalog permission for expired-log cleanup.
     return snapshot.wasBuiltAsLatest()
-        && !snapshot.hasCatalogContext()
+        && !snapshot.hasCatalogProvidedContext()
         && EXPIRED_LOG_CLEANUP_ENABLED.fromMetadata(snapshot.getMetadata())
         && !hasCheckpointProtection;
   }

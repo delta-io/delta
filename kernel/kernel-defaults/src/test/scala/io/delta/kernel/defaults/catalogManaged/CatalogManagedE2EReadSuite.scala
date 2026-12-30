@@ -326,7 +326,7 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
   private val checkpointProtection = CHECKPOINT_PROTECTION_W_FEATURE.featureName()
   private val protectBeforeVersion = "delta.requireCheckpointProtectionBeforeVersion"
 
-  private class TransitionHistory(
+  private class CatalogManagedTransitionHistory(
       val tablePath: String,
       catalogManagedAtVersion: Seq[Boolean],
       removedRowAtDowngrade: Option[(Int, Int)]) {
@@ -397,10 +397,13 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
       protectedDowngrade: Option[Int] = None,
       unsupportedReaderAt: Option[Int] = None,
       removedRowAtDowngrade: Option[(Int, Int)] = None)(
-      run: TransitionHistory => Unit): Unit = {
+      run: CatalogManagedTransitionHistory => Unit): Unit = {
     withTempDir { dir =>
       val tablePath = dir.getCanonicalPath
-      val history = new TransitionHistory(tablePath, catalogManagedAtVersion, removedRowAtDowngrade)
+      val history = new CatalogManagedTransitionHistory(
+        tablePath,
+        catalogManagedAtVersion,
+        removedRowAtDowngrade)
       createEmptyTable(
         tablePath = tablePath,
         schema = testSchema,
