@@ -18,7 +18,7 @@ package org.apache.spark.sql.delta
 
 import java.nio.file.{Files, Paths}
 
-import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, DomainMetadata, SetTransaction}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, DomainMetadata, RemoveFile, SetTransaction}
 import org.apache.spark.sql.delta.hooks.LogCompactionHook
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
@@ -154,7 +154,7 @@ class LogCompactionSuite extends QueryTest
     }
   }
 
-  test("compaction reconciles an add and remove with equivalent paths") {
+  test("log compaction skips conflicting spellings of the same Spark path") {
     withSQLConf(
       DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key -> "false",
       DeltaSQLConf.INCREMENTAL_COMMIT_ENABLED.key -> "false",
@@ -166,15 +166,20 @@ class LogCompactionSuite extends QueryTest
         val original = log.update().allFiles.head()
         Files.copy(Paths.get(original.absolutePath(log).toUri), dir.toPath.resolve("copy.parquet"))
         val add = original.copy(path = "z/../copy.parquet", dataChange = true)
-        log.startTransaction().commit(Seq(add), DeltaOperations.ManualUpdate)
 
-        // Snapshot reconstruction returns the canonical path, which sorts before the original.
-        val canonical = log.update().allFiles.collect().find(_.path == "copy.parquet")
-          .getOrElse(fail("Expected the newly added file at its canonical path"))
-        log.startTransaction().commit(Seq(canonical.remove), DeltaOperations.ManualUpdate)
+        // The removal can use either the canonical path or a second non-canonical spelling.
+        Seq("copy.parquet", "./copy.parquet").foreach { removePath =>
+          log.startTransaction().commit(Seq(add), DeltaOperations.ManualUpdate)
+          val logs = DeltaTestUtils.collectUsageLogs("delta.logCompaction.stats") {
+            log.startTransaction().commit(
+              Seq(add.remove.copy(path = removePath)), DeltaOperations.ManualUpdate)
+          }
+          assert(compactedRanges(log).isEmpty)
+          assert(logs.size === 1)
+          val stats = JsonUtils.mapper.readValue[LogCompactionMetrics](logs.head.blob)
+          assert(stats.skipReason.contains(LogCompaction.SKIP_REASON_AMBIGUOUS_PATH))
+        }
         DeltaLog.clearCache()
-        val snapshot = DeltaLog.forTable(spark, path).update()
-        assert(snapshot.logSegment.deltas.exists(FileNames.isCompactedDeltaFile))
         checkAnswer(spark.read.format("delta").load(path), spark.range(20).toDF())
       }
     }
@@ -289,6 +294,29 @@ class LogCompactionSuite extends QueryTest
         // commitInfo actions are stripped during reconciliation, just like checkpoints.
         assert(actions.forall(!_.isInstanceOf[CommitInfo]))
         assert(actions.exists(_.isInstanceOf[AddFile]))
+      }
+    }
+  }
+
+  test("log compaction keeps only the last removal of a logical file") {
+    withSQLConf(
+      DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key -> "false",
+      DeltaSQLConf.INCREMENTAL_COMMIT_ENABLED.key -> "false") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        appendRow(path, 0)
+        val log = DeltaLog.forTable(spark, path)
+        val add = DeltaTestUtils.createTestAddFile("removed.parquet")
+        val last = add.removeWithTimestamp(10L)
+        Seq(add, add.removeWithTimestamp(20L), last).foreach { action =>
+          log.startTransaction().commit(Seq(action), DeltaOperations.ManualUpdate)
+        }
+
+        LogCompaction.compact(log, log.update(), startVersion = 1, endVersion = 3)
+        val compacted = FileNames.compactedDeltaFile(log.logPath, 1, 3)
+        val removes = log.store.read(compacted, log.newDeltaHadoopConf())
+          .map(Action.fromJson).collect { case r: RemoveFile => r }
+        assert(removes === Seq(last.copy(dataChange = false)))
       }
     }
   }

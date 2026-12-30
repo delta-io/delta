@@ -1483,10 +1483,20 @@ class InCommitTimestampSuite
           deltaCommitFileProvider).get
       assert(commit == getICTCommit(9))
 
-      // Delete the last few commits in the window.
+      // Simulate cleanup after the search starts. The [6, 8] compaction sorts before 7.json,
+      // but its end version is outside the [6, 8) search chunk.
+      LogCompaction.compact(deltaLog, deltaLog.update(), 6, 8, deltaLog.initialCatalogTable)
       val fs = deltaLog.logPath.getFileSystem(deltaLog.newDeltaHadoopConf())
+      assert(fs.exists(FileNames.compactedDeltaFile(deltaLog.logPath, 6, 8)))
       fs.delete(FileNames.unsafeDeltaFile(deltaLog.logPath, 5), false)
-      fs.delete(FileNames.unsafeDeltaFile(deltaLog.logPath, 6), false)
+      assert(fs.delete(FileNames.unsafeDeltaFile(deltaLog.logPath, 6), false))
+      def firstCommitBefore(end: Long): Option[DeltaHistoryManager.Commit] =
+        DeltaHistoryManager.getFirstCommitAndICTAfter(
+          6, end, deltaLog.logPath, deltaLog.store, deltaLog.newDeltaHadoopConf(),
+          deltaCommitFileProvider)
+      assert(firstCommitBefore(7).isEmpty)
+      assert(firstCommitBefore(8).contains(getICTCommit(7)))
+
       // Search for the commit just before the deleted commits.
       commit = DeltaHistoryManager.getActiveCommitAtTimeFromICTRange(
           getICTCommit(4).timestamp,

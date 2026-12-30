@@ -1471,22 +1471,17 @@ object DeltaLog extends DeltaLogging {
       // scalastyle:on FileSystemGet
     }
 
-    /** Use the same file keys as snapshot reconstruction when replaying actions on the driver. */
-    def normalizeFileAction(action: Action): Action = action match {
-      case add: AddFile => add.copy(path = apply(add.path))
-      case remove: RemoveFile => remove.copy(path = apply(remove.path))
-      case other => other
-    }
+    override def apply(path: String): String = canonicalize(new URI(path)).toString
 
-    override def apply(path: String): String = {
+    def canonicalize(uri: URI): URI = {
       // scalastyle:off pathfromuri
-      val hadoopPath = new Path(new URI(path))
+      val hadoopPath = new Path(uri)
       // scalastyle:on pathfromuri
       if (hadoopPath.isAbsoluteAndSchemeAuthorityNull) {
-        fs.makeQualified(hadoopPath).toUri.toString
+        fs.makeQualified(hadoopPath).toUri
       } else {
         // return untouched if it is a relative path or is already fully qualified
-        hadoopPath.toUri.toString
+        hadoopPath.toUri
       }
     }
   }

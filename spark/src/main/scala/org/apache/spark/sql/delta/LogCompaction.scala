@@ -59,6 +59,7 @@ object LogCompaction extends DeltaLogging {
   private[delta] val SKIP_REASON_TARGET_EXISTS = "targetAlreadyExists"
   private[delta] val SKIP_REASON_CONCURRENT_WRITE = "concurrentlyCreated"
   private[delta] val SKIP_REASON_WINDOW_TOO_LARGE = "windowTooLarge"
+  private[delta] val SKIP_REASON_AMBIGUOUS_PATH = "ambiguousFilePath"
   private[delta] val SKIP_REASON_AMBIGUOUS_DV = "ambiguousDeletionVectorIdentity"
 
   /**
@@ -77,7 +78,8 @@ object LogCompaction extends DeltaLogging {
    * It is also a no-op if the combined size of the window's commit files exceeds
    * `deltaLog.minorCompaction.maxWindowSizeBytes`: reconciliation happens in a single in-memory log
    * replay on the driver, so this bounds the driver memory a single compaction can consume.
-   * Windows with ambiguous deletion vector identities are skipped to preserve replay order.
+   * Windows with ambiguous file paths or deletion vector identities are skipped to preserve
+   * replay order.
    *
    * Each invocation emits a `delta.logCompaction.stats` telemetry event (see
    * [[LogCompactionMetrics]]) capturing the outcome (completed / skipped with a reason), duration,
@@ -155,7 +157,6 @@ object LogCompaction extends DeltaLogging {
 
     snapshot.ensureCommitFilesBackfilled(catalogTableOpt)
 
-    val canonicalPath = new DeltaLog.CanonicalPathFunction(() => hadoopConf)
     val supportsAMT = AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)
     val logReplay = new InMemoryLogReplay(
       minFileRetentionTimestamp = None,
@@ -169,13 +170,14 @@ object LogCompaction extends DeltaLogging {
       // must retain `removed = true` DomainMetadata tombstones to suppress earlier adds.
       retainDomainMetadataTombstones = true)
 
-    // Non-AMT readers can compare descriptors or physical DV objects. If two encodings of the
-    // same DV occur for one file, collapsing them can lose a removal, while keeping both loses
-    // their commit order. Leave that window to the original commits.
+    // Non-AMT readers can compare descriptors or physical DV objects. Check for conflicting
+    // encodings using Spark's canonical path, but never rewrite the action itself.
+    val canonicalPath = new DeltaLog.CanonicalPathFunction(() => hadoopConf)
     val descriptorIds = mutable.HashMap.empty[FileAction.UniqueFileActionTuple, String]
     def consistentDVIdentity(action: Action): Boolean = action match {
       case f: FileAction if !supportsAMT && f.deletionVector != null && f.deletionVector.isOnDisk =>
         val key = f.toUniqueFileActionTuple(deltaLog.dataPath, useObjectIdentity = true)
+          .copy(fileURI = canonicalPath.canonicalize(f.pathAsUri))
         val id = f.deletionVector.legacyUniqueId
         descriptorIds.getOrElseUpdate(key, id) == id
       case _ => true
@@ -185,19 +187,29 @@ object LogCompaction extends DeltaLogging {
       // Backfill guarantees the published path exists; the snapshot may still point at staging.
       val file = FileNames.unsafeDeltaFile(deltaLog.logPath, version)
       deltaLog.store.readAsIterator(file, hadoopConf).processAndClose { lines =>
-        val actions = lines.map(Action.fromJson).map(canonicalPath.normalizeFileAction)
-        val (compatible, conflicting) = actions.span(consistentDVIdentity)
+        val (compatible, conflicting) = lines.map(Action.fromJson).span(consistentDVIdentity)
         logReplay.append(version, compatible)
         conflicting.hasNext
       }
     }
-    if (ambiguousDV) {
+
+    // Kernel matches the original URIs against actions outside the window. If two keys
+    // normalize to the same Spark key, collapsing them can lose a removal in Kernel, while
+    // keeping both loses their commit order in Spark.
+    val skipReason = if (ambiguousDV) {
+      Some(SKIP_REASON_AMBIGUOUS_DV)
+    } else if (logReplay.hasPathConflicts(canonicalPath.canonicalize)) {
+      Some(SKIP_REASON_AMBIGUOUS_PATH)
+    } else {
+      None
+    }
+    if (skipReason.nonEmpty) {
       recordCompactionStats(deltaLog, LogCompactionMetrics(
         startVersion = startVersion,
         endVersion = endVersion,
         status = STATUS_SKIPPED,
         durationMs = elapsedMs,
-        skipReason = Some(SKIP_REASON_AMBIGUOUS_DV),
+        skipReason = skipReason,
         windowSizeBytes = windowSizeBytes))
       return
     }

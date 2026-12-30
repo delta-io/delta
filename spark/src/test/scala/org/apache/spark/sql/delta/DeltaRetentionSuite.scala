@@ -409,16 +409,23 @@ class DeltaRetentionSuite extends QueryTest
       // A similar name is not a compaction file and must not be deleted.
       val unrelated = new File(logPath, "00000000000000000001.00000000000000000003.compacted-json")
       assert(unrelated.createNewFile())
-      clock.advance(intervalStringToMillis(DeltaConfigs.LOG_RETENTION.defaultValue) +
-        intervalStringToMillis("interval 1 day"))
+      val pastRetention = intervalStringToMillis(DeltaConfigs.LOG_RETENTION.defaultValue) +
+        intervalStringToMillis("interval 1 day")
+      clock.advance(pastRetention)
+      // The [1, 3] compaction is newer than the commits it replaces.
+      val fresh = FileNames.compactedDeltaFile(log.logPath, 1, 3)
+      fresh.getFileSystem(log.newDeltaHadoopConf()).setTimes(fresh, clock.getTimeMillis(), -1L)
       log.cleanUpExpiredLogs(log.update())
+      assert(compactedRanges() === Set((1L, 3L), (5L, 6L)))
+      assert(getDeltaVersions(logPath) === Set(4L, 5L, 6L))
 
-      // The [1, 3] and [4, 6] compactions (start version <= the cutoff checkpoint version 4) are
-      // deleted, while the [5, 6] compaction (start version after the checkpoint) is retained.
+      // No further commits can be deleted, but [1, 3] has now expired. The retained checkpoint
+      // at v4 still needs [5, 6] for replay.
+      clock.advance(pastRetention)
+      log.cleanUpExpiredLogs(log.update())
       assert(compactedRanges() === Set((5L, 6L)))
       assert(unrelated.exists())
-      // Sanity check: the pre-checkpoint commit files were also cleaned up.
-      assert(!getFileVersions(getDeltaFiles(logPath)).contains(1L))
+      assert(getDeltaVersions(logPath) === Set(4L, 5L, 6L))
     }
   }
 
