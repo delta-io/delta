@@ -30,9 +30,7 @@ import scala.util.matching.Regex
 import com.databricks.spark.util.{Log4jUsageLogger, UsageRecord}
 import org.apache.spark.sql.delta.DeltaTestUtils.Plans
 import org.apache.spark.sql.delta.actions._
-import org.apache.spark.sql.delta.amt.AMTUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CoordinatedCommitsUtils}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
@@ -517,38 +515,10 @@ trait DeltaMinorCompactionTestUtils extends DeltaTestUtilsBase {
       endVersion: Long,
       tableName: Option[String] = None): Unit = {
     val deltaLog = DeltaLog.forTable(spark, tablePath)
-    val snapshotForReplay = deltaLog.update()
-    val logReplay = new InMemoryLogReplay(
-      minFileRetentionTimestamp = None,
-      minSetTransactionRetentionTimestamp = None,
-      tableRoot = deltaLog.dataPath,
-      useDeletionVectorObjectIdentity = FileAction.useDeletionVectorObjectIdentity(
-        snapshotForReplay.metadata, snapshotForReplay.protocol, spark),
-      retainFirstBackreference = AMTUtils.amtEnabled(snapshotForReplay, isPreviewCompatible = true))
-    val hadoopConf = deltaLog.newDeltaHadoopConf()
     val catalogTable = tableName
       .map(name => spark.sessionState.catalog.getTableMetadata(new TableIdentifier(name)))
-    CatalogManagedTableUtils.populateTableCommitCoordinatorFromCatalog(
-        spark, catalogTable, snapshotForReplay).foreach {
-      tableCommitCoordinatorClient =>
-        CoordinatedCommitsUtils.ensureCommitFilesBackfilled(
-          version = endVersion,
-          deltaLog = deltaLog,
-          tableCommitCoordinatorClient = tableCommitCoordinatorClient,
-          deltaCommitFileProvider = DeltaCommitFileProvider(snapshotForReplay),
-          catalogTableOpt = catalogTable)
-    }
-
-    (startVersion to endVersion).foreach { versionToRead =>
-      val file = FileNames.unsafeDeltaFile(deltaLog.logPath, versionToRead)
-      val actionsIterator = deltaLog.store.readAsIterator(file, hadoopConf).map(Action.fromJson)
-      logReplay.append(versionToRead, actionsIterator)
-    }
-    deltaLog.store.write(
-      path = FileNames.compactedDeltaFile(deltaLog.logPath, startVersion, endVersion),
-      actions = logReplay.checkpoint.map(_.json).toIterator,
-      overwrite = true,
-      hadoopConf = hadoopConf)
+    val snapshot = deltaLog.update(catalogTableOpt = catalogTable)
+    LogCompaction.compact(deltaLog, snapshot, startVersion, endVersion, catalogTable)
   }
 }
 

@@ -569,15 +569,13 @@ object DeltaHistoryManager extends DeltaLogging {
       throw new IllegalStateException(
         s"Could not find commit $version which was expected to be at path ${deltaFile.toString}.")
     } else {
+      // A compaction can end beyond the search range but sort before an in-range commit.
+      // Apply the upper bound to the first commit, not to intervening files.
       logStore
         .listFrom(FileNames.listingPrefix(basePath, version), conf)
-        .takeWhile {
-          fs => FileNames.getFileVersionOpt(fs.getPath).forall(_ < upperBoundExclusive)
-        }
-        .collectFirst { case DeltaFile(f, v) =>
-          getCommitWithInCommitTimestamp(v, f, logStore, conf)
-        }
-        .flatten
+        .collectFirst { case DeltaFile(f, v) => (f, v) }
+        .filter(_._2 < upperBoundExclusive)
+        .flatMap { case (f, v) => getCommitWithInCommitTimestamp(v, f, logStore, conf) }
     }
   }
 

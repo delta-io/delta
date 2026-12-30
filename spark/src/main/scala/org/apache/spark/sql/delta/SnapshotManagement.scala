@@ -542,7 +542,11 @@ trait SnapshotManagement { self: DeltaLog =>
           // This case can arise if the user deleted the table (all commits and checkpoints) but
           // left the _last_checkpoint intact.
           recordDeltaEvent(this, "delta.checkpoint.error.partial")
-          val snapshotVersion = versionToLoad.getOrElse(deltaVersion(deltas.last))
+          val snapshotVersion = versionToLoad.orElse(deltas.lastOption.map(deltaVersion))
+            .getOrElse {
+              throw DeltaErrors.logFileNotFoundException(
+                logPath, versionToLoad, lastCheckpointVersion)
+            }
           getLogSegmentWithMaxExclusiveCheckpointVersion(
             snapshotVersion,
             lastCheckpointVersion,
@@ -588,6 +592,12 @@ trait SnapshotManagement { self: DeltaLog =>
         -1L
       }
 
+      // A compaction can outlive its commits. It cannot establish a snapshot version or supply
+      // the last commit timestamp, even when it is the only file left in a time-travel listing.
+      if (deltas.isEmpty) {
+        throw DeltaErrors.logFileNotFoundException(logPath, versionToLoad, newCheckpointVersion)
+      }
+
       // If there is a new checkpoint, start new lineage there. If `newCheckpointVersion` is -1,
       // it will list all existing delta files.
       val deltasAfterCheckpoint = deltas.filter { file =>
@@ -615,17 +625,12 @@ trait SnapshotManagement { self: DeltaLog =>
       }
 
       val newVersion =
-        deltasAfterCheckpoint.lastOption.map(deltaVersion).getOrElse(newCheckpoint.get.version)
+        deltasAfterCheckpoint.lastOption.map(deltaVersion).getOrElse(newCheckpointVersion)
       // reuse the oldCheckpointProvider if it is same as what we are looking for.
       val checkpointProviderOpt = newCheckpoint.map { ci =>
         oldCheckpointProviderOpt
           .collect { case cp if cp.version == ci.version => cp }
           .getOrElse(ci.getCheckpointProvider(this, checkpoints, lastCheckpointInfo))
-      }
-      // In the case where `deltasAfterCheckpoint` is empty, `deltas` should still not be empty,
-      // they may just be before the checkpoint version unless we have a bug in log cleanup.
-      if (deltas.isEmpty) {
-        throw DeltaErrors.logFileNotFoundException(logPath, versionToLoad, newCheckpointVersion)
       }
       if (versionToLoad.exists(_ != newVersion)) {
         throwNonExistentVersionError(versionToLoad.get)

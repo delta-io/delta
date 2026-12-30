@@ -1471,15 +1471,17 @@ object DeltaLog extends DeltaLogging {
       // scalastyle:on FileSystemGet
     }
 
-    override def apply(path: String): String = {
+    override def apply(path: String): String = canonicalize(new URI(path)).toString
+
+    def canonicalize(uri: URI): URI = {
       // scalastyle:off pathfromuri
-      val hadoopPath = new Path(new URI(path))
+      val hadoopPath = new Path(uri)
       // scalastyle:on pathfromuri
       if (hadoopPath.isAbsoluteAndSchemeAuthorityNull) {
-        fs.makeQualified(hadoopPath).toUri.toString
+        fs.makeQualified(hadoopPath).toUri
       } else {
         // return untouched if it is a relative path or is already fully qualified
-        hadoopPath.toUri.toString
+        hadoopPath.toUri
       }
     }
   }

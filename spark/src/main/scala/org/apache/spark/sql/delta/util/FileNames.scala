@@ -26,7 +26,7 @@ object FileNames {
 
   val deltaFileRegex = raw"(\d+)\.json".r
   val uuidDeltaFileRegex = raw"(\d+)\.([^.]+)\.json".r
-  val compactedDeltaFileRegex = raw"(\d+).(\d+).compacted.json".r
+  val compactedDeltaFileRegex = raw"(\d+)\.(\d+)\.compacted\.json".r
   val checksumFileRegex = raw"(\d+)\.crc".r
   val checkpointFileRegex = raw"(\d+)\.checkpoint((\.\d+\.\d+)?\.parquet|\.[^.]+\.(json|parquet))".r
 

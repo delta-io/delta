@@ -20,7 +20,7 @@ import java.io.File
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 
-import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, DeltaOperations, DeltaTestUtils, LogCompaction}
 import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.LogStore
@@ -99,6 +99,30 @@ class KernelSnapshotUtilsSuite extends DeltaSQLCommandTest {
       assertSameAddFilesAsV1(kernelFiles, v1Files)
       assert(kernelFiles.forall(file => !file.dataChange))
       assert(kernelFiles.map(_.stats).forall(stat => stat != null && stat.nonEmpty))
+    }
+  }
+
+  test("log compaction preserves file identities across both ends of the window") {
+    withTempDir { dir =>
+      val path = dir.getAbsolutePath
+      spark.range(1).coalesce(1).write.format("delta").save(path)
+      val log = DeltaLog.forTable(spark, path)
+      val before = DeltaTestUtils.createTestAddFile("./data/before.parquet")
+      val after = DeltaTestUtils.createTestAddFile("./data/after.parquet")
+      Seq(before, before.remove, after, after.remove).foreach { action =>
+        log.startTransaction().commit(Seq(action), DeltaOperations.ManualUpdate)
+      }
+
+      // Both the remove at v2 and the add at v3 must match an uncompacted action.
+      LogCompaction.compact(log, log.update(), 2, 3, catalogTableOpt = None)
+      DeltaLog.clearCache()
+      val kernelEngine = engine
+      val snapshot = kernelSnapshotFor(path, kernelEngine)
+      assert(snapshot.getLogSegment.getCompactions.size() === 1)
+      val kernelFiles = KernelSnapshotUtils.buildAllFiles(snapshot, spark, kernelEngine).collect()
+      val v1Files = DeltaLog.forTable(spark, path).snapshot.allFiles.collect()
+      assert(v1Files.length === 1)
+      assertSameAddFilesAsV1(kernelFiles, v1Files)
     }
   }
 

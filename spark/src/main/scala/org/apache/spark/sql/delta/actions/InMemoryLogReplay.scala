@@ -16,6 +16,8 @@
 
 package org.apache.spark.sql.delta.actions
 
+import java.net.URI
+
 import org.apache.spark.sql.delta.actions.FileAction.UniqueFileActionTuple
 import org.apache.hadoop.fs.Path
 
@@ -31,6 +33,10 @@ import org.apache.spark.SparkException
  *    A [[RemoveFile]] "corresponds" to the [[AddFile]] that matches both the parquet file URI
  *    *and* the deletion vector id (if any).
  *  - The most recent version for any `appId` in a [[SetTransaction]] wins.
+ *  - The most recent [[DomainMetadata]] for any `domain` wins. A `removed = true` action is a
+ *    tombstone: it is excluded from the output by default (snapshot/checkpoint semantics), but
+ *    retained when `retainDomainMetadataTombstones` is set, so that an incremental log compaction
+ *    can suppress an earlier `add` that precedes the compacted window.
  *  - The most recent [[Metadata]] wins.
  *  - The most recent [[Protocol]] version wins.
  *  - For each `(path, dv id)` tuple, this class should always output only one [[FileAction]]
@@ -47,14 +53,16 @@ class InMemoryLogReplay(
     minSetTransactionRetentionTimestamp: Option[Long],
     tableRoot: Path,
     useDeletionVectorObjectIdentity: Boolean,
-    retainFirstBackreference: Boolean = false) extends LogReplay {
+    retainFirstBackreference: Boolean = false,
+    retainDomainMetadataTombstones: Boolean = false) extends LogReplay {
 
   private val replay = new InMemoryLogReplayState(
     minFileRetentionTimestamp,
     minSetTransactionRetentionTimestamp,
     tableRoot,
     useDeletionVectorObjectIdentity,
-    retainFirstBackreference = retainFirstBackreference)
+    retainFirstBackreference = retainFirstBackreference,
+    retainDomainMetadataTombstones = retainDomainMetadataTombstones)
 
 
   override def append(version: Long, actions: Iterator[Action]): Unit =
@@ -87,6 +95,16 @@ class InMemoryLogReplay(
 
   private[delta] def getTransactions: Iterable[SetTransaction] = replay.getTransactions
   private[delta] def getDomainMetadatas: Iterable[DomainMetadata] = replay.getDomainMetadatas
+
+  /** The last action for this replay key, including its original path spelling. */
+  private[delta] def getFileAction(file: FileAction): Option[FileAction] = {
+    val key = file.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity)
+    replay.liveFilesByKey.get(key).map(requireAddFile).orElse(replay.getTombstone(key))
+  }
+
+  /** Whether two distinct file keys would become indistinguishable after path normalization. */
+  private[delta] def hasPathConflicts(canonicalize: URI => URI): Boolean =
+    replay.hasPathConflicts(canonicalize)
 
   /**
    * Returns the most recent [[Protocol]] seen during replay, or None if no Protocol action was
@@ -126,7 +144,8 @@ private[delta] class InMemoryLogReplayState(
     tableRoot: Path,
     useDeletionVectorObjectIdentity: Boolean,
     retainFirstBackreference: Boolean = false,
-    initialFiles: Iterator[AddFileLike] = Iterator.empty) {
+    initialFiles: Iterator[AddFileLike] = Iterator.empty,
+    retainDomainMetadataTombstones: Boolean = false) {
 
   private var currentProtocolVersion: Protocol = null
   private var currentVersion: Long = -1
@@ -139,11 +158,8 @@ private[delta] class InMemoryLogReplayState(
     val key = file.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity)
     activeFiles(key) = file
   }
-  // RemoveFiles that had cancelled AddFile during replay
-  private val cancelledRemoveFiles =
-    new scala.collection.mutable.HashMap[UniqueFileActionTuple, RemoveFile]()
-  // RemoveFiles that had NOT cancelled any AddFile during replay
-  private val activeRemoveFiles =
+  // Only the last removal per key survives, whether or not the add was in this replay.
+  private val tombstones =
     new scala.collection.mutable.HashMap[UniqueFileActionTuple, RemoveFile]()
   // The first seen non-empty AMT BackReference for each unique file action.
   private lazy val firstBackReferences =
@@ -166,9 +182,9 @@ private[delta] class InMemoryLogReplayState(
     actions.foreach {
       case a: SetTransaction =>
         transactions(a.appId) = a
-      case a: DomainMetadata if a.removed =>
+      case a: DomainMetadata if a.removed && !retainDomainMetadataTombstones =>
         domainMetadatas.remove(a.domain)
-      case a: DomainMetadata if !a.removed =>
+      case a: DomainMetadata =>
         domainMetadatas(a.domain) = a
       case _: CheckpointOnlyAction => // Ignore this while doing LogReplay
       case a: Metadata =>
@@ -178,20 +194,15 @@ private[delta] class InMemoryLogReplayState(
       case add: AddFile =>
         val uniquePath = add.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity)
         activeFiles(uniquePath) = add.copy(dataChange = false)
-        // Remove the tombstone to make sure we only output one `FileAction`.
-        cancelledRemoveFiles.remove(uniquePath)
-        // Remove from activeRemoveFiles to handle commits that add a previously-removed file
-        activeRemoveFiles.remove(uniquePath)
+        tombstones.remove(uniquePath)
         if (retainFirstBackreference) {
           add.backReference.foreach(br => firstBackReferences.getOrElseUpdate(uniquePath, br))
         }
       case remove: RemoveFile =>
         val uniquePath =
           remove.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity)
-        activeFiles.remove(uniquePath) match {
-          case Some(_) => cancelledRemoveFiles(uniquePath) = remove
-          case None => activeRemoveFiles(uniquePath) = remove
-        }
+        activeFiles.remove(uniquePath)
+        tombstones(uniquePath) = remove
         if (retainFirstBackreference) {
           remove.backReference.foreach(br => firstBackReferences.getOrElseUpdate(uniquePath, br))
         }
@@ -210,19 +221,31 @@ private[delta] class InMemoryLogReplayState(
   def getFirstBackReference(key: UniqueFileActionTuple): Option[BackReference] =
     firstBackReferences.get(key)
 
-  def getTombstones: Iterable[RemoveFile] = {
-    val allRemovedFiles = cancelledRemoveFiles.toSeq ++ activeRemoveFiles.toSeq
-    val filteredRemovedFiles = minFileRetentionTimestamp match {
-      case None => allRemovedFiles
-      case Some(timestamp) => allRemovedFiles.filter(_._2.delTimestamp > timestamp)
+  def getTombstone(key: UniqueFileActionTuple): Option[RemoveFile] = tombstones.get(key)
+
+  def hasPathConflicts(canonicalize: URI => URI): Boolean = {
+    // Replay retains every distinct key as either a live file or a tombstone. Reuse those
+    // indexes for canonical paths, so only non-canonical spellings need extra memory.
+    val aliases = new scala.collection.mutable.HashSet[UniqueFileActionTuple]()
+    (activeFiles.keysIterator ++ tombstones.keysIterator).exists { key =>
+      val uri = canonicalize(key.fileURI)
+      uri != key.fileURI && {
+        val canonical = key.copy(fileURI = uri)
+        activeFiles.contains(canonical) || tombstones.contains(canonical) || !aliases.add(canonical)
+      }
     }
-    filteredRemovedFiles.map { case (uniquePath, remove) =>
+  }
+
+  def getTombstones: Iterable[RemoveFile] = {
+    tombstones.iterator.filter { case (_, remove) =>
+      minFileRetentionTimestamp.forall(remove.delTimestamp > _)
+    }.map { case (uniquePath, remove) =>
       if (retainFirstBackreference) {
         remove.copy(dataChange = false, backReference = firstBackReferences.get(uniquePath))
       } else {
         remove.copy(dataChange = false)
       }
-    }
+    }.toSeq
   }
 
   def getTransactions: Iterable[SetTransaction] = {

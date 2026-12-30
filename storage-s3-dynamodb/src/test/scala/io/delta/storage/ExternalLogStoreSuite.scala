@@ -23,7 +23,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs._
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.sql.delta.FakeFileSystem
+import org.apache.spark.sql.delta.{DeltaLog, FakeFileSystem, LogCompaction}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.LogStoreAdaptor
 import org.apache.spark.sql.delta.util.FileNames
@@ -186,6 +186,40 @@ class ExternalLogStoreSuite extends org.apache.spark.sql.delta.PublicLogStoreSui
       assert(MemoryLogStore.containsKey(path))
       store.write(path, Iterator("foo", "bar"), overwrite = true, sessionHadoopConf)
       assert(MemoryLogStore.containsKey(path))
+    }
+  }
+
+  test("a failed log compaction does not leave an external commit to recover") {
+    withSQLConf(
+      "fs.failing.impl" -> classOf[FailingFileSystem].getName,
+      "fs.failing.impl.disable.cache" -> "true") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        (0L to 2L).foreach { v =>
+          spark.range(v, v + 1).write.format("delta").mode("append").save(path)
+        }
+        val log = DeltaLog.forTable(spark, new Path(s"failing:$path"))
+        val snapshot = log.update()
+        val target = FileNames.compactedDeltaFile(log.logPath, 1, 2)
+        val fs = target.getFileSystem(log.newDeltaHadoopConf())
+        assert(MemoryLogStore.containsKey(FileNames.unsafeDeltaFile(log.logPath, 2)))
+
+        // The compaction sorts before 2.json, so latest-entry recovery cannot repair it.
+        FailingFileSystem.failOnSuffix = Some(target.getName)
+        try {
+          intercept[java.io.IOException] {
+            LogCompaction.compact(log, snapshot, 1, 2, catalogTableOpt = None)
+          }
+        } finally {
+          FailingFileSystem.failOnSuffix = None
+        }
+        assert(!fs.exists(target))
+        assert(!MemoryLogStore.containsKey(target))
+
+        LogCompaction.compact(log, snapshot, 1, 2, catalogTableOpt = None)
+        assert(fs.exists(target))
+        assert(!MemoryLogStore.containsKey(target))
+      }
     }
   }
 

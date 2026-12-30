@@ -389,7 +389,7 @@ class AMTSnapshotDiscoverySuite
     val (_, snapshot) = coldLoad(tableName)
     assert(snapshot.version == version)
     assert(snapshot.logSegment.version == version)
-    assert(snapshot.logSegment.deltas.map(FileNames.deltaVersion) == trailingDeltas)
+    assert(segmentDeltaVersions(snapshot) == trailingDeltas)
     assert(snapshot.lastManifestCommitOpt == lastManifestCommit)
     assert(amtProvider(snapshot).map(_.version) == amtCheckpointVersion)
     // The AMT checkpoint is trusted once the manifest-commit reference corroborates it. With a CRC
@@ -740,9 +740,12 @@ class AMTSnapshotDiscoverySuite
   // deltaLog.update()
   ///////////////////////////
 
-  /** The delta versions of the deltas kept in the snapshot's log segment. */
+  /** Versions covered by the selected replay files, including every commit in a compaction. */
   private def segmentDeltaVersions(snapshot: Snapshot): Seq[Long] =
-    snapshot.logSegment.deltas.map(FileNames.deltaVersion)
+    snapshot.logSegment.deltas.flatMap {
+      case FileNames.CompactedDeltaFile(_, start, end) => start to end
+      case FileNames.DeltaFile(_, version) => Seq(version)
+    }
 
   /**
    * The master equivalence oracle for the warm-update path. It checks two independent things:
@@ -2324,6 +2327,30 @@ class AMTSnapshotDiscoveryWithoutCRCSuite extends AMTSnapshotDiscoverySuite {
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key, "false")
+
+  test("[minor compaction] a compacted tail preserves the manifest reference on the next write") {
+    val name = "amt_compacted_tail_without_crc"
+    withTable(name) {
+      createAMTTable(name, checkpointInterval = 100)
+      sql(s"INSERT INTO $name VALUES (1)")
+      commitCheckpoint(deltaLogForName(name), incremental = false) // v2, content root at v1
+      withSQLConf(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "true") {
+        (3 to 5).foreach(v => sql(s"INSERT INTO $name VALUES ($v)"))
+      }
+
+      val (_, snapshot) = coldLoad(name)
+      assert(snapshot.version == 5L)
+      assert(snapshot.checksumOpt.isEmpty)
+      assert(FileNames.isCompactedDeltaFile(snapshot.logSegment.deltas.last))
+      val expected = LastManifestCommit(version = 2L, contentRootVersion = 1L)
+      assert(snapshot.lastManifestCommitOpt.contains(expected))
+
+      sql(s"INSERT INTO $name VALUES (6)")
+      val (_, next) = coldLoad(name)
+      assert(next.lastManifestCommitOpt.contains(expected))
+      assert(amtProvider(next).exists(_.version == 1L))
+    }
+  }
 
   test("[cold init] refuses an AMT provider when neither CRC nor CommitInfo carries a reference") {
     val name = "amt_no_reference_refused"

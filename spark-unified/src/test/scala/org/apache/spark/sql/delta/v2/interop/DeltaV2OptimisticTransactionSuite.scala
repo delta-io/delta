@@ -22,6 +22,7 @@ import java.util.Collections
 
 import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaOperations, OptimisticTransactionSuite}
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol, SetTransaction}
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.V2ForceTest
 import org.apache.spark.sql.delta.v2.tablemanager.{DeltaV2TableManager, DeltaV2TableManagerCache}
 import org.apache.hadoop.fs.Path
@@ -221,15 +222,19 @@ class DeltaV2OptimisticTransactionSuite
   test("consecutive kernel commits advance the version") {
     withTempDir { dir =>
       seedTable(dir)
-      (1 to 3).foreach { i =>
-        val txn = startTestTransaction(new Path(dir.getCanonicalPath))
-        assert(txn.readVersion === (i - 1).toLong)
-        val add = AddFile(s"synthetic-$i", Map.empty, 1L, 1L, dataChange = true)
-        txn.commit(add :: Nil, DeltaOperations.ManualUpdate)
+      // Cross the default log compaction boundary without invoking the V1-only hook.
+      val numCommits = 5
+      withSQLConf(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "true") {
+        (1 to numCommits).foreach { i =>
+          val txn = startTestTransaction(new Path(dir.getCanonicalPath))
+          assert(txn.readVersion === (i - 1).toLong)
+          val add = AddFile(s"synthetic-$i", Map.empty, 1L, 1L, dataChange = true)
+          txn.commit(add :: Nil, DeltaOperations.ManualUpdate)
+        }
       }
       val post = latestKernelSnapshot(dir)
-      assert(post.version === 3L)
-      assert(post.allFiles.collect().map(_.path).count(_.startsWith("synthetic-")) === 3)
+      assert(post.version === numCommits.toLong)
+      assert(post.allFiles.collect().map(_.path).count(_.startsWith("synthetic-")) === numCommits)
     }
   }
 

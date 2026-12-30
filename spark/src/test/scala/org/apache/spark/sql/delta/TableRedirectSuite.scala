@@ -36,7 +36,7 @@ import org.apache.spark.sql.delta.redirect.{
 }
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
-import org.apache.spark.sql.delta.util.JsonUtils
+import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.commons.text.StringEscapeUtils
 import org.apache.hadoop.fs.Path
 
@@ -379,10 +379,10 @@ class TableRedirectSuite extends QueryTest
           val root = new Path(catalogTable.location)
           val fs = root.getFileSystem(deltaLog.newDeltaHadoopConf)
           var files = fs.listStatus(new Path(srcPath + "/_delta_log"))
-            .filter(_.getPath.toString.endsWith(".json"))
+            .filter(FileNames.isDeltaFile)
           assert(files.length == 3)
           files = fs.listStatus(new Path(destPath + "/_delta_log"))
-            .filter(_.getPath.toString.endsWith(".json"))
+            .filter(FileNames.isDeltaFile)
           assert(files.length == 8)
           // Drop redirection by moving both redirect destination table and redirect source table to
           // DropRedirectInProgress.

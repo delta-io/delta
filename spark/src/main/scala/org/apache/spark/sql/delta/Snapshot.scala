@@ -268,9 +268,9 @@ class Snapshot(
   lazy val lastManifestCommitOpt: Option[LastManifestCommit] =
     Option.when(AMTUtils.amtSupported(protocol, isPreviewCompatible = true)) {
       _reconstructedProtocolMetadataICTAndLMC.bestEffortLastManifestCommit.orElse {
-        // Only fallback to direct CommitInfo read if there are no trailing deltas.
-        // This avoids unnecessary I/O when there isn't any AMT checkpoint yet.
-        Option.when(logSegment.deltas.isEmpty) {
+        // Neither a checkpoint nor a compaction ending at this version carries CommitInfo.
+        // When the last file is a regular commit, reconstruction already read it.
+        Option.when(logSegment.deltas.lastOption.forall(FileNames.isCompactedDeltaFile)) {
           readFromCommitInfoWithLogging(
               opType = AMTUsageLogs.LAST_MANIFEST_COMMIT_READ_FROM_COMMIT_INFO,
               callSite = "Snapshot.lastManifestCommitOpt") { commitInfoOpt =>
@@ -380,9 +380,8 @@ class Snapshot(
    *
    * `protocol` and `metadata` are always populated (reconstruction fails if either is missing).
    * ICT and LMC are best-effort because they come from the snapshot version's `commitInfo`, and
-   * checkpoints don't have `commitInfo`, so if the snapshot sits exactly on a checkpoint (without
-   * trailing deltas) without a CRC, they cannot be populated via reconstruction. A `commitInfo`
-   * read at the snapshot version is needed as a fallback.
+   * neither checkpoints nor log compactions have `commitInfo`. If either covers the snapshot
+   * version and the CRC is unavailable, read that version's commit file as a fallback.
    *
    * @param bestEffortInCommitTimestamp None means it is either genuinely absent from CommitInfo,
    *                                    or cannot be computed by the P&M query.
@@ -880,7 +879,14 @@ class Snapshot(
     Utils.redact(spark.sessionState.conf.stringRedactionPattern, path.toUri.toString)
 
   /** Ensures that commit files are backfilled up to the current version in the snapshot. */
-  def ensureCommitFilesBackfilled(catalogTableOpt: Option[CatalogTable]): Unit = {
+  def ensureCommitFilesBackfilled(catalogTableOpt: Option[CatalogTable]): Unit =
+    ensureCommitFilesBackfilledThrough(version, catalogTableOpt)
+
+  /** Publishes staged commits through `endVersion` (inclusive), leaving later commits staged. */
+  private[delta] def ensureCommitFilesBackfilledThrough(
+      endVersion: Long,
+      catalogTableOpt: Option[CatalogTable]): Unit = {
+    require(endVersion <= version, s"Cannot backfill through $endVersion from snapshot $version")
     val tableCommitCoordinatorClientOpt =
       CatalogManagedTableUtils.populateTableCommitCoordinatorFromCatalog(
         spark, catalogTableOpt, this)
@@ -888,7 +894,7 @@ class Snapshot(
       return
     }
     CoordinatedCommitsUtils.ensureCommitFilesBackfilled(
-      version,
+      endVersion,
       deltaLog,
       tableCommitCoordinatorClient,
       DeltaCommitFileProvider(this),
