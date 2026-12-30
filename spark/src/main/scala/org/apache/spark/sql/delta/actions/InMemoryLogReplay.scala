@@ -96,6 +96,12 @@ class InMemoryLogReplay(
   private[delta] def getTransactions: Iterable[SetTransaction] = replay.getTransactions
   private[delta] def getDomainMetadatas: Iterable[DomainMetadata] = replay.getDomainMetadatas
 
+  /** The last action for this replay key, including its original path spelling. */
+  private[delta] def getFileAction(file: FileAction): Option[FileAction] = {
+    val key = file.toUniqueFileActionTuple(tableRoot, useDeletionVectorObjectIdentity)
+    replay.liveFilesByKey.get(key).map(requireAddFile).orElse(replay.getTombstone(key))
+  }
+
   /** Whether two distinct file keys would become indistinguishable after path normalization. */
   private[delta] def hasPathConflicts(canonicalize: URI => URI): Boolean =
     replay.hasPathConflicts(canonicalize)
@@ -214,6 +220,8 @@ private[delta] class InMemoryLogReplayState(
 
   def getFirstBackReference(key: UniqueFileActionTuple): Option[BackReference] =
     firstBackReferences.get(key)
+
+  def getTombstone(key: UniqueFileActionTuple): Option[RemoveFile] = tombstones.get(key)
 
   def hasPathConflicts(canonicalize: URI => URI): Boolean = {
     // Replay retains every distinct key as either a live file or a tombstone. Reuse those

@@ -180,6 +180,43 @@ class LogCompactionSuite extends QueryTest
     }
   }
 
+  for (absolute <- DeltaTestUtils.BOOLEAN_DOMAIN) {
+    test(s"log compaction skips URI-equal paths with different Spark keys: absolute=$absolute") {
+      withSQLConf(
+        DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "true",
+        DeltaConfigs.LOG_COMPACTION_INTERVAL.defaultTablePropertyKey -> "2") {
+        withTempDir { dir =>
+          val path = dir.getCanonicalPath
+          spark.range(20).coalesce(1).write.format("delta").save(path)
+          val log = DeltaLog.forTable(spark, path)
+          val original = log.update().allFiles.head()
+          val copy = Files.copy(
+            Paths.get(original.absolutePath(log).toUri), dir.toPath.resolve("copy+file.parquet"))
+          val (first, second) = if (absolute) {
+            (copy.toUri.toString, copy.toFile.toURI.toString)
+          } else {
+            ("copy%2Bfile.parquet", "copy%2bfile.parquet")
+          }
+
+          // The removal in [3, 4] must still cancel the add in [1, 2]. Spark can send the
+          // re-add to a different partition even though Java URI equality matches both paths.
+          val add = original.copy(path = first, dataChange = true)
+          log.startTransaction().commit(Seq(original.remove), DeltaOperations.ManualUpdate)
+          log.startTransaction().commit(Seq(add), DeltaOperations.ManualUpdate)
+          log.startTransaction().commit(Seq(add.remove), DeltaOperations.ManualUpdate)
+          val stats = captureCompactionStats {
+            log.startTransaction().commit(
+              Seq(add.copy(path = second)), DeltaOperations.ManualUpdate)
+          }
+          assert(stats.skipReason.contains(LogCompaction.SKIP_REASON_AMBIGUOUS_PATH))
+          assert(compactedRanges(log) === Seq((1L, 2L)))
+          DeltaLog.clearCache()
+          checkAnswer(spark.read.format("delta").load(path), spark.range(20).toDF())
+        }
+      }
+    }
+  }
+
   test("non-AMT compaction skips conflicting encodings of the same deletion vector") {
     withSQLConf(
       DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key -> "false",

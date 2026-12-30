@@ -68,8 +68,8 @@ object LogCompaction extends DeltaLogging {
    * (both inclusive). The resulting file contains the reconciled actions for the range (following
    * the same rules as checkpoint creation) without `commitInfo`.
    *
-   * For catalog-managed tables, recent commits may still be staged. Backfill them before
-   * reading the published commits so the compaction only covers published versions.
+   * For catalog-managed tables, backfill through `endVersion` before reading the commits.
+   * A racing writer may have advanced the supplied snapshot beyond the compaction window.
    *
    * This is a no-op if a compaction file for the exact `[startVersion, endVersion]` range already
    * exists (idempotent): the common case is short-circuited by an existence check that avoids
@@ -133,7 +133,7 @@ object LogCompaction extends DeltaLogging {
         log"${MDC(DeltaLogKeys.MAX_SIZE, maxWindowSizeBytes)}")
       Some(SKIP_REASON_WINDOW_TOO_LARGE)
     } else {
-      snapshot.ensureCommitFilesBackfilled(catalogTableOpt)
+      snapshot.ensureCommitFilesBackfilledThrough(endVersion, catalogTableOpt)
       replayWindow(deltaLog, snapshot, startVersion, endVersion, hadoopConf) match {
         case Left(reason) => Some(reason)
         case Right(actions) =>
@@ -198,38 +198,50 @@ object LogCompaction extends DeltaLogging {
       // must retain `removed = true` DomainMetadata tombstones to suppress earlier adds.
       retainDomainMetadataTombstones = true)
 
-    // Non-AMT readers can compare descriptors or physical DV objects. Check for conflicting
-    // encodings using Spark's canonical path, but never rewrite the action itself.
     val canonicalPath = new DeltaLog.CanonicalPathFunction(() => hadoopConf)
     val descriptorIds = mutable.HashMap.empty[FileAction.UniqueFileActionTuple, String]
-    def consistentDVIdentity(action: Action): Boolean = action match {
+
+    // URI equality can merge distinct Spark partition keys (e.g. %2B and %2b). Compare the
+    // strings before append replaces the previous action and loses its spelling.
+    def differentSparkPath(file: FileAction): Boolean =
+      logReplay.getFileAction(file).exists { previous =>
+        previous.path != file.path && canonicalPath(previous.path) != canonicalPath(file.path)
+      }
+
+    def conflictReason(action: Action): Option[String] = action match {
+      case f: FileAction if FileAction.isAddOrRemove(f) && differentSparkPath(f) =>
+        Some(SKIP_REASON_AMBIGUOUS_PATH)
+      // Non-AMT readers can compare descriptors or physical DV objects.
       case f: FileAction if !supportsAMT && f.deletionVector != null && f.deletionVector.isOnDisk =>
         val key = f.toUniqueFileActionTuple(deltaLog.dataPath, useObjectIdentity = true)
           .copy(fileURI = canonicalPath.canonicalize(f.pathAsUri))
         val id = f.deletionVector.legacyUniqueId
-        descriptorIds.getOrElseUpdate(key, id) == id
-      case _ => true
+        Option.when(descriptorIds.getOrElseUpdate(key, id) != id)(SKIP_REASON_AMBIGUOUS_DV)
+      case _ => None
     }
 
-    val ambiguousDV = (startVersion to endVersion).exists { version =>
+    var conflict = Option.empty[String]
+    val versions = (startVersion to endVersion).iterator
+    while (versions.hasNext && conflict.isEmpty) {
+      val version = versions.next()
       // Backfill guarantees the published path exists; the snapshot may still point at staging.
       val file = FileNames.unsafeDeltaFile(deltaLog.logPath, version)
       deltaLog.store.readAsIterator(file, hadoopConf).processAndClose { lines =>
-        val (compatible, conflicting) = lines.map(Action.fromJson).span(consistentDVIdentity)
+        val compatible = lines.map(Action.fromJson).takeWhile { action =>
+          conflict = conflictReason(action)
+          conflict.isEmpty
+        }
         logReplay.append(version, compatible)
-        conflicting.hasNext
       }
     }
 
-    // Kernel matches the original URIs against actions outside the window. If two keys
-    // normalize to the same Spark key, collapsing them can lose a removal in Kernel, while
-    // keeping both loses their commit order in Spark.
-    if (ambiguousDV) {
-      Left(SKIP_REASON_AMBIGUOUS_DV)
-    } else if (logReplay.hasPathConflicts(canonicalPath.canonicalize)) {
-      Left(SKIP_REASON_AMBIGUOUS_PATH)
-    } else {
-      Right(logReplay.checkpoint)
+    conflict match {
+      case Some(reason) => Left(reason)
+      // Conversely, distinct URIs can normalize to the same Spark key. Kernel needs the
+      // original URIs, but keeping both actions in one file loses their commit order in Spark.
+      case None if logReplay.hasPathConflicts(canonicalPath.canonicalize) =>
+        Left(SKIP_REASON_AMBIGUOUS_PATH)
+      case None => Right(logReplay.checkpoint)
     }
   }
 

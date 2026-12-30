@@ -31,19 +31,16 @@ import org.apache.spark.sql.test.SharedSparkSession
  * (backfilled) in `_delta_log` (see PROTOCOL.md, "Maintenance Operations on Catalog-managed
  * Tables").
  *
- * On catalog-managed tables, committed versions can still be
- * staged under `_delta_log/_staged_commits`. The hook synchronously backfills the window's commits
- * before compacting (the same way checkpoint writing publishes commits via
- * `Snapshot.ensureCommitFilesBackfilled`), so every produced compaction covers only published
- * versions.
+ * Catalog-managed commits can still be staged under `_delta_log/_staged_commits`. The hook
+ * requests backfill only through the end of its window, even if the post-commit snapshot is newer.
  */
 class LogCompactionWithCatalogManagedSuite extends QueryTest
   with SharedSparkSession
   with DeltaSQLCommandTest
   with CatalogManagedTestBaseSuite {
 
-  // Batched backfill so committed versions would otherwise be staged when the hook runs.
-  override def catalogManagedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
+  // Leave v1 through v3 staged so we can compact a prefix of the unbackfilled commits.
+  override def catalogManagedCoordinatorBackfillBatchSize: Option[Int] = Some(4)
 
   test("hook backfills then compacts, producing compactions over published versions") {
     withSQLConf(
@@ -84,7 +81,7 @@ class LogCompactionWithCatalogManagedSuite extends QueryTest
     }
   }
 
-  test("direct compaction backfills only after the window passes the size guard") {
+  test("compaction backfills only through the window end after the size guard passes") {
     val name = "log_compaction_backfill"
     withTable(name) {
       sql(s"CREATE TABLE $name (id LONG) USING delta")
@@ -93,22 +90,23 @@ class LogCompactionWithCatalogManagedSuite extends QueryTest
       val deltaLog = DeltaLog.forTable(spark, table)
       val snapshot = deltaLog.update(catalogTableOpt = Some(table))
       val fs = deltaLog.logPath.getFileSystem(deltaLog.newDeltaHadoopConf())
-      val endCommitPath = FileNames.unsafeDeltaFile(deltaLog.logPath, 3)
-      val compactedPath = FileNames.compactedDeltaFile(deltaLog.logPath, 1, 3)
-      assert(!fs.exists(endCommitPath), "the last commit should still be staged")
+      // A racing writer can advance the post-commit snapshot beyond the hook's version.
+      assert(snapshot.version === 3L)
+      def published(version: Long): Boolean =
+        fs.exists(FileNames.unsafeDeltaFile(deltaLog.logPath, version))
+      val compactedPath = FileNames.compactedDeltaFile(deltaLog.logPath, 1, 2)
+      assert(!(1L to 3L).exists(published))
 
       withSQLConf(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_MAX_WINDOW_SIZE.key -> "1") {
-        LogCompaction.compact(deltaLog, snapshot, 1, 3, catalogTableOpt = Some(table))
+        LogCompaction.compact(deltaLog, snapshot, 1, 2, catalogTableOpt = Some(table))
       }
-      assert(!fs.exists(endCommitPath), "a skipped compaction should not force backfill")
+      assert(!(1L to 3L).exists(published), "a skipped compaction should not force backfill")
       assert(!fs.exists(compactedPath))
 
-      LogCompaction.compact(deltaLog, snapshot, 1, 3, catalogTableOpt = Some(table))
+      LogCompaction.compact(deltaLog, snapshot, 1, 2, catalogTableOpt = Some(table))
       assert(fs.exists(compactedPath))
-      (1L to 3L).foreach { version =>
-        assert(fs.exists(FileNames.unsafeDeltaFile(deltaLog.logPath, version)),
-          s"compaction must publish version $version before writing")
-      }
+      assert(published(1) && published(2))
+      assert(!published(3), "compaction must not publish a later writer's commit")
     }
   }
 

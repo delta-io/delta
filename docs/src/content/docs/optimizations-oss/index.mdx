@@ -206,6 +206,8 @@ The Delta Lake V1 connector for Apache Spark does not write compaction files by 
 
 Compaction runs synchronously on the driver after a commit. Spark skips a window if its commit files exceed `spark.databricks.delta.deltaLog.minorCompaction.maxWindowSizeBytes` (default `64 MiB`). This limit applies to raw commit JSON, not the driver's memory usage. Spark also skips windows where different path spellings or deletion vector encodings would make readers disagree about file identity. Readers can still use the original commits.
 
+On catalog-managed tables, Spark requests publication of staged commits only through the end of the compaction window, even if the snapshot already includes newer commits.
+
 Spark has supported reading compaction files since Delta Lake 3.0.0. Reads are enabled independently by default. To disable them, set `spark.databricks.delta.deltaLog.minorCompaction.useForReads=false`.
 
 ## Optimized Write

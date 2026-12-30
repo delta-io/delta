@@ -879,7 +879,14 @@ class Snapshot(
     Utils.redact(spark.sessionState.conf.stringRedactionPattern, path.toUri.toString)
 
   /** Ensures that commit files are backfilled up to the current version in the snapshot. */
-  def ensureCommitFilesBackfilled(catalogTableOpt: Option[CatalogTable]): Unit = {
+  def ensureCommitFilesBackfilled(catalogTableOpt: Option[CatalogTable]): Unit =
+    ensureCommitFilesBackfilledThrough(version, catalogTableOpt)
+
+  /** Publishes staged commits through `endVersion` (inclusive), leaving later commits staged. */
+  private[delta] def ensureCommitFilesBackfilledThrough(
+      endVersion: Long,
+      catalogTableOpt: Option[CatalogTable]): Unit = {
+    require(endVersion <= version, s"Cannot backfill through $endVersion from snapshot $version")
     val tableCommitCoordinatorClientOpt =
       CatalogManagedTableUtils.populateTableCommitCoordinatorFromCatalog(
         spark, catalogTableOpt, this)
@@ -887,7 +894,7 @@ class Snapshot(
       return
     }
     CoordinatedCommitsUtils.ensureCommitFilesBackfilled(
-      version,
+      endVersion,
       deltaLog,
       tableCommitCoordinatorClient,
       DeltaCommitFileProvider(this),
