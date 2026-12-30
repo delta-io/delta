@@ -304,6 +304,26 @@ class SnapshotManagementSuite extends QueryTest with DeltaSQLTestUtils with Shar
     }
   }
 
+  test("stale _last_checkpoint with only a log compaction reports a missing log") {
+    withTempDir { dir =>
+      val path = dir.getCanonicalPath
+      val log = DeltaLog.forTable(spark, path)
+      log.createLogDirectoriesIfNotExists()
+      log.writeLastCheckpointFile(
+        log, LastCheckpointInfo(10L, -1L, None, None, None, None), addChecksum = false)
+      log.store.write(
+        FileNames.compactedDeltaFile(log.logPath, 11, 12),
+        Iterator(DeltaTestUtils.createTestAddFile().json),
+        overwrite = true,
+        hadoopConf = log.newDeltaHadoopConf())
+
+      DeltaLog.clearCache()
+      val error = intercept[DeltaFileNotFoundException] { DeltaLog.forTable(spark, path) }
+      checkError(error, "DELTA_LOG_FILE_NOT_FOUND", Some("42K03"),
+        Map("version" -> "LATEST", "checkpointVersion" -> "10", "logPath" -> log.logPath.toString))
+    }
+  }
+
   test("should throw an exception when trying to load a non-existent version") {
     withTempDir { tempDir =>
       val path = tempDir.getCanonicalPath

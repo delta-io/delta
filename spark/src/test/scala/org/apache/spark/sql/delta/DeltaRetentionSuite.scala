@@ -434,33 +434,42 @@ class DeltaRetentionSuite extends QueryTest
     }
   }
 
+  for (cutoffCheckpoint <- Seq(0, 3))
   test(
-      "log compaction files used by retained time travel snapshots survive cleanup",
+      "log compaction files used by retained time travel snapshots survive cleanup " +
+        s"(cutoff checkpoint = $cutoffCheckpoint)",
       CatalogManagedMaintenanceIncompatible) {
     withTempDir { dir =>
       val clock = new ManualClock(getStartTimeForRetentionTest)
       val log = DeltaLog.forTable(spark, new Path(dir.getCanonicalPath), clock)
+      val logPath = new File(log.logPath.toUri)
       val fs = log.logPath.getFileSystem(log.newDeltaHadoopConf())
       val visited = scala.collection.mutable.Set.empty[String]
       val pastRetention = intervalStringToMillis(DeltaConfigs.LOG_RETENTION.defaultValue) +
         intervalStringToMillis("interval 1 day")
 
-      startTxnWithManualLogCleanup(log).commit(Seq(createTestAddFile("0")), testOp)
-      log.checkpoint()
-      (1 to 10).foreach { version =>
+      val compactionStart = cutoffCheckpoint + 1L
+      (0 to 10).foreach { version =>
         if (version == 6) clock.advance(pastRetention)
         clock.advance(1000L)
-        log.startTransaction().commit(Seq(createTestAddFile(version.toString)), testOp)
-        if (version == 5) LogCompaction.compact(log, log.update(), 1, 5, catalogTableOpt = None)
+        val txn = if (version == 0) startTxnWithManualLogCleanup(log) else log.startTransaction()
+        txn.commit(Seq(createTestAddFile(version.toString)), testOp)
+        if (version == cutoffCheckpoint) log.checkpoint()
+        if (version == 5) {
+          LogCompaction.compact(log, log.update(), compactionStart, 5, catalogTableOpt = None)
+        }
         setModificationTimeOfNewFiles(log, clock, visited)
       }
 
-      // Only commits through v5 are old. The latest checkpoint (v10) cannot serve v6.
-      val compacted = FileNames.compactedDeltaFile(log.logPath, 1, 5)
+      // Commits through v5 and the compaction are old, but checkpoint v10 cannot serve v6.
+      // Cleanup either retains all commits (v0) or deletes v0 through v2 (v3).
+      val compacted = FileNames.compactedDeltaFile(log.logPath, compactionStart, 5)
       assert(log.readLastCheckpointFile().exists(_.version == 10L))
       val retained = log.getSnapshotAt(6)
+      assert(retained.logSegment.checkpointProvider.version === cutoffCheckpoint.toLong)
       assert(retained.logSegment.deltas.exists(_.getPath == compacted))
       log.cleanUpExpiredLogs(log.update())
+      compareVersions(getDeltaVersions(logPath), "delta", cutoffCheckpoint to 10)
       assert(fs.exists(compacted))
       assert(retained.allFilesViaStateReconstruction.count() === 7L)
 
