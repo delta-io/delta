@@ -4122,9 +4122,13 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
             snapshotManager.loadLatestSnapshot().schema(),
             Option.apply(trackingLog),
             checkpointLocation);
-    stream.latestOffset(plannedStart, ReadLimitConfig.noLimit().toReadLimit());
-    assertEquals(
-        plannedVersion, trackingLog.getCurrentTrackedMetadata().get().deltaCommitVersion());
+    try {
+      stream.latestOffset(plannedStart, ReadLimitConfig.noLimit().toReadLimit());
+      assertEquals(
+          plannedVersion, trackingLog.getCurrentTrackedMetadata().get().deltaCommitVersion());
+    } finally {
+      stream.stop();
+    }
   }
 
   /** Both tracking-log write paths load the latest table id before writing an entry. */
