@@ -2334,7 +2334,9 @@ class AMTSnapshotDiscoveryWithoutCRCSuite extends AMTSnapshotDiscoverySuite {
       createAMTTable(name, checkpointInterval = 100)
       sql(s"INSERT INTO $name VALUES (1)")
       commitCheckpoint(deltaLogForName(name), incremental = false) // v2, content root at v1
-      (3 to 5).foreach(v => sql(s"INSERT INTO $name VALUES ($v)"))
+      withSQLConf(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "true") {
+        (3 to 5).foreach(v => sql(s"INSERT INTO $name VALUES ($v)"))
+      }
 
       val (_, snapshot) = coldLoad(name)
       assert(snapshot.version == 5L)

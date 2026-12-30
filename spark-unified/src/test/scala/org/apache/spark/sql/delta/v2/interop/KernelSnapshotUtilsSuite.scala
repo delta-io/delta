@@ -114,7 +114,7 @@ class KernelSnapshotUtilsSuite extends DeltaSQLCommandTest {
       }
 
       // Both the remove at v2 and the add at v3 must match an uncompacted action.
-      LogCompaction.compact(log, log.update(), startVersion = 2, endVersion = 3)
+      LogCompaction.compact(log, log.update(), 2, 3, catalogTableOpt = None)
       DeltaLog.clearCache()
       val kernelEngine = engine
       val snapshot = kernelSnapshotFor(path, kernelEngine)

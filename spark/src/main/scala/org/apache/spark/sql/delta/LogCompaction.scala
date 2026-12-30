@@ -27,6 +27,7 @@ import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{DeltaCommitFileProvider, FileNames}
 import org.apache.spark.sql.delta.util.FileNames.DeltaFile
+import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.internal.MDC
 import org.apache.spark.sql.SparkSession
@@ -76,8 +77,8 @@ object LogCompaction extends DeltaLogging {
    * that produced the same (deterministic) file cannot be clobbered.
    *
    * It is also a no-op if the combined size of the window's commit files exceeds
-   * `deltaLog.minorCompaction.maxWindowSizeBytes`: reconciliation happens in a single in-memory log
-   * replay on the driver, so this bounds the driver memory a single compaction can consume.
+   * `deltaLog.minorCompaction.maxWindowSizeBytes`. This limits the raw input to the driver's
+   * in-memory replay, not its heap usage.
    * Windows with ambiguous file paths or deletion vector identities are skipped to preserve
    * replay order.
    *
@@ -96,7 +97,7 @@ object LogCompaction extends DeltaLogging {
       snapshot: Snapshot,
       startVersion: Long,
       endVersion: Long,
-      catalogTableOpt: Option[CatalogTable] = None): Unit = {
+      catalogTableOpt: Option[CatalogTable]): Unit = {
     require(startVersion >= 0, s"startVersion ($startVersion) must be non-negative")
     require(
       endVersion > startVersion,
@@ -110,53 +111,80 @@ object LogCompaction extends DeltaLogging {
       FileNames.compactedDeltaFile(deltaLog.logPath, startVersion, endVersion)
     val fs = deltaLog.logPath.getFileSystem(hadoopConf)
     val startTimeMs = System.currentTimeMillis()
-    def elapsedMs: Long = System.currentTimeMillis() - startTimeMs
 
-    // Idempotency fast path: skip the (potentially expensive) reconciliation and write if the
-    // compaction file for this exact range already exists, e.g. because a concurrent writer
-    // already produced it. This avoids recomputing the file in the common case; the write below
-    // additionally closes the residual race window atomically via overwrite = false.
-    if (fs.exists(compactedFilePath)) {
-      logInfo(
-        log"Skipping log compaction; file already exists " +
-        log"${MDC(DeltaLogKeys.PATH, compactedFilePath)}")
-      recordCompactionStats(deltaLog, LogCompactionMetrics(
-        startVersion = startVersion,
-        endVersion = endVersion,
-        status = STATUS_SKIPPED,
-        durationMs = elapsedMs,
-        skipReason = Some(SKIP_REASON_TARGET_EXISTS)))
-      return
+    // An existing target needs no commit lookups. Check the raw window size before backfill.
+    val targetExists = fs.exists(compactedFilePath)
+    val windowSizeBytes = if (targetExists) {
+      0L
+    } else {
+      windowCommitSizeBytes(deltaLog, snapshot, startVersion, endVersion)
     }
-
-    // Driver-memory guard: the reconciliation below replays the whole window in a single
-    // in-memory log replay on the driver (unlike checkpointing and snapshot construction, which
-    // reconcile distributedly). A window containing very large commits could therefore pressure
-    // driver memory, so skip compaction when the combined size of the window's commit files
-    // exceeds the configured threshold. The commits remain available as individual delta files and
-    // are subsumed by the next checkpoint; readers transparently fall back to them.
-    val windowSizeBytes = windowCommitSizeBytes(deltaLog, snapshot, startVersion, endVersion)
-    val maxWindowSizeBytes =
+    lazy val maxWindowSizeBytes =
       SparkSession.active.conf.get(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_MAX_WINDOW_SIZE)
-    if (maxWindowSizeBytes > 0 && windowSizeBytes > maxWindowSizeBytes) {
+    var numActions = 0L
+    val skipReason: Option[String] = if (targetExists) {
+      Some(SKIP_REASON_TARGET_EXISTS)
+    } else if (maxWindowSizeBytes > 0 && windowSizeBytes > maxWindowSizeBytes) {
       logInfo(
         log"Skipping log compaction for versions " +
         log"[${MDC(DeltaLogKeys.START_VERSION, startVersion)}, " +
         log"${MDC(DeltaLogKeys.END_VERSION, endVersion)}]; window size " +
         log"${MDC(DeltaLogKeys.NUM_BYTES, windowSizeBytes)} exceeds the configured maximum " +
         log"${MDC(DeltaLogKeys.MAX_SIZE, maxWindowSizeBytes)}")
-      recordCompactionStats(deltaLog, LogCompactionMetrics(
-        startVersion = startVersion,
-        endVersion = endVersion,
-        status = STATUS_SKIPPED,
-        durationMs = elapsedMs,
-        skipReason = Some(SKIP_REASON_WINDOW_TOO_LARGE),
-        windowSizeBytes = windowSizeBytes))
-      return
+      Some(SKIP_REASON_WINDOW_TOO_LARGE)
+    } else {
+      snapshot.ensureCommitFilesBackfilled(catalogTableOpt)
+      replayWindow(deltaLog, snapshot, startVersion, endVersion, hadoopConf) match {
+        case Left(reason) => Some(reason)
+        case Right(actions) =>
+          val jsonActions = actions.map { action =>
+            numActions += 1
+            action.json
+          }
+          try {
+            deltaLog.store.write(compactedFilePath, jsonActions, overwrite = false, hadoopConf)
+            None
+          } catch {
+            // Another writer may have published the same range after our existence check.
+            case _: FileAlreadyExistsException => Some(SKIP_REASON_CONCURRENT_WRITE)
+          }
+      }
     }
 
-    snapshot.ensureCommitFilesBackfilled(catalogTableOpt)
+    val completed = skipReason.isEmpty
+    val alreadyCreated = targetExists || skipReason.contains(SKIP_REASON_CONCURRENT_WRITE)
+    val metrics = LogCompactionMetrics(
+      startVersion = startVersion,
+      endVersion = endVersion,
+      status = if (completed) STATUS_COMPLETED else STATUS_SKIPPED,
+      durationMs = System.currentTimeMillis() - startTimeMs,
+      skipReason = skipReason,
+      numCommitsCompacted = if (completed) endVersion - startVersion + 1 else 0L,
+      numActions = if (completed) numActions else 0L,
+      compactedFileSizeBytes = if (completed) fs.getFileStatus(compactedFilePath).getLen else 0L,
+      windowSizeBytes = if (alreadyCreated) 0L else windowSizeBytes)
+    recordDeltaEvent(deltaLog, opType = s"$OP_TYPE.stats", data = metrics)
 
+    if (completed) {
+      logInfo(
+        log"Created log compaction file " +
+        log"${MDC(DeltaLogKeys.PATH, compactedFilePath)} " +
+        log"for versions [${MDC(DeltaLogKeys.START_VERSION, startVersion)}, " +
+        log"${MDC(DeltaLogKeys.END_VERSION, endVersion)}]")
+    } else if (alreadyCreated) {
+      logInfo(
+        log"Skipping log compaction; file already exists " +
+        log"${MDC(DeltaLogKeys.PATH, compactedFilePath)}")
+    }
+  }
+
+  /** Returns a skip reason if the window cannot be replayed unambiguously. */
+  private def replayWindow(
+      deltaLog: DeltaLog,
+      snapshot: Snapshot,
+      startVersion: Long,
+      endVersion: Long,
+      hadoopConf: Configuration): Either[String, Iterator[Action]] = {
     val supportsAMT = AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true)
     val logReplay = new InMemoryLogReplay(
       minFileRetentionTimestamp = None,
@@ -196,71 +224,13 @@ object LogCompaction extends DeltaLogging {
     // Kernel matches the original URIs against actions outside the window. If two keys
     // normalize to the same Spark key, collapsing them can lose a removal in Kernel, while
     // keeping both loses their commit order in Spark.
-    val skipReason = if (ambiguousDV) {
-      Some(SKIP_REASON_AMBIGUOUS_DV)
+    if (ambiguousDV) {
+      Left(SKIP_REASON_AMBIGUOUS_DV)
     } else if (logReplay.hasPathConflicts(canonicalPath.canonicalize)) {
-      Some(SKIP_REASON_AMBIGUOUS_PATH)
+      Left(SKIP_REASON_AMBIGUOUS_PATH)
     } else {
-      None
+      Right(logReplay.checkpoint)
     }
-    if (skipReason.nonEmpty) {
-      recordCompactionStats(deltaLog, LogCompactionMetrics(
-        startVersion = startVersion,
-        endVersion = endVersion,
-        status = STATUS_SKIPPED,
-        durationMs = elapsedMs,
-        skipReason = skipReason,
-        windowSizeBytes = windowSizeBytes))
-      return
-    }
-
-    // Count the reconciled actions as a side effect while the store consumes the iterator below.
-    var numActions = 0L
-    val actionsToWrite = logReplay.checkpoint.map { action =>
-      numActions += 1
-      action.json
-    }
-
-    // Write with overwrite = false so that, in the residual race where another writer produced the
-    // same compaction file between the existence check above and this write, we don't clobber it.
-    // The reconciled content for a given [startVersion, endVersion] range is deterministic, so an
-    // already-present file is equivalent; a FileAlreadyExistsException is therefore treated as a
-    // successful no-op rather than an error.
-    try {
-      deltaLog.store.write(
-        path = compactedFilePath,
-        actions = actionsToWrite,
-        overwrite = false,
-        hadoopConf = hadoopConf)
-    } catch {
-      case _: FileAlreadyExistsException =>
-        logInfo(
-          log"Skipping log compaction; file already exists " +
-          log"${MDC(DeltaLogKeys.PATH, compactedFilePath)}")
-        recordCompactionStats(deltaLog, LogCompactionMetrics(
-          startVersion = startVersion,
-          endVersion = endVersion,
-          status = STATUS_SKIPPED,
-          durationMs = elapsedMs,
-          skipReason = Some(SKIP_REASON_CONCURRENT_WRITE)))
-        return
-    }
-
-    recordCompactionStats(deltaLog, LogCompactionMetrics(
-      startVersion = startVersion,
-      endVersion = endVersion,
-      status = STATUS_COMPLETED,
-      durationMs = elapsedMs,
-      numCommitsCompacted = endVersion - startVersion + 1,
-      numActions = numActions,
-      compactedFileSizeBytes = fs.getFileStatus(compactedFilePath).getLen,
-      windowSizeBytes = windowSizeBytes))
-
-    logInfo(
-      log"Created log compaction file " +
-      log"${MDC(DeltaLogKeys.PATH, compactedFilePath)} " +
-      log"for versions [${MDC(DeltaLogKeys.START_VERSION, startVersion)}, " +
-      log"${MDC(DeltaLogKeys.END_VERSION, endVersion)}]")
   }
 
   /**
@@ -290,10 +260,6 @@ object LogCompaction extends DeltaLogging {
       })
     }.sum
   }
-
-  /** Emits a single log compaction telemetry event. */
-  private def recordCompactionStats(deltaLog: DeltaLog, metrics: LogCompactionMetrics): Unit =
-    recordDeltaEvent(deltaLog, opType = s"$OP_TYPE.stats", data = metrics)
 }
 
 /**

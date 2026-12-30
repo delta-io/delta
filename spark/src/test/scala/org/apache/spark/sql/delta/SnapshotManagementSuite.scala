@@ -859,8 +859,6 @@ class SnapshotManagementParallelListingSuite extends QueryTest
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(logStoreClassConfKey, classOf[CountDownLatchLogStore].getName)
-      // The compaction hook would backfill the commits this suite deliberately leaves staged.
-      .set(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key, "false")
 
   override protected def beforeEach(): Unit = {
     super.beforeEach()

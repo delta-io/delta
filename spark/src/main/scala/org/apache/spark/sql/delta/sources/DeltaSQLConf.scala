@@ -3741,7 +3741,7 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
   val DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES =
     buildConf("deltaLog.minorCompaction.useForWrites")
       .doc(
-        "If true, a post-commit hook will periodically create log compaction files " +
+        "If true, a post-commit hook synchronously creates log compaction files " +
         "(`<x>.<y>.compacted.json`) that aggregate the actions of a range of commits. " +
         "Readers that support compacted deltas (see `deltaLog.minorCompaction.useForReads`) " +
         "can use them to speed up snapshot construction without the cost of a full " +
@@ -3750,7 +3750,7 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "and do not require any protocol or table feature upgrade.")
       .internal()
       .booleanConf
-      .createWithDefault(true)
+      .createWithDefault(false)
 
   val DELTALOG_MINOR_COMPACTION_MAX_WINDOW_SIZE =
     buildConf("deltaLog.minorCompaction.maxWindowSizeBytes")
@@ -3764,7 +3764,7 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         "value to disable the guard (no size limit).")
       .internal()
       .bytesConf(ByteUnit.BYTE)
-      .createWithDefault(1024L * 1024L * 1024L) // 1 GiB
+      .createWithDefault(64L * 1024L * 1024L) // 64 MiB
 
   val ICEBERG_MAX_COMMITS_TO_CONVERT = buildConf("iceberg.maxPendingCommits")
     .doc("""

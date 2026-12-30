@@ -22,6 +22,7 @@ import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.util.FileNames
 
 import org.apache.spark.sql.QueryTest
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.test.SharedSparkSession
 
 /**
@@ -84,33 +85,29 @@ class LogCompactionWithCatalogManagedSuite extends QueryTest
   }
 
   test("direct compaction backfills only after the window passes the size guard") {
-    withSQLConf(
-      DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "false",
-      DeltaConfigs.CHECKPOINT_INTERVAL.defaultTablePropertyKey -> "100") {
-      withTempDir { dir =>
-        val path = dir.getCanonicalPath
-        (0L to 3L).foreach { v =>
-          spark.range(v, v + 1).write.format("delta").mode("append").save(path)
-        }
-        val deltaLog = DeltaLog.forTable(spark, path)
-        val snapshot = deltaLog.update()
-        val fs = deltaLog.logPath.getFileSystem(deltaLog.newDeltaHadoopConf())
-        val endCommitPath = FileNames.unsafeDeltaFile(deltaLog.logPath, 3)
-        val compactedPath = FileNames.compactedDeltaFile(deltaLog.logPath, 1, 3)
-        assert(!fs.exists(endCommitPath), "the last commit should still be staged")
+    val name = "log_compaction_backfill"
+    withTable(name) {
+      sql(s"CREATE TABLE $name (id LONG) USING delta")
+      (1 to 3).foreach(v => sql(s"INSERT INTO $name VALUES ($v)"))
+      val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier(name))
+      val deltaLog = DeltaLog.forTable(spark, table)
+      val snapshot = deltaLog.update(catalogTableOpt = Some(table))
+      val fs = deltaLog.logPath.getFileSystem(deltaLog.newDeltaHadoopConf())
+      val endCommitPath = FileNames.unsafeDeltaFile(deltaLog.logPath, 3)
+      val compactedPath = FileNames.compactedDeltaFile(deltaLog.logPath, 1, 3)
+      assert(!fs.exists(endCommitPath), "the last commit should still be staged")
 
-        withSQLConf(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_MAX_WINDOW_SIZE.key -> "1") {
-          LogCompaction.compact(deltaLog, snapshot, startVersion = 1, endVersion = 3)
-        }
-        assert(!fs.exists(endCommitPath), "a skipped compaction should not force backfill")
-        assert(!fs.exists(compactedPath))
+      withSQLConf(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_MAX_WINDOW_SIZE.key -> "1") {
+        LogCompaction.compact(deltaLog, snapshot, 1, 3, catalogTableOpt = Some(table))
+      }
+      assert(!fs.exists(endCommitPath), "a skipped compaction should not force backfill")
+      assert(!fs.exists(compactedPath))
 
-        LogCompaction.compact(deltaLog, snapshot, startVersion = 1, endVersion = 3)
-        assert(fs.exists(compactedPath))
-        (1L to 3L).foreach { version =>
-          assert(fs.exists(FileNames.unsafeDeltaFile(deltaLog.logPath, version)),
-            s"compaction must publish version $version before writing")
-        }
+      LogCompaction.compact(deltaLog, snapshot, 1, 3, catalogTableOpt = Some(table))
+      assert(fs.exists(compactedPath))
+      (1L to 3L).foreach { version =>
+        assert(fs.exists(FileNames.unsafeDeltaFile(deltaLog.logPath, version)),
+          s"compaction must publish version $version before writing")
       }
     }
   }

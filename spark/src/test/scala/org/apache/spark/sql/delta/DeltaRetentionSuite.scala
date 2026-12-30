@@ -391,7 +391,7 @@ class DeltaRetentionSuite extends QueryTest
         log.startTransaction().commit(createTestAddFile(encodedPath = i.toString) :: Nil, testOp)
       }
       // A compaction starting before the cutoff checkpoint must be deleted.
-      LogCompaction.compact(log, log.update(), startVersion = 1, endVersion = 3)
+      LogCompaction.compact(log, log.update(), 1, 3, catalogTableOpt = None)
       log.checkpoint()
 
       // Commit versions 5..6 (after the checkpoint) and compact them. This compaction starts after
@@ -399,10 +399,10 @@ class DeltaRetentionSuite extends QueryTest
       (5 to 6).foreach { i =>
         log.startTransaction().commit(createTestAddFile(encodedPath = i.toString) :: Nil, testOp)
       }
-      LogCompaction.compact(log, log.update(), startVersion = 5, endVersion = 6)
+      LogCompaction.compact(log, log.update(), 5, 6, catalogTableOpt = None)
       // A compaction whose start version equals the checkpoint version (4) is also subsumed by the
       // checkpoint and must be deleted (boundary of the `startVersion <= checkpointVersion` rule).
-      LogCompaction.compact(log, log.update(), startVersion = 4, endVersion = 6)
+      LogCompaction.compact(log, log.update(), 4, 6, catalogTableOpt = None)
 
       assert(compactedRanges() === Set((1L, 3L), (4L, 6L), (5L, 6L)))
 
@@ -446,7 +446,7 @@ class DeltaRetentionSuite extends QueryTest
         if (version == 6) clock.advance(pastRetention)
         clock.advance(1000L)
         log.startTransaction().commit(Seq(createTestAddFile(version.toString)), testOp)
-        if (version == 5) LogCompaction.compact(log, log.update(), 1, 5)
+        if (version == 5) LogCompaction.compact(log, log.update(), 1, 5, catalogTableOpt = None)
         setModificationTimeOfNewFiles(log, clock, visited)
       }
 

@@ -75,46 +75,42 @@ class LogCompactionSuite extends QueryTest
     deltaLog
   }
 
-  test("log compaction can be disabled") {
-    withSQLConf(
-      DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "false",
-      DeltaConfigs.CHECKPOINT_INTERVAL.defaultTablePropertyKey -> "100") {
+  private def withCompactionWindows(
+      enabled: Option[Boolean],
+      targetVersion: Long,
+      expectedRanges: Seq[(Long, Long)],
+      checkpointInterval: Int = 100)(check: DeltaLog => Unit): Unit = {
+    val configs = Seq(
+      DeltaConfigs.CHECKPOINT_INTERVAL.defaultTablePropertyKey -> checkpointInterval.toString) ++
+      enabled.map(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> _.toString)
+    withSQLConf(configs: _*) {
       withTempDir { dir =>
-        val path = dir.getCanonicalPath
-        val deltaLog = commitUpToVersion(path, 12)
-        assert(compactedRanges(deltaLog).isEmpty,
-          "no compaction files should be produced when the feature is disabled")
+        val log = commitUpToVersion(dir.getCanonicalPath, targetVersion)
+        assert(compactedRanges(log) === expectedRanges)
+        check(log)
       }
     }
   }
 
-  test("log compaction is enabled by default") {
-    // Relies on the default `deltaLog.minorCompaction.useForWrites = true` and the default
-    // compaction interval of 5; a checkpoint interval larger than the compaction interval is still
-    // required for the hook to produce a compaction.
-    withSQLConf(
-      DeltaConfigs.CHECKPOINT_INTERVAL.defaultTablePropertyKey -> "100") {
-      withTempDir { dir =>
-        val path = dir.getCanonicalPath
-        val deltaLog = commitUpToVersion(path, 5)
-        assert(compactedRanges(deltaLog) === Seq((1L, 5L)),
-          "a compaction over the default interval should be produced with the default config")
-      }
-    }
+  private def captureCompactionStats(f: => Unit): LogCompactionMetrics = {
+    val logs = DeltaTestUtils.collectUsageLogs("delta.logCompaction.stats")(f)
+    assert(logs.size === 1, "exactly one stats event should be emitted")
+    JsonUtils.mapper.readValue[LogCompactionMetrics](logs.head.blob)
   }
 
-  test("hook produces non-overlapping fixed windows at the configured interval") {
-    withSQLConf(
-      DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "true",
-      DeltaConfigs.LOG_COMPACTION_INTERVAL.defaultTablePropertyKey -> "5",
-      // High checkpoint interval so no checkpoint interferes with the windows.
-      DeltaConfigs.CHECKPOINT_INTERVAL.defaultTablePropertyKey -> "100") {
-      withTempDir { dir =>
-        val path = dir.getCanonicalPath
-        val deltaLog = commitUpToVersion(path, 10)
-        // Triggered at v5 -> [1, 5] and v10 -> [6, 10]. The version 0 commit fills the [0, 0] gap.
-        assert(compactedRanges(deltaLog) === Seq((1L, 5L), (6L, 10L)))
-        assert(checkpointVersions(deltaLog).isEmpty)
+  test("log compaction writes are opt-in and produce full, non-overlapping windows") {
+    // (useForWrites override, last commit version, expected ranges)
+    val cases = Seq(
+      (None, 5L, Seq.empty),
+      (Some(false), 10L, Seq.empty),
+      (Some(true), 4L, Seq.empty),
+      (Some(true), 10L, Seq((1L, 5L), (6L, 10L))))
+
+    cases.foreach { case (enabled, targetVersion, expectedRanges) =>
+      withClue(s"useForWrites=$enabled, targetVersion=$targetVersion: ") {
+        withCompactionWindows(enabled, targetVersion, expectedRanges) { log =>
+          assert(checkpointVersions(log).isEmpty)
+        }
       }
     }
   }
@@ -156,6 +152,7 @@ class LogCompactionSuite extends QueryTest
 
   test("log compaction skips conflicting spellings of the same Spark path") {
     withSQLConf(
+      DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "true",
       DeltaSQLConf.DELTA_WRITE_CHECKSUM_ENABLED.key -> "false",
       DeltaSQLConf.INCREMENTAL_COMMIT_ENABLED.key -> "false",
       DeltaConfigs.LOG_COMPACTION_INTERVAL.defaultTablePropertyKey -> "2") {
@@ -170,13 +167,11 @@ class LogCompactionSuite extends QueryTest
         // The removal can use either the canonical path or a second non-canonical spelling.
         Seq("copy.parquet", "./copy.parquet").foreach { removePath =>
           log.startTransaction().commit(Seq(add), DeltaOperations.ManualUpdate)
-          val logs = DeltaTestUtils.collectUsageLogs("delta.logCompaction.stats") {
+          val stats = captureCompactionStats {
             log.startTransaction().commit(
               Seq(add.remove.copy(path = removePath)), DeltaOperations.ManualUpdate)
           }
           assert(compactedRanges(log).isEmpty)
-          assert(logs.size === 1)
-          val stats = JsonUtils.mapper.readValue[LogCompactionMetrics](logs.head.blob)
           assert(stats.skipReason.contains(LogCompaction.SKIP_REASON_AMBIGUOUS_PATH))
         }
         DeltaLog.clearCache()
@@ -211,12 +206,10 @@ class LogCompactionSuite extends QueryTest
         for (objectIdentity <- DeltaTestUtils.BOOLEAN_DOMAIN) {
           withSQLConf(DeltaSQLConf.DELETION_VECTORS_USE_OBJECT_IDENTITY_FOR_NON_AMT.key ->
               objectIdentity.toString) {
-            val logs = DeltaTestUtils.collectUsageLogs("delta.logCompaction.stats") {
-              LogCompaction.compact(log, snapshot, 2, 3)
+            val stats = captureCompactionStats {
+              LogCompaction.compact(log, snapshot, 2, 3, catalogTableOpt = None)
             }
             assert(compactedRanges(log).isEmpty)
-            assert(logs.size === 1)
-            val stats = JsonUtils.mapper.readValue[LogCompactionMetrics](logs.head.blob)
             assert(stats.skipReason.contains(LogCompaction.SKIP_REASON_AMBIGUOUS_DV))
             DeltaLog.clearCache()
             checkAnswer(
@@ -228,44 +221,20 @@ class LogCompactionSuite extends QueryTest
   }
 
   test("a checkpoint subsumes compaction and bounds the next window") {
-    withSQLConf(
-      DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "true",
-      DeltaConfigs.LOG_COMPACTION_INTERVAL.defaultTablePropertyKey -> "5",
-      DeltaConfigs.CHECKPOINT_INTERVAL.defaultTablePropertyKey -> "10") {
-      withTempDir { dir =>
-        val path = dir.getCanonicalPath
-        val deltaLog = commitUpToVersion(path, 15)
-        // v5  -> [1, 5]
-        // v10 -> skipped, a checkpoint is written instead (checkpoint subsumes compaction)
-        // v15 -> [11, 15], bounded below by checkpoint(10) + 1, not v15 - interval + 1 = 11
-        assert(checkpointVersions(deltaLog).contains(10L))
-        assert(compactedRanges(deltaLog) === Seq((1L, 5L), (11L, 15L)))
+    withCompactionWindows(
+        enabled = Some(true),
+        targetVersion = 15L,
+        expectedRanges = Seq((1L, 5L), (11L, 15L)),
+        checkpointInterval = 10) { log =>
+      assert(checkpointVersions(log) === Seq(10L))
 
-        // The snapshot should use the checkpoint at 10 plus the [11, 15] compaction.
-        DeltaLog.clearCache()
-        val snapshot = DeltaLog.forTable(spark, path).unsafeVolatileSnapshot
-        assert(snapshot.logSegment.checkpointProvider.version === 10L)
-        val usedCompactions = snapshot.logSegment.deltas
-          .map(_.getPath)
-          .filter(FileNames.isCompactedDeltaFile)
-          .map(p => FileNames.compactedDeltaVersions(p))
-          .sorted
-        assert(usedCompactions === Seq((11L, 15L)))
-      }
-    }
-  }
-
-  test("no compaction is produced before a full window of commits exists") {
-    withSQLConf(
-      DeltaSQLConf.DELTALOG_MINOR_COMPACTION_USE_FOR_WRITES.key -> "true",
-      DeltaConfigs.LOG_COMPACTION_INTERVAL.defaultTablePropertyKey -> "5",
-      DeltaConfigs.CHECKPOINT_INTERVAL.defaultTablePropertyKey -> "100") {
-      withTempDir { dir =>
-        val path = dir.getCanonicalPath
-        // Only versions 0..4 exist; the first interval boundary (v5) hasn't been reached.
-        val deltaLog = commitUpToVersion(path, 4)
-        assert(compactedRanges(deltaLog).isEmpty)
-      }
+      DeltaLog.clearCache()
+      val snapshot = DeltaLog.forTable(spark, log.dataPath).unsafeVolatileSnapshot
+      assert(snapshot.logSegment.checkpointProvider.version === 10L)
+      val usedCompactions = snapshot.logSegment.deltas
+        .filter(FileNames.isCompactedDeltaFile)
+        .map(FileNames.compactedDeltaVersions)
+      assert(usedCompactions === Seq((11L, 15L)))
     }
   }
 
@@ -285,7 +254,7 @@ class LogCompactionSuite extends QueryTest
         val path = dir.getCanonicalPath
         val deltaLog = commitUpToVersion(path, 5)
 
-        LogCompaction.compact(deltaLog, deltaLog.update(), startVersion = 1, endVersion = 4)
+        LogCompaction.compact(deltaLog, deltaLog.update(), 1, 4, catalogTableOpt = None)
 
         val compactedPath = FileNames.compactedDeltaFile(deltaLog.logPath, 1, 4)
         val actions = deltaLog.store
@@ -312,7 +281,7 @@ class LogCompactionSuite extends QueryTest
           log.startTransaction().commit(Seq(action), DeltaOperations.ManualUpdate)
         }
 
-        LogCompaction.compact(log, log.update(), startVersion = 1, endVersion = 3)
+        LogCompaction.compact(log, log.update(), 1, 3, catalogTableOpt = None)
         val compacted = FileNames.compactedDeltaFile(log.logPath, 1, 3)
         val removes = log.store.read(compacted, log.newDeltaHadoopConf())
           .map(Action.fromJson).collect { case r: RemoveFile => r }
@@ -335,7 +304,7 @@ class LogCompactionSuite extends QueryTest
         val sentinel = """{"sentinel":"do-not-overwrite"}"""
         deltaLog.store.write(compactedPath, Iterator(sentinel), overwrite = true, hadoopConf)
 
-        LogCompaction.compact(deltaLog, deltaLog.update(), startVersion = 1, endVersion = 4)
+        LogCompaction.compact(deltaLog, deltaLog.update(), 1, 4, catalogTableOpt = None)
 
         // The existing file must be left untouched: `compact` skips when the target exists.
         assert(deltaLog.store.read(compactedPath, hadoopConf).toSeq === Seq(sentinel),
@@ -353,12 +322,9 @@ class LogCompactionSuite extends QueryTest
         val snapshot = deltaLog.update()
 
         // A completed compaction reports the range, commit/action counts, and file size.
-        val completedLogs = DeltaTestUtils.collectUsageLogs("delta.logCompaction.stats") {
-          LogCompaction.compact(deltaLog, snapshot, startVersion = 1, endVersion = 4)
+        val completed = captureCompactionStats {
+          LogCompaction.compact(deltaLog, snapshot, 1, 4, catalogTableOpt = None)
         }
-        assert(completedLogs.size === 1, "exactly one stats event should be emitted")
-        val completed =
-          JsonUtils.mapper.readValue[LogCompactionMetrics](completedLogs.head.blob)
         assert(completed.status === LogCompaction.STATUS_COMPLETED)
         assert(completed.skipReason.isEmpty)
         assert(completed.startVersion === 1 && completed.endVersion === 4)
@@ -368,13 +334,14 @@ class LogCompactionSuite extends QueryTest
         assert(completed.durationMs >= 0)
 
         // Compacting the same range again is skipped with the target-already-exists reason.
-        val skippedLogs = DeltaTestUtils.collectUsageLogs("delta.logCompaction.stats") {
-          LogCompaction.compact(deltaLog, snapshot, startVersion = 1, endVersion = 4)
+        val skipped = captureCompactionStats {
+          LogCompaction.compact(deltaLog, snapshot, 1, 4, catalogTableOpt = None)
         }
-        assert(skippedLogs.size === 1)
-        val skipped = JsonUtils.mapper.readValue[LogCompactionMetrics](skippedLogs.head.blob)
         assert(skipped.status === LogCompaction.STATUS_SKIPPED)
         assert(skipped.skipReason === Some(LogCompaction.SKIP_REASON_TARGET_EXISTS))
+        assert(skipped.numCommitsCompacted === 0L)
+        assert(skipped.numActions === 0L)
+        assert(skipped.compactedFileSizeBytes === 0L)
       }
     }
   }
@@ -408,8 +375,7 @@ class LogCompactionSuite extends QueryTest
           DeltaOperations.ManualUpdate)
 
         val endVersion = deltaLog.update().version
-        LogCompaction.compact(
-          deltaLog, deltaLog.update(), startVersion = 1, endVersion = endVersion)
+        LogCompaction.compact(deltaLog, deltaLog.update(), 1, endVersion, catalogTableOpt = None)
 
         // The compaction file must preserve every non-trivial action type.
         val compactedPath = FileNames.compactedDeltaFile(deltaLog.logPath, 1, endVersion)
@@ -474,8 +440,7 @@ class LogCompactionSuite extends QueryTest
 
         val endVersion = deltaLog.update().version
         // Compact [2, endVersion]: the window contains the removal but NOT the original add.
-        LogCompaction.compact(
-          deltaLog, deltaLog.update(), startVersion = 2, endVersion = endVersion)
+        LogCompaction.compact(deltaLog, deltaLog.update(), 2, endVersion, catalogTableOpt = None)
 
         // The compaction file must carry the removal tombstone (like a RemoveFile tombstone) so it
         // suppresses the earlier add when it replaces the commit range.
@@ -519,16 +484,14 @@ class LogCompactionSuite extends QueryTest
 
         // A 1-byte cap is exceeded by the (non-empty) window, so compaction is skipped: no file is
         // written, and a `windowTooLarge` skip event carrying the measured window size is emitted.
-        val skippedLogs = withSQLConf(
+        val skipped = withSQLConf(
           DeltaSQLConf.DELTALOG_MINOR_COMPACTION_MAX_WINDOW_SIZE.key -> "1") {
-          DeltaTestUtils.collectUsageLogs("delta.logCompaction.stats") {
-            LogCompaction.compact(deltaLog, snapshot, startVersion = 1, endVersion = 4)
+          captureCompactionStats {
+            LogCompaction.compact(deltaLog, snapshot, 1, 4, catalogTableOpt = None)
           }
         }
         assert(!fs.exists(compactedPath),
           "no compaction file should be written when the size guard trips")
-        assert(skippedLogs.size === 1)
-        val skipped = JsonUtils.mapper.readValue[LogCompactionMetrics](skippedLogs.head.blob)
         assert(skipped.status === LogCompaction.STATUS_SKIPPED)
         assert(skipped.skipReason === Some(LogCompaction.SKIP_REASON_WINDOW_TOO_LARGE))
         assert(skipped.windowSizeBytes > 1,
@@ -536,7 +499,7 @@ class LogCompactionSuite extends QueryTest
 
         // With the guard disabled (non-positive threshold), the same window is compacted.
         withSQLConf(DeltaSQLConf.DELTALOG_MINOR_COMPACTION_MAX_WINDOW_SIZE.key -> "0") {
-          LogCompaction.compact(deltaLog, snapshot, startVersion = 1, endVersion = 4)
+          LogCompaction.compact(deltaLog, snapshot, 1, 4, catalogTableOpt = None)
         }
         assert(fs.exists(compactedPath),
           "the window should be compacted when the size guard is disabled")
@@ -555,7 +518,7 @@ class LogCompactionSuite extends QueryTest
           if (checkpoint) {
             deltaLog.checkpoint()
           } else {
-            LogCompaction.compact(deltaLog, deltaLog.update(), startVersion = 1, endVersion = 5)
+            LogCompaction.compact(deltaLog, deltaLog.update(), 1, 5, catalogTableOpt = None)
           }
 
           DeltaLog.clearCache()
@@ -572,28 +535,24 @@ class LogCompactionSuite extends QueryTest
           }.sum
           val compactedPath = FileNames.compactedDeltaFile(reloadedLog.logPath, 1, 4)
 
-          val skippedLogs = withSQLConf(
+          val skipped = withSQLConf(
             DeltaSQLConf.DELTALOG_MINOR_COMPACTION_MAX_WINDOW_SIZE.key ->
               (windowSize - 1).toString) {
-            DeltaTestUtils.collectUsageLogs("delta.logCompaction.stats") {
-              LogCompaction.compact(reloadedLog, snapshot, startVersion = 1, endVersion = 4)
+            captureCompactionStats {
+              LogCompaction.compact(reloadedLog, snapshot, 1, 4, catalogTableOpt = None)
             }
           }
           assert(!fs.exists(compactedPath))
-          assert(skippedLogs.size === 1)
-          val skipped = JsonUtils.mapper.readValue[LogCompactionMetrics](skippedLogs.head.blob)
           assert(skipped.skipReason === Some(LogCompaction.SKIP_REASON_WINDOW_TOO_LARGE))
           assert(skipped.windowSizeBytes === windowSize)
 
-          val completedLogs = withSQLConf(
+          val completed = withSQLConf(
             DeltaSQLConf.DELTALOG_MINOR_COMPACTION_MAX_WINDOW_SIZE.key -> windowSize.toString) {
-            DeltaTestUtils.collectUsageLogs("delta.logCompaction.stats") {
-              LogCompaction.compact(reloadedLog, snapshot, startVersion = 1, endVersion = 4)
+            captureCompactionStats {
+              LogCompaction.compact(reloadedLog, snapshot, 1, 4, catalogTableOpt = None)
             }
           }
           assert(fs.exists(compactedPath))
-          assert(completedLogs.size === 1)
-          val completed = JsonUtils.mapper.readValue[LogCompactionMetrics](completedLogs.head.blob)
           assert(completed.status === LogCompaction.STATUS_COMPLETED)
           assert(completed.windowSizeBytes === windowSize)
         }
