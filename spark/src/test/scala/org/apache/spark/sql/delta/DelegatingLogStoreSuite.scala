@@ -50,9 +50,6 @@ class DelegatingLogStoreSuite
    * @param scheme The scheme to be used for testing.
    * @param sparkConf The spark configuration to use.
    * @param expClassName Expected LogStore class name resolved by DelegatingLogStore.
-   * @param expAdaptor True if DelegatingLogStore is expected to resolve to LogStore adaptor, for
-   *                   which the actual implementation inside will be checked. This happens when
-   *                   LogStore is set to subclass of the new [[io.delta.storage.LogStore]] API.
    */
   private def testDelegatingLogStore(
       scheme: String,
@@ -136,7 +133,7 @@ class DelegatingLogStoreSuite
   test("an explicit native S3 LogStore override wins even on an unsupported filesystem") {
     for (scheme <- DelegatingLogStore.s3Schemes) {
       testDefaultSchemeResolution(scheme, "io.delta.storage.S3SingleDriverLogStore")
-      testCustomSchemeResolution(scheme, "io.delta.storage.S3LogStore", expAdaptor = true)
+      testCustomSchemeResolution(scheme, "io.delta.storage.S3LogStore")
     }
   }
 

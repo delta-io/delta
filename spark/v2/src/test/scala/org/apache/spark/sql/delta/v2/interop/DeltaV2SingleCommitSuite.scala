@@ -20,14 +20,15 @@ import java.nio.channels.ClosedByInterruptException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 
+import io.delta.storage.HDFSLogStore
 import org.apache.spark.sql.delta.actions.Action
-import org.apache.spark.sql.delta.storage.{ClosableIterator, HDFSLogStore}
+import org.apache.spark.sql.delta.storage.{ClosableIterator, LogStoreAdaptor}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.FileStatus
 import io.delta.kernel.{CommitFileStatus => KernelCommitFileStatus}
 import io.delta.kernel.utils.{FileStatus => KernelFileStatus}
 
-import org.apache.spark.{SparkConf, SparkFunSuite}
+import org.apache.spark.SparkFunSuite
 
 class DeltaV2SingleCommitSuite extends SparkFunSuite {
 
@@ -41,7 +42,7 @@ class DeltaV2SingleCommitSuite extends SparkFunSuite {
   private val expectedActions = actionJsons.map(Action.fromJson).toList
 
   private class TrackingLogStore(conf: Configuration)
-      extends HDFSLogStore(new SparkConf(false), conf) {
+      extends LogStoreAdaptor(new HDFSLogStore(conf)) {
     var opens = 0
     var closes = 0
     var onOperation: String => Unit = (_: String) => ()

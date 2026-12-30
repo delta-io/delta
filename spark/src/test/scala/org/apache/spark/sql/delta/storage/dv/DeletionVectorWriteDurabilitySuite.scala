@@ -20,9 +20,9 @@ import java.io.{IOException, OutputStream}
 import java.net.URI
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
+import io.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.{DeletionVectorsTestUtils, DeltaLog}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.hadoop.fs.{FSDataOutputStream, Path, RawLocalFileSystem}
 import org.apache.hadoop.fs.permission.FsPermission

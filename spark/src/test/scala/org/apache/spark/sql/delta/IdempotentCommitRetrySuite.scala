@@ -18,11 +18,11 @@ package org.apache.spark.sql.delta
 
 import java.nio.file.FileAlreadyExistsException
 
+import io.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.DeltaOperations.ManualUpdate
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions.Metadata
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.storage.LogStore.logStoreClassConfKey
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.hadoop.conf.Configuration
@@ -132,13 +132,13 @@ object FailAfterWriteLogStore {
  * throwing) until released, so a concurrent writer can advance the table first. All other writes
  * behave normally.
  */
-class FailAfterWriteLogStore(sparkConf: SparkConf, defaultHadoopConf: Configuration)
-  extends LocalLogStore(sparkConf, defaultHadoopConf) {
+class FailAfterWriteLogStore(defaultHadoopConf: Configuration)
+  extends LocalLogStore(defaultHadoopConf) {
 
   override def write(
       path: Path,
-      actions: Iterator[String],
-      overwrite: Boolean,
+      actions: java.util.Iterator[String],
+      overwrite: java.lang.Boolean,
       hadoopConf: Configuration): Unit = {
     val failVersion = FailAfterWriteLogStore.failAtVersion
     val shouldFail =
