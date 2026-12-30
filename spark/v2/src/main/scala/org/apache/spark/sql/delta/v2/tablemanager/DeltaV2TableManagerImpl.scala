@@ -17,7 +17,7 @@ package org.apache.spark.sql.delta.v2.tablemanager
 
 import java.util.concurrent.atomic.AtomicReference
 
-import org.apache.spark.sql.delta.{DeltaErrors, DeltaSingleCommit, Snapshot}
+import org.apache.spark.sql.delta.{DeltaSingleCommit, Snapshot}
 import org.apache.spark.sql.delta.storage.{ClosableIterator, LogStoreProvider}
 import org.apache.spark.sql.delta.storage.ClosableIterator.ClosableWrapper
 import org.apache.spark.sql.delta.v2.DeltaV2Logging
@@ -26,6 +26,7 @@ import org.apache.spark.sql.delta.v2.interop.{
   DeltaV2SingleCommit,
   DeltaV2SnapshotManager
 }
+import org.apache.spark.sql.delta.v2.interop.DeltaV2KernelErrorInterop.withDataLossError
 import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager.GetTableChangesParam
 import org.apache.spark.sql.delta.v2.kernel.KernelContext
 import org.apache.hadoop.fs.Path
@@ -33,7 +34,6 @@ import io.delta.kernel.{CommitRange => KernelCommitRange}
 import io.delta.kernel.engine.{Engine => KernelEngine}
 import io.delta.kernel.exceptions.{
   CommitRangeNotFoundException,
-  CommitVersionGapException,
   StartVersionNotFoundException
 }
 import io.delta.kernel.internal.{DeltaHistoryManager => KernelDeltaHistoryManager}
@@ -94,22 +94,12 @@ private[tablemanager] class DeltaV2TableManagerImpl(
     val commits = openSingleCommitIterator(startVersion, endVersion, queryContext, failOnDataLoss)
     if (!failOnDataLoss) return commits
 
-    // Keep V1's lazy data-loss timing when advancing the Kernel iterator.
+    // Translate gaps when iteration reaches them, including direct calls to next().
     new ClosableIterator[DeltaSingleCommit] {
       override def hasNext: Boolean = withDataLossError(commits.hasNext)
       override def next(): DeltaSingleCommit = withDataLossError(commits.next())
       override def close(): Unit = commits.close()
     }
-  }
-
-  private def withDataLossError[T](read: => T): T = try {
-    read
-  } catch {
-    case e: StartVersionNotFoundException if e.getEarliestAvailableVersion.isPresent =>
-      throw DeltaErrors.failOnDataLossException(
-        e.getStartVersionRequested, e.getEarliestAvailableVersion.get(), e)
-    case e: CommitVersionGapException =>
-      throw DeltaErrors.failOnDataLossException(e.getExpectedVersion, e.getObservedVersion, e)
   }
 
   private def openSingleCommitIterator(
