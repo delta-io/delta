@@ -523,17 +523,13 @@ object DeltaTableUtils extends PredicateHelper
    * that Spark itself reports as invalid, at the cost of not pruning nested fields for this one
    * query. It is limited to conditions that reference a variant column.
    *
-   * Spark fixed this in SPARK-59171 by running `SchemaPruning` after `PushVariantIntoScan` in
-   * `SparkOptimizer.earlyScanPushDownRules`. That fix is only on Spark master: every Spark version
-   * this repo builds against (see `CrossSparkVersions.ALL_SPECS`) still orders `SchemaPruning`
-   * before `PushVariantIntoScan` and therefore still needs this workaround.
+   * Spark 4.4.0 fixes SPARK-59171 by running `SchemaPruning` after `PushVariantIntoScan` in
+   * `SparkOptimizer.earlyScanPushDownRules`. Spark 4.1 through 4.3 run these rules in the
+   * opposite order and still need this workaround.
    *
-   * When a Spark version containing SPARK-59171 is added, make this a no-op for that version
-   * rather than deleting it, since the older versions remain supported. Follow the shim pattern
-   * used elsewhere for cross-version differences (e.g. `VariantShreddingShims`): add a
-   * `needsVariantPruningWorkaround` shim returning `false` under the new version's
-   * `scala-shims/spark-X.Y` directory and `true` for the existing ones, then short-circuit here.
-   * This helper can be dropped entirely once no supported version predates the fix.
+   * When adding support for Spark 4.4, use a version-specific shim (see `VariantShreddingShims`)
+   * to run `thunk` without changing the configuration on Spark 4.4 and later. Remove this helper
+   * once all supported Spark versions include the fix.
    */
   def withNestedSchemaPruningDisabledForVariant[T](
       spark: SparkSession,
