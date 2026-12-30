@@ -93,6 +93,15 @@ public interface CreateTableTransactionBuilder {
   CreateTableTransactionBuilder withCommitter(Committer committer);
 
   /**
+   * Set the {@code tags} that the commit records in its commitInfo. Kernel writes the tags as given
+   * and does not act on them. By default, or when the map is empty, the commit writes no {@code
+   * tags} field, the same as Delta Spark.
+   *
+   * @param tags The tags to record. Cannot be null.
+   */
+  CreateTableTransactionBuilder withCommitTags(Map<String, String> tags);
+
+  /**
    * Build the transaction for creating the Delta table.
    *
    * <p>This validates all the configuration and creates a {@link Transaction} that can be used to

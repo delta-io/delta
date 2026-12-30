@@ -128,7 +128,8 @@ public class TransactionImpl implements Transaction {
   // Instance fields //
   /////////////////////
 
-  private final UUID txnId = UUID.randomUUID();
+  /** The commitInfo txnId: the one the connector set, or else a random UUID. */
+  private final UUID txnId;
 
   /** If the transaction is defining a new table from scratch (i.e. create table, replace table) */
   private final boolean isCreateOrReplace;
@@ -139,6 +140,14 @@ public class TransactionImpl implements Transaction {
   private final String engineInfo;
   private final Operation operation;
   private final boolean isBlindAppend;
+  /**
+   * The commitInfo operationParameters of an update, as the connector set them. A create or replace
+   * records the table's partition columns instead.
+   */
+  private final Map<String, String> operationParameters;
+
+  private final Map<String, String> operationMetrics;
+  private final Map<String, String> commitTags;
   private final Protocol protocol;
   private final boolean shouldUpdateProtocol;
   private Metadata metadata;
@@ -174,6 +183,10 @@ public class TransactionImpl implements Transaction {
       String engineInfo,
       Operation operation,
       boolean isBlindAppend,
+      Optional<UUID> txnIdOpt,
+      Map<String, String> operationParameters,
+      Map<String, String> operationMetrics,
+      Map<String, String> commitTags,
       Optional<Protocol> newProtocol,
       Optional<Metadata> newMetadata,
       Committer committer,
@@ -195,6 +208,10 @@ public class TransactionImpl implements Transaction {
     this.engineInfo = engineInfo;
     this.operation = operation;
     this.isBlindAppend = isBlindAppend;
+    this.txnId = txnIdOpt.orElseGet(UUID::randomUUID);
+    this.operationParameters = operationParameters;
+    this.operationMetrics = operationMetrics;
+    this.commitTags = commitTags;
     this.protocol = newProtocol.orElseGet(() -> readSnapshotOpt.get().getProtocol());
     this.shouldUpdateProtocol = newProtocol.isPresent();
     this.metadata = newMetadata.orElseGet(() -> readSnapshotOpt.get().getMetadata());
@@ -637,6 +654,10 @@ public class TransactionImpl implements Transaction {
 
   private CommitInfo generateCommitAction(Engine engine) {
     long commitAttemptStartTime = clock.getTimeMillis();
+    // The version this transaction read; a new table has none. A commit generates its commitInfo
+    // once, so a retry after a conflict still records the version that was read, as Delta Spark
+    // does.
+    Optional<Long> readVersion = readSnapshotOpt.map(SnapshotImpl::getVersion);
     return new CommitInfo(
         generateInCommitTimestampForFirstCommitAttempt(engine, commitAttemptStartTime),
         commitAttemptStartTime, /* timestamp */
@@ -645,7 +666,9 @@ public class TransactionImpl implements Transaction {
         getOperationParameters(), /* operationParameters */
         isBlindAppend(), /* isBlindAppend */
         Optional.of(txnId.toString()), /* txnId */
-        emptyMap() /* operationMetrics */);
+        operationMetrics, /* operationMetrics */
+        commitTags, /* tags */
+        readVersion);
   }
 
   /**
@@ -675,7 +698,7 @@ public class TransactionImpl implements Transaction {
               .collect(Collectors.joining(",", "[", "]"));
       return Collections.singletonMap("partitionBy", partitionBy);
     }
-    return emptyMap();
+    return operationParameters;
   }
 
   private void updateMetadataWithICTIfRequired(
