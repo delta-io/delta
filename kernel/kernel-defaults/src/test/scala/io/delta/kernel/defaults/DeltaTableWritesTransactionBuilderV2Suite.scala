@@ -15,7 +15,7 @@
  */
 package io.delta.kernel.defaults
 
-import java.util.Optional
+import java.util.{Optional, UUID}
 
 import scala.collection.JavaConverters._
 import scala.collection.immutable.Seq
@@ -42,6 +42,7 @@ import io.delta.kernel.utils.CloseableIterable.{emptyIterable, inMemoryIterable}
 import io.delta.kernel.utils.CloseableIterator
 
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{CommitInfo => SparkCommitInfo}
 import org.apache.spark.sql.delta.clustering.{ClusteringMetadataDomain => SparkClusteringMetadataDomain}
 
 import org.apache.hadoop.conf.Configuration
@@ -277,6 +278,62 @@ class DeltaTableWritesTransactionBuilderV2Suite extends DeltaTableWritesSuite
         }
       assert(TableManager.loadSnapshot(tablePath).build(engine).getVersion === 0)
     }
+  }
+
+  test("UpdateTableTransactionBuilder records the caller's txnId, operationParameters and " +
+    "operationMetrics in the commitInfo of an OPTIMIZE") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(engine, tablePath, testSchema)
+      val txnId = UUID.randomUUID()
+      val operationParameters = Map("predicate" -> "[]", "zOrderBy" -> "[]", "clusterBy" -> "[]")
+      val operationMetrics = Map("numRemovedFiles" -> "2", "numAddedFiles" -> "1")
+
+      val version = TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .buildUpdateTableTransaction(testEngineInfo, Operation.OPTIMIZE)
+        .withCommitInfoTxnId(txnId)
+        .withOperationParameters(operationParameters.asJava)
+        .withOperationMetrics(operationMetrics.asJava)
+        .build(engine)
+        .commit(engine, emptyIterable[Row]())
+        .getVersion
+
+      // Delta Spark reads all four from the commit
+      val commitInfo = sparkCommitInfo(tablePath, version)
+      assert(commitInfo.operation === "OPTIMIZE")
+      assert(commitInfo.txnId === Some(txnId.toString))
+      assert(commitInfo.operationParameters === operationParameters)
+      assert(commitInfo.operationMetrics === Some(operationMetrics))
+    }
+  }
+
+  test("UpdateTableTransactionBuilder records a random txnId and empty operationParameters and " +
+    "operationMetrics when the caller sets none") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(engine, tablePath, testSchema)
+      appendData(engine, tablePath, data = seqOfUnpartitionedDataBatch1)
+      appendData(engine, tablePath, data = seqOfUnpartitionedDataBatch1)
+
+      val commitInfos = Seq(1L, 2L).map(sparkCommitInfo(tablePath, _))
+      // Each transaction records its own random UUID
+      val txnIds = commitInfos.map(_.txnId.get)
+      txnIds.foreach(UUID.fromString)
+      assert(txnIds.distinct.size === 2)
+      commitInfos.foreach { commitInfo =>
+        assert(commitInfo.operationParameters === Map.empty)
+        assert(commitInfo.operationMetrics === Some(Map.empty))
+      }
+    }
+  }
+
+  /** Returns the commitInfo that Delta Spark reads from the commit at the given version. */
+  private def sparkCommitInfo(tablePath: String, version: Long): SparkCommitInfo = {
+    DeltaLog.forTable(spark, new Path(tablePath))
+      .getChanges(version)
+      .next()
+      ._2
+      .collectFirst { case commitInfo: SparkCommitInfo => commitInfo }
+      .get
   }
 
   test("create table fails when the table already exists (non-catalog-managed)") {

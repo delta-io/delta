@@ -449,6 +449,9 @@ class TransactionSuite extends AnyFunSuite with VectorTestUtils with MockEngineU
       "test-engine",
       Operation.WRITE,
       false, /* isBlindAppend */
+      Optional.empty(), /* txnId */
+      java.util.Collections.emptyMap(), /* operationParameters */
+      java.util.Collections.emptyMap(), /* operationMetrics */
       Optional.empty(), /* newProtocol */
       Optional.empty(), /* newMetadata */
       committer,
