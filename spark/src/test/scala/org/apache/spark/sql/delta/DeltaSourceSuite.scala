@@ -476,7 +476,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           assert(p.numInputRows === 1)
         }
         checkAnswer(
-          spark.read.format("delta").load(outputDir.getAbsolutePath),
+          loadBatch(outputDir.getAbsolutePath),
           (0 until 10).map(_.toString).toDF())
       } finally {
         q.stop()
@@ -503,7 +503,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         }
 
         checkAnswer(
-          spark.read.format("delta").load(outputDir.getAbsolutePath),
+          loadBatch(outputDir.getAbsolutePath),
           (0 until 20).map(_.toString).toDF())
       } finally {
         q2.stop()
@@ -963,7 +963,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           assert(p.numInputRows === 1)
         }
         checkAnswer(
-          spark.read.format("delta").load(outputDir.getAbsolutePath),
+          loadBatch(outputDir.getAbsolutePath),
           (0 until 10).map(_.toString).toDF())
       } finally {
         q.stop()
@@ -990,7 +990,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         }
 
         checkAnswer(
-          spark.read.format("delta").load(outputDir.getAbsolutePath),
+          loadBatch(outputDir.getAbsolutePath),
           (0 until 20).map(_.toString).toDF())
       } finally {
         q2.stop()
@@ -1228,7 +1228,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
       .start(deltaPath)
     try {
       eventually(timeout(streamingTimeout)) {
-        assert(spark.read.format("delta").load(deltaPath).count() > 0)
+        assert(loadBatch(deltaPath).count() > 0)
       }
       val testTableName = "delta_source_test"
       withTable(testTableName) {
@@ -1335,7 +1335,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         // Process version 1 only
         q.processAllAvailable()
         checkAnswer(
-          spark.read.format("delta").load(outputDir.getCanonicalPath),
+          loadBatch(outputDir.getCanonicalPath),
           Seq(4, 5, 6).toDF("value"))
 
         // Add version 2 and version 3 (after snapshotAtSourceInit was captured)
@@ -1346,7 +1346,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
 
         q.processAllAvailable()
         checkAnswer(
-          spark.read.format("delta").load(outputDir.getCanonicalPath),
+          loadBatch(outputDir.getCanonicalPath),
           (4 to 12).toDF("value"))
       } finally {
         q.stop()
@@ -1849,7 +1849,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
 
         testStartingVersion(1L)
         checkAnswer(
-          spark.read.format("delta").load(outputDir.getCanonicalPath),
+          loadBatch(outputDir.getCanonicalPath),
           (10 until 20).map(_.toLong).toDF())
 
         // Add two new commits
@@ -1864,7 +1864,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         // that was committed (start is None) during the restart.
         testStartingVersion(1L)
         checkAnswer(
-          spark.read.format("delta").load(outputDir.getCanonicalPath),
+          loadBatch(outputDir.getCanonicalPath),
           (10 until 30).map(_.toLong).toDF())
 
         // Add one commit and delete version 0 and version 1
@@ -1881,7 +1881,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         withStreamingReadOnColumnMappingTableEnabled {
           testStartingVersion(1L)
           checkAnswer(
-            spark.read.format("delta").load(outputDir.getCanonicalPath),
+            loadBatch(outputDir.getCanonicalPath),
             // the gap caused by "alter table"
             ((10 until 30) ++ (40 until 50)).map(_.toLong).toDF())
 
@@ -2474,7 +2474,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         // Phase 1: process initial data (v0)
         q.processAllAvailable()
         checkAnswer(
-          spark.read.format("delta").load(outputDir.toString),
+          loadBatch(outputDir.toString),
           Seq(1, 2, 3).map(Row(_)))
 
         // Phase 2: delete-only commit (v1) + append (v2)
@@ -2482,7 +2482,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         Seq(4, 5).toDF("x").write.format("delta").mode("append").save(inputDir.toString)
         q.processAllAvailable()
         checkAnswer(
-          spark.read.format("delta").load(outputDir.toString),
+          loadBatch(outputDir.toString),
           expectedAfterDeleteAppend.map(Row(_)))
 
         // Phase 3: overwrite / change commit (v3) + append (v4)
@@ -2502,7 +2502,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           case Right(expectedData) =>
             q.processAllAvailable()
             checkAnswer(
-              spark.read.format("delta").load(outputDir.toString),
+              loadBatch(outputDir.toString),
               expectedData.map(Row(_)))
         }
       } finally {
@@ -2936,7 +2936,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
       q.processAllAvailable()
       q.stop()
 
-      assert(spark.read.format("delta").load(targetData.getCanonicalPath).count() === 40)
+      assert(loadBatch(targetData.getCanonicalPath).count() === 40)
     }
   }
 
@@ -3005,7 +3005,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
       q.processAllAvailable()
       q.stop()
 
-      assert(spark.read.format("delta").load(targetData.getCanonicalPath).count() === 40)
+      assert(loadBatch(targetData.getCanonicalPath).count() === 40)
     }
   }
 
@@ -3106,7 +3106,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
       stream.processAllAvailable()
       stream.stop()
 
-      val writtenStreamDf = spark.read.delta(outputDir.toString)
+      val writtenStreamDf = loadBatch(outputDir.toString)
       val expectedRows = Seq(Row(1), Row(2), Row(3))
 
       checkAnswer(writtenStreamDf, expectedRows)
@@ -3228,7 +3228,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
       runQuery()
 
       checkAnswer(
-        spark.read.format("delta").load(outputDir.getCanonicalPath),
+        loadBatch(outputDir.getCanonicalPath),
         Row(0, 0) :: Nil)
     }
   }
@@ -3255,7 +3255,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
       try {
         q.processAllAvailable()
         checkAnswer(
-          spark.read.format("delta").load(outputDir.getCanonicalPath),
+          loadBatch(outputDir.getCanonicalPath),
           (0 until 10).map(i => Row(i.toString)))
 
         // Clear delta log cache
@@ -3276,7 +3276,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         q = startQuery()
         q.processAllAvailable()
         // Verify the output schema includes the new column
-        val outputDf = spark.read.format("delta").load(outputDir.getCanonicalPath)
+        val outputDf = loadBatch(outputDir.getCanonicalPath)
         assert(outputDf.schema.fieldNames.toSet == Set("id", "newcol"),
           s"Expected schema with {id, newcol} but got ${outputDf.schema.fieldNames.mkString(", ")}")
         checkAnswer(outputDf,
@@ -3380,7 +3380,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         // Restarting the query with a new DataFrame should recover from the schema change
         q = startQuery()
         q.processAllAvailable()
-        val outputDf = spark.read.format("delta").load(outputDir.getCanonicalPath)
+        val outputDf = loadBatch(outputDir.getCanonicalPath)
         assert(outputDf.schema("id").nullable,
           "Expected 'id' column to be nullable after relaxing nullability")
         checkAnswer(outputDf.orderBy("id"),
@@ -3433,7 +3433,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           .format("delta")
           .start(outputDir.getCanonicalPath)
         q.processAllAvailable()
-        val outputDf = spark.read.format("delta").load(outputDir.getCanonicalPath)
+        val outputDf = loadBatch(outputDir.getCanonicalPath)
         assert(outputDf.schema("id").nullable,
           "Expected 'id' column to be nullable after relaxing nullability")
         checkAnswer(outputDf.orderBy("id"),
@@ -3489,7 +3489,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           // Restarting the query with a new DataFrame should recover from the schema change
           q = startQuery()
           q.processAllAvailable()
-          val outputDf = spark.read.format("delta").load(outputDir.getCanonicalPath)
+          val outputDf = loadBatch(outputDir.getCanonicalPath)
           assert(outputDf.schema("id").dataType === LongType,
             s"Expected 'id' column to be LongType after type widening but got " +
               s"${outputDf.schema("id").dataType}")
@@ -3547,7 +3547,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
             .format("delta")
             .start(outputDir.getCanonicalPath)
           q.processAllAvailable()
-          val outputDf = spark.read.format("delta").load(outputDir.getCanonicalPath)
+          val outputDf = loadBatch(outputDir.getCanonicalPath)
           assert(outputDf.schema("id").dataType === LongType,
             s"Expected 'id' column to be LongType after type widening but got " +
               s"${outputDf.schema("id").dataType}")
@@ -3643,7 +3643,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
           q.processAllAvailable()
 
           checkAnswer(
-            spark.read.format("delta").load(outputDir.getAbsolutePath),
+            loadBatch(outputDir.getAbsolutePath),
             (0 until 5).map(i => (i.toString, s"val$i")).toDF("id", "value") union
               (5 until 10).map(i => (i.toString, null: String)).toDF("id", "value"))
         } finally {
@@ -3917,7 +3917,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
 
         // Verify the output contains exactly all values from 0 to 99
         checkAnswer(
-          spark.read.format("delta").load(outputDir.toString),
+          loadBatch(outputDir.toString),
           (0 until 100).map(Row(_))
         )
       } finally {
@@ -4159,7 +4159,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         q1.stop()
       }
 
-      val firstRunCount = spark.read.format("delta").load(sinkPath).count()
+      val firstRunCount = loadBatch(sinkPath).count()
       assert(firstRunCount > 0, "First run should produce at least some rows")
 
       val q2 = loadStreamWithOptions(
@@ -4175,7 +4175,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
       }
 
       checkAnswer(
-        spark.read.format("delta").load(sinkPath),
+        loadBatch(sinkPath),
         (0 until 10).map(i => Row(i)))
     }
   }
@@ -4205,7 +4205,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
       }
 
       checkAnswer(
-        spark.read.format("delta").load(sinkPath),
+        loadBatch(sinkPath),
         (0 until 10).map(i => Row(i)))
     }
   }
@@ -4235,7 +4235,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
         q1.stop()
       }
 
-      val firstRunCount = spark.read.format("delta").load(sinkPath).count()
+      val firstRunCount = loadBatch(sinkPath).count()
       assert(firstRunCount > 0, "First run should produce at least some rows")
 
       // Append 3 separate commits while the query is down.
@@ -4259,7 +4259,7 @@ class DeltaSourceSuite extends DeltaSourceSuiteBase
 
       // All 19 rows (10 initial + 9 appended) must be present with no duplicates.
       checkAnswer(
-        spark.read.format("delta").load(sinkPath),
+        loadBatch(sinkPath),
         (0 until 19).map(i => Row(i)))
     }
   }

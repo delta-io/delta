@@ -1863,7 +1863,7 @@ trait StreamingSchemaEvolutionSuiteBase
 
       def df: DataFrame = readStream(
         schemaLocation = Some(getDefaultSchemaLocation.toString), startingVersion = Some(v5))
-      def readSink: DataFrame = spark.read.format("delta").load(sink.getCanonicalPath)
+      def readSink: DataFrame = loadBatch(sink.getCanonicalPath)
 
       val e1 = ExceptionUtils.getRootCause {
         intercept[StreamingQueryException] {
