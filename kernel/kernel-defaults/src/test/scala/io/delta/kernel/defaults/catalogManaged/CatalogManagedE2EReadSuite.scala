@@ -18,7 +18,7 @@ package io.delta.kernel.defaults.catalogManaged
 
 import java.io.{FileNotFoundException, IOException}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Paths}
+import java.nio.file.{Files, NoSuchFileException, Paths}
 import java.nio.file.attribute.FileTime
 import java.util.ArrayList
 
@@ -649,7 +649,8 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
       for (
         failure <- Seq(
           new IOException("injected staged read failure"),
-          new FileNotFoundException("injected staged open failure"))
+          new FileNotFoundException("injected staged open failure"),
+          new NoSuchFileException("injected missing backing file"))
       ) {
         val failingFileIO = new HadoopFileIO(new Configuration()) {
           override def newInputFile(path: String, size: Long): InputFile = {

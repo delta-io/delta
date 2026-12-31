@@ -175,17 +175,14 @@ class CatalogManagedLogSegmentSuite extends AnyFunSuite with MockFileSystemClien
     ratifiedCommitVersions = 8L to 9L,
     expectedDeltaAndCommitVersionsOpt = Some(Nil))
 
-  test("retain a checkpoint endpoint with an equivalent catalog URI scheme") {
+  test("use the listed status for an equivalent published checkpoint endpoint") {
     // Given: listing finds a checkpoint and its published commit under the resolved log directory.
     val version = 10L
     val tablePath = new Path("file:" + dataPath)
     val tableLogPath = new Path(tablePath, "_delta_log")
     val checkpoint = singularCheckpointFileStatuses(Seq(version), tableLogPath).head
     val published = deltaFileStatus(version, tableLogPath)
-    val catalogFile = FileStatus.of(
-      published.getPath.replaceFirst("^file:", "FILE:"),
-      published.getSize,
-      published.getModificationTime)
+    val catalogFile = FileStatus.of(published.getPath.replaceFirst("^file:", "FILE:"))
     val tail = List[ParsedLogData](ParsedCatalogCommitData.forCatalogFileStatus(
       tableLogPath.toString,
       version,
@@ -200,9 +197,9 @@ class CatalogManagedLogSegmentSuite extends AnyFunSuite with MockFileSystemClien
       Optional.empty(),
       DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE)
 
-    // Then: the catalog endpoint is retained and publication comes from the filesystem listing.
+    // Then: the endpoint and publication evidence come from the filesystem listing.
     assert(segment.getDeltas.isEmpty)
-    assert(segment.getDeltaFileAtEndVersion === catalogFile)
+    assert(segment.getDeltaFileAtEndVersion === published)
     assert(segment.getMaxPublishedDeltaVersion.get() === version)
   }
 

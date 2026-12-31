@@ -585,19 +585,15 @@ public class SnapshotManager {
     // Step 11: Calculate the remaining LogSegment params //
     ////////////////////////////////////////////////////////
 
-    // A checkpoint covers table state but does not carry the endpoint commit's provenance.
-    // Use the catalog's commit for that version when supplied. The canonical copy is still
-    // required above as evidence of publication.
+    // Retain staged endpoint provenance at a checkpoint. Use the listed status for published files.
     final FileStatus deltaAtEndVersion =
         allDeltasAfterCheckpoint.isEmpty()
             ? parsedLogDatas.stream()
-                .filter(
-                    data ->
-                        data.getVersion() == newVersion
-                            && data instanceof ParsedCatalogCommitData
-                            && data.isFile())
-                .findFirst()
+                .filter(data -> data.getVersion() == newVersion)
+                .filter(data -> data instanceof ParsedCatalogCommitData && data.isFile())
                 .map(ParsedLogData::getFileStatus)
+                .filter(file -> FileNames.isStagedDeltaFile(file.getPath()))
+                .findFirst()
                 .orElseGet(() -> deltaAtCheckpointVersionOpt.get().getFileStatus())
             : ListUtils.getLast(allDeltasAfterCheckpoint).getFileStatus();
 

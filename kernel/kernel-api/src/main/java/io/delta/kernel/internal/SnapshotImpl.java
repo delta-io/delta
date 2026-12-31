@@ -240,8 +240,7 @@ public class SnapshotImpl implements Snapshot {
           || !(cause instanceof FileNotFoundException || cause instanceof NoSuchFileException)) {
         throw e;
       }
-      if (cause instanceof FileNotFoundException
-          && stagedCommitExists(engine, endpoint.getPath())) {
+      if (stagedCommitExists(engine, endpoint.getPath())) {
         throw e;
       }
       // Cleanup can remove the staged endpoint after publication and checkpointing. The published

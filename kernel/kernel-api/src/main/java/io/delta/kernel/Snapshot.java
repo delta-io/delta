@@ -212,9 +212,9 @@ public interface Snapshot {
   /**
    * Writes a checkpoint for the current snapshot.
    *
-   * <p>If the staged end commit has not been published, publish it through the catalog and load a
-   * fresh snapshot before retrying. This snapshot retains the publication watermark observed when
-   * it was loaded. When reloading, omit the old staged tail or replace it with current catalog
+   * <p>Checkpointing a staged end commit requires publication. For a catalog-managed snapshot, use
+   * the snapshot returned by {@link #publish(Engine)}. For a ratified downgrade, publish through
+   * the catalog and reload the target version from published history or with current catalog
    * information and the appropriate catalog bound.
    *
    * @param engine The execution engine used to write the checkpoint and, if necessary, read log

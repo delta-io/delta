@@ -1192,7 +1192,7 @@ This section provides guidance on how to migrate your connector to the latest ve
 
 #### Catalog-managed snapshot errors
 
-`SnapshotBuilder.build` throws `MaxCatalogVersionException` when a catalog bound is required:
+`SnapshotBuilder.build` throws `MaxCatalogVersionException` if the caller omits a required catalog bound.
 
 - A latest read resolves to a catalog-managed snapshot.
 - A timestamp query is given a catalog-managed latest snapshot.
