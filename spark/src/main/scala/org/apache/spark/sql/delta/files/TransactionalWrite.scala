@@ -37,6 +37,7 @@ import org.apache.spark.sql.delta.stats.{
   StatsCollectionUtils
 }
 import org.apache.spark.sql.delta.util.DeltaStatsJsonUtils.to_json_for_delta_stats
+import org.apache.spark.sql.delta.util.TableParquetCompressionCodecOption
 import org.apache.spark.sql.delta.util.TableParquetVersionOption
 import org.apache.spark.sql.delta.util.Utils
 import org.apache.spark.sql.util.ScalaExtensions._
@@ -495,6 +496,9 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
           DeltaConfigs.ENABLE_VARIANT_SHREDDING.fromMetaData(metadata)) ++
         TableParquetVersionOption.getWriterOptions(
           spark = spark,
+          writerOptions = filteredOptions,
+          tableProperties = metadata.configuration) ++
+        TableParquetCompressionCodecOption.getWriterOptions(
           writerOptions = filteredOptions,
           tableProperties = metadata.configuration)
 

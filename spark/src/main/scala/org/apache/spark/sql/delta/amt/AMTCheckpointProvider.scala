@@ -266,9 +266,10 @@ abstract class LazyCompleteAMTCheckpointProvider(
       spark: SparkSession,
       deltaLog: DeltaLog,
       logPath: Path,
-      hadoopConf: Configuration): Unit =
+      hadoopConf: Configuration,
+      tableProperties: Map[String, String]): Unit =
     underlyingCheckpointProvider.createCompatibilityCheckpoint(
-      spark, deltaLog, logPath, hadoopConf)
+      spark, deltaLog, logPath, hadoopConf, tableProperties)
 
   override def loadActionsForStateReconstruction(
       spark: SparkSession, deltaLog: DeltaLog): Option[DataFrame] =
