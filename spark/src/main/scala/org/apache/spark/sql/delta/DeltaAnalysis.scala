@@ -519,7 +519,7 @@ class DeltaAnalysis(protected val session: SparkSession)
             cloneStatement.target,
             CloneParquetSource(tableIdent, catalogTable, session), cloneStatement)
 
-        case HiveTableRelation(catalogTable, _, _, _, _) =>
+        case HiveTableRelation(catalogTable, _, _, _, _, _) =>
           if (!ConvertToDeltaCommand.isHiveStyleParquetTable(catalogTable)) {
             throw DeltaErrors.cloneFromUnsupportedSource(
               catalogTable.identifier.unquotedString,
@@ -622,7 +622,7 @@ class DeltaAnalysis(protected val session: SparkSession)
 
     // DML - TODO: Remove these Delta-specific DML logical plans and use Spark's plans directly
 
-    case d @ DeleteFromTable(table, condition) if d.childrenResolved =>
+    case d @ DeleteFromTable(table, condition, _) if d.childrenResolved =>
       // rewrites Delta from V2 to V1
       val newTarget = stripTempViewWrapper(table).transformUp { case DeltaRelation(lr) => lr }
       val indices = newTarget.collect {
@@ -639,7 +639,7 @@ class DeltaAnalysis(protected val session: SparkSession)
         throw DeltaErrors.notADeltaSourceException("DELETE", Some(d))
       }
 
-    case u @ UpdateTable(table, assignments, condition) if u.childrenResolved =>
+    case u @ UpdateTable(table, assignments, condition, _) if u.childrenResolved =>
       val (cols, expressions) = assignments.map(a => a.key -> a.value).unzip
       // rewrites Delta from V2 to V1
       val newTable = stripTempViewWrapper(table).transformUp { case DeltaRelation(lr) => lr }
@@ -1211,7 +1211,8 @@ object DeltaRelation extends DeltaLogging {
       } else {
         v2Relation.output
       }
-      LogicalRelation(relation, output, d.ttSafeCatalogTable, isStreaming = false, stream = None)
+      LogicalRelation(relation, output, d.ttSafeCatalogTable, isStreaming = false, stream = None,
+        charVarcharReadMode = None)
     }
   }
 }

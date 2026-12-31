@@ -328,6 +328,20 @@ object SparkVersionSpec {
     additionalJavaOptions = java17TestSettings
   )
 
+  // Spark master. Prototype for the OBJECT type, needs a local build of Spark.
+  private val spark50 = SparkVersionSpec(
+    fullVersion = "5.0.0-SNAPSHOT",
+    targetJvm = "21",
+    additionalSourceDirs = Seq(
+      "scala-shims/spark-4.2-4.3",
+      "scala-shims/spark-4.1-4.3",
+      "scala-shims/spark-4.3"),
+    supportIceberg = false,
+    supportHudi = false,
+    antlr4Version = "4.13.1",
+    additionalJavaOptions = java17TestSettings
+  )
+
   /** Default Spark version */
   val DEFAULT = spark43
 
@@ -335,7 +349,7 @@ object SparkVersionSpec {
   val MASTER: Option[SparkVersionSpec] = None
 
   /** All supported Spark versions - internal use only */
-  val ALL_SPECS = Seq(spark41, spark42, spark43)
+  val ALL_SPECS = Seq(spark41, spark42, spark43, spark50)
 }
 
 /** See docs on top of this file */
@@ -442,7 +456,7 @@ object CrossSparkVersions extends AutoPlugin {
   }
 
   // Scala version constant (Scala 2.12 support was dropped)
-  private val scala213 = "2.13.17"
+  private val scala213 = if (getSparkVersionSpec().shortVersion == "5.0") "2.13.18" else "2.13.17"
 
   /**
    * Common Spark version-specific settings used by all Spark-aware modules.

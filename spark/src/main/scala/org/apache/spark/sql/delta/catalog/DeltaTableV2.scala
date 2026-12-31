@@ -342,7 +342,8 @@ class DeltaTableV2 private(
       toAttributes(relation.schema),
       ttSafeCatalogTable,
       isStreaming = false,
-      stream = None)
+      stream = None,
+      charVarcharReadMode = None)
   }
 
   /** Creates a [[DataFrame]] that uses the requested spark session to read from this table */
