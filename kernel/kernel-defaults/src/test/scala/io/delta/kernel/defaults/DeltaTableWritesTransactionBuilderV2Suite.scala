@@ -15,7 +15,7 @@
  */
 package io.delta.kernel.defaults
 
-import java.util.Optional
+import java.util.{Optional, UUID}
 
 import scala.collection.JavaConverters._
 import scala.collection.immutable.Seq
@@ -29,9 +29,10 @@ import io.delta.kernel.defaults.utils.WriteUtilsWithV2Builders
 import io.delta.kernel.engine.{Engine, JsonHandler}
 import io.delta.kernel.exceptions.{KernelException, MaxCommitRetryLimitReachedException, TableAlreadyExistsException}
 import io.delta.kernel.expressions.Column
-import io.delta.kernel.internal.TableConfig
-import io.delta.kernel.internal.actions.{AddFile, SingleAction}
+import io.delta.kernel.internal.{SnapshotImpl, TableConfig}
+import io.delta.kernel.internal.actions.{AddFile, CommitInfo, SingleAction}
 import io.delta.kernel.internal.commit.DefaultFileSystemManagedTableOnlyCommitter
+import io.delta.kernel.internal.fs.{Path => KernelPath}
 import io.delta.kernel.internal.table.SnapshotBuilderImpl
 import io.delta.kernel.internal.tablefeatures.TableFeatures
 import io.delta.kernel.internal.util.ColumnMapping
@@ -42,6 +43,7 @@ import io.delta.kernel.utils.CloseableIterable.{emptyIterable, inMemoryIterable}
 import io.delta.kernel.utils.CloseableIterator
 
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{CommitInfo => SparkCommitInfo}
 import org.apache.spark.sql.delta.clustering.{ClusteringMetadataDomain => SparkClusteringMetadataDomain}
 
 import org.apache.hadoop.conf.Configuration
@@ -277,6 +279,121 @@ class DeltaTableWritesTransactionBuilderV2Suite extends DeltaTableWritesSuite
         }
       assert(TableManager.loadSnapshot(tablePath).build(engine).getVersion === 0)
     }
+  }
+
+  test("UpdateTableTransactionBuilder records the caller's txnId, operationParameters and " +
+    "operationMetrics in the commitInfo of an OPTIMIZE") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(engine, tablePath, testSchema)
+      val txnId = UUID.randomUUID()
+      val operationParameters = Map("predicate" -> "[]", "zOrderBy" -> "[]", "clusterBy" -> "[]")
+      val operationMetrics = Map("numRemovedFiles" -> "2", "numAddedFiles" -> "1")
+
+      val version = TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .buildUpdateTableTransaction(testEngineInfo, Operation.OPTIMIZE)
+        .withCommitInfoTxnId(txnId)
+        .withOperationParameters(operationParameters.asJava)
+        .withOperationMetrics(operationMetrics.asJava)
+        .build(engine)
+        .commit(engine, emptyIterable[Row]())
+        .getVersion
+
+      // Delta Spark reads all four from the commit
+      val commitInfo = sparkCommitInfo(tablePath, version)
+      assert(commitInfo.operation === "OPTIMIZE")
+      assert(commitInfo.txnId === Some(txnId.toString))
+      assert(commitInfo.operationParameters === operationParameters)
+      assert(commitInfo.operationMetrics === Some(operationMetrics))
+    }
+  }
+
+  test("UpdateTableTransactionBuilder records a random txnId and empty operationParameters and " +
+    "operationMetrics when the caller sets none") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(engine, tablePath, testSchema)
+      appendData(engine, tablePath, data = seqOfUnpartitionedDataBatch1)
+      appendData(engine, tablePath, data = seqOfUnpartitionedDataBatch1)
+
+      val commitInfos = Seq(1L, 2L).map(sparkCommitInfo(tablePath, _))
+      // Each transaction records its own random UUID
+      val txnIds = commitInfos.map(_.txnId.get)
+      txnIds.foreach(UUID.fromString)
+      assert(txnIds.distinct.size === 2)
+      commitInfos.foreach { commitInfo =>
+        assert(commitInfo.operationParameters === Map.empty)
+        assert(commitInfo.operationMetrics === Some(Map.empty))
+      }
+    }
+  }
+
+  /** Returns the commitInfo that Delta Spark reads from the commit at the given version. */
+  private def sparkCommitInfo(tablePath: String, version: Long): SparkCommitInfo = {
+    DeltaLog.forTable(spark, new Path(tablePath))
+      .getChanges(version)
+      .next()
+      ._2
+      .collectFirst { case commitInfo: SparkCommitInfo => commitInfo }
+      .get
+  }
+
+  test("transaction builders record the caller's commit tags in the commitInfo") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val createTags = Map("purpose" -> "create")
+      val updateTags = Map("purpose" -> "update", "maintenance" -> "true")
+      val replaceTags = Map("purpose" -> "replace")
+
+      TableManager.buildCreateTableTransaction(tablePath, testSchema, testEngineInfo)
+        .withCommitTags(createTags.asJava)
+        .build(engine)
+        .commit(engine, emptyIterable[Row]())
+      TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .buildUpdateTableTransaction(testEngineInfo, Operation.WRITE)
+        .withCommitTags(updateTags.asJava)
+        .build(engine)
+        .commit(engine, emptyIterable[Row]())
+      TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .asInstanceOf[SnapshotImpl]
+        .buildReplaceTableTransaction(testSchema, testEngineInfo)
+        .withCommitTags(replaceTags.asJava)
+        .build(engine)
+        .commit(engine, emptyIterable[Row]())
+
+      // Kernel and Delta Spark read the tags of each commit
+      Seq(createTags, updateTags, replaceTags).zipWithIndex.foreach { case (tags, version) =>
+        assert(kernelCommitInfo(engine, tablePath, version).getTags.asScala === tags)
+        assert(sparkCommitInfo(tablePath, version).tags === Some(tags))
+      }
+    }
+  }
+
+  test("transaction builders write no commit tags when the caller sets none or an empty map") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(engine, tablePath, testSchema)
+      TableManager.loadSnapshot(tablePath)
+        .build(engine)
+        .buildUpdateTableTransaction(testEngineInfo, Operation.WRITE)
+        .withCommitTags(Map.empty[String, String].asJava)
+        .build(engine)
+        .commit(engine, emptyIterable[Row]())
+
+      Seq(0L, 1L).foreach { version =>
+        assert(kernelCommitInfo(engine, tablePath, version).getTags.isEmpty)
+        assert(sparkCommitInfo(tablePath, version).tags === None)
+      }
+    }
+  }
+
+  /** Returns the commitInfo that Kernel reads from the commit at the given version. */
+  private def kernelCommitInfo(engine: Engine, tablePath: String, version: Long): CommitInfo = {
+    CommitInfo
+      .unsafeTryReadCommitInfoFromPublishedDeltaFile(
+        engine,
+        new KernelPath(tablePath, "_delta_log"),
+        version)
+      .get
   }
 
   test("create table fails when the table already exists (non-catalog-managed)") {
