@@ -893,9 +893,10 @@ public class TransactionImpl implements Transaction {
     Optional<Long> numDeletionVectors =
         baseDvMetric(CRCInfo::getNumDeletionVectors, () -> 0L)
             .map(base -> base + metricsResult.getNumDeletionVectorsDelta());
-    // TODO(#8291): Recover a missing base histogram from allFiles or table feature information.
     Optional<DeletedRecordCountsHistogram> deletedRecordCountsHistogram =
-        baseDvMetric(CRCInfo::getDeletedRecordCountsHistogram, DeletedRecordCountsHistogram::empty)
+        baseDvMetric(
+                crc -> crc.getDeletedRecordCountsHistogram().or(() -> recoverBaseDvHistogram(crc)),
+                DeletedRecordCountsHistogram::empty)
             .flatMap(
                 base ->
                     metricsResult
@@ -950,6 +951,34 @@ public class TransactionImpl implements Transaction {
                     numDeletionVectors,
                     Optional.empty(), // allFiles
                     deletedRecordCountsHistogram));
+  }
+
+  /** Recovers the base histogram when the CRC determines every bucket without log replay. */
+  private static Optional<DeletedRecordCountsHistogram> recoverBaseDvHistogram(CRCInfo crc) {
+    Optional<List<AddFile>> allFiles = crc.getAllFiles();
+    if (allFiles.isPresent()) {
+      DeletedRecordCountsHistogram histogram = DeletedRecordCountsHistogram.empty();
+      for (AddFile file : allFiles.get()) {
+        long cardinality =
+            file.getDeletionVector().map(DeletionVectorDescriptor::getCardinality).orElse(0L);
+        if (cardinality < 0) {
+          // The commit has already succeeded, so a malformed base CRC must not fail it.
+          return Optional.empty();
+        }
+        histogram.applyDvChange(cardinality, 1);
+      }
+      return Optional.of(histogram);
+    }
+
+    long numFiles = crc.getNumFiles();
+    if (numFiles == 0
+        || !crc.getProtocol().supportsFeature(TableFeatures.DELETION_VECTORS_RW_FEATURE)
+        || crc.getNumDeletedRecords().filter(count -> count == 0L).isPresent()) {
+      DeletedRecordCountsHistogram histogram = DeletedRecordCountsHistogram.empty();
+      histogram.applyDvChange(0, numFiles);
+      return Optional.of(histogram);
+    }
+    return Optional.empty();
   }
 
   private <T> Optional<T> baseDvMetric(
