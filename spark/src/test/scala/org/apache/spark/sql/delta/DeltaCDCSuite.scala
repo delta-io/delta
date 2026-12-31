@@ -937,6 +937,99 @@ abstract class DeltaCDCSuiteBase
       }
     }
   }
+
+  for (java8ApiEnabled <- BOOLEAN_DOMAIN)
+  test(s"CDF preserves proleptic Gregorian dates and historical timestamps " +
+    s"(java8API = $java8ApiEnabled)") {
+    DeltaTestUtils.withTimeZone("America/Los_Angeles") {
+      withSQLConf(
+        SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8ApiEnabled.toString,
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+        val tblName = "cdf_date_ts_rebase"
+        withTable(tblName) {
+          spark.sql(
+            s"""
+               |CREATE TABLE $tblName (
+               |  id INT,
+               |  d DATE,
+               |  ts TIMESTAMP,
+               |  nested STRUCT<d: DATE, ts: TIMESTAMP>,
+               |  part_d DATE
+               |) USING DELTA
+               |PARTITIONED BY (part_d)
+               |TBLPROPERTIES (delta.enableChangeDataFeed = true)
+               |""".stripMargin)
+
+          // Version 0 has no data changes (exercises emptyCDFRelation).
+          assert(
+            cdcRead(new TableName(tblName), StartingVersion("0"), EndingVersion("0")).count() ===
+              0L)
+
+          // Version 1 (AddFile insert): 1582-10-10 is in the Oct 5-14 Julian cutover gap, and
+          // 1883-11-18 12:00:00-07:52:58 is at the America/Los_Angeles LMT -> PST boundary.
+          spark.sql(
+            s"""
+               |INSERT INTO $tblName VALUES (
+               |  1,
+               |  DATE'1582-10-10',
+               |  TIMESTAMP'1883-11-18 12:00:00-07:52:58',
+               |  named_struct(
+               |    'd', DATE'1582-10-10',
+               |    'ts', TIMESTAMP'1883-11-18 12:00:00-07:52:58'),
+               |  DATE'1582-10-10'
+               |)
+               |""".stripMargin)
+          val tableRow = spark.sql(
+            s"SELECT CAST(d AS STRING), unix_micros(ts), CAST(part_d AS STRING) FROM $tblName"
+          ).head()
+          assert(tableRow === Row("1582-10-10", -2717640422000000L, "1582-10-10"))
+
+          // Version 2 (update preimage/postimage) and version 3 (delete).
+          spark.sql(s"UPDATE $tblName SET id = 2 WHERE id = 1")
+          spark.sql(s"DELETE FROM $tblName WHERE id = 2")
+
+          val (preimageType, postimageType) =
+            if (this.isInstanceOf[ChangelogV2CdcReadMixin]) ("delete", "insert")
+            else ("update_preimage", "update_postimage")
+          val expected = Seq(
+            Row(1, "insert", 1L, tableRow.getString(0), tableRow.getLong(1),
+              tableRow.getString(0), tableRow.getLong(1), tableRow.getString(2)),
+            Row(1, preimageType, 2L, tableRow.getString(0), tableRow.getLong(1),
+              tableRow.getString(0), tableRow.getLong(1), tableRow.getString(2)),
+            Row(2, postimageType, 2L, tableRow.getString(0), tableRow.getLong(1),
+              tableRow.getString(0), tableRow.getLong(1), tableRow.getString(2)),
+            Row(2, "delete", 3L, tableRow.getString(0), tableRow.getLong(1),
+              tableRow.getString(0), tableRow.getLong(1), tableRow.getString(2)))
+
+          val tablePath = DeltaLog.forTable(spark, TableIdentifier(tblName)).dataPath.toString
+          Seq(new TableName(tblName), new TablePath(tablePath)).foreach { tblId =>
+            val cdfDf = cdcRead(tblId, StartingVersion("0"), EndingVersion("3"))
+            checkAnswer(
+              cdfDf.selectExpr(
+                "id",
+                CDC_TYPE_COLUMN_NAME,
+                CDC_COMMIT_VERSION,
+                "CAST(d AS STRING)",
+                "unix_micros(ts)",
+                "CAST(nested.d AS STRING)",
+                "unix_micros(nested.ts)",
+                "CAST(part_d AS STRING)"),
+              expected)
+
+            assert(cdfDf.count() === 4L)
+            // Disable Spark Parquet V1 filter pushdown (which converts filter literals via
+            // CatalystTypeConverters) so this verifies CatalystScan filter pushdown.
+            withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+              val filteredCdf = cdfDf.filter(
+                "d = DATE'1582-10-10' AND part_d = DATE'1582-10-10' AND " +
+                  "ts = TIMESTAMP'1883-11-18 12:00:00-07:52:58'")
+              assert(filteredCdf.count() === 4L)
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 trait CDFNondeterministicFilterTests extends QueryTest with DeltaSQLTestUtils with CDCTestMixin {
