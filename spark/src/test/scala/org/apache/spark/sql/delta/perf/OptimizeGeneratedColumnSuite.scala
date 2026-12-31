@@ -1713,6 +1713,31 @@ class OptimizeGeneratedColumnSuite extends GeneratedColumnTest {
     }
   }
 
+  test("date_trunc partition column does not lose rows when clocks are set back") {
+    // Clocks in New York go back from 2:00 to 1:00 at 2024-11-03T06:00:00Z.
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/New_York") {
+      withTableName("dst_overlap") { table =>
+        createTable(
+          table,
+          None,
+          "id INT, eventTime TIMESTAMP, hour TIMESTAMP",
+          Map("hour" -> "date_trunc('HOUR', eventTime)"),
+          Seq("hour"))
+        val values = Seq("05:30:00Z", "06:30:00Z", "07:30:00Z")
+          .map(time => s"timestamp'2024-11-03T$time'")
+        values.zipWithIndex.foreach { case (value, i) =>
+          sql(s"INSERT INTO $table (id, eventTime) VALUES ($i, $value)")
+        }
+        values.zipWithIndex.foreach { case (value, i) =>
+          checkAnswer(sql(s"SELECT id FROM $table WHERE eventTime = $value"), Row(i))
+          checkAnswer(
+            sql(s"SELECT id FROM $table WHERE eventTime >= $value"),
+            (i until values.size).map(Row(_)))
+        }
+      }
+    }
+  }
+
   test("generated partition filters should avoid conflicts") {
     withTempDir { tempDir =>
       val path = tempDir.getCanonicalPath

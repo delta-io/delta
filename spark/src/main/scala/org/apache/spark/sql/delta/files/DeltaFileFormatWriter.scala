@@ -391,6 +391,13 @@ object DeltaFileFormatWriter extends Logging {
        partitionColumnToDataType: Map[String, DataType])
      extends TaskAttemptContextImpl(conf, taskId) {
      val partitionColToDataType: Map[String, DataType] = partitionColumnToDataType
+
+     /**
+      * Non-null `TimestampType` partition values, in microseconds since the epoch, of the file that
+      * is being opened. The partition directory name renders them as local time without an offset,
+      * so the exact instant cannot always be recovered from the directory name.
+      */
+     var timestampPartitionValues: Map[String, Long] = Map.empty
   }
 
   /** Writes data out in a single Spark task. */
