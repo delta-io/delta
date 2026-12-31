@@ -26,7 +26,8 @@ import java.lang.annotation.Target;
 /**
  * Marks a test that exercises only the backend-agnostic API
  * ({@code io.delta.kernel.*} or {@code io.delta.kernel.nativeapi.*}) and runs unchanged on
- * every backend. The Surefire split runs it once per backend; see pom.xml.
+ * every backend. Pass {@code -Ddelta.kernel.engine=jnr} or {@code -Ddelta.kernel.engine=jvm}
+ * to select the backend.
  *
  * <p>If a test imports a JNR-internal type, tag it {@link JnrOnly} instead.
  */
