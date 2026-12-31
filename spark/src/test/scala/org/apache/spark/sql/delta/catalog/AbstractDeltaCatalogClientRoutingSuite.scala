@@ -18,6 +18,7 @@ package org.apache.spark.sql.delta.catalog
 
 import java.net.URI
 import java.util
+import java.util.Locale
 import java.util.{Collections, Optional, UUID}
 
 import scala.jdk.CollectionConverters._
@@ -153,6 +154,70 @@ class AbstractDeltaCatalogClientRoutingSuite extends QueryTest with DeltaSQLComm
       assert(!delegate.savedProperties.keys.exists(_.contains(credentialKey)))
       // The marker confirms that the legacy option-to-property path ran during the commit.
       assert(metadata(DeltaOptions.IS_DATAFRAME_WRITER_V1_SAVE_AS_TABLE_OVERWRITE) == "true")
+    }
+  }
+
+  // #8483: the direct (non-staged) UC createTable path must not copy filesystem options into
+  // persistent table metadata or delegated catalog properties when the legacy
+  // option-to-property setting is enabled, while still passing them to the DeltaLog.
+  Seq(
+    // UC vends storage properties under both the bare and the "option."-prefixed key.
+    ("UC-vended fs.*", "fs.unitycatalog.test.token"),
+    ("writer-supplied fs.*", "fs.writer.supplied.test.option"),
+    ("UC-vended dfs.*", "dfs.unitycatalog.test.option"),
+    ("writer-supplied dfs.*", "dfs.writer.supplied.test.option"),
+    ("UC-vended mixed-case FS.*", "FS.UnityCatalog.Test.Token")
+  ).foreach { case (label, fsKey) =>
+    test(s"direct UC createTable does not persist $label options with legacy setting") {
+      withTempDir { dir =>
+        val delegate = new io.unitycatalog.spark.TestUCDelegateCatalog(
+          new Path(dir.getCanonicalPath))
+        delegate.initialize("test_uc", options())
+        val catalog = new AbstractDeltaCatalog
+        catalog.initialize("test_uc", options("deltaRestApi.enabled" -> "false"))
+        catalog.setDelegateCatalog(delegate)
+
+        val fsValue = "synthetic-fs-value"
+        val markerKey = "directCreateMarker"
+        val schema = spark.range(1).toDF().schema
+        withSQLConf(DeltaSQLConf.DELTA_LEGACY_STORE_WRITER_OPTIONS_AS_PROPS.key -> "true") {
+          catalog.createTable(
+            Identifier.of(Array("default"), "direct_uc_fs_options"),
+            schema,
+            Array.empty[Transform],
+            stageProps(
+              TableCatalog.PROP_PROVIDER -> "delta",
+              TableCatalog.PROP_LOCATION -> dir.getCanonicalPath,
+              fsKey -> fsValue,
+              TableCatalog.OPTION_PREFIX + fsKey -> fsValue,
+              markerKey -> "marker",
+              TableCatalog.OPTION_PREFIX + markerKey -> "marker"))
+        }
+
+        // DeltaLog only picks up lowercase fs./dfs. prefixes, so only those keys can be checked
+        // for availability to the DeltaLog.
+        if (fsKey.startsWith("fs.") || fsKey.startsWith("dfs.")) {
+          val directCreateLog = DeltaLog.getOrCreateCache(spark.sessionState.conf)
+            .asMap().values().asScala.find { log =>
+              log.dataPath.toUri.getPath == dir.getCanonicalPath &&
+                log.options.get(fsKey).contains(fsValue)
+            }
+          assert(directCreateLog.isDefined,
+            s"$fsKey should remain available to the DeltaLog created by createTable")
+          assert(directCreateLog.get.newDeltaHadoopConf().get(fsKey) == fsValue)
+        }
+
+        val metadata = DeltaLog.forTable(spark, new Path(dir.getCanonicalPath))
+          .update().metadata.configuration
+        // The marker confirms that the legacy option-to-property path ran during createTable.
+        assert(metadata.get(markerKey).contains("marker"),
+          s"legacy option-to-property path did not run; metadata=$metadata")
+        assert(!metadata.keys.exists(_.equalsIgnoreCase(fsKey)),
+          s"$fsKey leaked into Delta metadata: $metadata")
+        assert(!delegate.savedProperties.keys.exists(_.toLowerCase(Locale.ROOT)
+          .stripPrefix(TableCatalog.OPTION_PREFIX).startsWith(fsKey.toLowerCase(Locale.ROOT))),
+          s"$fsKey leaked into delegated catalog properties: ${delegate.savedProperties}")
+      }
     }
   }
 
