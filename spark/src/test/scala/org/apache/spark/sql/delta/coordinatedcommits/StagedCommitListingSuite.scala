@@ -19,12 +19,14 @@ package org.apache.spark.sql.delta.coordinatedcommits
 
 import java.io.File
 
+import scala.collection.JavaConverters._
+
+import io.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.DeltaTestUtils.{createTestAddFile, verifyUnbackfilled}
 import org.apache.spark.sql.delta.actions.SingleAction
 import org.apache.spark.sql.delta.implicits.singleActionEncoder
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.storage.LogStore.logStoreClassConfKey
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.util.FileNames
@@ -326,10 +328,10 @@ class StagedCommitListingSuite extends QueryTest
  * LogStore that surfaces `_staged_commits/` files (the default [[LocalLogStore]] lists only
  * immediate children and masks the bug). Top-level so it can be set via the logStore class conf.
  */
-class RecursiveListingLocalLogStore(sparkConf: SparkConf, hadoopConf: Configuration)
-    extends LocalLogStore(sparkConf, hadoopConf) {
+class RecursiveListingLocalLogStore(hadoopConf: Configuration)
+    extends LocalLogStore(hadoopConf) {
 
-  override def listFrom(path: Path, hadoopConf: Configuration): Iterator[FileStatus] = {
+  override def listFrom(path: Path, hadoopConf: Configuration): java.util.Iterator[FileStatus] = {
     val fs = path.getFileSystem(hadoopConf)
     // `path` is the first file name to return. List from its containing log directory.
     val logDir = path.getParent
@@ -347,6 +349,6 @@ class RecursiveListingLocalLogStore(sparkConf: SparkConf, hadoopConf: Configurat
     collected
       .filter(_.getPath.getName >= path.getName)
       .sortBy(_.getPath.getName)
-      .iterator
+      .iterator.asJava
   }
 }

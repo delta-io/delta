@@ -16,12 +16,15 @@
 
 package org.apache.spark.sql.delta
 
+import scala.collection.JavaConverters._
+
 import com.databricks.spark.util.Log4jUsageLogger
+import io.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.CheckpointInstance.Format
 import org.apache.spark.sql.delta.DeltaTestUtils.BOOLEAN_DOMAIN
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.storage.LocalLogStore
+import org.apache.spark.sql.delta.storage.LogStoreAdaptor
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.hadoop.conf.Configuration
@@ -93,7 +96,9 @@ class FindLastCompleteCheckpointSuite
     withTempDir { dir =>
       val log = DeltaLog.forTable(spark, dir.getAbsolutePath)
       val logPath = log.logPath
-      val logStore = log.store.asInstanceOf[CustomListingLogStore]
+      val actualLogStore = log.store.asInstanceOf[LogStoreAdaptor]
+          .logStoreImpl
+      val logStore = actualLogStore.asInstanceOf[CustomListingLogStore]
 
       // Case-1: Multiple checkpoint exists in table dir
       logStore.customListingResult = Some(
@@ -139,7 +144,9 @@ class FindLastCompleteCheckpointSuite
     withTempDir { dir =>
       val log = DeltaLog.forTable(spark, dir.getAbsolutePath)
       val logPath = log.logPath
-      val logStore = log.store.asInstanceOf[CustomListingLogStore]
+      val actualLogStore = log.store.asInstanceOf[LogStoreAdaptor]
+          .logStoreImpl
+      val logStore = actualLogStore.asInstanceOf[CustomListingLogStore]
       logStore.reset()
 
       // Case-1: The upperBound exists and it should not be returned
@@ -203,7 +210,9 @@ class FindLastCompleteCheckpointSuite
     withTempDir { dir =>
       val log = DeltaLog.forTable(spark, dir.getAbsolutePath)
       val logPath = log.logPath
-      val logStore = log.store.asInstanceOf[CustomListingLogStore]
+      val actualLogStore = log.store.asInstanceOf[LogStoreAdaptor]
+          .logStoreImpl
+      val logStore = actualLogStore.asInstanceOf[CustomListingLogStore]
       logStore.reset()
 
       val lastCommitVersion = 1400
@@ -281,7 +290,9 @@ class FindLastCompleteCheckpointSuite
     withTempDir { dir =>
       val log = DeltaLog.forTable(spark, dir.getAbsolutePath)
       val logPath = log.logPath
-      val logStore = log.store.asInstanceOf[CustomListingLogStore]
+      val actualLogStore = log.store.asInstanceOf[LogStoreAdaptor]
+          .logStoreImpl
+      val logStore = actualLogStore.asInstanceOf[CustomListingLogStore]
       logStore.reset()
 
       val lastCommitVersion = 1400
@@ -331,7 +342,9 @@ class FindLastCompleteCheckpointSuite
     withTempDir { dir =>
       val log = DeltaLog.forTable(spark, dir.getAbsolutePath)
       val logPath = log.logPath
-      val logStore = log.store.asInstanceOf[CustomListingLogStore]
+      val actualLogStore = log.store.asInstanceOf[LogStoreAdaptor]
+          .logStoreImpl
+      val logStore = actualLogStore.asInstanceOf[CustomListingLogStore]
       logStore.reset()
 
       // Versions 0 to 2999 have only one `fileType` file each; their .json files were deleted.
@@ -372,7 +385,9 @@ class FindLastCompleteCheckpointSuite
     withTempDir { dir =>
       val log = DeltaLog.forTable(spark, dir.getAbsolutePath)
       val logPath = log.logPath
-      val logStore = log.store.asInstanceOf[CustomListingLogStore]
+      val actualLogStore = log.store.asInstanceOf[LogStoreAdaptor]
+          .logStoreImpl
+      val logStore = actualLogStore.asInstanceOf[CustomListingLogStore]
       logStore.reset()
 
       logStore.customListingResult = Some(
@@ -399,8 +414,7 @@ class FindLastCompleteCheckpointSuite
  * `DeltaLog.findLastCompleteCheckpointBefore` method.
  */
 class CustomListingLogStore(
-  sparkConf: SparkConf,
-  hadoopConf: Configuration) extends LocalLogStore(sparkConf, hadoopConf) {
+  hadoopConf: Configuration) extends LocalLogStore(hadoopConf) {
 
   var listFromCount = 0
   var elementsConsumedFromListFromIter = 0
@@ -408,7 +422,7 @@ class CustomListingLogStore(
   // the default listing result from the actual filesystem will be returned.
   var customListingResult: Option[Seq[FileStatus]] = None
 
-  override def listFrom(path: Path, hadoopConf: Configuration): Iterator[FileStatus] = {
+  override def listFrom(path: Path, hadoopConf: Configuration): java.util.Iterator[FileStatus] = {
     customListingResult.map { results =>
       listFromCount += 1
       results
@@ -419,6 +433,7 @@ class CustomListingLogStore(
           elementsConsumedFromListFromIter += 1
           file
         }
+        .asJava
     }.getOrElse(super.listFrom(path, hadoopConf))
   }
 

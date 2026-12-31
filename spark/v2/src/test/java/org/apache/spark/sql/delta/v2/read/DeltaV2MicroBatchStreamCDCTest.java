@@ -17,6 +17,7 @@ package org.apache.spark.sql.delta.v2.read;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.delta.storage.HDFSLogStore;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -27,7 +28,6 @@ import java.util.stream.Stream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.Path;
-import org.apache.spark.SparkConf;
 import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.InternalRow;
@@ -56,8 +56,8 @@ import org.apache.spark.sql.delta.sources.IndexedFile;
 import org.apache.spark.sql.delta.sources.PersistedMetadata;
 import org.apache.spark.sql.delta.storage.ClosableIterator;
 import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorCloseOps;
-import org.apache.spark.sql.delta.storage.HDFSLogStore;
 import org.apache.spark.sql.delta.storage.LogStore;
+import org.apache.spark.sql.delta.storage.LogStoreAdaptor;
 import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext$;
 import org.apache.spark.sql.delta.v2.snapshot.PathBasedSnapshotManager;
@@ -1770,12 +1770,12 @@ class DeltaV2MicroBatchStreamCDCTest extends DeltaV2TestBase {
                     Arguments.of(explicit, "{}", Collections.emptyMap())));
   }
 
-  private static class TrackingCDCLogStore extends HDFSLogStore {
+  private static class TrackingCDCLogStore extends LogStoreAdaptor {
     private int opens;
     private int closes;
 
     TrackingCDCLogStore(Configuration conf) {
-      super(new SparkConf(false), conf);
+      super(new HDFSLogStore(conf));
     }
 
     @Override
