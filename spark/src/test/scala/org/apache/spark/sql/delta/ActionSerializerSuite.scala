@@ -313,6 +313,24 @@ class ActionSerializerSuite extends QueryTest with SharedSparkSession with Delta
     assert(ictOpt.isEmpty)
   }
 
+  test("deserialization of CommitInfo with non-string operation metrics") {
+    // Other writers, such as delta-rs, store numbers, booleans and nested objects in
+    // operationMetrics. The protocol allows any valid JSON in commitInfo.
+    val json =
+      """{"commitInfo":{"timestamp":123,"operation":"OPTIMIZE",""" +
+        """"operationParameters":{"targetSize":"1000"},""" +
+        """"operationMetrics":{"filesAdded":{"avg":2.5,"max":3,"min":2,"totalFiles":2},""" +
+        """"numFilesAdded":2,"preserveInsertionOrder":true,"numBatches":"7",""" +
+        """"skipped":null}}}"""
+    val metrics = Action.fromJson(json).asInstanceOf[CommitInfo].operationMetrics.get
+    assert(metrics === Map(
+      "filesAdded" -> """{"avg":2.5,"max":3,"min":2,"totalFiles":2}""",
+      "numFilesAdded" -> "2",
+      "preserveInsertionOrder" -> "true",
+      "numBatches" -> "7",
+      "skipped" -> null))
+  }
+
   test("round trip of operation parameters: primitive types in operation parameters") {
     val rawOperationParameters: Map[String, Any] = Map(
       "catalogTable" -> "t1",

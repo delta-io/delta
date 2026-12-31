@@ -1811,6 +1811,7 @@ case class CommitInfo(
     isolationLevel: Option[String],
     isBlindAppend: Option[Boolean],
     dataChange: Option[Boolean],
+    @JsonDeserialize(contentUsing = classOf[JsonStringMapDeserializer])
     operationMetrics: Option[Map[String, String]],
     userMetadata: Option[String],
     tags: Option[Map[String, String]],
@@ -2635,6 +2636,33 @@ class JsonMapDeserializer extends JsonDeserializer[Map[String, String]] {
     // the values to JSON strings.
     val map = ctxt.readValue(jp, classOf[Map[String, Any]])
     map.mapValues(JsonUtils.toJson(_)).toMap
+  }
+}
+
+/**
+ * Reads a JSON object into a Map[String, String] when its values are not all strings.
+ *
+ * The protocol lets writers store any valid JSON in commitInfo, and other writers such as
+ * delta-rs store numbers, booleans and nested objects in operationMetrics. String values are
+ * kept as they are, null stays null, and any other value is kept as its JSON text, for example
+ * 2 -> "2", true -> "true" and {"min":1} -> "{\"min\":1}".
+ */
+class JsonStringMapDeserializer extends JsonDeserializer[Map[String, String]] {
+  def deserialize(jp: JsonParser, ctxt: DeserializationContext): Map[String, String] = {
+    val node = ctxt.readTree(jp)
+    if (!node.isObject) {
+      return ctxt.handleUnexpectedToken(classOf[Map[String, String]], jp)
+        .asInstanceOf[Map[String, String]]
+    }
+    val result = Map.newBuilder[String, String]
+    val fields = node.fields()
+    while (fields.hasNext) {
+      val entry = fields.next()
+      val value = entry.getValue
+      val str = if (value.isNull) null else if (value.isTextual) value.asText else value.toString
+      result += entry.getKey -> str
+    }
+    result.result()
   }
 }
 
