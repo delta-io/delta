@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.TargetOnlyStructFieldBehavior
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLExpr
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -131,19 +132,13 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
           case (from @ ArrayType(fromEt: StructType, fromNullable),
               to @ ArrayType(toEt: StructType, toNullable))
               if !(DataTypeUtils.sameType(fromEt, toEt) && fromNullable == toNullable) =>
-            // Keeping a null struct element null needs the element declared nullable, and an
-            // element read by index is nullable in more cases than the array's containsNull says.
-            val elementByIndex =
-              GetArrayItem(fromExpression, NamedLambdaVariable("index", IntegerType, false))
-            castArrayByName(
-              fromExpression, from, to, castingBehavior, columnName, elementByIndex.nullable)
+            castArrayByName(fromExpression, from, to, castingBehavior, columnName)
           case (from: ArrayType, to: ArrayType)
               if from != to &&
                 castingBehavior.isInstanceOf[MergeOrUpdateCastingBehavior] &&
                 castingBehavior.resolveStructsByName &&
                 containsNestedStruct(from) && containsNestedStruct(to) =>
-            castArrayByName(
-              fromExpression, from, to, castingBehavior, columnName, from.containsNull)
+            castArrayByName(fromExpression, from, to, castingBehavior, columnName)
           case (from: MapType, to: MapType) if !Cast.canCast(from, to) || (
               // Structs can be nested into the MapType, so if we need to do by-name casts,
               // we need to recurse into the children here.
@@ -269,18 +264,13 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
     }
   }
 
-  /**
-   * Convert an array element by element, retaining each descendant collection's controls.
-   *
-   * @param elementNullable The nullability to declare for the element being converted.
-   */
+  /** Convert an array element by element, retaining each descendant collection's controls. */
   private def castArrayByName(
       fromExpression: Expression,
       from: ArrayType,
       to: ArrayType,
       castingBehavior: CastingBehavior,
-      columnName: String,
-      elementNullable: Boolean): Expression = {
+      columnName: String): Expression = {
     def castArray(expression: Expression): Expression =
       castIfNeeded(expression, to, castingBehavior, columnName)
 
@@ -294,8 +284,13 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
           castArray(left), castIfNeeded(right, to.elementType, castingBehavior, columnName))
       case ArrayDistinct(child) => ArrayDistinct(castArray(child))
       case _ =>
-        val element = NamedLambdaVariable("element", from.elementType, elementNullable)
-        val converted = castIfNeeded(element, to.elementType, castingBehavior, columnName)
+        // Nullable even when the array's type has no null elements, so that the null test stays
+        // and a null element breaking that type fails instead of being converted as a value.
+        val element = NamedLambdaVariable("element", from.elementType, nullable = true)
+        val checkedElement =
+          if (from.containsNull) element
+          else If(IsNull(element), nullArrayElementError(fromExpression, from.elementType), element)
+        val converted = castIfNeeded(checkedElement, to.elementType, castingBehavior, columnName)
         cast(
           ArrayTransform(fromExpression, LambdaFunction(converted, Seq(element))),
           to.asNullable,
@@ -303,6 +298,13 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
           columnName)
     }
   }
+
+  /** Raises the error for a null element of `array`, whose type has no null elements. */
+  private def nullArrayElementError(array: Expression, elementType: DataType): Expression =
+    RaiseError(
+      Literal("NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT"),
+      CreateMap(Seq(Literal("columnPath"), Literal(toSQLExpr(array)))),
+      elementType)
 
   /**
    * Extracts child expressions from the original target struct for fields that exist in both

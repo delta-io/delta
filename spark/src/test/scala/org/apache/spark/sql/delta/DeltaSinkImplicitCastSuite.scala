@@ -28,6 +28,7 @@ import org.apache.spark.sql.delta.test.shims.StreamingTestShims.MemoryStream
 
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkThrowable}
 import org.apache.spark.sql.{DataFrame, Encoder, Row}
+import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.errors.QueryExecutionErrors.toSQLType
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.internal.SQLConf
@@ -298,6 +299,29 @@ class DeltaSinkImplicitCastSuite extends DeltaSinkImplicitCastSuiteBase
         checkAnswer(
           stream.read(),
           Row(Seq(Row(17, 57))) :: Row(Seq(Row(-12, 3), Row(4, 5))) :: Nil)
+      }
+    }
+  }
+
+  test("implicit cast fails on a null element of an array typed without null elements") {
+    // The UDF's type says its array has no null elements, but it returns one. Its LONG `b` makes
+    // the sink cast the array to the table's type.
+    spark.udf.register(
+      "arrayWithNullElement",
+      new UDF1[Integer, Seq[Row]] { override def call(value: Integer): Seq[Row] = Seq(null) },
+      ArrayType(new StructType().add("b", LongType).add("a", IntegerType), containsNull = false))
+    // Writing a LONG `b` into the table's INT `b` depends on the store assignment policy.
+    withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+      withDeltaStream[Int] { stream =>
+        stream.write(17)("array(named_struct('a', value, 'b', value)) AS arr")
+        val ex = intercept[StreamingQueryException] {
+          stream.write(23)("arrayWithNullElement(value) AS arr")
+        }
+        val conditions = Iterator.iterate[Throwable](ex)(_.getCause).takeWhile(_ != null).collect {
+          case e: SparkThrowable => e.getCondition
+        }.toSeq
+        assert(conditions.contains("NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT"))
+        checkAnswer(stream.read(), Row(Seq(Row(17, 17))))
       }
     }
   }
