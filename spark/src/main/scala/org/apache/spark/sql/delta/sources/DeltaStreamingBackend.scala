@@ -20,6 +20,7 @@ import java.sql.Timestamp
 
 import org.apache.spark.sql.delta.{DeltaHistoryManager, DeltaSingleCommit, Snapshot, SnapshotDescriptor}
 import org.apache.spark.sql.delta.actions.{Action, Protocol}
+import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.storage.ClosableIterator
 
 
@@ -49,6 +50,13 @@ trait DeltaStreamingBackend {
 
   /** Returns the snapshot at `version`. */
   def getSnapshotAt(version: Long): Snapshot
+
+  /**
+   * Returns the files of `snapshot` that the source reads as its initial snapshot, leaving out
+   * files that the source's filters exclude. Throws if the backend cannot read `snapshot` as an
+   * initial snapshot. The caller closes the result.
+   */
+  def getSnapshotFiles(snapshot: Snapshot): DeltaSourceSnapshot
 
   /**
    * Throws a version-not-found error if `version` is not in the available history.
@@ -98,6 +106,14 @@ trait DeltaStreamingBackend {
       startVersion: Long,
       failOnDataLoss: Boolean,
       endOffset: Option[DeltaSourceOffset] = None): ClosableIterator[DeltaSingleCommit]
+
+  /**
+   * Returns commits in version order with the actions used to assign CDC file indexes.
+   * The caller applies the end offset and closes the iterator when it stops reading.
+   */
+  def getCommitActionsForCDC(
+      startVersion: Long,
+      failOnDataLoss: Boolean): ClosableIterator[(Long, Seq[Action])]
 
   /**
    * Collect all actions between start and end version, both inclusive

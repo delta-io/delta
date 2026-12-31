@@ -23,9 +23,12 @@ import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table
 import org.apache.spark.sql.delta.v2.read.cdc.CDCSchemaContext
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 
+import org.apache.spark.sql.catalyst.analysis.Resolver
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.delta.shims.StreamingRelationV2Shim
 
@@ -58,12 +61,32 @@ class ApplyV2ReadOptions extends Rule[LogicalPlan] {
       s.copy(
         source = None,
         table = rebuilt,
-        output = toAttributes(rebuilt.schema),
+        output = ApplyV2ReadOptions.preserveOutputIds(
+          s.output, toAttributes(rebuilt.schema), conf.resolver),
         v1Relation = None)
   }
 }
 
 object ApplyV2ReadOptions {
+  /**
+   * Keep resolved references to compatible columns valid when a stream is rebuilt or lowered.
+   * Match columns by name using the query's resolver and retain the replacement's order,
+   * types, nullability and metadata. New or incompatible columns keep their new IDs.
+   */
+  def preserveOutputIds(
+      output: Seq[AttributeReference],
+      replacement: Seq[AttributeReference],
+      resolver: Resolver): Seq[AttributeReference] = {
+    val previousOutput = AttributeSeq(output)
+    replacement.map { next =>
+      previousOutput.resolve(Seq(next.name), resolver) match {
+        case Some(previous) if (previous.nullable || !next.nullable) &&
+            DataType.equalsIgnoreCompatibleNullability(next.dataType, previous.dataType) =>
+          next.withExprId(previous.exprId)
+        case _ => next
+      }
+    }
+  }
 
   /**
    * Returns true when the read options carry a schema-tracking location but the table's own

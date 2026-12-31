@@ -99,6 +99,7 @@ object DeltaV2SourceSuite {
     "read options [skipChangeCommits]: ignores delete, skips change",
     "read options [ignoreChanges]: ignores delete, includes change AddFiles",
     "read options [ignoreFileDeletion] (deprecated): equivalent to ignoreChanges",
+    "read options [ignoreFileDeletion] (deprecated): records its deprecation event",
     "read options [ignoreDeletes, ignoreChanges]: equivalent to ignoreChanges",
     "read options [ignoreChanges, skipChangeCommits]: equivalent to skipChangeCommits",
     "read options [ignoreDeletes, skipChangeCommits]: equivalent to skipChangeCommits",

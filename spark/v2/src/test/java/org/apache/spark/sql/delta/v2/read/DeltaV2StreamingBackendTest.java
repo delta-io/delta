@@ -59,6 +59,7 @@ import org.apache.spark.sql.delta.actions.Protocol$;
 import org.apache.spark.sql.delta.sources.DeltaSQLConf;
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport$;
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset;
+import org.apache.spark.sql.delta.sources.PersistedMetadata;
 import org.apache.spark.sql.delta.storage.ClosableIterator;
 import org.apache.spark.sql.delta.storage.ClosableIterator.IteratorCloseOps;
 import org.apache.spark.sql.delta.storage.LogStore;
@@ -67,6 +68,7 @@ import org.apache.spark.sql.delta.v2.DeltaV2TestBase;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext$;
 import org.apache.spark.sql.delta.v2.interop.DeltaV2SingleCommit$;
+import org.apache.spark.sql.delta.v2.snapshot.PathBasedSnapshotManager;
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager;
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManagerCache$;
 import org.apache.spark.sql.delta.v2.utils.ScalaUtils;
@@ -994,6 +996,68 @@ public class DeltaV2StreamingBackendTest extends DeltaV2TestBase {
     assertEquals(2, result.get(0L).minWriterVersion());
     assertEquals(3, result.get(2L).minReaderVersion());
     assertEquals(7, result.get(2L).minWriterVersion());
+  }
+
+  private DeltaV2TableManager tableManagerForPath(String tablePath) {
+    return DeltaV2TableManagerCache$.MODULE$.forTable(
+        spark, tablePath, Collections.emptyMap(), Option.empty());
+  }
+
+  /** Builds a {@link PersistedMetadata} snapshot of the table state at v0. */
+  private static PersistedMetadata buildCurrentMetadataAtV0(
+      String tablePath, PathBasedSnapshotManager snapshotManager) {
+    Snapshot v0 = snapshotManager.loadSnapshotAt(0L);
+    return PersistedMetadata.apply(
+        v0.metadata().id(),
+        0L,
+        v0.metadata(),
+        v0.protocol(),
+        tablePath + "/_delta_log/_streaming_metadata");
+  }
+
+  @Test
+  public void testGetMergedConsecutive_cdcFileWithoutAddOrRemove(@TempDir File tempDir)
+      throws Exception {
+    String tablePath = tempDir.getAbsolutePath();
+    String tableName = "schema_merge_" + System.nanoTime();
+    try {
+      spark.sql(
+          String.format(
+              "CREATE TABLE %s (id INT) USING delta LOCATION '%s' "
+                  + "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true', "
+                  + "'delta.enableInCommitTimestamps' = 'false')",
+              tableName, tablePath));
+      PathBasedSnapshotManager snapshotManager =
+          new PathBasedSnapshotManager(tablePath, createKernelContext());
+      PersistedMetadata current = buildCurrentMetadataAtV0(tablePath, snapshotManager);
+      spark.sql(String.format("ALTER TABLE %s ADD COLUMNS (c3 INT)", tableName));
+      Snapshot expected = snapshotManager.loadSnapshotAt(1L);
+
+      // Include metadata so ignoring CDC would merge this commit instead of stopping for no change.
+      Files.write(
+          Paths.get(tablePath, "_delta_log", "00000000000000000002.json"),
+          List.of(
+              expected.metadata().json(),
+              "{\"cdc\":{\"path\":\"_change_data/cdc.parquet\",\"partitionValues\":{},"
+                  + "\"size\":0,\"dataChange\":false}}"));
+
+      Option<PersistedMetadata> result =
+          DeltaSourceMetadataEvolutionSupport$.MODULE$.getMergedConsecutiveMetadataChanges(
+              spark,
+              current,
+              tableManagerForPath(tablePath)
+                  .getSingleCommitIterator(
+                      current.deltaCommitVersion(),
+                      Option.empty(),
+                      queryContext,
+                      /* failOnDataLoss= */ false));
+
+      assertTrue(result.isDefined());
+      assertEquals(1L, result.get().deltaCommitVersion());
+      assertEquals(expected.metadata().schema(), result.get().dataSchema());
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + tableName);
+    }
   }
 
   @ParameterizedTest

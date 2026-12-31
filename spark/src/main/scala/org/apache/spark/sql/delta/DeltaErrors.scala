@@ -2741,11 +2741,14 @@ trait DeltaErrorsBase
   }
 
   def adaptiveMetadataRequiresDependentFeatureEnabled(
-      featureName: String, propertyKey: String, actualValue: String): Throwable = {
+      featureName: String,
+      propertyKey: String,
+      actualValue: String,
+      requiredValue: String): Throwable = {
     new DeltaAnalysisException(
       errorClass = "DELTA_ADAPTIVE_METADATA_REQUIRES_DEPENDENT_FEATURE_ENABLED",
-      // Template order: <feature>, <prop>, <value>, <prop>.
-      messageParameters = Array(featureName, propertyKey, actualValue, propertyKey)
+      // Template order: <feature>, <prop>, <value>, <prop>, <requiredValue>.
+      messageParameters = Array(featureName, propertyKey, actualValue, propertyKey, requiredValue)
     )
   }
 

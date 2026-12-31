@@ -17,13 +17,14 @@
 package org.apache.spark.sql.delta.amt
 
 import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions}
-import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, DeltaLog}
+import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, DeltaLog, V2CheckpointTableFeature}
 import org.apache.spark.sql.delta.DeltaOperations
 import org.apache.spark.sql.delta.actions.Checkpoint
 import org.apache.spark.sql.delta.actions.TableFeatureProtocolUtils._
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.JsonUtils
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 
 /**
@@ -150,6 +151,30 @@ class AMTCheckpointPolicySuite extends AMTCheckpointTestBase {
       // The Checkpoint rides in v3 and describes state as of v2.
       assert(requireCheckpointAt(deltaLog, 3).version == 2)
       assert(amtProvider(deltaLog.update()).isDefined)
+    }
+  }
+
+  test("an AMT table with checkpointPolicy=v2 writes AMT checkpoints") {
+    withTable("amt_v2_checkpoint") {
+      val name = "amt_v2_checkpoint"
+      sql(
+        s"""CREATE TABLE $name (id INT) USING DELTA
+           |TBLPROPERTIES (
+           |  '${propertyKey(AdaptiveMetadataPreviewTableFeature)}' = '$FEATURE_PROP_SUPPORTED',
+           |  'delta.columnMapping.mode' = 'id',
+           |  'delta.enableDeletionVectors' = 'true',
+           |  'delta.checkpointInterval' = '2',
+           |  'delta.checkpointPolicy' = 'v2')""".stripMargin)
+      sql(s"INSERT INTO $name VALUES (1)") // v1.
+      sql(s"INSERT INTO $name VALUES (2)") // v2: boundary -> follow-up at v3.
+
+      DeltaLog.clearCache()
+      val deltaLog = deltaLogForName(name)
+      val snapshot = deltaLog.update()
+      assert(snapshot.protocol.isFeatureSupported(V2CheckpointTableFeature))
+      assert(requireCheckpointAt(deltaLog, 3).version == 2)
+      assert(amtProvider(snapshot).isDefined)
+      checkAnswer(sql(s"SELECT * FROM $name"), Seq(Row(1), Row(2)))
     }
   }
 

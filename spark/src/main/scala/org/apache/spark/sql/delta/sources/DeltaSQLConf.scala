@@ -662,6 +662,14 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .booleanConf
       .createWithDefault(false)
 
+  val AMT_ALLOW_V2_CHECKPOINT =
+    buildConf("amt.allowV2Checkpoint")
+      .internal()
+      .doc("When true, an AMT table may have the `v2Checkpoint` feature. The table still writes " +
+        "only AMT checkpoints.")
+      .booleanConf
+      .createWithDefault(true)
+
   val AMT_UPGRADE_ENABLED =
     buildConf("amt.upgrade.enabled")
       .internal()

@@ -436,8 +436,8 @@ private[amt] object AMTContentStats extends DeltaLogging {
    * Statistics are matched by their physical path, so `statsSchema` may come from newer metadata
    * than `stats` describes: statistics `content_stats` lacks, or that AMT does not persist (e.g.
    * collation statistics), are null. A matched statistic of another type is cast: with column
-   * mapping in `id` mode, a column keeps its physical path only through a type widening, and Delta
-   * only allows widenings that up-cast. `numRecords` is the entry's `record_count` and
+   * mapping (`id` or `name` mode), a column keeps its physical path only through a type widening,
+   * and Delta only allows widenings that up-cast. `numRecords` is the entry's `record_count` and
    * `tightBounds` and `tightStats` come from `tight_stats` as the comment in the method describes.
    * `numRecords` is set even when the entry has no `content_stats`.
    *
