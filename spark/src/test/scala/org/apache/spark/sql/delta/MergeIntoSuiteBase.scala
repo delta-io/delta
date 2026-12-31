@@ -33,6 +33,7 @@ import org.scalatest.Tag
 
 import org.apache.spark.{QueryContext, SparkConf, SparkThrowable}
 import org.apache.spark.sql.{functions, AnalysisException, DataFrame, QueryTest, Row}
+import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeArrayData}
 import org.apache.spark.sql.catalyst.plans.logical.{SubqueryAlias, View}
@@ -1757,6 +1758,37 @@ trait MergeIntoNestedDataTests extends MergeIntoSuiteBaseMixin {
         checkAnswer(
           spark.table(targetName).selectExpr("size(array_distinct(value))", "value[0].b"),
           Row(1, "B"))
+      }
+    }
+  }
+
+  test("nested data support - an assigned array of struct keeps a null element its type forbids") {
+    // The UDF's type says that its array and the array's elements are never null, but it returns
+    // a null element.
+    spark.udf.register(
+      "arrayWithNullElement",
+      functions.udf(
+        new UDF1[Integer, Seq[Row]] { override def call(value: Integer): Seq[Row] = Seq(null) },
+        ArrayType(new StructType().add("b", StringType).add("a", StringType), containsNull = false)
+      ).asNonNullable())
+    withConf(
+      DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key -> "true",
+      DeltaSQLConf.DELTA_MERGE_PRESERVE_NULL_SOURCE_STRUCTS.key -> "true") {
+      withJsonData(
+        """{ "key": "A" }""",
+        """{ "key": "A", "value": [ { "a": "1", "b": "2" } ] }""",
+        new StructType()
+          .add("key", StringType)
+          .add("value", ArrayType(new StructType().add("a", StringType).add("b", StringType))),
+        new StructType().add("key", StringType)) { case (sourceName, targetName) =>
+        executeMerge(
+          target = s"$targetName t",
+          source = s"$sourceName s",
+          condition = "s.key = t.key",
+          update = "value = arrayWithNullElement(1)",
+          insert = "(key) VALUES (s.key)")
+        // The table's array allows null elements.
+        checkAnswer(spark.table(targetName).select("value"), Row(Seq(null)))
       }
     }
   }

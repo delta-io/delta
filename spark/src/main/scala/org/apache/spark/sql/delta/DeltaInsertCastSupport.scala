@@ -191,10 +191,12 @@ trait DeltaInsertCastSupport extends DeltaLogging {
           expandCollectionCasts = expandCollectionCasts)
       case (ArrayType(s, sNull: Boolean), ArrayType(t, tNull: Boolean))
           if s != t && (byName || expandCollectionCasts) =>
-        val elementVar = NamedLambdaVariable("element", s, sNull)
+        // Nullable even when the array's type has no null elements, so that a null element
+        // breaking that type is converted as a null.
+        val elementVar = NamedLambdaVariable("element", s, nullable = true)
         val targetElementAttr = AttributeReference("element", t, tNull)()
         val castedElement = addCastToColumn(
-          elementVar,
+          checkedArrayElement(elementVar, sNull, tNull, targetAttr.name),
           targetElementAttr,
           tblName,
           typeWideningMode,
@@ -599,21 +601,42 @@ trait DeltaInsertCastSupport extends DeltaLogging {
       byName: Boolean,
       isDfByNameInsert: Boolean,
       expandCollectionCasts: Boolean): Expression = {
-    val structConverter: (Expression, Expression) => Expression = (_, i) => {
+    val structConverter: (Expression, Expression) => Expression = (element, i) => {
       if (byName) {
-        addCastsToStructsByName(tableName, Alias(GetArrayItem(parent, i), i.toString)(),
+        addCastsToStructsByName(tableName, Alias(element, i.toString)(),
           source, target, typeWideningMode, isDfByNameInsert)
       } else {
-        addCastsToStructsByPosition(tableName, Alias(GetArrayItem(parent, i), i.toString)(),
+        addCastsToStructsByPosition(tableName, Alias(element, i.toString)(),
           source, target, typeWideningMode, expandCollectionCasts)
       }
     }
     val transformLambdaFunc = {
-      val elementVar = NamedLambdaVariable("elementVar", source, sourceNullable)
+      // Nullable even when the array's type has no null elements, so that a null element
+      // breaking that type is converted as a null.
+      val elementVar = NamedLambdaVariable("elementVar", source, nullable = true)
       val indexVar = NamedLambdaVariable("indexVar", IntegerType, false)
-      LambdaFunction(structConverter(elementVar, indexVar), Seq(elementVar, indexVar))
+      // The column's elements are nullable exactly when the array's are.
+      val element = checkedArrayElement(elementVar, sourceNullable, sourceNullable, parent.name)
+      LambdaFunction(structConverter(element, indexVar), Seq(elementVar, indexVar))
     }
     ArrayTransform(parent, transformLambdaFunc)
+  }
+
+  /**
+   * `element` of an array, or a check that fails on a null one where both the array's and the
+   * column's types rule out null elements, as writing it would break the column's type.
+   */
+  private def checkedArrayElement(
+      element: NamedLambdaVariable,
+      arrayContainsNull: Boolean,
+      columnContainsNull: Boolean,
+      columnName: String): NamedExpression = {
+    val checkNullElements = !arrayContainsNull && !columnContainsNull
+    if (checkNullElements) {
+      Alias(UpdateExpressionsSupport.nullElementCheck(element, columnName), element.name)()
+    } else {
+      element
+    }
   }
 
   /**

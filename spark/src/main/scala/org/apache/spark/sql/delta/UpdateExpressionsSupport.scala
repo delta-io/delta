@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.TargetOnlyStructFieldBehavior
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLExpr
+import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -271,25 +271,33 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
       to: ArrayType,
       castingBehavior: CastingBehavior,
       columnName: String): Expression = {
+    // A null element that both the array's and the column's types rule out would break the
+    // column's type, so it fails.
+    val checkNullElements = !from.containsNull && !to.containsNull
+    // Set and removal operations can drop a null element, so their operands are converted as if
+    // the column allowed null elements, and their result is checked instead.
     def castArray(expression: Expression): Expression =
-      castIfNeeded(expression, to, castingBehavior, columnName)
+      castIfNeeded(expression, to.copy(containsNull = true), castingBehavior, columnName)
+    def checkResult(array: Expression): Expression =
+      if (checkNullElements) failOnNullElements(array, columnName) else array
 
     // Convert operands before applying set/removal operations.
     fromExpression match {
-      case ArrayUnion(left, right) => ArrayUnion(castArray(left), castArray(right))
-      case ArrayIntersect(left, right) => ArrayIntersect(castArray(left), castArray(right))
-      case ArrayExcept(left, right) => ArrayExcept(castArray(left), castArray(right))
+      case ArrayUnion(left, right) => checkResult(ArrayUnion(castArray(left), castArray(right)))
+      case ArrayIntersect(left, right) =>
+        checkResult(ArrayIntersect(castArray(left), castArray(right)))
+      case ArrayExcept(left, right) => checkResult(ArrayExcept(castArray(left), castArray(right)))
       case ArrayRemove(left, right) =>
-        ArrayRemove(
-          castArray(left), castIfNeeded(right, to.elementType, castingBehavior, columnName))
-      case ArrayDistinct(child) => ArrayDistinct(castArray(child))
+        checkResult(ArrayRemove(
+          castArray(left), castIfNeeded(right, to.elementType, castingBehavior, columnName)))
+      case ArrayDistinct(child) => checkResult(ArrayDistinct(castArray(child)))
       case _ =>
-        // Nullable even when the array's type has no null elements, so that the null test stays
-        // and a null element breaking that type fails instead of being converted as a value.
+        // Nullable even when the array's type has no null elements, so that a null element
+        // breaking that type is converted as a null.
         val element = NamedLambdaVariable("element", from.elementType, nullable = true)
         val checkedElement =
-          if (from.containsNull) element
-          else If(IsNull(element), nullArrayElementError(fromExpression, from.elementType), element)
+          if (checkNullElements) UpdateExpressionsSupport.nullElementCheck(element, columnName)
+          else element
         val converted = castIfNeeded(checkedElement, to.elementType, castingBehavior, columnName)
         cast(
           ArrayTransform(fromExpression, LambdaFunction(converted, Seq(element))),
@@ -299,12 +307,13 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
     }
   }
 
-  /** Raises the error for a null element of `array`, whose type has no null elements. */
-  private def nullArrayElementError(array: Expression, elementType: DataType): Expression =
-    RaiseError(
-      Literal("NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT"),
-      CreateMap(Seq(Literal("columnPath"), Literal(toSQLExpr(array)))),
-      elementType)
+  /** Fails on a null element of `array`, whose column's type has no null elements. */
+  private def failOnNullElements(array: Expression, columnName: String): Expression = {
+    val elementType = array.dataType.asInstanceOf[ArrayType].elementType
+    val element = NamedLambdaVariable("element", elementType, nullable = true)
+    val checkedElement = UpdateExpressionsSupport.nullElementCheck(element, columnName)
+    ArrayTransform(array, LambdaFunction(checkedElement, Seq(element)))
+  }
 
   /**
    * Extracts child expressions from the original target struct for fields that exist in both
@@ -800,6 +809,16 @@ case class CheckOverflowInTableWrite(child: Expression, columnName: String)
 }
 
 object UpdateExpressionsSupport {
+
+  /** `element`, or the error for a null element of the array of the column `columnName`. */
+  def nullElementCheck(element: Expression, columnName: String): Expression =
+    If(
+      IsNull(element),
+      RaiseError(
+        Literal("NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT"),
+        CreateMap(Seq(Literal("columnPath"), Literal(toSQLId(Seq(columnName))))),
+        element.dataType),
+      element)
 
   /**
    * Returns true if preserving null source structs for whole-struct assignments is enabled.

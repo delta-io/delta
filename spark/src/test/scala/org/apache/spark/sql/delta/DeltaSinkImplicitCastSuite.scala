@@ -30,7 +30,7 @@ import org.apache.spark.{SparkArithmeticException, SparkConf, SparkThrowable}
 import org.apache.spark.sql.{DataFrame, Encoder, Row}
 import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.errors.QueryExecutionErrors.toSQLType
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.streaming.{OutputMode, StreamingQueryException, Trigger}
@@ -303,25 +303,24 @@ class DeltaSinkImplicitCastSuite extends DeltaSinkImplicitCastSuiteBase
     }
   }
 
-  test("implicit cast fails on a null element of an array typed without null elements") {
-    // The UDF's type says its array has no null elements, but it returns one. Its LONG `b` makes
-    // the sink cast the array to the table's type.
+  test("implicit cast keeps a null element of an array typed without null elements") {
+    // The UDF's type says that its array and the array's elements are never null, but it returns
+    // a null element. Its LONG `b` makes the sink cast the array to the table's type.
     spark.udf.register(
       "arrayWithNullElement",
-      new UDF1[Integer, Seq[Row]] { override def call(value: Integer): Seq[Row] = Seq(null) },
-      ArrayType(new StructType().add("b", LongType).add("a", IntegerType), containsNull = false))
+      udf(
+        new UDF1[Integer, Seq[Row]] { override def call(value: Integer): Seq[Row] = Seq(null) },
+        ArrayType(new StructType().add("b", LongType).add("a", IntegerType), containsNull = false)
+      ).asNonNullable())
     // Writing a LONG `b` into the table's INT `b` depends on the store assignment policy.
-    withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+    withSQLConf(
+        DeltaSQLConf.DELTA_MERGE_PRESERVE_NULL_SOURCE_STRUCTS.key -> "true",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
       withDeltaStream[Int] { stream =>
         stream.write(17)("array(named_struct('a', value, 'b', value)) AS arr")
-        val ex = intercept[StreamingQueryException] {
-          stream.write(23)("arrayWithNullElement(value) AS arr")
-        }
-        val conditions = Iterator.iterate[Throwable](ex)(_.getCause).takeWhile(_ != null).collect {
-          case e: SparkThrowable => e.getCondition
-        }.toSeq
-        assert(conditions.contains("NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT"))
-        checkAnswer(stream.read(), Row(Seq(Row(17, 17))))
+        // The table's array allows null elements.
+        stream.write(23)("arrayWithNullElement(value) AS arr")
+        checkAnswer(stream.read(), Row(Seq(Row(17, 17))) :: Row(Seq(null)) :: Nil)
       }
     }
   }

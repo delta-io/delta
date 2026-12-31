@@ -32,9 +32,10 @@ import org.scalatest.BeforeAndAfter
 
 import org.apache.spark.{SparkConf, SparkContext, SparkException, SparkThrowable}
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row, SaveMode}
+import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.functions.{lit, struct}
+import org.apache.spark.sql.functions.{lit, struct, udf}
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.internal.SQLConf.{LEAF_NODE_DEFAULT_PARALLELISM, PARTITION_OVERWRITE_MODE, PartitionOverwriteMode}
 import org.apache.spark.sql.types._
@@ -578,6 +579,26 @@ class DeltaInsertIntoDataFrameSuite
       dfw.mode(mode)
     }
     dfw.insertInto(tableName)
+  }
+
+  test("by-name append keeps a null element of an array that its type forbids") {
+    // The UDF's type says that its array and the array's elements are never null, but it returns
+    // a null element. Its LONG `b` makes the append cast the array to the table's type.
+    spark.udf.register(
+      "arrayWithNullElement",
+      udf(
+        new UDF1[Integer, Seq[Row]] { override def call(value: Integer): Seq[Row] = Seq(null) },
+        ArrayType(
+          new StructType().add("b", LongType).add("a", IntegerType), containsNull = false)
+      ).asNonNullable())
+    withSQLConf(DeltaSQLConf.DELTA_DF_WRITE_ALLOW_IMPLICIT_CASTS.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (arr ARRAY<STRUCT<a: INT, b: INT>>) USING delta")
+        // The table's array allows null elements.
+        spark.range(1).selectExpr("arrayWithNullElement(1) AS arr").writeTo("t").append()
+        checkAnswer(spark.table("t"), Row(Seq(null)))
+      }
+    }
   }
 }
 
