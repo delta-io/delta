@@ -1,6 +1,6 @@
 <img src="docs/src/assets/delta-lake-logo-light.svg" width="200" alt="Delta Lake Logo"></img>
 
-[![Test](https://github.com/delta-io/delta/actions/workflows/test.yaml/badge.svg)](https://github.com/delta-io/delta/actions/workflows/test.yaml)
+![Test](https://github.com/delta-io/delta/actions/workflows/test.yaml/badge.svg)
 [![License](https://img.shields.io/badge/license-Apache%202-brightgreen.svg)](https://github.com/delta-io/delta/blob/master/LICENSE.txt)
 [![PyPI](https://img.shields.io/pypi/v/delta-spark.svg)](https://pypi.org/project/delta-spark/)
 [![PyPI - Downloads](https://img.shields.io/pypi/dm/delta-spark)](https://pypistats.org/packages/delta-spark)
@@ -54,8 +54,8 @@ See the [online documentation](https://docs.delta.io/latest/) for the latest rel
 ## API Documentation
 
 * [Scala API docs](https://docs.delta.io/latest/delta-apidoc.html)
-* [Java API docs](https://docs.delta.io/latest/api/java/index.html)
-* [Python API docs](https://docs.delta.io/latest/api/python/index.html)
+* Java API docs
+* Python API docs
 
 ## Compatibility
 [Delta Standalone](https://docs.delta.io/latest/delta-standalone.html) library is a single-node Java library that can be used to read from and write to Delta tables. Specifically, this library provides APIs to interact with a table’s metadata in the transaction log, implementing the Delta Transaction Log Protocol to achieve the transactional guarantees of the Delta Lake format.
