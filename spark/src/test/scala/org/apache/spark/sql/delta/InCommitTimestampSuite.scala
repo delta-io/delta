@@ -947,6 +947,30 @@ class InCommitTimestampSuite
     }
   }
 
+  testWithDefaultCommitCoordinatorUnset(
+    "RESTORE to an earlier ICT period keeps the current ICT enablement info") {
+    withTempTable(createTable = false) { tableName =>
+      // ICT is enabled in version 1, disabled in version 2 and enabled again in version 3.
+      val (deltaLog, _) = createTableWithICTEnablementInfo(tableName)
+      Seq(false, true).foreach { enabled =>
+        sql(s"ALTER TABLE $tableName " +
+          s"SET TBLPROPERTIES ('${DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key}' = '$enabled')")
+      }
+
+      sql(s"RESTORE TABLE $tableName TO VERSION AS OF 1")
+
+      // These fail if the enablement info covers version 2, which has no ICT.
+      val history = sql(s"DESCRIBE HISTORY $tableName").select("version", "timestamp").collect()
+      assert(history.map(_.getLong(0)).toSeq == Seq(4, 3, 2, 1, 0))
+      history.foreach { row =>
+        val commit = deltaLog.history.getActiveCommitAtTime(row.getTimestamp(1).getTime, true)
+        assert(commit.version == row.getLong(0))
+      }
+      assert(getICTEnablementInfo(deltaLog.update().metadata) ==
+        expectedICTEnablementInfo(deltaLog, version = 3))
+    }
+  }
+
   test("snapshot.timestamp should be read from the CRC") {
     withTempTable(createTable = false) { tableName =>
       var deltaLog: DeltaLog = null

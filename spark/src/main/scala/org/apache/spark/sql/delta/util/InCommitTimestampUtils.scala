@@ -78,7 +78,8 @@ object InCommitTimestampUtils {
    * For cases where ICT is enabled in both the current transaction and the preceding version,
    * we will retain the enablement info from the preceding version. Note that this can
    * happen for commands like REPLACE or CLONE, where we can end up dropping the enablement
-   * info due to the belief that ICT was just enabled.
+   * info due to the belief that ICT was just enabled, or for RESTORE, which can bring back the
+   * enablement info of an earlier period in which ICT was enabled.
    * Note: This function must only be called after transaction conflicts have been resolved.
    *
    * @param currentMetadataWithVersion the version and metadata being committed.
@@ -108,13 +109,15 @@ object InCommitTimestampUtils {
     } else if (DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(metadata) &&
         !currentTxnEnabledICT &&
         // This check ensures that we don't make an unnecessary metadata update
-        // even when ICT enablement properties are not being dropped.
+        // even when ICT enablement properties are not being dropped or changed.
         getValidatedICTEnablementInfo(priorMetadataWithVersion.metadata).isDefined &&
-        getValidatedICTEnablementInfo(metadata).isEmpty &&
+        getValidatedICTEnablementInfo(metadata) !=
+          getValidatedICTEnablementInfo(priorMetadataWithVersion.metadata) &&
         spark.conf.get(DeltaSQLConf.IN_COMMIT_TIMESTAMP_RETAIN_ENABLEMENT_INFO_FIX_ENABLED)
     ) {
       // If ICT was enabled in the preceding version and is still enabled, retain the
-      // enablement info. This prevents it from being dropped during REPLACE/CLONE.
+      // enablement info. This prevents it from being dropped during REPLACE/CLONE, or from being
+      // replaced with outdated info during RESTORE.
       val existingICTConfigs = priorMetadataWithVersion.metadata.configuration
         .filter { case (k, _) => TABLE_PROPERTY_KEYS.contains(k) }
       Some(metadata.copy(configuration = metadata.configuration ++ existingICTConfigs))
