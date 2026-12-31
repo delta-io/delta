@@ -291,6 +291,7 @@ object SparkVersionSpec {
     additionalSourceDirs =
       Seq(
         "scala-shims/spark-4.1",
+        "scala-shims/spark-4",
         "scala-shims/spark-4.1-4.2",
         "scala-shims/spark-4.1-4.3"),
     supportIceberg = true,
@@ -305,6 +306,7 @@ object SparkVersionSpec {
     targetJvm = "17",
     additionalSourceDirs = Seq(
       "scala-shims/spark-4.2",
+      "scala-shims/spark-4",
       "scala-shims/spark-4.2-4.3",
       "scala-shims/spark-4.1-4.2",
       "scala-shims/spark-4.1-4.3"),
@@ -321,6 +323,7 @@ object SparkVersionSpec {
     additionalSourceDirs = Seq(
       "scala-shims/spark-4.2-4.3",
       "scala-shims/spark-4.1-4.3",
+      "scala-shims/spark-4",
       "scala-shims/spark-4.3"),
     supportIceberg = false,
     supportHudi = false,
@@ -335,6 +338,7 @@ object SparkVersionSpec {
     additionalSourceDirs = Seq(
       "scala-shims/spark-4.2-4.3",
       "scala-shims/spark-4.1-4.3",
+      "scala-shims/spark-5.0",
       "scala-shims/spark-4.3"),
     supportIceberg = false,
     supportHudi = false,

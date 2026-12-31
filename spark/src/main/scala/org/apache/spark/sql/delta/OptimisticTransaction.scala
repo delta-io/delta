@@ -47,6 +47,7 @@ import org.apache.spark.sql.delta.coordinatedcommits.CatalogTrackedInfo
 import org.apache.spark.sql.delta.files._
 import org.apache.spark.sql.delta.hooks.{CheckpointHook, ChecksumHook, GenerateSymlinkManifest, HudiConverterHook, IcebergConverterHook, PostCommitHook, UpdateCatalogFactory}
 import org.apache.spark.sql.delta.hooks.metrics.UpdateMetricsHook
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.util.CatalogTableUtils
 import org.apache.spark.sql.delta.implicits.addFileEncoder
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
@@ -748,7 +749,13 @@ trait OptimisticTransactionImpl extends TransactionHelper
   protected def updateMetadataInternal(
       proposedNewMetadata: Metadata,
       ignoreDefaultProperties: Boolean): Unit = {
-    var newMetadataTmp = proposedNewMetadata
+    var newMetadataTmp = if (proposedNewMetadata.schemaString != null &&
+        ObjectTypeShims.hasObject(proposedNewMetadata.schema)) {
+      proposedNewMetadata.copy(
+        schemaString = ObjectTypeShims.encode(proposedNewMetadata.schema).json)
+    } else {
+      proposedNewMetadata
+    }
     // Validate all indexed columns are inside table's schema.
     StatisticsCollection.validateDeltaStatsColumns(newMetadataTmp)
     if (readVersion == -1 || isCreatingNewTable) {

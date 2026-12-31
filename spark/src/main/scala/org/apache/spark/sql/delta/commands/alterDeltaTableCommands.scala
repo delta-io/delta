@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit
 
 import scala.util.control.NonFatal
 
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.skipping.clustering.ClusteredTableUtils
 import org.apache.spark.sql.delta.skipping.clustering.ClusteringColumnInfo
 import org.apache.spark.sql.delta._
@@ -678,7 +679,8 @@ case class AlterTableAddColumnsDeltaCommand(
       val builder = new MetadataBuilder
       col.comment.foreach(builder.putString("comment", _))
 
-      val field = StructField(col.name.last, col.dataType, col.nullable, builder.build())
+      val field = ObjectTypeShims.encode(StructType(Seq(
+        StructField(col.name.last, col.dataType, col.nullable, builder.build())))).head
 
       QualifiedColTypeShims.getDefaultValueStr(col).map { defaultStr =>
         Some((col.name.init,
@@ -1184,6 +1186,19 @@ case class AlterTableReplaceColumnsDeltaCommand(
 
       val resolver = sparkSession.sessionState.conf.resolver
       val changingSchema = StructType(columns)
+
+      val oldTypes = ObjectTypeShims.decode(existingSchema)
+      val newTypes = ObjectTypeShims.decode(changingSchema)
+      for {
+        oldField <- oldTypes
+        newField <- newTypes
+        if resolver(oldField.name, newField.name) &&
+          SchemaUtils.changesObjects(oldField.dataType, newField.dataType)
+      } throw DeltaErrors.alterTableReplaceColumnsException(
+        oldTypes,
+        newTypes,
+        DataTypeChangeViolation.ChangeDataType(
+          oldField.name, oldField.dataType, newField.dataType))
 
       SchemaUtils.canChangeDataType(
         existingSchema,

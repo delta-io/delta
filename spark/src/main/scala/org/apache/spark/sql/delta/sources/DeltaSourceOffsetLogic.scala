@@ -27,6 +27,7 @@ import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataEvolutionSupport.collectMetadataActions
 import org.apache.spark.sql.delta.storage.ClosableIterator
 import org.apache.spark.sql.delta.storage.ClosableIterator._
@@ -430,11 +431,12 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
         !schemaReadOptions.
             forceEnableStreamingReadOnReadIncompatibleSchemaChangesDuringStreamStart) {
 
-      val schemaChange = if (options.readChangeFeed) {
+      // `schema` has the OBJECT types, so `schemaChange` needs them too.
+      val schemaChange = ObjectTypeShims.decode(if (options.readChangeFeed) {
         CDCReader.cdcReadSchema(metadata.schema)
       } else {
         metadata.schema
-      }
+      })
 
       // There is a schema change. All of files after this commit will use `schemaChange`. Hence, we
       // check whether we can use `schema` (the fixed source schema we use in the same run of the

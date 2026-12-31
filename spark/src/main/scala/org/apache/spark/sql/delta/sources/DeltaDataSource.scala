@@ -32,6 +32,8 @@ import org.apache.spark.sql.delta.commands.{
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
+import org.apache.spark.sql.delta.shims.ObjectTypeShims.ObjectAttributes
 import org.apache.spark.sql.delta.storage.ClosableIterator
 import org.apache.spark.sql.delta.storage.ClosableIterator.ClosableWrapper
 import org.apache.spark.sql.delta.util.{PartitionUtils, Utils}
@@ -162,10 +164,10 @@ class DeltaDataSource
 
     DeltaDataSource.verifyReadSchemaMatchesTheTableSchema(schema, readSchema)
 
-    val schemaToUse = DeltaTableUtils.removeInternalDeltaMetadata(
+    val schemaToUse = ObjectTypeShims.decode(DeltaTableUtils.removeInternalDeltaMetadata(
       sqlContext.sparkSession,
       DeltaTableUtils.removeInternalWriterMetadata(sqlContext.sparkSession, readSchema)
-    )
+    ))
     if (schemaToUse.isEmpty) {
       throw DeltaErrors.schemaNotSetException
     }
@@ -343,9 +345,10 @@ class DeltaDataSource
   }
 
   /**
-   * Extend the default `supportsDataType` to allow GeoSpatial types and VariantType.
+   * Extend the default `supportsDataType` to allow GeoSpatial types, VariantType and OBJECT.
    */
   override def supportsDataType(dt: DataType): Boolean = {
+    ObjectAttributes.unapply(dt).exists(_.forall(f => supportsDataType(f.dataType))) ||
     DeltaGeoSpatial.isGeoSpatialType(dt) ||
     dt.isInstanceOf[VariantType] || super.supportsDataType(dt)
   }
@@ -525,7 +528,8 @@ object DeltaDataSource extends DatabricksLogging {
                                                      schema: Option[StructType],
                                                      readSchema: StructType): Unit = {
     if (schema.nonEmpty && schema.get.nonEmpty &&
-      !DataType.equalsIgnoreCompatibleNullability(readSchema, schema.get)) {
+      !DataType.equalsIgnoreCompatibleNullability(
+        ObjectTypeShims.decode(readSchema), ObjectTypeShims.decode(schema.get))) {
       throw DeltaErrors.readSourceSchemaConflictException
     }
   }

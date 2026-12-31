@@ -27,6 +27,7 @@ import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.deletionvectors.{RoaringBitmapArray, RoaringBitmapArrayFormat}
 import org.apache.spark.sql.delta.files.{CdcAddFileIndex, TahoeChangeFileIndex, TahoeFileIndexWithSnapshotDescriptor, TahoeRemoveFileIndex}
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaSQLConf}
 import org.apache.spark.sql.delta.storage.dv.DeletionVectorStore
 import org.apache.spark.sql.util.ScalaExtensions.OptionExt
@@ -423,7 +424,8 @@ trait CDCReaderImpl extends CDCReaderBase {
       readSchemaSnapshot, isStreaming, spark)
     dfs.append(deletedAndAddedRows: _*)
 
-    val readSchema = cdcReadSchema(readSchemaSnapshot.metadata.schema)
+    val readSchema =
+      ObjectTypeShims.decode(cdcReadSchema(readSchemaSnapshot.metadata.schema))
     // build an empty DS. This DS retains the table schema and the isStreaming property
     // NOTE: We need to manually set the stats to 0 otherwise we will use default stats of INT_MAX,
     // which causes lots of optimizations to be applied wrong.
@@ -684,7 +686,7 @@ trait CDCReaderImpl extends CDCReaderBase {
     val relation = HadoopFsRelation(
       location = index,
       partitionSchema = index.partitionSchema,
-      dataSchema = cdcReadSchema(index.schema),
+      dataSchema = ObjectTypeShims.decode(cdcReadSchema(index.schema)),
       bucketSpec = None,
       new DeltaParquetFileFormat(index.protocol, index.metadata, isCDCRead = true),
       options = index.deltaLog.options)(spark)

@@ -27,6 +27,7 @@ import org.apache.spark.sql.delta.commands.cdc.CDCReader.{cdcReadSchema, DeltaCD
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.{SchemaMergingUtils, SchemaUtils}
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaLogStreamingBackend, DeltaSource, DeltaSQLConf}
 
 import org.apache.spark.internal.MDC
@@ -141,7 +142,7 @@ abstract class DeltaCDFRelationBase(
     }
     readSchema = DeltaTableUtils.removeInternalWriterMetadata(sqlContext.sparkSession, readSchema)
     readSchema = DeltaTableUtils.removeInternalDeltaMetadata(sqlContext.sparkSession, readSchema)
-    readSchema
+    ObjectTypeShims.decode(readSchema)
   }
 
   override def unhandledFilters(filters: Array[Filter]): Array[Filter] = Array.empty

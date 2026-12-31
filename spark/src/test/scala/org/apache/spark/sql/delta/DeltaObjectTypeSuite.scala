@@ -24,7 +24,7 @@ import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.types._
 
-/** OBJECT columns in Delta tables, without any support for the type in Delta. */
+/** OBJECT columns in Delta tables. */
 class DeltaObjectTypeSuite extends DeltaSQLCommandTest {
 
   override protected def sparkConf: SparkConf =
@@ -57,7 +57,6 @@ class DeltaObjectTypeSuite extends DeltaSQLCommandTest {
             |   array(object('k', 7), NULL), map('p', object('v', 8)),
             |   named_struct('p.q', object('rs', 9)))""".stripMargin)
       sql("INSERT INTO t (id) VALUES (2)")
-      logWarning("SCHEMA STRING " + schemaString("t"))
       checkAnswer(sql("SELECT * FROM t"), Seq(
         Row(1, Row(1, "b", Row(5, Row(6))), Seq(Row(7), null), Map("p" -> Row(8)), Row(Row(9))),
         Row(2, null, null, null, null)))
@@ -241,6 +240,7 @@ class DeltaObjectTypeSuite extends DeltaSQLCommandTest {
       assert(types("t")("o") === simple)
       assert(types("t")("p") === "object<n:int>")
       checkAnswer(sql("SELECT id, p.n FROM t"), Seq(Row(1, null), Row(2, null), Row(3, 1)))
+      assert(!schemaString("t").contains("\"object\""), schemaString("t"))
     }
   }
 
@@ -264,6 +264,38 @@ class DeltaObjectTypeSuite extends DeltaSQLCommandTest {
       createSimple("t")
       sql("ALTER TABLE t ADD COLUMN p OBJECT<n INT>")
       assert(types("t")("p") === "object<n:int>")
+      sql("ALTER TABLE t ADD COLUMNS (l ARRAY<OBJECT<k INT>> COMMENT 'c' FIRST, o.n OBJECT<x INT>)")
+      checkStored(DeltaLog.forTable(spark, TableIdentifier("t")).dataPath.toString)
+      assert(types("t")("l") === "array<object<k:int>>")
+      assert(types("t")("o") === "object<a:int,b:string,n:object<x:int>>")
+      sql("INSERT INTO t VALUES (array(object('k', 1)), 3, object('a', 3, 'b', 'z', 'n', " +
+        "object('x', 9)), object('n', 7))")
+      checkAnswer(sql("SELECT id, o.n.x, p.n, l[0].k FROM t"),
+        Seq(Row(1, null, null, null), Row(2, null, null, null), Row(3, 9, 7, 1)))
+    }
+  }
+
+  test("ALTER TABLE: other changes with an OBJECT") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, o OBJECT<a INT, b STRING>, s STRUCT<a: INT>) USING delta")
+      sql("INSERT INTO t VALUES (1, object('a', 1, 'b', 'x'), named_struct('a', 1))")
+      def check(): Unit = {
+        checkStored(DeltaLog.forTable(spark, TableIdentifier("t")).dataPath.toString)
+        assert(types("t").filter(_._1.length < 3).view.mapValues(identity).toMap.take(3) === Map(
+          "id" -> "int", "o" -> simple, "s" -> "struct<a:int>"))
+        checkAnswer(sql("SELECT id, o, s FROM t"), Row(1, Row(1, "x"), Row(1)))
+      }
+      Seq("ALTER COLUMN s TYPE OBJECT<a INT>", "ALTER COLUMN o TYPE STRUCT<a: INT, b: STRING>",
+        "ALTER COLUMN o TYPE OBJECT<b STRING, a INT>",
+        "REPLACE COLUMNS (id INT, o STRUCT<a: INT, b: STRING>, s STRUCT<a: INT>)",
+        "REPLACE COLUMNS (id INT, o OBJECT<a INT, b STRING>, s OBJECT<a INT>)",
+        "REPLACE COLUMNS (id INT, o OBJECT<b STRING, a INT>, s STRUCT<a: INT>)").foreach { c =>
+        withClue(c)(intercept[AnalysisException](sql("ALTER TABLE t " + c)))
+        check()
+      }
+      sql("ALTER TABLE t REPLACE COLUMNS (id INT COMMENT 'c', o OBJECT<a INT, b STRING>, " +
+        "s STRUCT<a: INT>)")
+      check()
     }
   }
 
@@ -285,14 +317,6 @@ class DeltaObjectTypeSuite extends DeltaSQLCommandTest {
     test(s"column mapping by $mode") {
       withTable("t") {
         createSimple("t", s"TBLPROPERTIES ('delta.columnMapping.mode' = '$mode')")
-        val file = DeltaLog.forTable(spark, TableIdentifier("t")).update().allFiles.head()
-        val path = DeltaLog.forTable(spark, TableIdentifier("t")).dataPath.toString
-        logWarning("PARQUET " + spark.read.parquet(s"$path/${file.path}".replace("%25", "%")).schema.json)
-        logWarning("SCHEMA STRING " + schemaString("t"))
-        logWarning("RAW DATA " + spark.read.parquet(s"$path/${file.path}".replace("%25", "%"))
-          .collect().mkString(","))
-        logWarning("STATS " + file.stats)
-        logWarning("BY PATH " + sql(s"SELECT * FROM delta.`$path`").collect().mkString(","))
         checkAnswer(sql("SELECT o.a FROM t"), Seq(Row(1), Row(2)))
         checkAnswer(sql("SELECT * FROM t"), simpleRows)
       }
@@ -375,6 +399,184 @@ class DeltaObjectTypeSuite extends DeltaSQLCommandTest {
     }
   }
 
+  private def withPath(f: String => Unit): Unit = withTempDir(d => f(d.getCanonicalPath + "/t"))
+
+  private def checkStored(path: String): Unit = {
+    val metadata = DeltaLog.forTable(spark, path).update().metadata
+    assert(!metadata.schemaString.contains("\"object\""), metadata.schemaString)
+    assert(metadata.schemaString.contains("__OBJECTS"), metadata.schemaString)
+    assert(!metadata.schemaString.contains("\"__OBJECTS\":[]"), metadata.schemaString)
+  }
+
+  private def obj(select: String): org.apache.spark.sql.DataFrame = sql("SELECT " + select)
+
+  test("path: append, wrong names, STRUCT, mergeSchema") {
+    withPath { path =>
+      obj("1 AS id, object('a', 1, 'b', 'x') AS o").write.format("delta").save(path)
+      checkStored(path)
+      def append(select: String, merge: Boolean = false): Unit = obj(select).write.format("delta")
+        .mode("append").option("mergeSchema", merge.toString).save(path)
+      append("2 AS id, object('a', 2, 'b', 'y') AS o")
+      Seq(true, false).foreach { merge =>
+        intercept[AnalysisException](append("3 AS id, object('b', 'y', 'a', 3) AS o", merge))
+        intercept[AnalysisException](append("3 AS id, object('A', 3, 'b', 'y') AS o", merge))
+        intercept[AnalysisException](append("3 AS id, object('a', 3) AS o", merge))
+        intercept[AnalysisException](append("3 AS id, object('a', 3, 'b', '', 'c', 1) AS o", merge))
+        intercept[AnalysisException](append("3 AS id, named_struct('a', 3, 'b', 'y') AS o", merge))
+      }
+      append("3 AS id, object('a', 3, 'b', 'z') AS o, array(object('k', 1)) AS l", merge = true)
+      checkStored(path)
+      val df = spark.read.format("delta").load(path)
+      assert(df.schema("o").dataType.simpleString === simple)
+      assert(df.schema("l").dataType.simpleString === "array<object<k:int>>")
+      checkAnswer(df, Seq(Row(1, Row(1, "x"), null), Row(2, Row(2, "y"), null),
+        Row(3, Row(3, "z"), Seq(Row(1)))))
+      obj("object('z', 1) AS o").write.format("delta").mode("overwrite")
+        .option("overwriteSchema", "true").save(path)
+      checkStored(path)
+      checkAnswer(spark.read.format("delta").load(path), Row(Row(1)))
+    }
+  }
+
+  test("path: streaming to and from") {
+    withPath { path =>
+      withPath { target =>
+        obj("1 AS id, object('a', 1, 'b', 'x') AS o").write.format("delta").save(path)
+        def run(expr: String*): Unit = {
+          val q = spark.readStream.format("delta").load(path).selectExpr(expr: _*)
+            .writeStream.format("delta").option("mergeSchema", "true")
+            .option("checkpointLocation", target + "-" + expr.length).start(target)
+          try q.processAllAvailable() finally q.stop()
+        }
+        run("*")
+        checkStored(target)
+        run("id", "o", "array(o) AS l")
+        checkStored(target)
+        checkAnswer(spark.read.format("delta").load(target),
+          Seq(Row(1, Row(1, "x"), null), Row(1, Row(1, "x"), Seq(Row(1, "x")))))
+        intercept[Exception](run("id", "object('b', 'x', 'a', 1) AS o", "array(o) AS l", "1 AS z"))
+        intercept[Exception](run("id", "named_struct('a', 1, 'b', 'x') AS o", "1 AS z", "2 AS y",
+          "3 AS x"))
+      }
+    }
+  }
+
+  test("CHECK with an OBJECT value") {
+    withTable("t") {
+      createSimple("t")
+      sql("ALTER TABLE t ADD CONSTRAINT k CHECK (o <> object('a', 0, 'b', 'x'))")
+      sql("INSERT INTO t VALUES (3, object('a', 3, 'b', 'x'))")
+      sql("UPDATE t SET o.a = 4 WHERE id = 3")
+      Seq("INSERT INTO t VALUES (3, object('a', 0, 'b', 'x'))", "UPDATE t SET o.a = 0 WHERE id = 1")
+        .foreach { s =>
+          val e = intercept[Exception](sql(s))
+          assert(e.getMessage.contains("DELTA_VIOLATE_CONSTRAINT"), e.getMessage)
+        }
+    }
+  }
+
+  test("VARCHAR and CHAR attributes") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, o OBJECT<v VARCHAR(2), c CHAR(3)>, " +
+        "l ARRAY<OBJECT<v VARCHAR(2)>>) USING delta")
+      sql("INSERT INTO t VALUES (1, object('v', 'ab', 'c', 'a'), array(object('v', 'x')))")
+      checkAnswer(sql("SELECT * FROM t"), Row(1, Row("ab", "a  "), Seq(Row("x"))))
+      Seq("INSERT INTO t VALUES (1, object('v', 'abc', 'c', 'a'), NULL)",
+        "INSERT INTO t VALUES (1, NULL, array(object('v', 'abc')))",
+        "UPDATE t SET o.v = 'abc'").foreach(s => withClue(s)(intercept[Exception](sql(s))))
+      sql("UPDATE t SET o.c = 'b'")
+      checkAnswer(sql("SELECT o FROM t"), Row(Row("ab", "b  ")))
+    }
+  }
+
+  test("type widening of an attribute") {
+    withTable("t") {
+      createSimple("t", "TBLPROPERTIES ('delta.enableTypeWidening' = 'true')")
+      sql("ALTER TABLE t ALTER COLUMN o.a TYPE BIGINT")
+      assert(types("t")("o") === "object<a:bigint,b:string>")
+      sql("INSERT INTO t VALUES (3, object('a', 3000000000, 'b', 'z'))")
+      checkAnswer(sql("SELECT o.a FROM t"), Seq(Row(1L), Row(2L), Row(3000000000L)))
+      checkAnswer(sql("SELECT id FROM t WHERE o.a = 3000000000"), Row(3))
+      // Only ALTER TABLE changes the type of an attribute.
+      withTable("s") {
+        createSimple("s", "TBLPROPERTIES ('delta.enableTypeWidening' = 'true')")
+        intercept[AnalysisException](spark.table("t").write.format("delta").mode("append")
+          .option("mergeSchema", "true").save(
+            DeltaLog.forTable(spark, TableIdentifier("s")).dataPath.toString))
+        assert(types("s")("o") === simple)
+      }
+    }
+  }
+
+  test("void attribute") {
+    withPath { path =>
+      obj("1 AS id, object('a', NULL, 'b', 1) AS o").write.format("delta").save(path)
+      checkAnswer(spark.read.format("delta").load(path), Row(1, Row(null, 1)))
+    }
+  }
+
+  test("generated column with an OBJECT value") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, o OBJECT<a INT>, g OBJECT<a INT> GENERATED ALWAYS AS (o), " +
+        "h BOOLEAN GENERATED ALWAYS AS (o = object('a', 1))) USING delta")
+      sql("INSERT INTO t (id, o) VALUES (1, object('a', 1))")
+      sql("UPDATE t SET o.a = 2")
+      checkAnswer(sql("SELECT * FROM t"), Row(1, Row(2), Row(2), false))
+    }
+  }
+
+  test("MERGE WITH SCHEMA EVOLUTION") {
+    withTable("t", "s") {
+      createSimple("t")
+      sql("CREATE TABLE s USING delta AS SELECT 2 AS id, object('a', 20, 'b', 'n') AS o, " +
+        "object('k', 1) AS p")
+      sql("MERGE WITH SCHEMA EVOLUTION INTO t USING s ON t.id = s.id " +
+        "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *")
+      checkStored(DeltaLog.forTable(spark, TableIdentifier("t")).dataPath.toString)
+      checkAnswer(sql("SELECT * FROM t"),
+        Seq(Row(1, Row(1, "x"), null), Row(2, Row(20, "n"), Row(1))))
+      sql("CREATE OR REPLACE TABLE s USING delta AS SELECT 2 AS id, " +
+        "object('a', 21, 'b', 'n', 'c', 1) AS o, object('k', 1) AS p")
+      intercept[AnalysisException](
+        sql("MERGE WITH SCHEMA EVOLUTION INTO t USING s ON t.id = s.id " +
+          "WHEN MATCHED THEN UPDATE SET *"))
+      assert(types("t")("o") === simple)
+    }
+  }
+
+  Seq("none", "name", "id").foreach { mode =>
+    test(s"nested OBJECTs, column mapping $mode") {
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, o OBJECT<a INT, s STRUCT<n: OBJECT<x INT>>>, " +
+          "l ARRAY<OBJECT<k INT, m MAP<STRING, OBJECT<v INT>>>>) USING delta " +
+          s"TBLPROPERTIES ('delta.columnMapping.mode' = '$mode', " +
+          "'delta.enableChangeDataFeed' = 'true')")
+        def value(i: Int): String = s"($i, object('a', $i, 's', named_struct('n', " +
+          s"object('x', $i))), array(object('k', $i, 'm', map('p', object('v', $i)))))"
+        def row(i: Int, x: Int): Row =
+          Row(i, Row(i, Row(Row(x))), Seq(Row(i, Map("p" -> Row(i)))))
+        sql(s"INSERT INTO t VALUES ${value(1)}")
+        sql(s"INSERT INTO t VALUES ${value(2)}")
+        checkAnswer(sql("SELECT * FROM t"), Seq(row(1, 1), row(2, 2)))
+        checkAnswer(sql("SELECT id FROM t WHERE o.s.n.x = 2"), Row(2))
+        checkAnswer(sql("SELECT l[0].m['p'].v FROM t WHERE o.a > 1"), Row(2))
+        sql("UPDATE t SET o.s.n.x = 5 WHERE o.a = 1")
+        checkAnswer(sql("SELECT * FROM t"), Seq(row(1, 5), row(2, 2)))
+        checkAnswer(sql("SELECT id FROM t WHERE o.s.n.x = 5"), Row(1))
+        sql(s"INSERT INTO t REPLACE WHERE id = 2 VALUES ${value(2)}")
+        checkAnswer(sql("SELECT id, o.s.n.x, _change_type FROM table_changes('t', 3, 3)"),
+          Seq(Row(1, 1, "update_preimage"), Row(1, 5, "update_postimage")))
+        checkAnswer(sql("SELECT o.a, _change_type FROM table_changes('t', 4, 4)"),
+          Seq(Row(2, "delete"), Row(2, "insert")))
+        // Every file has statistics for the attributes.
+        DeltaLog.forTable(spark, TableIdentifier("t")).update().allFiles.collect().foreach { f =>
+          assert("\"minValues\":\\{\"[^\"]+\":[0-9]+,\"[^\"]+\":\\{".r.findFirstIn(f.stats)
+            .isDefined, f.stats)
+        }
+      }
+    }
+  }
+
   Seq("OBJECT<a INT, b STRING>" -> "object",
     "STRUCT<a: INT, b: STRING>" -> "named_struct").foreach { case (tpe, f) =>
     test(s"DEFAULT, $f") {
@@ -400,6 +602,7 @@ class DeltaObjectTypeSuite extends DeltaSQLCommandTest {
         sql("ALTER TABLE t ADD CONSTRAINT k CHECK (o.a > 0)")
         sql(s"INSERT INTO t VALUES (1, $f('a', 1, 'b', 'x'))")
         intercept[Exception](sql(s"INSERT INTO t VALUES (1, $f('a', 0, 'b', 'x'))"))
+        intercept[Exception](sql("UPDATE t SET o.a = 0"))
         checkAnswer(sql("SELECT * FROM t"), Row(1, Row(1, "x")))
       }
     }
@@ -410,7 +613,6 @@ class DeltaObjectTypeSuite extends DeltaSQLCommandTest {
         sql(s"INSERT INTO t VALUES (1, $f('a', 1, 'b', 'x'))")
         val e = intercept[Exception](
           sql(s"INSERT INTO t VALUES (1, $f('a', CAST(NULL AS INT), 'b', 'x'))"))
-        logWarning("NOT NULL ERROR " + e.getMessage)
         checkAnswer(sql("SELECT * FROM t"), Row(1, Row(1, "x")))
       }
     }
@@ -418,9 +620,16 @@ class DeltaObjectTypeSuite extends DeltaSQLCommandTest {
     test(s"new field with mergeSchema, $f") {
       withTable("t") {
         sql(s"CREATE TABLE t (id INT, o $tpe) USING delta")
-        sql(s"SELECT 3 AS id, $f('a', 3, 'b', 'z', 'c', 4) AS o")
+        def append(): Unit = sql(s"SELECT 3 AS id, $f('a', 3, 'b', 'z', 'c', 4) AS o")
           .write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable("t")
-        checkAnswer(sql("SELECT o.c FROM t"), Row(4))
+        if (f == "object") {
+          // The attributes are part of the type, so an OBJECT does not get new ones.
+          val e = intercept[AnalysisException](append())
+          assert(types("t")("o") === simple)
+        } else {
+          append()
+          checkAnswer(sql("SELECT o.c FROM t"), Row(4))
+        }
       }
     }
   }

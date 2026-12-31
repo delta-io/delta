@@ -32,6 +32,8 @@ import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.SchemaMergingUtils._
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
+import org.apache.spark.sql.delta.shims.ObjectTypeShims.{ObjectAttributes, StructOrObject}
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 import org.apache.spark.sql.delta.sources.DeltaSourceUtils.GENERATION_EXPRESSION_METADATA_KEY
 import org.apache.spark.sql.delta.sources.{DeltaSQLConf, DeltaStreamUtils}
@@ -86,7 +88,7 @@ object SchemaUtils extends DeltaLogging {
     def recurseIntoComplexTypes(
         complexType: DataType,
         columnStack: Seq[String]): Seq[(Seq[String], StructField)] = complexType match {
-      case s: StructType =>
+      case StructOrObject(s) =>
         s.fields.flatMap { sf =>
           val includeLevel = if (f(sf)) Seq((columnStack, sf)) else Nil
           includeLevel ++ recurseIntoComplexTypes(sf.dataType, columnStack :+ sf.name)
@@ -128,8 +130,8 @@ object SchemaUtils extends DeltaLogging {
         findColumnPaths(keyType)(f).map { case (path, dt) => (path.prepended("key"), dt) } ++
           findColumnPaths(valueType)(f).map { case (path, dt) => (path.prepended("value"), dt) }
 
-      case StructType(fields) =>
-        fields.flatMap { case StructField(name, dataType, _, _) =>
+      case StructOrObject(s) =>
+        s.fields.flatMap { case StructField(name, dataType, _, _) =>
           findColumnPaths(dataType)(f).map { case (path, dt) => (path.prepended(name), dt) }
         }.toSeq
 
@@ -138,10 +140,29 @@ object SchemaUtils extends DeltaLogging {
     }
   }
 
+  /**
+   * Whether a change from one type to the other converts between STRUCT and OBJECT, or changes the
+   * attributes of an OBJECT. Both have the OBJECT types, not the markers. Delta cannot do this with
+   * a new type for the column. Fields that only one of the types has do not matter.
+   */
+  def changesObjects(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (ObjectAttributes(f), ObjectAttributes(t)) =>
+      !f.fieldNames.sameElements(t.fieldNames) || changesObjects(f, t)
+    case (ObjectAttributes(_), _) | (_, ObjectAttributes(_)) => true
+    case (f: StructType, t: StructType) =>
+      val toFields = SchemaMergingUtils.toFieldMap(t.fields, caseSensitive = false)
+      f.exists(field => toFields.get(field.name).exists(o =>
+        changesObjects(field.dataType, o.dataType)))
+    case (f: ArrayType, t: ArrayType) => changesObjects(f.elementType, t.elementType)
+    case (f: MapType, t: MapType) =>
+      changesObjects(f.keyType, t.keyType) || changesObjects(f.valueType, t.valueType)
+    case _ => false
+  }
+
   /** Copied over from DataType for visibility reasons. */
   def typeExistsRecursively(dt: DataType)(f: DataType => Boolean): Boolean = dt match {
-    case s: StructType =>
-      f(s) || s.fields.exists(field => typeExistsRecursively(field.dataType)(f))
+    case StructOrObject(s) =>
+      f(dt) || s.fields.exists(field => typeExistsRecursively(field.dataType)(f))
     case a: ArrayType =>
       f(a) || typeExistsRecursively(a.elementType)(f)
     case m: MapType =>
@@ -151,8 +172,8 @@ object SchemaUtils extends DeltaLogging {
   }
 
   def findAnyTypeRecursively(dt: DataType)(f: DataType => Boolean): Option[DataType] = dt match {
-    case s: StructType =>
-      Some(s).filter(f).orElse(s.fields
+    case StructOrObject(s) =>
+      Some(dt).filter(f).orElse(s.fields
           .flatMap(field => findAnyTypeRecursively(field.dataType)(f)).find(_ => true))
     case a: ArrayType =>
       Some(a).filter(f).orElse(findAnyTypeRecursively(a.elementType)(f))
@@ -206,6 +227,7 @@ object SchemaUtils extends DeltaLogging {
    */
   def typeAsFullyNullable(dt: DataType): DataType = dt match {
     case s: StructType => s.toNullable
+    case ObjectAttributes(s) => ObjectTypeShims.objectType(s.toNullable)
     case a: ArrayType => a.toNullable
     case m: MapType => m.toNullable
     case other => other
@@ -593,6 +615,9 @@ def normalizeColumnNamesInDataType(
           isNullabilityCompatible(e.valueContainsNull, n.valueContainsNull) &&
             isDatatypeReadCompatible(e.keyType, n.keyType) &&
             isDatatypeReadCompatible(e.valueType, n.valueType)
+        case (ObjectAttributes(e), ObjectAttributes(n)) =>
+          // The names and their order are part of an OBJECT type.
+          e.fieldNames.sameElements(n.fieldNames) && isDatatypeReadCompatible(e, n)
         case (_: NullType, _) =>
           true
         case (e: AtomicType, n: AtomicType)
@@ -1553,7 +1578,7 @@ def normalizeColumnNamesInDataType(
       expr: Expression,
       schema: StructType): Expression = {
     // Workaround for `exp` analyze
-    val relation = LocalRelation(schema)
+    val relation = LocalRelation(ObjectTypeShims.decode(schema))
     val relationWithExp = Project(Seq(Alias(expr, "validate_column")()), relation)
     val analyzedPlan = spark.sessionState.analyzer.execute(relationWithExp)
     analyzedPlan.collectFirst {

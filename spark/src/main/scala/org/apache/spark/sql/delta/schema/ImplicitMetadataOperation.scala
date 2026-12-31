@@ -16,6 +16,7 @@
 
 package org.apache.spark.sql.delta.schema
 
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.skipping.clustering.ClusteredTableUtils
 import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.delta._
@@ -79,7 +80,7 @@ trait ImplicitMetadataOperation extends DeltaLogging {
     // so that all the column mapping related properties can be reinitialized in
     // OptimisticTransaction.updateMetadata
     var dataSchema =
-      DeltaColumnMapping.dropColumnMappingMetadata(schema.asNullable)
+      DeltaColumnMapping.dropColumnMappingMetadata(ObjectTypeShims.encode(schema).asNullable)
 
     // File Source generated columns are not added to the stored schema.
     dataSchema = dropGeneratedMetadataColumns(dataSchema)
@@ -229,10 +230,11 @@ object ImplicitMetadataOperation {
         TypeWideningMode.NoTypeWidening
       }
 
-      SchemaMergingUtils.mergeSchemas(
-        txn.metadata.schema,
-        dataSchema,
-        typeWideningMode = typeWideningMode)
+      // Merge the OBJECT types, as a STRUCT and an OBJECT do not match.
+      ObjectTypeShims.encode(SchemaMergingUtils.mergeSchemas(
+        ObjectTypeShims.decode(txn.metadata.schema),
+        ObjectTypeShims.decode(dataSchema),
+        typeWideningMode = typeWideningMode))
     }
   }
 

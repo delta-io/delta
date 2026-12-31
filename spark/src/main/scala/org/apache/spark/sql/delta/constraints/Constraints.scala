@@ -26,6 +26,7 @@ import org.apache.spark.sql.delta.actions.Metadata
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.SchemaUtils
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.sources.DeltaSQLConf.ValidateCheckConstraintsMode
 import org.apache.spark.sql.delta.v2.interop.AbstractMetadata
 
@@ -198,7 +199,8 @@ object Constraints extends DeltaLogging {
     val analyzed = try {
       val analyzer = spark.sessionState.analyzer
       val relation = LocalRelation(
-        DataTypeUtils.toAttributes(CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema))
+        DataTypeUtils.toAttributes(
+          CharVarcharUtils.replaceCharVarcharWithStringInSchema(ObjectTypeShims.decode(schema)))
       )
       val plan = analyzer.execute(Project(selectExprs, relation))
       analyzer.checkAnalysis(plan)

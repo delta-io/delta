@@ -18,6 +18,8 @@ package org.apache.spark.sql.delta
 
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.SchemaUtils
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
+import org.apache.spark.sql.delta.shims.ObjectTypeShims.{ObjectAttributes, StructOrObject}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.AnalysisHelper
 
@@ -576,10 +578,10 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
           // that means targetCol is a complex data type, so we recursively pass along the update
           // operations to its children.
           targetCol.dataType match {
-            case childSchema: StructType =>
+            case StructOrObject(childSchema) =>
               val defaultChildExprs = defaultExpr match {
-                case Some(expr @ NamedExpression(_, StructType(fields))) =>
-                  fields.zipWithIndex.map { case (field, ordinal) =>
+                case Some(expr @ NamedExpression(_, StructOrObject(struct))) =>
+                  struct.fields.zipWithIndex.map { case (field, ordinal) =>
                     Alias(GetStructField(expr, ordinal, Some(field.name)), field.name)()
                   }
                 case _ => Array.empty[NamedExpression]
@@ -602,7 +604,11 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
               val namedStructExprs = childSchema
                 .zip(childTargetExprs)
                 .flatMap { case (field, expr) => Seq(Literal(field.name), expr) }
-              Some(CreateNamedStruct(namedStructExprs))
+              val namedStruct = CreateNamedStruct(namedStructExprs)
+              targetCol.dataType match {
+                case ObjectAttributes(_) => Some(ObjectTypeShims.structToObject(namedStruct))
+                case _ => Some(namedStruct)
+              }
 
             case otherType =>
               throw DeltaErrors.updateNonStructTypeFieldNotSupportedException(
@@ -769,7 +775,7 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
     case a: ArrayType => containsIntegralOrDecimalType(a.elementType)
     case m: MapType =>
       containsIntegralOrDecimalType(m.keyType) || containsIntegralOrDecimalType(m.valueType)
-    case s: StructType =>
+    case StructOrObject(s) =>
       s.fields.exists(sf => containsIntegralOrDecimalType(sf.dataType))
     case _ => false
   }
