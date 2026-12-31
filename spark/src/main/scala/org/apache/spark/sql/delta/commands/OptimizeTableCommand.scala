@@ -277,7 +277,7 @@ class OptimizeExecutor(
    * 3. Clustering
    */
   private val optimizeStrategy =
-    OptimizeTableStrategy(sparkSession, snapshot, optimizeContext, zOrderByColumns)
+    OptimizeTableStrategy(sparkSession, snapshot, optimizeContext, zOrderByColumns, isAutoCompact)
 
   /** Timestamp to use in [[FileAction]] */
   private val operationTimestamp = new SystemClock().getTimeMillis()
@@ -392,9 +392,17 @@ class OptimizeExecutor(
           file.deletedToPhysicalRecordsRatio.getOrElse(0d) > maxDeletedRowsRatio
     }
 
+    // During auto compaction on a liquid-clustered table, avoid rewriting files that are
+    // already clustered solely because they are small (which would strip their clustering
+    // metadata and degrade data skipping). Still rewrite files with excessive deleted rows.
+    val skipAlreadyClusteredForSize = isAutoCompact && isClusteredTable
+
     // Select files that are small or have too many deleted rows
-    files.filter(
-      addFile => addFile.size < minFileSize || shouldCompactBecauseOfDeletedRows(addFile))
+    files.filter { addFile =>
+      shouldCompactBecauseOfDeletedRows(addFile) ||
+        (addFile.size < minFileSize &&
+          (!skipAlreadyClusteredForSize || addFile.clusteringProvider.isEmpty))
+    }
   }
 
   /**
@@ -609,7 +617,11 @@ class OptimizeExecutor(
         predicate = partitionPredicate,
         zOrderBy = zOrderByColumns,
         auto = isAutoCompact,
-        clusterBy = if (isClusteredTable) Option(clusteringColumns).filter(_.nonEmpty) else None,
+        clusterBy = if (optimizeStrategy.isInstanceOf[ClusteringStrategy]) {
+          Option(clusteringColumns).filter(_.nonEmpty)
+        } else {
+          None
+        },
         isFull = optimizeContext.isFull)
     }
   }
