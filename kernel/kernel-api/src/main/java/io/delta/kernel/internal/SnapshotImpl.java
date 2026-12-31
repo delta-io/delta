@@ -233,10 +233,17 @@ public class SnapshotImpl implements Snapshot {
   @Override
   public Snapshot publish(Engine engine) throws PublishFailedException {
     final List<ParsedCatalogCommitData> allCatalogCommits = getLogSegment().getAllCatalogCommits();
+    // A staged path can still be used for replay after the commit has been published.
+    // Without a known watermark, keep all candidates for the existing validation checks.
+    final Optional<Long> watermark = getLogSegment().getMaxPublishedDeltaVersion();
+    final List<ParsedCatalogCommitData> catalogCommitsToPublish =
+        allCatalogCommits.stream()
+            .filter(commit -> !watermark.isPresent() || commit.getVersion() > watermark.get())
+            .collect(Collectors.toList());
     final boolean isFileSystemBasedTable = !TableFeatures.isCatalogManagedSupported(protocol);
     final boolean isCatalogCommitter = committer instanceof CatalogCommitter;
 
-    if (!allCatalogCommits.isEmpty()) {
+    if (!catalogCommitsToPublish.isEmpty()) {
       if (isFileSystemBasedTable) {
         throw new IllegalStateException( // This case should be impossible
             "Cannot have catalog commits on a filesystem-managed table");
@@ -268,11 +275,7 @@ public class SnapshotImpl implements Snapshot {
     //       12, we will only publish v13. Nonetheless, our post-publish Snapshot must include the
     //       published versions of v11 and v12, too.
 
-    final long maxPublishedDeltaVersion = getMaxPublishedDeltaVersionOrThrow();
-    final List<ParsedCatalogCommitData> catalogCommitsToPublish =
-        allCatalogCommits.stream()
-            .filter(commit -> commit.getVersion() > maxPublishedDeltaVersion)
-            .collect(Collectors.toList());
+    requireKnownMaxPublishedDeltaVersion(watermark);
 
     if (catalogCommitsToPublish.isEmpty()) {
       logger.info("No catalog commits need to be published");
@@ -460,18 +463,16 @@ public class SnapshotImpl implements Snapshot {
   // Helper Methods //
   ////////////////////
 
-  private long getMaxPublishedDeltaVersionOrThrow() {
+  private static void requireKnownMaxPublishedDeltaVersion(Optional<Long> watermark) {
     // The maxPublishedDeltaVersion is required for publishing to ensure published deltas are
     // contiguous. The cases where it is unknown should be very rare (e.g. Kernel loaded a
     // LogSegment consisting only of a checkpoint with no corresponding published delta).
     // TODO: Kernel should LIST to authoritatively determine the maxPublishedDeltaVersion, or give
     //       such utilities to CatalogCommitters for them to do this.
-    return getLogSegment()
-        .getMaxPublishedDeltaVersion()
-        .orElseThrow(
-            () ->
-                new IllegalStateException(
-                    "maxPublishedDeltaVersion is unknown. This is required for publishing."));
+    if (!watermark.isPresent()) {
+      throw new IllegalStateException(
+          "maxPublishedDeltaVersion is unknown. This is required for publishing.");
+    }
   }
 
   ///////////////////

@@ -16,6 +16,8 @@
 
 package io.delta.kernel.defaults.catalogManaged
 
+import java.nio.file.{Files, Paths, StandardOpenOption}
+
 import scala.collection.JavaConverters._
 
 import io.delta.kernel.{SnapshotBuilder, TableManager}
@@ -23,7 +25,7 @@ import io.delta.kernel.CommitRangeBuilder.CommitBoundary
 import io.delta.kernel.defaults.engine.hadoopio.HadoopFileIO
 import io.delta.kernel.defaults.utils.{TestRow, TestUtilsWithTableManagerAPIs, WriteUtilsWithV2Builders}
 import io.delta.kernel.exceptions.{KernelException, MaxCatalogVersionException}
-import io.delta.kernel.internal.DeltaHistoryManager
+import io.delta.kernel.internal.{DeltaHistoryManager, SnapshotImpl}
 import io.delta.kernel.internal.commitrange.CommitRangeImpl
 import io.delta.kernel.internal.files.{ParsedCatalogCommitData, ParsedLogData}
 import io.delta.kernel.internal.fs.Path
@@ -69,6 +71,59 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
       .map { fs => ParsedLogData.forFileStatus(fs) }
       .toList
     testFx(tablePath, parsedLogData)
+  }
+
+  Seq(true, false).foreach { downgrade =>
+    test(s"publish validates only pending catalog commits (downgrade=$downgrade)") {
+      withTempDir { dir =>
+        withCatalogOwnedPreviewTestTable { (table, commits) =>
+          org.apache.commons.io.FileUtils.copyDirectory(new java.io.File(table), dir)
+          val log = dir.toPath.resolve("_delta_log")
+          def published(v: Long) = Paths.get(FileNames.deltaFile(log.toString, v))
+          def staged(v: Long) = {
+            val commit = commits.find(_.getVersion == v).get
+            log.resolve("_staged_commits").resolve(new Path(commit.getFileStatus.getPath).getName)
+          }
+
+          Files.copy(staged(1), published(1))
+          val v2 = staged(2)
+          if (downgrade) {
+            // Drop catalog management in the final ratified commit.
+            val protocol =
+              """{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],""" +
+                """"writerFeatures":["inCommitTimestamp","invariants","appendOnly"]}}"""
+            Files.writeString(
+              v2,
+              protocol + "\n",
+              StandardOpenOption.APPEND)
+          }
+          val path = defaultEngine.getFileSystemClient.resolvePath(v2.toString)
+          val commit = ParsedLogData.forFileStatus(FileStatus.of(path))
+          def load(): SnapshotImpl = {
+            val builder = TableManager.loadSnapshot(dir.getPath).withLogData(List(commit).asJava)
+            if (!downgrade) {
+              builder.withMaxCatalogVersion(2)
+            }
+            builder.build(defaultEngine).asInstanceOf[SnapshotImpl]
+          }
+
+          val pending = load()
+          assert(pending.getLogSegment.getMaxPublishedDeltaVersion.get == 1L)
+          if (downgrade) {
+            intercept[IllegalStateException](pending.publish(defaultEngine))
+          } else {
+            intercept[UnsupportedOperationException](pending.publish(defaultEngine))
+          }
+
+          // The catalog still supplies the staged path after v2 has been published.
+          Files.copy(v2, published(2))
+          val covered = load()
+          assert(covered.getLogSegment.getMaxPublishedDeltaVersion.get == 2L)
+          assert(covered.getLogSegment.getAllCatalogCommits.asScala.map(_.getVersion) == Seq(2L))
+          assert(covered.publish(defaultEngine) eq covered)
+        }
+      }
+    }
   }
 
   test("simple e2e read of catalogManaged table with staged ratified commits") {
