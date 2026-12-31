@@ -16,6 +16,7 @@
 package io.delta.kernel.defaults.internal.parquet
 
 import java.lang.{Double => DoubleJ, Float => FloatJ}
+import java.nio.charset.StandardCharsets
 import java.util.Optional
 
 import scala.collection.JavaConverters._
@@ -403,6 +404,68 @@ class ParquetFileWriterSuite extends AnyFunSuite
       }
 
       checkAnswer(statsFromFooter, statsFromFile)
+    }
+  }
+
+  test("ParquetStatsReader does not reference org.apache.hadoop.shaded classes") {
+    val stream = classOf[ParquetStatsReader].getResourceAsStream("ParquetStatsReader.class")
+    assert(stream != null, "Could not load ParquetStatsReader.class bytecode")
+    val bytes =
+      try {
+        stream.readAllBytes()
+      } finally {
+        stream.close()
+      }
+    val hasShadedRef =
+      new String(bytes, StandardCharsets.ISO_8859_1).contains("org/apache/hadoop/shaded/")
+    assert(
+      !hasShadedRef,
+      "ParquetStatsReader must not depend on Hadoop internal shaded classes")
+  }
+
+  test("ParquetStatsReader merges statistics across multiple row groups") {
+    withTempDir { tempPath =>
+      val targetDir = tempPath.getAbsolutePath
+      val numRows = 5000
+
+      // Write a single Parquet file with a small row-group size so multiple row groups are created.
+      spark.range(numRows)
+        .selectExpr(
+          "CAST(id AS INT) AS id",
+          "CASE WHEN id % 10 = 0 THEN NULL " +
+            "ELSE CONCAT('val_', LPAD(CAST(id AS STRING), 5, '0')) END AS label")
+        .coalesce(1)
+        .write
+        .option("parquet.block.size", "4096")
+        .mode("overwrite")
+        .parquet(targetDir)
+
+      val files = parquetFiles(targetDir)
+      assert(files.size === 1)
+      val file = files.head
+      assert(
+        footer(file.getPath).getBlocks.size() > 1,
+        "Expected multiple row groups in generated Parquet file")
+
+      val schema = new StructType()
+        .add("id", IntegerType.INTEGER)
+        .add("label", StringType.STRING)
+      val idCol = new Column("id")
+      val labelCol = new Column("label")
+      val inputFile = new HadoopFileIO(configuration).newInputFile(file.getPath, file.getSize)
+
+      val stats = ParquetStatsReader.readDataFileStatistics(
+        inputFile,
+        schema,
+        Seq(idCol, labelCol).asJava)
+
+      assert(stats.getNumRecords === numRows.toLong)
+      assert(stats.getMinValues.get(idCol) === Literal.ofInt(0))
+      assert(stats.getMaxValues.get(idCol) === Literal.ofInt(numRows - 1))
+      assert(stats.getNullCount.get(idCol) === 0L)
+      assert(stats.getMinValues.get(labelCol) === Literal.ofString("val_00001"))
+      assert(stats.getMaxValues.get(labelCol) === Literal.ofString("val_04999"))
+      assert(stats.getNullCount.get(labelCol) === (numRows / 10).toLong)
     }
   }
 

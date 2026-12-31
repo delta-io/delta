@@ -18,8 +18,6 @@ package io.delta.kernel.defaults.internal.parquet;
 import static io.delta.kernel.defaults.internal.DefaultKernelUtils.getDataType;
 import static io.delta.kernel.internal.util.Preconditions.checkArgument;
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static java.util.function.UnaryOperator.identity;
-import static org.apache.hadoop.shaded.com.google.common.collect.ImmutableMap.toImmutableMap;
 import static org.apache.parquet.hadoop.ParquetFileWriter.CURRENT_VERSION;
 
 import io.delta.kernel.defaults.engine.fileio.InputFile;
@@ -33,8 +31,7 @@ import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.*;
-import org.apache.hadoop.shaded.com.google.common.collect.ImmutableMultimap;
-import org.apache.hadoop.shaded.com.google.common.collect.Multimap;
+import java.util.stream.Collectors;
 import org.apache.parquet.column.statistics.*;
 import org.apache.parquet.column.statistics.geospatial.BoundingBox;
 import org.apache.parquet.column.statistics.geospatial.GeospatialStatistics;
@@ -80,19 +77,18 @@ public class ParquetStatsReader {
    */
   private static DataFileStatistics extractDataFileStatistics(
       ParquetMetadata footer, StructType dataSchema, List<Column> statsColumns) {
-    ImmutableMultimap.Builder<Column, ColumnChunkMetaData> metadataForColumn =
-        ImmutableMultimap.builder();
+    Map<Column, List<ColumnChunkMetaData>> metadataForColumn = new LinkedHashMap<>();
 
     long rowCount = 0;
     for (BlockMetaData blockMetaData : footer.getBlocks()) {
       rowCount += blockMetaData.getRowCount();
       for (ColumnChunkMetaData columnChunkMetaData : blockMetaData.getColumns()) {
         Column column = new Column(columnChunkMetaData.getPath().toArray());
-        metadataForColumn.put(column, columnChunkMetaData);
+        metadataForColumn.computeIfAbsent(column, k -> new ArrayList<>()).add(columnChunkMetaData);
       }
     }
 
-    return constructFileStats(metadataForColumn.build(), dataSchema, statsColumns, rowCount);
+    return constructFileStats(metadataForColumn, dataSchema, statsColumns, rowCount);
   }
 
   /**
@@ -136,20 +132,20 @@ public class ParquetStatsReader {
    * @return Stats for each column in the file as {@link DataFileStatistics}.
    */
   private static DataFileStatistics constructFileStats(
-      Multimap<Column, ColumnChunkMetaData> metadataForColumn,
+      Map<Column, List<ColumnChunkMetaData>> metadataForColumn,
       StructType dataSchema,
       List<Column> statsColumns,
       long rowCount) {
     Map<Column, Optional<Statistics<?>>> statsForColumn =
-        metadataForColumn.keySet().stream()
+        metadataForColumn.entrySet().stream()
             .collect(
-                toImmutableMap(identity(), key -> mergeMetadataList(metadataForColumn.get(key))));
+                Collectors.toMap(Map.Entry::getKey, entry -> mergeMetadataList(entry.getValue())));
 
     Map<Column, Optional<GeospatialStatistics>> geospatialStatsForColumn =
-        metadataForColumn.keySet().stream()
+        metadataForColumn.entrySet().stream()
             .collect(
-                toImmutableMap(
-                    identity(), key -> mergeGeospatialMetadataList(metadataForColumn.get(key))));
+                Collectors.toMap(
+                    Map.Entry::getKey, entry -> mergeGeospatialMetadataList(entry.getValue())));
 
     Map<Column, Literal> minValues = new HashMap<>();
     Map<Column, Literal> maxValues = new HashMap<>();
