@@ -61,7 +61,7 @@ class DeletedRecordCountsHistogramSuite extends AnyFunSuite {
     delta(0) = 42L
     metrics.updateForAddFile(100L, Optional.empty())
     assert(captured.getDeletedRecordCountsHistogramDelta.get().toSeq === expected)
-    metrics.resetActionMetricsForRetry()
+    metrics.resetActionMetricsForRetry(Optional.empty())
     def currentDelta: Optional[Array[Long]] =
       metrics.captureTransactionMetricsResult().getDeletedRecordCountsHistogramDelta
     assert(currentDelta.get().toSeq === Seq.fill(10)(0L))
