@@ -561,11 +561,13 @@ trait DeltaErrorsBase
       cause = cause)
   }
 
-  def failOnDataLossException(expectedVersion: Long, seenVersion: Long): Throwable = {
+  def failOnDataLossException(
+      expectedVersion: Long, seenVersion: Long, cause: Throwable = null): Throwable = {
     new DeltaIllegalStateException(
       errorClass = "DELTA_MISSING_FILES_UNEXPECTED_VERSION",
       messageParameters = Array(s"$expectedVersion", s"$seenVersion",
-        s"${DeltaOptions.FAIL_ON_DATA_LOSS_OPTION}")
+        s"${DeltaOptions.FAIL_ON_DATA_LOSS_OPTION}"),
+      cause = cause
     )
   }
 

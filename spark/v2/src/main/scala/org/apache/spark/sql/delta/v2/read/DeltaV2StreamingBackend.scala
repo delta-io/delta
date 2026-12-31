@@ -42,7 +42,9 @@ import org.apache.spark.sql.SparkSession
  * `getSnapshotToValidateProtocol` and `protocolRead` throw the same Delta errors as
  * [[org.apache.spark.sql.delta.sources.DeltaLogStreamingBackend]]. Each method that loads
  * a snapshot fails with V1's `InvalidProtocolVersionException` when Kernel does not support the
- * table's protocol version. The other methods can throw Kernel errors.
+ * table's protocol version. With `failOnDataLoss` enabled, commit iterators report missing
+ * versions with V1's `DELTA_MISSING_FILES_UNEXPECTED_VERSION` error when a later commit reveals
+ * the gap. Other failures can surface as Kernel errors.
  *
  * @param tableManager provides snapshot, history, and commit access for the source table.
  * @param queryContext request-scoped inputs for every snapshot load. The stream reuses it across
