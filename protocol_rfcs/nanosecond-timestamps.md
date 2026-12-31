@@ -16,6 +16,10 @@ Add a new feature:
 > To support this feature:
 > - To have a column of `TimestampNanos` or `TimestampNanosNtz` type in a table, the table must have Reader Version 3 and Writer Version 7. A feature name `timestampNanos` must exist in the table's `readerFeatures` and `writerFeatures`.
 > - The `timestampNtz` feature must also be enabled in `readerFeatures` and `writerFeatures`.
+>
+> Nanosecond timestamps are stored in Parquet as `int64` or `fixed_len_byte_array(12)`, as defined for the Parquet [`TIMESTAMP`](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#timestamp) type, including its signed sort order. When the `timestampNanos` feature is supported:
+> - Readers MUST accept both physical types. The physical type can differ between files and between columns.
+> - Writers MAY use either physical type, but MUST NOT store a value as `int64` if its count of nanoseconds since the epoch does not fit in a signed 64-bit integer. Such a value MUST be stored as `fixed_len_byte_array(12)`, or the write MUST fail.
 
 ## Add nanosecond timestamps to the Schema Serialization Format
 
@@ -39,13 +43,13 @@ Add table entries for nanosecond timestamps:
 
 Nanosecond timestamp:
 
-> Physical type: `int64`
+> Physical type: `int64` or `fixed_len_byte_array(12)`
 >
 > Logical type: `TIMESTAMP(isAdjustedToUTC = true, units = nanoseconds)`
 
 Nanosecond timestamp without timezone:
 
-> Physical type: `int64`
+> Physical type: `int64` or `fixed_len_byte_array(12)`
 >
 > Logical type: `TIMESTAMP(isAdjustedToUTC = false, units = nanoseconds)`
 
