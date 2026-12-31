@@ -88,6 +88,12 @@ private[delta] class DeltaLogStreamingBackend(
       endOffset: Option[DeltaSourceOffset]): ClosableIterator[DeltaSingleCommit] =
     deltaLog.getSingleCommitIterator(startVersion, catalogTableOpt(), failOnDataLoss).toClosable
 
+  override def getCommitActionsForCDC(
+      startVersion: Long,
+      failOnDataLoss: Boolean): ClosableIterator[(Long, Seq[Action])] =
+    deltaLog.getChanges(startVersion, catalogTableOpt(), failOnDataLoss,
+      skipNoDataChangeFileActions = true).toClosable
+
   override def collectActions(
       startVersion: Long,
       endVersionOpt: Option[Long]): ClosableIterator[(Long, Action)] = {

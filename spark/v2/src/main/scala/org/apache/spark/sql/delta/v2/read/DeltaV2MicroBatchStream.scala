@@ -26,7 +26,6 @@ import scala.collection.immutable.Seq
 import scala.jdk.javaapi.CollectionConverters
 import scala.util.Using
 
-import org.apache.spark.sql.delta.DeltaConfigs
 import org.apache.spark.sql.delta.DeltaErrors
 import org.apache.spark.sql.delta.DeltaOptions
 import org.apache.spark.sql.delta.DeltaSingleCommit
@@ -41,7 +40,6 @@ import org.apache.spark.sql.delta.actions.Protocol
 import org.apache.spark.sql.delta.actions.RemoveFile
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
-import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.sources.DeltaSource
 import org.apache.spark.sql.delta.sources.DeltaSourceMetadataTrackingLog
@@ -120,10 +118,6 @@ private[read] class DeltaV2MicroBatchStream(
 
   /** One-shot flag for {@link #validateCDFEnabledOnTable}. */
   @volatile private var cdfEnabledOnStreamStartValidated: Boolean = false
-
-  // A metadata snapshot when starting the query.
-  private var initialSnapshot: DeltaSourceSnapshot = null
-  private var initialSnapshotVersion: Long = -1L
 
   Objects.requireNonNull(tableManager, "tableManager is null")
   Objects.requireNonNull(originalStreamingQueryContext, "originalStreamingQueryContext is null")
@@ -220,25 +214,13 @@ private[read] class DeltaV2MicroBatchStream(
    * checkpointed offset).
    */
   override def initialOffset(): Offset = {
+    // Return the same offset on each call: latestOffset compares its start offset with it.
     if (cachedInitialOffset != null) {
       return cachedInitialOffset
     }
 
-    val startingVersionOpt: Option[Long] = getStartingVersion
-    var version: Long = 0L
-    var isInitialSnapshot: Boolean = false
+    val (version, isInitialSnapshot) = startingVersionAndIsInitialSnapshot
     isFirstBatch = true
-
-    if (startingVersionOpt.isDefined) {
-      version = startingVersionOpt.get
-      isInitialSnapshot = false
-    } else {
-      // No starting version specified in the options, use snapshot captured
-      // at source initialization.
-      version = snapshotAtSourceInit.version
-      isInitialSnapshot = true
-    }
-
     cachedInitialOffset =
         DeltaSourceOffset.apply(
             tableId, version, DeltaSourceOffset.BASE_INDEX, isInitialSnapshot)
@@ -272,7 +254,7 @@ private[read] class DeltaV2MicroBatchStream(
       val startOffsetOpt: Option[DeltaSourceOffset] =
           if (isFirstBatch && deltaStartOffset == cachedInitialOffset) None
           else Some(deltaStartOffset)
-      startOffsetOpt.foreach(initMetadataTrackingAndCheckSchemaOnRestart)
+      startOffsetOpt.foreach(restoreSchemaTrackingAtStartOffset)
       initForTriggerAvailableNowIfNeeded(startOffsetOpt)
       // latestOffsetInternal yields None (null here) for an empty first batch, and the start
       // offset for an empty later batch or a continuation after a batch 0 rerun.
@@ -297,26 +279,17 @@ private[read] class DeltaV2MicroBatchStream(
   }
 
   /**
-   * Initializes the metadata tracking log and checks the read schema from `previousOffset`, for a
-   * restart after a committed batch. V1 does this in the recovery getBatch of that batch; Spark
-   * does not call planInputPartitions for it. V1 initializes the log and checks the schema over the
-   * committed batch range; V2 does both from the end version only. Runs before every next-offset
-   * computation (not before the starting offset of the first batch), but does nothing once the log
-   * is initialized and the schema is checked.
+   * Restores the schema tracking state at the schema version of `startOffset`, before each
+   * next-offset computation that has a start offset; it does nothing after the first. DSv2 has no
+   * recovery call for the last committed batch, so a restart restores the state here. Skips a
+   * start at BASE_INDEX of version 0 outside the initial snapshot, because no version precedes it.
    */
-  private def initMetadataTrackingAndCheckSchemaOnRestart(
-      previousOffset: DeltaSourceOffset): Unit = {
-    var startVersionForMetadataLogInit: Long = 0L
-    if (previousOffset.index == DeltaSourceOffset.BASE_INDEX) {
-      startVersionForMetadataLogInit = previousOffset.reservoirVersion - 1
-    } else {
-      startVersionForMetadataLogInit = previousOffset.reservoirVersion
+  private def restoreSchemaTrackingAtStartOffset(startOffset: DeltaSourceOffset): Unit = {
+    val followsReadVersion = startOffset.reservoirVersion > 0 ||
+        startOffset.index != DeltaSourceOffset.BASE_INDEX || startOffset.isInitialSnapshot
+    if (followsReadVersion) {
+      restoreSchemaTrackingAtCommittedVersion(DeltaSourceOffset.schemaVersionForOffset(startOffset))
     }
-    if (readyToInitializeMetadataTrackingEagerly) {
-      initializeMetadataTrackingAndExitStream(startVersionForMetadataLogInit)
-    }
-    checkReadIncompatibleSchemaChangeOnStreamStartOnce(
-        startVersionForMetadataLogInit, batchEndVersionOpt = None)
   }
 
   //////////
@@ -345,7 +318,7 @@ private[read] class DeltaV2MicroBatchStream(
         extractStartingState(previousBatchEnd(start), endOffset)
 
     // Validate and lazily initialize the metadata tracking log for planned batches during
-    // stream (re)start. Mirrors v1's validateAndInitMetadataLogForPlannedBatchesDuringStreamStart.
+    // stream (re)start.
     validateAndInitMetadataLogForPlannedBatchesDuringStreamStart(fromVersion, endOffset)
 
     val partitionedFiles: List[PartitionedFile] = new ArrayList[PartitionedFile]()
@@ -363,7 +336,7 @@ private[read] class DeltaV2MicroBatchStream(
                   fromIndex,
                   isInitialSnapshot,
                   /* limits= */ Optional.empty(),
-                  Optional.of(endOffset))
+                  Optional.of(endOffset)).withClose(_.flatMap(_._2))
           } else {
             getFileChanges(fromVersion, fromIndex, isInitialSnapshot, Optional.of(endOffset))
               .withClose[(IndexedFile, CDCDataFile)](_.map(file => (file, null)))
@@ -466,21 +439,13 @@ private[read] class DeltaV2MicroBatchStream(
     val offset: DeltaSourceOffset = DeltaSourceOffset.apply(tableId, end)
     if (!offset.isInitialSnapshot) {
       // Release snapshot resources after initial snapshot processing has completed.
-      cleanUpSnapshotResources()
+      cleanUpInitialSnapshot()
     }
     updateMetadataTrackingLogAndFailTheStreamIfNeeded(offset)
   }
 
   override def stop(): Unit = {
-    cleanUpSnapshotResources()
-  }
-
-  private def cleanUpSnapshotResources(): Unit = {
-    if (initialSnapshot != null) {
-      initialSnapshot.close(
-          /* unpersistSnapshot= */ initialSnapshotVersion < snapshotAtSourceInit.version)
-      initialSnapshot = null
-    }
+    cleanUpInitialSnapshot()
   }
 
   // Match the V1 description so streaming listeners can identify the same Delta table.
@@ -513,7 +478,7 @@ private[read] class DeltaV2MicroBatchStream(
     if (options.readChangeFeed) {
       return getFileChangesWithRateLimitForCDC(
           fromVersion, fromIndex, isInitialSnapshot, limits, endOffset = Optional.empty())
-        .withClose(_.map { case (file, cdcFile) =>
+        .withClose(_.flatMap(_._2).map { case (file, cdcFile) =>
           checkDeletionVectorsReadable(file, cdcFile)
           file
         })
@@ -562,23 +527,29 @@ private[read] class DeltaV2MicroBatchStream(
    * @param isInitialSnapshot Whether this is the initial snapshot
    * @param limits Rate limits to apply (Optional.empty() for no limits)
    * @param endOffset The end offset (inclusive), or empty to read all available commits
-   * @return An iterator of IndexedFile paired with its CDCDataFile, or null for sentinels
+   * @return Each commit version, its admitted indexed files and CDC payloads, and its CommitInfo.
+   *         Consume groups in order and fully read each group's files before advancing. Close the
+   *         outer iterator after use. Rejected commits have no group. A group returned without
+   *         reading its actions because the end offset is at BASE_INDEX has no CommitInfo.
    */
   private[read] def getFileChangesWithRateLimitForCDC(
       fromVersion: Long,
       fromIndex: Long,
       isInitialSnapshot: Boolean,
       limits: Optional[DeltaSource.AdmissionLimits],
-      endOffset: Optional[DeltaSourceOffset]): ClosableIterator[(IndexedFile, CDCDataFile)] = {
+      endOffset: Optional[DeltaSourceOffset]
+  ): ClosableIterator[(Long, Iterator[(IndexedFile, CDCDataFile)], Option[CommitInfo])] = {
     validateCDFEnabledOnTable(fromVersion)
-    var result: ClosableIterator[(IndexedFile, CDCDataFile)] = null
+    var result: ClosableIterator[
+      (Long, Iterator[(IndexedFile, CDCDataFile)], Option[CommitInfo])] = null
     if (isInitialSnapshot) {
       result =
           new IteratorFlatMapCloseOp(CollectionConverters.asScala(Arrays.asList(1, 2).iterator()))
               .flatMapWithClose(
                   part => {
                     if (part == 1) {
-                      val files = getSnapshotAt(fromVersion)._1.toClosable
+                      val (snapshot, ict) = getSnapshotAt(fromVersion)
+                      val files = snapshot.toClosable
                       val commitTimestamp = initialSnapshot.snapshot.timestamp
                       var snapshotFiles = files.withClose(_.map { file =>
                         val cdcFile = if (file.add != null) {
@@ -602,7 +573,10 @@ private[read] class DeltaV2MicroBatchStream(
                                     iterator =>
                                         iterator.takeWhile(file => limits.get().admit(file._1)))
                       }
-                      snapshotFiles
+                      val info = CommitInfo.empty(Some(-1)).copy(inCommitTimestamp = ict)
+                      snapshotFiles.withClose { it =>
+                        Iterator.single((fromVersion, it, Option(info)))
+                      }
                     } else {
                       filterDeltaLogsWithRateLimitForCDC(
                           fromVersion + 1, fromVersion, fromIndex, limits, endOffset)
@@ -614,14 +588,29 @@ private[read] class DeltaV2MicroBatchStream(
               fromVersion, fromVersion, fromIndex, limits, endOffset)
     }
 
-    // Start boundary already applied above (before admission). Only apply end boundary here.
-    result = applyEndBoundaryFiltering(result, endOffset, _._1)
-
-    // Stop at the first schema change barrier, including the barrier in the returned iterator.
-    // V1 applies this in DeltaSource.getFileChangesWithRateLimit for both CDC and non-CDC reads.
-    // V2 applies it here because both planInputPartitions and the outer getFileChangesWithRateLimit
-    // reach the CDC iterator through this method.
-    stopCDCFileIteratorAtSchemaChangeBarrier(result)
+    // An explicit endOffset bounds a constructed batch. Otherwise use the offset captured for
+    // Trigger.AvailableNow; endOffset is at or before lastOffsetForTriggerAvailableNow.
+    val bound = ScalaUtils.toScalaOption(endOffset).orElse(lastOffsetForTriggerAvailableNow)
+    result.withClose { commits =>
+      // Peek at the first file without removing it from the group's returned files.
+      val buffered = commits.map { case (version, files, info) => (version, files.buffered, info) }
+      val (before, last) = buffered.span { case (version, files, _) =>
+        val isBeforeEndVersion = bound.forall(version < _.reservoirVersion)
+        // A schema barrier is always the first file in its commit's group.
+        def startsWithSchemaChangeBarrier: Boolean =
+          files.hasNext && files.head._1.index == DeltaSourceOffset.METADATA_CHANGE_INDEX
+        isBeforeEndVersion && !startsWithSchemaChangeBarrier
+      }
+      // Truncate the first group at the end version or a schema barrier. Missing logs can leave
+      // the first remaining group above the end version, in which case omit it entirely.
+      before ++ last.take(1).filter { case (version, _, _) =>
+        bound.forall(version <= _.reservoirVersion)
+      }.map { case (version, files, info) =>
+        val inRange = applyEndBoundaryFiltering[(IndexedFile, CDCDataFile)](
+          files.toClosable, bound, _._1)
+        (version, stopCDCFileIteratorAtSchemaChangeBarrier(inRange), info)
+      }
+    }
   }
 
   /**
@@ -632,15 +621,8 @@ private[read] class DeltaV2MicroBatchStream(
   // takeFilesUntilEndOffset in DeltaSourceOffsetLogic.
   private def applyEndBoundaryFiltering[T](
       result: ClosableIterator[T],
-      endOffset: Optional[DeltaSourceOffset],
+      lastOffsetForThisScan: Option[DeltaSourceOffset],
       indexedFile: T => IndexedFile): ClosableIterator[T] = {
-    // If endOffset is provided, we are getting a batch on a constructed range so we should use
-    // the endOffset as the limit.
-    // Otherwise, we are looking for a new offset, so we try to use the latestOffset we found for
-    // Trigger.availableNow() as limit. We know endOffset <= lastOffsetForTriggerAvailableNow.
-    val lastOffsetForThisScan: Option[DeltaSourceOffset] =
-        ScalaUtils.toScalaOption(endOffset).orElse(lastOffsetForTriggerAvailableNow)
-
     // Check end boundary (inclusive)
     if (lastOffsetForThisScan.isDefined) {
       val bound: DeltaSourceOffset = lastOffsetForThisScan.get
@@ -686,7 +668,8 @@ private[read] class DeltaV2MicroBatchStream(
       lastProcessedVersion: Long,
       lastProcessedIndex: Long,
       limits: Optional[DeltaSource.AdmissionLimits],
-      endOffset: Optional[DeltaSourceOffset]): ClosableIterator[(IndexedFile, CDCDataFile)] = {
+      endOffset: Optional[DeltaSourceOffset]
+  ): ClosableIterator[(Long, Iterator[(IndexedFile, CDCDataFile)], Option[CommitInfo])] = {
     // Schema tracking needs every metadata-change commit; failOnDataLoss=false may skip one.
     require(
       options.failOnDataLoss || !trackingMetadataChange,
@@ -706,7 +689,7 @@ private[read] class DeltaV2MicroBatchStream(
                       iterator.takeWhile(_ => limits.get().hasCapacity))
     }
 
-    val files: ClosableIterator[(IndexedFile, CDCDataFile)] =
+    val files =
         new IteratorFlatMapCloseOp(commits)
             .flatMapWithClose(
                 commit =>
@@ -721,79 +704,6 @@ private[read] class DeltaV2MicroBatchStream(
   }
 
   /**
-   * Validate and lazily initialize the metadata tracking log for planned batches during stream
-   * (re)start. Mirrors v1's {@code validateAndInitMetadataLogForPlannedBatchesDuringStreamStart}.
-   *
-   * <p>Called from {@code planInputPartitions} (the v2 equivalent of v1's {@code getBatch}).
-   */
-  private def validateAndInitMetadataLogForPlannedBatchesDuringStreamStart(
-      startVersion: Long, endOffset: DeltaSourceOffset): Unit = {
-    val endVersionForMetadataLogInit: Long =
-        if (endOffset.index == DeltaSourceOffset.BASE_INDEX) {
-            endOffset.reservoirVersion - 1
-        } else endOffset.reservoirVersion
-
-    // For eager initialization, we initialize the log right now.
-    if (readyToInitializeMetadataTrackingEagerly) {
-      initializeMetadataTrackingAndExitStream(startVersion, Some(endVersionForMetadataLogInit))
-    }
-
-    // Check for column mapping + streaming incompatible schema changes
-    checkReadIncompatibleSchemaChangeOnStreamStartOnce(
-        startVersion, Some(endVersionForMetadataLogInit))
-  }
-
-  /**
-   * This method computes the initial snapshot to read when Delta Source was initialized on a fresh
-   * stream.
-   *
-   * @return the files of the initial snapshot and its in-commit timestamp, if it has one
-   */
-  override protected def getSnapshotAt(version: Long): (Iterator[IndexedFile], Option[Long]) = {
-    if (initialSnapshot == null || version != initialSnapshotVersion) {
-      cleanUpSnapshotResources()
-      val snapshot: Snapshot = streamingBackend.getSnapshotAt(version)
-
-      // This handles a special case for schema tracking log when it's initialized but the initial
-      // snapshot's schema has changed, suppose:
-      // 1. The stream starts and looks at the initial snapshot to compute the starting offset, say
-      //    at version 0 with schema <a>
-      // 2. User renames a column, creates version 1 with schema <b>
-      // 3. The read compatibility check fails during scanning version 1, initializes schema log
-      //    using the initial snapshot's schema (<a>, because that's the safest thing to do as we
-      //    have not served any data from initial snapshot yet) and exits stream.
-      // 4. Stream restarts, since no starting offset was generated, it will retry loading the
-      //    initial snapshot, which is now at version 1, but the tracked schema <a> is now different
-      //    from the "new" initial snapshot schema! Worse, since schema tracking ignores any schema
-      //    changes inside initial snapshot, we will then be reading the files using a wrong schema!
-      // The below logic allows us to detect any discrepancies when reading initial snapshot using
-      // a tracked schema, and reinitialize the log if needed.
-      if (trackingMetadataChange
-          && snapshot.version >= readSnapshotDescriptor.version) {
-        updateMetadataTrackingLogAndFailTheStreamIfNeeded(
-            Some(snapshot.metadata),
-            Some(snapshot.protocol),
-            snapshot.version,
-            // The new schema should replace the previous initialized schema for initial snapshot
-            replace = true)
-      }
-
-      initialSnapshot = streamingBackend.getSnapshotFiles(snapshot)
-      initialSnapshotVersion = version
-    }
-
-    // TODO: Add range-aware iteration to DeltaSourceSnapshot so V1 and V2 can filter the
-    // already-processed prefix before decoding files.
-    val snapshotFiles: Iterator[IndexedFile] = initialSnapshot.iterator()
-    val inCommitTimestampOpt: Option[Long] =
-        if (DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(
-            initialSnapshot.snapshot.metadata)) {
-          Some(initialSnapshot.snapshot.timestamp)
-        } else None
-    (addBeginAndEndIndexOffsetsForVersion(version, snapshotFiles), inCommitTimestampOpt)
-  }
-
-  /**
    * Process a CDC commit into IndexedFiles. Validates metadata, collects CDC actions, and builds
    * IndexedFiles.
    *
@@ -805,24 +715,23 @@ private[read] class DeltaV2MicroBatchStream(
       limits: Optional[DeltaSource.AdmissionLimits],
       endOffsetOpt: Optional[DeltaSourceOffset],
       lastProcessedVersion: Long,
-      lastProcessedIndex: Long): ClosableIterator[(IndexedFile, CDCDataFile)] = {
+      lastProcessedIndex: Long
+  ): ClosableIterator[(Long, Iterator[(IndexedFile, CDCDataFile)], Option[CommitInfo])] = {
     try {
       val version: Long = commit.version
       val timestamp: Long = commit.timestamp
 
       if (isEndOffsetAtBaseIndex(endOffsetOpt, version)) {
-        return new ClosableWrapper(
-                CollectionConverters.asScala(
-                        Arrays.asList[(IndexedFile, CDCDataFile)](
-                            (sentinel(version, DeltaSourceOffset.BASE_INDEX), null),
-                            (sentinel(version, DeltaSourceOffset.END_INDEX), null)))
-                    .iterator)
-            .toClosable
+        val files: Iterator[(IndexedFile, CDCDataFile)] = Iterator(
+          (sentinel(version, DeltaSourceOffset.BASE_INDEX), null),
+          (sentinel(version, DeltaSourceOffset.END_INDEX), null))
+        return Iterator.single((version, files, Option.empty[CommitInfo])).toClosable
       }
 
-      var result: List[(IndexedFile, CDCDataFile)] =
+      val (entries, commitInfo) =
           collectAndBuildCDCIndexedFiles(commit, version, timestamp, startVersion, endOffsetOpt)
 
+      var result = entries
       // Pre-filter already-processed files from the resume commit BEFORE admission so they
       // don't consume budget.
       if (version == lastProcessedVersion) {
@@ -832,12 +741,13 @@ private[read] class DeltaV2MicroBatchStream(
       if (limits.isPresent()) {
         result = applyPerCommitCDCAdmission(result, limits.get(), version)
         if (result.isEmpty()) {
-          return new ClosableWrapper[(IndexedFile, CDCDataFile)](Iterator.empty).toClosable
+          return Iterator.empty.toClosable
         }
       } else {
         result.add((sentinel(version, DeltaSourceOffset.END_INDEX), null))
       }
-      new ClosableWrapper(CollectionConverters.asScala(result).iterator).toClosable
+      Iterator.single((version, CollectionConverters.asScala(result).iterator, commitInfo))
+        .toClosable
     } catch { case e: IOException =>
       throw new RuntimeException(s"Failed to process CDC commit at version ${commit.version}", e)
     }
@@ -857,12 +767,14 @@ private[read] class DeltaV2MicroBatchStream(
       version: Long,
       timestamp: Long,
       startVersion: Long,
-      endOffsetOpt: Optional[DeltaSourceOffset]): List[(IndexedFile, CDCDataFile)] = {
+      endOffsetOpt: Optional[DeltaSourceOffset]
+      ): (List[(IndexedFile, CDCDataFile)], Option[CommitInfo]) = {
     // Phase 1: scan actions to validate metadata and collect CDC/Add/Remove files.
     val explicitCdcFiles: List[CDCDataFile] = new ArrayList[CDCDataFile]()
     // Single ordered list for inferred CDC files, preserving delta-log action ordering.
     // DSv1 assigns IndexedFile.index via zipWithIndex on the original action sequence.
     val inferredCdcFiles: List[CDCDataFile] = new ArrayList[CDCDataFile]()
+    var commitInfoOpt = Option.empty[CommitInfo]
     var shouldSkip: Boolean = false
     var metadataAction: Metadata = null
     var protocolAction: Protocol = null
@@ -895,6 +807,7 @@ private[read] class DeltaV2MicroBatchStream(
               s"Should not encounter two protocol actions in the same commit of version $version")
             protocolAction = protocol
           case commitInfo: CommitInfo =>
+            commitInfoOpt = Some(commitInfo)
             // No-op MERGE commits rewrite files without changing logical data.
             shouldSkip = CDCReader.shouldSkipFileActionsInCommit(commitInfo)
           case cdcFile: AddCDCFile =>
@@ -923,7 +836,7 @@ private[read] class DeltaV2MicroBatchStream(
       } else None
     }
     if (barrierResult.isDefined) {
-      return barrierResult.get
+      return (barrierResult.get, commitInfoOpt)
     }
 
     // No-op MERGE: discard inferred actions (DSv1's isValidIndexedFile / shouldSkip).
@@ -1014,7 +927,7 @@ private[read] class DeltaV2MicroBatchStream(
       }
     }
 
-    result
+    (result, commitInfoOpt)
   }
 
   /**

@@ -361,7 +361,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   }
 
   @Test
-  public void testInitialOffset_doesNotResetFirstBatchState(@TempDir File tempDir)
+  public void testInitialOffset_returnsTheSameOffsetOnEachCall(@TempDir File tempDir)
       throws Exception {
     String testTablePath = tempDir.getAbsolutePath();
     String testTableName = "test_idempotent_initial_offset_" + System.nanoTime();
@@ -387,6 +387,14 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
 
     // With no new data, a subsequent batch returns its start offset rather than null.
     assertEquals(firstEndOffset, stream.latestOffset(firstEndOffset, ReadLimit.allAvailable()));
+
+    // A new commit does not move the initial offset.
+    insertVersions(
+        testTableName,
+        /* numVersions= */ 1,
+        /* rowsPerVersion= */ 1,
+        /* includeEmptyVersion= */ false);
+    assertEquals(initialOffset, stream.initialOffset());
   }
 
   private static Stream<Arguments> firstBatchReadLimits() {
@@ -4116,8 +4124,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
    * Restart after a committed batch, with schema tracking off. The batch ended just before a
    * metadata-only column rename, and nothing was committed after the rename. The next-offset
    * computation checks only the offset's version, which already has the new name. Only the restart
-   * check in {@code initMetadataTrackingAndCheckSchemaOnRestart} sees the old name that the batch
-   * read, and it must raise the error that V1 raises in its recovery getBatch.
+   * check in {@code restoreSchemaTrackingAtCommittedVersion} sees the old name that the batch read,
+   * and it must raise the error that V1 raises in its recovery getBatch.
    */
   @Test
   public void testSchemaEvolution_restartCheckSeesSchemaOfCommittedBatch(@TempDir File tempDir)
@@ -4161,6 +4169,117 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     List<String> committedBatchColumns = Arrays.asList(e.readSchema().fieldNames());
     assertTrue(committedBatchColumns.contains("id") && !committedBatchColumns.contains("userId"));
     assertTrue(Arrays.asList(e.incompatibleSchema().fieldNames()).contains("userId"));
+  }
+
+  /**
+   * Pass the offsets of an initial snapshot planned before a column rename to a source opened after
+   * the rename. The planner must reject the range because the snapshot still has the old column
+   * name.
+   */
+  @Test
+  public void testPlanInputPartitions_checksSchemaAtPlannedBatchStart(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_planned_batch_check_" + System.nanoTime();
+    createSchemaEvolutionTestTable(testTablePath, testTableName);
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
+    long plannedVersion = deltaLog.unsafeVolatileSnapshot().version();
+    // The planned batch read the initial snapshot at plannedVersion and ended at the next version.
+    DeltaSourceOffset plannedStart =
+        new DeltaSourceOffset(
+            deltaLog.tableId(),
+            plannedVersion,
+            DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ true);
+    DeltaSourceOffset plannedEnd =
+        new DeltaSourceOffset(
+            deltaLog.tableId(),
+            plannedVersion + 1,
+            DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ false);
+    // Rename the column before constructing the source.
+    spark.sql(String.format("ALTER table %s RENAME COLUMN id TO userId", testTableName));
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+    DeltaV2MicroBatchStream stream =
+        createTestStreamWithDefaults(snapshotManager, hadoopConf, emptyDeltaOptions());
+    try {
+      DeltaStreamingNonAdditiveSchemaIncompatibleException e =
+          assertThrows(
+              DeltaStreamingNonAdditiveSchemaIncompatibleException.class,
+              () -> stream.planInputPartitions(plannedStart, plannedEnd));
+      // The error class depends on the schema-tracking config; both variants have this SQLSTATE.
+      assertTrue(
+          Arrays.asList(
+                  "DELTA_STREAMING_INCOMPATIBLE_SCHEMA_CHANGE",
+                  "DELTA_STREAMING_INCOMPATIBLE_SCHEMA_CHANGE_USE_SCHEMA_LOG")
+              .contains(e.getErrorClass()),
+          "Unexpected error class: " + e.getErrorClass());
+      assertEquals("42KD4", e.getSqlState());
+      List<String> plannedBatchColumns = Arrays.asList(e.readSchema().fieldNames());
+      assertTrue(
+          plannedBatchColumns.contains("id") && !plannedBatchColumns.contains("userId"),
+          "Planned batch columns: " + plannedBatchColumns);
+      List<String> incompatibleColumns = Arrays.asList(e.incompatibleSchema().fieldNames());
+      assertTrue(
+          incompatibleColumns.contains("userId"), "Incompatible columns: " + incompatibleColumns);
+    } finally {
+      stream.stop();
+    }
+  }
+
+  /**
+   * A start offset at the beginning of an initial snapshot restores the schema tracking state at
+   * that snapshot's version, not at the version before it.
+   */
+  @Test
+  public void testLatestOffset_restoresSchemaTrackingAtInitialSnapshotVersion(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_restore_initial_snapshot_" + System.nanoTime();
+    createSchemaEvolutionTestTable(testTablePath, testTableName);
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
+    long plannedVersion = deltaLog.unsafeVolatileSnapshot().version();
+    DeltaSourceOffset plannedStart =
+        new DeltaSourceOffset(
+            deltaLog.tableId(),
+            plannedVersion,
+            DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ true);
+    // A new commit lands before the restart.
+    spark.sql(
+        String.format(
+            "INSERT INTO %s VALUES (3, 'Carol', 1.5, named_struct('col1', 41, 'col2', 'SF'))",
+            testTableName));
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+    String checkpointLocation = new File(tempDir, "checkpoint").getAbsolutePath();
+    DeltaSourceMetadataTrackingLog trackingLog =
+        createTrackingLog(
+            snapshotManager,
+            new File(tempDir, "schema_tracking").getAbsolutePath(),
+            checkpointLocation,
+            Collections.emptyMap());
+    DeltaV2MicroBatchStream stream =
+        createSchemaTrackingTestStream(
+            snapshotManager,
+            hadoopConf,
+            emptyDeltaOptions(),
+            testTablePath,
+            snapshotManager.loadLatestSnapshot().schema(),
+            Option.apply(trackingLog),
+            checkpointLocation);
+    try {
+      stream.latestOffset(plannedStart, ReadLimitConfig.noLimit().toReadLimit());
+      assertEquals(
+          plannedVersion, trackingLog.getCurrentTrackedMetadata().get().deltaCommitVersion());
+    } finally {
+      stream.stop();
+    }
   }
 
   /** Both tracking-log write paths load the latest table id before writing an entry. */
@@ -4257,22 +4376,9 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   @ValueSource(booleans = {false, true})
   void logInitializationTranslatesAMissingStartSnapshotFile(
       boolean plannedEndVersion, @TempDir File tempDir) {
-    String tablePath = tempDir.getAbsolutePath();
-    createEmptyTestTable(tablePath, "missing_start_snapshot_" + System.nanoTime());
-    // Inject a raw file error at the backend boundary, after the stream captures its snapshot.
-    DeltaV2TableManager manager =
-        spy(
-            DeltaV2TableManagerCache$.MODULE$.forTable(
-                spark, tablePath, Collections.emptyMap(), Option.empty()));
-    Snapshot snapshot = manager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
-    DeltaV2MicroBatchStream stream = createTestStream(manager, snapshot);
     FileNotFoundException missing = new FileNotFoundException("missing commit file");
-    doAnswer(
-            invocation -> {
-              throw missing;
-            })
-        .when(manager)
-        .loadSnapshotAt(eq(0L), any());
+    DeltaV2MicroBatchStream stream =
+        streamWithFailingSnapshotLoad(tempDir, "missing_start_snapshot_", missing);
     try {
       Option<Object> endVersion = plannedEndVersion ? Option.apply(0L) : Option.empty();
       DeltaFileNotFoundException error =
@@ -4284,6 +4390,49 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     } finally {
       stream.stop();
     }
+  }
+
+  /**
+   * Like V1: a missing log file while the initial snapshot loads fails with
+   * DELTA_LOG_FILE_NOT_FOUND_FOR_STREAMING_SOURCE, caused by the file error.
+   */
+  @Test
+  void initialSnapshotTranslatesAMissingSnapshotFile(@TempDir File tempDir) {
+    FileNotFoundException missing = new FileNotFoundException("missing commit file");
+    DeltaV2MicroBatchStream stream =
+        streamWithFailingSnapshotLoad(tempDir, "missing_initial_snapshot_", missing);
+    try {
+      DeltaFileNotFoundException error =
+          assertThrows(DeltaFileNotFoundException.class, () -> stream.getSnapshotAt(0L));
+      checkError(error, "DELTA_LOG_FILE_NOT_FOUND_FOR_STREAMING_SOURCE", "42K03", Map.of());
+      assertSame(missing, error.getCause());
+    } finally {
+      stream.stop();
+    }
+  }
+
+  /**
+   * Returns a stream over a new empty table whose table manager throws {@code missing} when it
+   * loads the snapshot at version 0, after the stream has captured its snapshot.
+   */
+  private DeltaV2MicroBatchStream streamWithFailingSnapshotLoad(
+      File tempDir, String tableNamePrefix, FileNotFoundException missing) {
+    String tablePath = tempDir.getAbsolutePath();
+    createEmptyTestTable(tablePath, tableNamePrefix + System.nanoTime());
+    // Inject a raw file error at the backend boundary, after the stream captures its snapshot.
+    DeltaV2TableManager manager =
+        spy(
+            DeltaV2TableManagerCache$.MODULE$.forTable(
+                spark, tablePath, Collections.emptyMap(), Option.empty()));
+    Snapshot snapshot = manager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false);
+    DeltaV2MicroBatchStream stream = createTestStream(manager, snapshot);
+    doAnswer(
+            invocation -> {
+              throw missing;
+            })
+        .when(manager)
+        .loadSnapshotAt(eq(0L), any());
+    return stream;
   }
 
   private static void checkError(
@@ -4486,6 +4635,71 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
   private DeltaV2MicroBatchStream createStreamOnLatestSnapshot(DeltaV2TableManager tableManager) {
     return createTestStream(
         tableManager, tableManager.loadLatestSnapshot(DeltaV2QueryContext$.MODULE$.empty(), false));
+  }
+
+  @Test
+  public void initialSnapshotReplacesStaleTrackedSchema(@TempDir File tempDir) throws Exception {
+    String unsafeRead =
+        DeltaSQLConf.DELTA_STREAMING_UNSAFE_READ_ON_INCOMPATIBLE_COLUMN_MAPPING_SCHEMA_CHANGES()
+            .key();
+    withSQLConf(unsafeRead, "false", () -> checkInitialSnapshotReplacement(tempDir));
+  }
+
+  private void checkInitialSnapshotReplacement(File tempDir) throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String table = "initial_snapshot_" + System.nanoTime();
+    try {
+      createSchemaEvolutionTestTable(path, table);
+      Configuration conf = new Configuration();
+      PathBasedSnapshotManager manager =
+          new PathBasedSnapshotManager(path, createKernelContext(conf));
+      Snapshot initial = manager.loadLatestSnapshot();
+      String checkpoint = new File(tempDir, "checkpoint").getAbsolutePath();
+      DeltaSourceMetadataTrackingLog log =
+          createTrackingLog(
+              manager,
+              new File(tempDir, "schema_tracking").getAbsolutePath(),
+              checkpoint,
+              Collections.emptyMap());
+      // The first attempt persisted a schema but never returned a starting offset.
+      log.writeNewMetadata(
+          PersistedMetadata.apply(
+              initial.metadata().id(),
+              initial.version(),
+              initial.metadata(),
+              initial.protocol(),
+              checkpoint),
+          /* replaceCurrent= */ false);
+
+      spark.sql("ALTER TABLE " + table + " RENAME COLUMN id TO userId");
+      Snapshot renamed = manager.loadLatestSnapshot();
+      DeltaV2MicroBatchStream stream =
+          createSchemaTrackingTestStream(
+              manager,
+              conf,
+              emptyDeltaOptions(),
+              path,
+              initial.schema(),
+              Option.apply(log),
+              checkpoint);
+      try {
+        Offset start = stream.initialOffset();
+        assertTrue(((DeltaSourceOffset) start).isInitialSnapshot());
+        DeltaRuntimeException error =
+            assertThrows(
+                DeltaRuntimeException.class,
+                () -> stream.latestOffset(start, ReadLimit.allAvailable()));
+        assertMetadataEvolutionException(error, "when restarting on a changed initial snapshot");
+        PersistedMetadata current = log.getCurrentTrackedMetadata().get();
+        assertEquals(renamed.version(), current.deltaCommitVersion());
+        assertEquals(renamed.metadata().schema(), current.dataSchema());
+        assertTrue(log.getPreviousTrackedMetadata().isEmpty());
+      } finally {
+        stream.stop();
+      }
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + table);
+    }
   }
 
   /**
@@ -6107,11 +6321,7 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
     }
   }
 
-  private static DeltaSourceSnapshot getInitialSnapshot(DeltaV2MicroBatchStream stream)
-      throws Exception {
-    java.lang.reflect.Field field =
-        DeltaV2MicroBatchStream.class.getDeclaredField("initialSnapshot");
-    field.setAccessible(true);
-    return (DeltaSourceSnapshot) field.get(stream);
+  private static DeltaSourceSnapshot getInitialSnapshot(DeltaV2MicroBatchStream stream) {
+    return (DeltaSourceSnapshot) stream.initialSnapshot();
   }
 }

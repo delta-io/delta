@@ -17,7 +17,7 @@
 package org.apache.spark.sql.delta.v2
 
 import java.net.URI
-import java.util.{HashMap => JHashMap}
+import java.util.{HashMap => JHashMap, Locale}
 
 import scala.jdk.CollectionConverters._
 
@@ -39,6 +39,7 @@ import org.apache.spark.sql.delta.sources.{DeltaSourceMetadataTrackingLog, Delta
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.execution.datasources.DataSource
 import org.apache.spark.sql.connector.catalog.Identifier
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StringType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
@@ -181,6 +182,8 @@ class ApplyV2ReadOptionsSuite extends DeltaSQLCommandTest {
           CDCReader.CDC_COMMIT_TIMESTAMP)
         assert(outputNames == expected,
           s"Expected original column order + CDC, got: $outputNames")
+        val dataColumns = result.output.take(plan.output.size)
+        assert(dataColumns.map(_.exprId) == plan.output.map(_.exprId))
       }
     }
   }
@@ -342,10 +345,78 @@ class ApplyV2ReadOptionsSuite extends DeltaSQLCommandTest {
         assertSchemaMatchesSeededLogEntry(rebuiltTable)
         // And the rule's output is re-derived from that rebuilt schema.
         assert(result.output.map(_.name) == seededFieldNames)
+        val originalId = plan.output.head
+        assert(result.output.head.exprId == originalId.exprId)
+        val replacement = toAttributes(rebuiltTable.schema)
+        val appended = ApplyV2ReadOptions.preserveOutputIds(
+          plan.output, replacement, spark.sessionState.conf.resolver).last
+        assert(appended.exprId == replacement.last.exprId)
+
+        val upperCasePlan = plan.copy(output = Seq(originalId.withName("ID")))
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+          val matched = applyReadOptions(upperCasePlan).output.head
+          assert(matched.name == "id" && matched.exprId == originalId.exprId)
+        }
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+          assert(applyReadOptions(upperCasePlan).output.head.exprId != originalId.exprId)
+        }
+
+        // The tracked schema still wins when a previously bound column has changed.
+        for (oldId <- Seq(originalId.withName("old_id"), originalId.withDataType(StringType),
+            originalId.withNullability(false))) {
+          val rewritten = applyReadOptions(plan.copy(output = Seq(oldId)))
+          assert(rewritten.schema == result.schema)
+          assert(!rewritten.outputSet.contains(oldId))
+        }
+
+        val trackedExtra = replacement.last
+        val twoColumnPlan = plan.copy(output = Seq(originalId, trackedExtra))
+        val shortened = ApplyV2ReadOptions.preserveOutputIds(
+          twoColumnPlan.output, replacement.take(1), spark.sessionState.conf.resolver)
+        assert(shortened.map(_.exprId) == Seq(originalId.exprId))
+
+        for (oldExtra <- Seq(trackedExtra.withName("old_extra"),
+            trackedExtra.withDataType(originalId.dataType), trackedExtra.withNullability(false))) {
+          val rewritten = applyReadOptions(plan.copy(output = Seq(originalId, oldExtra)))
+          assert(rewritten.schema == result.schema)
+          assert(rewritten.output.head.exprId == originalId.exprId)
+          assert(!rewritten.outputSet.contains(oldExtra))
+        }
 
         // Idempotent: re-applying the rule does not rebuild a second time.
         val reappliedResult = applyReadOptions(result).asInstanceOf[StreamingRelationV2]
         assert(reappliedResult.table eq rebuiltTable, "re-applying rule should not rebuild")
+      }
+    }
+  }
+
+  test("preserveOutputIds matches columns by name and keeps the replacement order") {
+    val original = toAttributes(new StructType()
+      .add("id", "long").add("extra", "string").add("s", "string"))
+    val replacement = toAttributes(new StructType()
+      .add("s", "string").add("id", "long").add("new_column", "string"))
+    val matched = ApplyV2ReadOptions.preserveOutputIds(
+      original, replacement, spark.sessionState.conf.resolver)
+    assert(matched.map(_.name) == replacement.map(_.name))
+    assert(matched.take(2).map(_.exprId) == Seq(original(2).exprId, original.head.exprId))
+    assert(matched.last.exprId == replacement.last.exprId)
+    assert(matched.map(_.dataType) == replacement.map(_.dataType))
+  }
+
+  test("schema-tracking rebuild gives a column a new ID when a nested field becomes nullable") {
+    withTempDir { tableDir =>
+      withTempDir { schemaLogDir =>
+        val path = tableDir.getCanonicalPath
+        sql("SELECT named_struct('value', CAST(NULL AS STRING)) AS payload")
+          .write.format("delta").save(path)
+        val table = new DeltaV2Table(Identifier.of(Array("default"), "tbl"), path)
+        val plan = buildStreamingRelationV2(
+          table, Map(DeltaOptions.SCHEMA_TRACKING_LOCATION -> schemaLogDir.getCanonicalPath))
+        val oldPayload = plan.output.head.withDataType(
+          new StructType().add("value", StringType, nullable = false))
+        val result = applyReadOptions(plan.copy(output = Seq(oldPayload)))
+        assert(result.output.head.dataType == new StructType().add("value", StringType))
+        assert(result.output.head.exprId != oldPayload.exprId)
       }
     }
   }
@@ -430,6 +501,33 @@ class ApplyV2ReadOptionsSuite extends DeltaSQLCommandTest {
         val result = applyReadOptions(plan)
         assert(result eq plan, "no rebuild expected when table already carries the option")
       }
+    }
+  }
+
+  test("shouldPropagateSchemaTrackingToTable: true iff only the read options set the location") {
+    val canonical = DeltaOptions.SCHEMA_TRACKING_LOCATION
+    val alias = DeltaOptions.SCHEMA_TRACKING_LOCATION_ALIAS
+    Seq(
+      // (read option key, table option key, expected)
+      // Neither side carries the option -> no propagation needed.
+      (None, None, false),
+      // Read side has the option, table side does not -> propagate. Both option keys are
+      // recognized on the read side.
+      (Some(canonical), None, true),
+      (Some(alias), None, true),
+      // Table side carries the option (canonical or alias) -> already propagated.
+      (Some(canonical), Some(canonical), false),
+      (Some(canonical), Some(alias), false),
+      // Option lookups on both sides are case-insensitive.
+      (Some(canonical.toUpperCase(Locale.ROOT)), None, true),
+      (Some(canonical), Some(canonical.toUpperCase(Locale.ROOT)), false)
+    ).foreach { case (readKey, tableKey, expected) =>
+      val readOptions = new CaseInsensitiveStringMap(readKey.map(_ -> "/some/path").toMap.asJava)
+      val tableOptions = tableKey.map(_ -> "/some/path").toMap.asJava
+      assert(
+        ApplyV2ReadOptions.shouldPropagateSchemaTrackingToTable(readOptions, tableOptions) ===
+          expected,
+        s"read key: $readKey, table key: $tableKey")
     }
   }
 

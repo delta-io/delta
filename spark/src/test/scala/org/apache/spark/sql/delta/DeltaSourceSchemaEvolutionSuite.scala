@@ -49,6 +49,7 @@ trait StreamingSchemaEvolutionSuiteBase
 
   override protected def runOnlyTests: Seq[String] = Seq(
     "schema log initialization with additive schema changes",
+    "restart after a committed batch initializes the schema log",
     "detect incompatible schema change while streaming",
     "trigger.Once with deferred commit should work",
     "trigger.AvailableNow should work",
@@ -688,6 +689,29 @@ trait StreamingSchemaEvolutionSuiteBase
       ProcessAllAvailable(),
       CheckAnswer((10 until 15).map(_.toString).map(i => (i, i, i, i)): _*)
     )
+  }
+
+  testSchemaEvolution("restart after a committed batch initializes the schema log") {
+    implicit log =>
+      // The first run has no schema location and commits a batch with the whole table.
+      testStream(readStream())(
+        StartStream(checkpointLocation = getDefaultCheckpoint.toString),
+        ProcessAllAvailable(),
+        CheckAnswer((-1 until 5).map(_.toString).map(i => (i, i)): _*)
+      )
+      val lastReadVersion = log.update().version
+      assert(getDefaultSchemaLog().getCurrentTrackedMetadata.isEmpty)
+
+      // The restart adds a schema location and has no new data, so no batch runs: only the
+      // restart setup after the committed batch can initialize the log.
+      testStream(readStream(schemaLocation = Some(getDefaultSchemaLocation.toString)))(
+        StartStream(checkpointLocation = getDefaultCheckpoint.toString),
+        ProcessAllAvailable(),
+        CheckAnswer(Nil: _*)
+      )
+      val tracked = getDefaultSchemaLog().getCurrentTrackedMetadata
+      assert(tracked.map(_.deltaCommitVersion).contains(lastReadVersion))
+      assert(tracked.get.dataSchema == log.update().schema)
   }
 
   testSchemaEvolution("detect incompatible schema change while streaming") { implicit log =>
