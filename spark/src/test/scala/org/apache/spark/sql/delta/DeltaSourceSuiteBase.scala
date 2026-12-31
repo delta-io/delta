@@ -49,6 +49,18 @@ trait DeltaSourceConnectorTrait {
       reader.format("delta").load(path)
     }
   }
+
+  /**
+   * Batch-reads the Delta table at `path` through the same connector as
+   * [[loadStreamWithOptions]], so that setup and verification reads do not use V1 in V2 suites.
+   */
+  protected def loadBatch(path: String): DataFrame = {
+    if (useDsv2) {
+      spark.read.table(s"delta.`$path`")
+    } else {
+      spark.read.format("delta").load(path)
+    }
+  }
 }
 
 trait DeltaSourceSuiteBase
