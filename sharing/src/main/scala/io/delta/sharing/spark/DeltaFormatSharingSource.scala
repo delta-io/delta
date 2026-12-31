@@ -567,13 +567,14 @@ case class DeltaFormatSharingSource(
         startDeltaSourceOffsetOpt.get.reservoirVersion).latestOffset(startOffset, limit)
     }
 
-    // The engine always calls getBatch for priming on restart, so
-    // latestProcessedEndOffsetOption is normally valid here and points to the last processed end
-    // offset in legacy format.
-    // As a safeguard in case the engine changes behavior, fall back to
-    // the starting offset from the legacy offset. This matters when DVs are enabled on a shared
-    // table with an existing LegacySource streaming query: the query fails, and on restart we
-    // must use the legacy offset to fetch files.
+    // On restart the engine normally calls getBatch for priming, so
+    // latestProcessedEndOffsetOption is usually valid here and points to the last processed end
+    // offset (except when a planned-but-uncommitted batch had no offset change for this source,
+    // in which case runBatch skips priming getBatch for this source).
+    // As a safeguard when latestProcessedEndOffsetOption is empty, fall back to the starting
+    // offset from the legacy offset. This matters when DVs are enabled on a shared table with an
+    // existing LegacySource streaming query: the query fails, and on restart we must use the
+    // legacy offset to fetch files.
     val deltaSourceOffset = startDeltaSourceOffsetOpt match {
       case Some(offset) if latestProcessedEndOffsetOption.isEmpty && wasConvertedFromLegacy =>
         offset
@@ -594,7 +595,22 @@ case class DeltaFormatSharingSource(
     // because the batch 0 is still in the initial snapshot, latestProcessedEndOffsetOption
     // is empty, and latestOffset here advances to v2 with index=-1. The server has no v2, so
     // latestOffset must return null instead of fetching files for v2 from the server.
-    if (wasConvertedFromLegacy && deltaSourceOffset.reservoirVersion > latestTableVersion) {
+    //
+    // The same applies to a fresh source restarted from a checkpoint whose last committed offset
+    // is the exact next-version boundary right after the server's latest version: when the initial
+    // snapshot ends at version v, the committed offset is (v + 1, BASE_INDEX, isInitialSnapshot =
+    // false) while the server is still at v. The fresh source has no local delta log yet
+    // (latestTableVersionInLocalDeltaLogOpt is empty), and fetching [v + 1, v] from the server is
+    // an invalid range. Return null only for this exact boundary so that a checkpoint further ahead
+    // (e.g., after a recreated table or stale server read) and a numeric startingVersion past the
+    // latest version (no start offset) still reach the server and fail loudly.
+    val restartedAtNextVersionBoundary = startDeltaSourceOffsetOpt.isDefined &&
+      latestTableVersionInLocalDeltaLogOpt.isEmpty &&
+      deltaSourceOffset.reservoirVersion == latestTableVersion + 1 &&
+      deltaSourceOffset.index == DeltaSourceOffset.BASE_INDEX &&
+      !deltaSourceOffset.isInitialSnapshot
+    if ((wasConvertedFromLegacy && deltaSourceOffset.reservoirVersion > latestTableVersion) ||
+        restartedAtNextVersionBoundary) {
       return null
     }
     val (endingVersion, fileIdHash) = determineVersionAndHashFromLatestOffset(
@@ -1053,6 +1069,16 @@ case class DeltaFormatSharingSource(
       return getOrCreateLegacySource(snapshotVersion).getBatch(startOffsetOption, end)
     }
 
+    // An empty batch (start == end), e.g. when another source of a multi-source query advanced
+    // while this table had no new commits. There is nothing to fetch from the server, and the
+    // range [end.reservoirVersion, end.reservoirVersion - 1] is invalid when the end offset is
+    // the version boundary right after the latest server version. Like DeltaSource.getBatch,
+    // return the empty batch without calling the server.
+    if (startDeltaOffsetOption.contains(endOffset)) {
+      maybeUpdateLatestProcessedEndOffset(endOffset)
+      return deltaSource.getBatch(startDeltaOffsetOption, endOffset)
+    }
+
     val startingOffset = getStartingOffset(startDeltaOffsetOption, Some(endOffset))
 
     val latestTableVersion = getOrUpdateLatestTableVersion
@@ -1062,8 +1088,14 @@ case class DeltaFormatSharingSource(
     maybeGetLatestFileChangesFromServer(
       startingOffset, latestTableVersion, endingVersion, fileIdHash)
 
-    // Reset latestProcessedEndOffsetOption only when endOffset is larger.
-    // Because with microbatch pipelining, we may get getBatch requests out of order.
+    maybeUpdateLatestProcessedEndOffset(endOffset)
+
+    deltaSource.getBatch(startDeltaOffsetOption, endOffset)
+  }
+
+  // Reset latestProcessedEndOffsetOption only when endOffset is larger.
+  // Because with microbatch pipelining, we may get getBatch requests out of order.
+  private def maybeUpdateLatestProcessedEndOffset(endOffset: DeltaSourceOffset): Unit = {
     if (latestProcessedEndOffsetOption.isEmpty ||
       endOffset.reservoirVersion > latestProcessedEndOffsetOption.get.reservoirVersion ||
       (endOffset.reservoirVersion == latestProcessedEndOffsetOption.get.reservoirVersion &&
@@ -1071,8 +1103,6 @@ case class DeltaFormatSharingSource(
       latestProcessedEndOffsetOption = Some(endOffset)
       logInfo(s"Setting latestProcessedEndOffsetOption to $endOffset," + getTableInfoForLogging)
     }
-
-    deltaSource.getBatch(startDeltaOffsetOption, endOffset)
   }
 
   override def getOffset: Option[Offset] = {
