@@ -24,7 +24,7 @@ import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterByTransform
 import org.apache.spark.sql.delta.CloneTableSQLTestUtils
 import org.apache.spark.sql.delta.DeltaTestUtils.BOOLEAN_DOMAIN
 import org.apache.spark.sql.delta.{UnresolvedPathBasedDeltaTable, UnresolvedPathBasedTable}
-import org.apache.spark.sql.delta.commands.{DeltaOptimizeContext, DescribeDeltaDetailCommand, DescribeDeltaHistory, OptimizeTableCommand, DeltaReorgTable}
+import org.apache.spark.sql.delta.commands.{ConvertToDeltaCommand, DeltaOptimizeContext, DescribeDeltaDetailCommand, DescribeDeltaHistory, OptimizeTableCommand, DeltaReorgTable}
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.{TableIdentifier, TimeTravel}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedRelation, UnresolvedTable}
@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.logical.{AlterTableDropFeature, CloneTableStatement, CreateTable, CreateTableAsSelect, LogicalPlan, ReplaceTable, ReplaceTableAsSelect, RestoreTableStatement}
 import org.apache.spark.sql.execution.SparkSqlParser
+import org.apache.spark.sql.types.{StringType, StructType, TimestampType}
 
 class DeltaSqlParserSuite extends SparkFunSuite with SQLHelper {
 
@@ -200,6 +201,21 @@ class DeltaSqlParserSuite extends SparkFunSuite with SQLHelper {
     assert(parser.parsePlan("OPTIMIZE tbl ZORDER BY (optimize, zorder, full)") ===
       OptimizeTableCommand(None, Some(tblId("tbl")), Nil)(
         Seq(unresolvedAttr("optimize"), unresolvedAttr("zorder"), unresolvedAttr("full"))))
+  }
+
+  test("CONVERT TO DELTA accepts TIMESTAMP as a partition column name and type") {
+    val parser = new DeltaSqlParser(null)
+    def convert(partitionSchema: StructType): ConvertToDeltaCommand =
+      ConvertToDeltaCommand(
+        TableIdentifier("/tmp", Some("parquet")), Some(partitionSchema), true, None)
+
+    assert(parser.parsePlan("CONVERT TO DELTA parquet.`/tmp` PARTITIONED BY (timestamp STRING)") ===
+      convert(new StructType().add("timestamp", StringType)))
+    assert(parser.parsePlan("CONVERT TO DELTA parquet.`/tmp` PARTITIONED BY (ts TIMESTAMP)") ===
+      convert(new StructType().add("ts", TimestampType)))
+    assert(
+      parser.parsePlan("CONVERT TO DELTA parquet.`/tmp` PARTITIONED BY (timestamp TIMESTAMP)") ===
+        convert(new StructType().add("timestamp", TimestampType)))
   }
 
   test("DESCRIBE DETAIL command is parsed as expected") {
