@@ -439,6 +439,9 @@ abstract class DeltaParquetFileFormatBase(
 /**
  * DeltaParquetFileFormat case class that uses Delta Spark's Protocol and Metadata.
  * Used by Delta spark v1 connector
+ *
+ * @param isGenerateRowIDsApplied Whether [[GenerateRowIDs]] has already wrapped this scan to
+ *                                generate default row IDs and row commit versions.
  */
 case class DeltaParquetFileFormat(
     protocol: Protocol,
@@ -447,7 +450,8 @@ case class DeltaParquetFileFormat(
     override val nullableRowTrackingGeneratedFields: Boolean = false,
     override val optimizationsEnabled: Boolean = true,
     override val tablePath: Option[String] = None,
-    override val isCDCRead: Boolean = false)
+    override val isCDCRead: Boolean = false,
+    isGenerateRowIDsApplied: Boolean = false)
   extends DeltaParquetFileFormatBase(
     protocolMetadataAdapter = ProtocolMetadataAdapterV1(protocol, metadata),
     nullableRowTrackingConstantFields = nullableRowTrackingConstantFields,
@@ -469,7 +473,9 @@ case class DeltaParquetFileFormat(
         ff.columnMappingMode == columnMappingMode &&
           ff.referenceSchema == referenceSchema &&
           ff.nullableRowTrackingConstantFields == nullableRowTrackingConstantFields &&
-          ff.optimizationsEnabled == optimizationsEnabled
+          ff.nullableRowTrackingGeneratedFields == nullableRowTrackingGeneratedFields &&
+          ff.optimizationsEnabled == optimizationsEnabled &&
+          ff.isGenerateRowIDsApplied == isGenerateRowIDsApplied
       case _ => false
     }
   }

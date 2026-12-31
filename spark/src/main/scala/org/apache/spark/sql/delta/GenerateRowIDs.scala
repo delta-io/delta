@@ -16,12 +16,12 @@
 
 package org.apache.spark.sql.delta
 
-import scala.collection.mutable
-
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.planning.ScanOperation
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
+import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.datasources.{FileFormat, HadoopFsRelation, LogicalRelation, LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.types.StructType
@@ -37,61 +37,115 @@ object GenerateRowIDs extends Rule[LogicalPlan] {
    * Matcher for a scan on a Delta table that has Row tracking enabled.
    */
   private object DeltaScanWithRowTrackingEnabled {
-    def unapply(plan: LogicalPlan): Option[LogicalRelation] = plan match {
+    def unapply(plan: LogicalPlan): Option[(LogicalRelation, DeltaParquetFileFormat)] = plan match {
       case scan @ LogicalRelationWithTable(relation: HadoopFsRelation, _) =>
         relation.fileFormat match {
           case format: DeltaParquetFileFormat
-            if RowTracking.isEnabled(format.protocol, format.metadata) => Some(scan)
+            if RowTracking.isEnabled(format.protocol, format.metadata) => Some((scan, format))
           case _ => None
         }
       case _ => None
     }
   }
 
-  override def apply(plan: LogicalPlan): LogicalPlan = plan.transformUpWithNewOutput {
+  /**
+   * Checks whether the scan outputs `_metadata.row_id` or `_metadata.row_commit_version`.
+   * Allows skipping scans that do not reference row tracking metadata fields.
+   */
+  private def usesRowTrackingFields(scan: LogicalRelation): Boolean = {
+    scan.output.exists {
+      case MetadataAttributeWithLogicalName(a, FileFormat.METADATA_NAME) =>
+        a.dataType.asInstanceOf[StructType].fieldNames.exists {
+          case RowId.ROW_ID | RowCommitVersion.METADATA_STRUCT_FIELD_NAME => true
+          case _ => false
+        }
+      case _ => false
+    }
+  }
+
+  /**
+   * Returns true if `scan` is a resolved row-tracking-enabled Delta scan that references row
+   * tracking metadata fields and has not yet been wrapped by [[GenerateRowIDs]].
+   */
+  private[delta] def shouldRewriteScan(scan: LogicalRelation): Boolean = scan match {
+    case DeltaScanWithRowTrackingEnabled(_, fileFormat) =>
+      shouldRewriteScan(scan, fileFormat)
+    case _ => false
+  }
+
+  private def shouldRewriteScan(
+      scan: LogicalRelation,
+      fileFormat: DeltaParquetFileFormat): Boolean = {
+    scan.resolved &&
+      usesRowTrackingFields(scan) &&
+      !fileFormat.isGenerateRowIDsApplied
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = plan.transformUp {
     case DeltaScanWithRowTrackingEnabled(
-            scan @ LogicalRelationWithTable(baseRelation: HadoopFsRelation, _)) =>
+            scan @ LogicalRelationWithTable(baseRelation: HadoopFsRelation, _), fileFormat)
+        if shouldRewriteScan(scan, fileFormat) =>
       // While Row IDs and commit versions are non-nullable, we'll use the Row ID & commit
       // version attributes to read the materialized values from now on, which can be null. We make
-      // the materialized Row ID & commit version attributes nullable in the scan here.
-
-      // Update nullability in the scan `metadataOutput` by updating the delta file format.
-      val newFileFormat = baseRelation.fileFormat match {
-        case format: DeltaParquetFileFormat =>
-          format.copy(nullableRowTrackingGeneratedFields = true)
-      }
+      // the materialized Row ID & commit version attributes nullable in the scan here, and mark
+      // the file format explicitly so this rule is not re-applied to an already-wrapped scan even
+      // when `nullableRowTrackingGeneratedFields` was already set before optimization.
+      val newFileFormat = fileFormat.copy(
+        nullableRowTrackingGeneratedFields = true,
+        isGenerateRowIDsApplied = true)
       val newBaseRelation = baseRelation.copy(fileFormat = newFileFormat)(baseRelation.sparkSession)
 
-      // Update the output metadata column's data type (now with nullable row tracking fields).
-      val newOutput = scan.output.map {
-        case MetadataAttributeWithLogicalName(metadata, FileFormat.METADATA_NAME) =>
-          metadata.withDataType(newFileFormat.createFileMetadataCol().dataType)
-        case other => other
-      }
-      val newScan = scan.copy(relation = newBaseRelation, output = newOutput)
-      newScan.copyTagsFrom(scan)
+      // Update the scan's `_metadata` output with any required fields that may have been pruned
+      // earlier in optimization, and wrap the scan with a Project generating default values.
+      // Give the scan `_metadata` a fresh ExprId and preserve `originalMetadata.exprId` on the
+      // Project alias so the rewritten subtree keeps identical output attributes (required by
+      // Spark's Optimizer / OptimizeSubqueries after PullupCorrelatedPredicates).
+      val (scanOutput, projectList) = scan.output.map {
+        case MetadataAttributeWithLogicalName(originalMetadata, FileFormat.METADATA_NAME) =>
+          val newScanMetadata =
+            metadataWithRequiredRowTrackingColumns(originalMetadata, newFileFormat).newInstance()
+          val projectedMetadata =
+            metadataWithRowTrackingColumnsProjection(originalMetadata, newScanMetadata)
+          (newScanMetadata, projectedMetadata)
+        case other => (other, other)
+      }.unzip
 
-      // Add projection with row tracking column expressions.
-      val updatedAttributes = mutable.Buffer.empty[(Attribute, Attribute)]
-      val projectList = newOutput.map {
-        case MetadataAttributeWithLogicalName(metadata, FileFormat.METADATA_NAME) =>
-          val updatedMetadata = metadataWithRowTrackingColumnsProjection(metadata)
-          updatedAttributes += metadata -> updatedMetadata.toAttribute
-          updatedMetadata
-        case other => other
-      }
-      Project(projectList = projectList, child = newScan) -> updatedAttributes.toSeq
+      val newScan = scan.copy(relation = newBaseRelation, output = scanOutput)
+      newScan.copyTagsFrom(scan)
+      Project(projectList = projectList, child = newScan)
     case o =>
-      val newPlan = o.transformExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
-        // Recurse into subquery plans. Similar to how [[transformUpWithSubqueries]] works except
-        // that it allows us to still use [[transformUpWithNewOutput]] on subquery plans to
-        // correctly update references to the metadata attribute when going up the plan.
+      o.transformExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+        // Recurse into subquery plans. Because rewriting a scan preserves its output ExprId,
+        // parent references and pulled-up subquery join conditions remain valid without remapping.
         // Get around type erasure by explicitly checking the plan type and removing warning.
         case planExpression: PlanExpression[LogicalPlan @unchecked]
           if planExpression.plan.isInstanceOf[LogicalPlan] =>
             planExpression.withNewPlan(apply(planExpression.plan))
       }
-      newPlan -> Nil
+  }
+
+  /**
+   * Builds the scan `_metadata` attribute including any hidden row tracking fields required by
+   * the default-value expressions even if unused-field pruning already removed them:
+   * - `_metadata.row_id` requires `_metadata.base_row_id` and `_metadata.row_index`.
+   * - `_metadata.row_commit_version` requires `_metadata.default_row_commit_version`.
+   */
+  private def metadataWithRequiredRowTrackingColumns(
+      originalMetadata: AttributeReference,
+      fileFormat: DeltaParquetFileFormat): AttributeReference = {
+    def originalMetadataContains(fieldName: String): Boolean =
+      originalMetadata.dataType.asInstanceOf[StructType].exists(_.name == fieldName)
+
+    val newMetadataType = fileFormat.createFileMetadataCol().dataType.asInstanceOf[StructType]
+    val requiredNames = newMetadataType.fieldNames.filter {
+      case RowId.BASE_ROW_ID if originalMetadataContains(RowId.ROW_ID) => true
+      case ParquetFileFormat.ROW_INDEX if originalMetadataContains(RowId.ROW_ID) => true
+      case DefaultRowCommitVersion.METADATA_STRUCT_FIELD_NAME
+          if originalMetadataContains(RowCommitVersion.METADATA_STRUCT_FIELD_NAME) => true
+      case other => originalMetadataContains(other)
+    }
+    val metadataFields = newMetadataType.filter(f => requiredNames.contains(f.name))
+    originalMetadata.withDataType(StructType(metadataFields))
   }
 
   /**
@@ -135,19 +189,48 @@ object GenerateRowIDs extends Rule[LogicalPlan] {
    * the materialized values if present, or the default Row ID / row commit version values if not.
    */
   private def metadataWithRowTrackingColumnsProjection(
-      metadata: AttributeReference): NamedExpression = {
-    val metadataFields = metadata.dataType.asInstanceOf[StructType].map {
+      originalMetadata: AttributeReference,
+      scanMetadata: AttributeReference): NamedExpression = {
+    val metadataFields = originalMetadata.dataType.asInstanceOf[StructType].map {
       case field if field.name == RowId.ROW_ID =>
-        field -> rowIdExpr(metadata)
+        field -> rowIdExpr(scanMetadata)
       case field if field.name == RowCommitVersion.METADATA_STRUCT_FIELD_NAME =>
-        field -> rowCommitVersionExpr(metadata)
+        field -> rowCommitVersionExpr(scanMetadata)
       case field =>
-        field -> getField(metadata, field.name)
+        field -> getField(scanMetadata, field.name)
     }.flatMap { case (oldField, newExpr) =>
       // Propagate the type metadata from the old fields to the new fields.
       val newField = Alias(newExpr, oldField.name)(explicitMetadata = Some(oldField.metadata))
       Seq(Literal(oldField.name), newField)
     }
-    Alias(CreateNamedStruct(metadataFields), metadata.name)()
+    Alias(CreateNamedStruct(metadataFields), originalMetadata.name)(
+      exprId = originalMetadata.exprId,
+      qualifier = originalMetadata.qualifier,
+      explicitMetadata = Some(originalMetadata.metadata))
+  }
+}
+
+/**
+ * Planner strategy fallback for [[GenerateRowIDs]].
+ *
+ * Spark's `spark.sql.optimizer.excludedRules` filters every batch in `Optimizer.defaultBatches`,
+ * including rules registered via `SparkSessionExtensions.injectOptimizerRule`, and
+ * `Optimizer.nonExcludableRules` is not extensible from `SparkSessionExtensions`. Because
+ * [[GenerateRowIDs]] is required for correctness on row-tracked tables (for example, `OPTIMIZE`
+ * materializing default row IDs), this strategy ensures that unwrapped scans referencing row
+ * tracking fields still have [[GenerateRowIDs]] applied before [[PreprocessTableWithDVsStrategy]]
+ * and [[org.apache.spark.sql.execution.datasources.FileSourceStrategy]] plan them. As with
+ * [[PreprocessTableWithDVsStrategy]], planner strategies registered ahead of Delta's (such as
+ * `experimental.extraStrategies` or earlier extensions) run first.
+ *
+ * When [[GenerateRowIDs]] already ran during optimization, `isGenerateRowIDsApplied` is `true`
+ * and this strategy returns `Nil` without modifying the plan.
+ */
+object GenerateRowIDsStrategy extends SparkStrategy {
+  override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+    case ScanOperation(_, _, _, scan @ LogicalRelationWithTable(_: HadoopFsRelation, _))
+        if GenerateRowIDs.shouldRewriteScan(scan) =>
+      planLater(GenerateRowIDs(plan)) :: Nil
+    case _ => Nil
   }
 }
