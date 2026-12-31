@@ -3,14 +3,14 @@
 
 ## Motivation
 
-An object is a list of named attributes, like a struct. The two differ in how engines match them: a struct is matched by the position of its fields, an object by the names of its attributes. For example, writing a value with the fields `b, a` to a column with the fields `a, b` swaps the values without an error if the column is a struct. If it is an object, the engine rejects the write.
+An object is an ordered list of named attributes, like a struct. The two differ in whether the names have to match. Both are matched position by position. For a struct, an engine may ignore the names of the fields. For an object, the names must also be the same at each position. For example, writing a value with the fields `b, a` to a column with the fields `a, b` swaps the values without an error if the column is a struct. If it is an object, the engine rejects the write, although both sides have the same names.
 
 The Delta schema can't express this difference. An engine that has an object type can only store such a column as a struct, and loses the type when it reads the table again.
 
 ## Feature summary
 
 - Table feature name: `objectType-dev`
-- Readers and writers, or writers only: Writers only. An object is stored as a struct with the same fields. The new information is one key in the metadata of a field, and it does not affect how data files, statistics, partition values or deletion vectors are read. A reader that ignores the key returns the same rows with the same values, and only shows the column as a struct. Filters on attributes and data skipping give the same results too. What can differ is a query that converts or compares the whole column: with a struct, an engine may match the fields by position. This is how the engine treats any struct, and the reason to use an object. See also [Open questions](#open-questions). Writers need the feature because a writer that doesn't know it could match attributes by position, or change the type of a column and leave a marker that doesn't fit.
+- Readers and writers, or writers only: Writers only. An object is stored as a struct with the same fields. The new information is one key in the metadata of a field, and it does not affect how data files, statistics, partition values or deletion vectors are read. A reader that ignores the key returns the same rows with the same values, and only shows the column as a struct. Filters on attributes and data skipping give the same results too. What can differ is a query that converts or compares the whole column: with a struct, an engine may ignore the names of the fields. This is how the engine treats any struct, and the reason to use an object. See also [Open questions](#open-questions). Writers need the feature because a writer that doesn't know it could ignore the names of the attributes, or change the type of a column and leave a marker that doesn't fit.
 - Minimum protocol versions: writer version 7. There is no requirement for the reader version.
 - Required features: None.
 - Features it can't be used with: None.
@@ -21,7 +21,7 @@ The Delta schema can't express this difference. An engine that has an object typ
 
 | Case | Outcome |
 |-|-|
-| Old reader, table with this feature | Scans, filters on attributes, data skipping, time travel and change data feed return the same values. Objects are shown as structs, so a query that converts or compares a whole object can match its attributes by position. |
+| Old reader, table with this feature | Scans, filters on attributes, data skipping, time travel and change data feed return the same values. Objects are shown as structs, so a query that converts or compares a whole object can ignore the names of its attributes. |
 | Old writer, table with this feature | Fails cleanly: `objectType-dev` is in `writerFeatures`. |
 | New reader, table without this feature | Works correctly. Markers are ignored if the feature isn't supported, so every struct is a struct. |
 | New writer, table without this feature | Works correctly. The writer adds the feature before it writes an object to the schema. |
@@ -59,17 +59,17 @@ There are no new conflicts. The marker only changes together with the schema, in
 ## Alternatives considered
 
 - **A new type name in the schema, `"type": "object"`.** Readers that don't know it could not read the table at all, not even the other columns. This would need a feature for readers and writers, although the data files are the same as for a struct.
-- **An annotation without a table feature.** An old writer could then insert attributes by position. It could also change a field to another type and keep the marker, which would then be invalid.
+- **An annotation without a table feature.** An old writer could then insert a value whose attributes have other names, or the same names in another order. It could also change a field to another type and keep the marker, which would then be invalid.
 - **One marker on the top-level column, with the names of all fields on the path.** Renaming or dropping a nested field would have to update the marker. With a marker on the nearest field, each field carries its own information.
 - **A map such as `__COLLATIONS`.** There is no value to store for a path, so an array is enough.
 
 ## Open questions
 
-- Is a feature for writers only enough? A reader that doesn't know the feature returns the same values, but a query that converts an object to a struct with another order of fields gives a different result than in an engine with an object type: the engine matches a struct by position. A feature for readers and writers would prevent this, but such readers could then not read the table at all.
-- Should a client that supports the feature fail if a marker is invalid, or read the column as a struct? This text requires it to fail. Reading it as a struct would allow writes by position.
+- Is a feature for writers only enough? A reader that doesn't know the feature returns the same values, but a query that converts or compares an object whose attribute names don't match can succeed there, while an engine with an object type rejects it. A feature for readers and writers would prevent this, but such readers could then not read the table at all.
+- Should a client that supports the feature fail if a marker is invalid, or read the column as a struct? This text requires it to fail. Reading it as a struct would allow writes that ignore the names.
 - The key `__OBJECTS` follows `__COLLATIONS`. Should it have the `delta.` prefix instead? Apache Spark already uses the key without a prefix in its own catalog and files.
 - Delta clients that don't have this feature already keep field metadata that they don't know. An engine with an object type can therefore have written `__OBJECTS` to a table that doesn't support the feature. This text requires readers to ignore it there. Alternatively, readers could be allowed to use it, and the next writer that changes the schema would add the feature.
-- Two objects that differ in the order of their attributes are different types in Apache Spark. Does the protocol need to say anything about the order beyond "attributes are matched by name"?
+- This text requires a writer to fail if a value has the right attributes in another order, unless the query converts it explicitly. Should a writer be allowed to reorder them by name instead? The stored values would be correct too, but engines would then accept different writes.
 
 --------
 
@@ -79,7 +79,7 @@ There are no new conflicts. The marker only changes together with the schema, in
 
 An object is an ordered list of named attributes. It is stored as a [struct](#struct-type) with the attributes as its fields. A marker in the [column metadata](#column-metadata) shows which structs in the table schema are objects.
 
-The difference to a struct is how values are matched. When a struct value is written to a struct column, an engine may match the fields by position. The attributes of an object are matched by name.
+The names and the order of the attributes are part of the type: an object with the attributes `a, b` and an object with the attributes `b, a` have different types. When a struct value is written to a struct column, an engine may ignore the names of the fields and match them only by position. When an object value is written to an object column, the attributes at each position must also have the same name.
 
 ## Enablement
 
@@ -124,7 +124,7 @@ When the feature is not supported, readers MUST ignore `__OBJECTS`.
 ## Writer Requirements for Object Type
 
 When the feature is supported, writers:
-- MUST match the attributes of an object by name when they write a value to it. They MUST NOT write the value of an attribute to an attribute with another name because it has the same position. An explicit conversion in the user's query is not affected by this rule.
+- MUST write a value to an object only if both have the same number of attributes, and the attributes at each position have the same name. Names are compared like column names. Otherwise writers MUST fail, also if the names are the same but their order is different. This rule applies to the value after any explicit conversion in the user's query.
 - MUST store an object in data files and change data files as a struct with the same fields.
 - MUST keep `__OBJECTS` in the metadata of a field when they change the table schema, including when they rename or move the field, or when they clone or restore the table.
 - MUST update `__OBJECTS` when they change the type of a field such that a path doesn't lead to the same object any more. They MUST remove the key if no path is left.
