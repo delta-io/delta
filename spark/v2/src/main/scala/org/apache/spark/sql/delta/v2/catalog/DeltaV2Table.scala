@@ -145,7 +145,6 @@ class DeltaV2Table private (
     with SupportsMetadataColumns
     with SupportsRowLevelOperations
     with DeltaV2TableMarker
-    with DeltaV2TableVersion
     with DeltaV2TableTransactionSupport {
 
   import DeltaV2Table._
@@ -437,8 +436,6 @@ class DeltaV2Table private (
 
   /**
    * Returns the version of the snapshot loaded when this table was constructed, as a String.
-   *
-   * <p>Add {@code @Override} annotation eventually: TODO(#7128)
    */
   override def version(): String = JLong.toString(initialSnapshotValue.version)
 
@@ -791,13 +788,4 @@ private[catalog] object DeltaV2Table {
     def getRawSchema(): StructType = withInit(rawSchema)
     def getPartitionTransforms(): Array[Transform] = withInit(partitionTransforms)
   }
-}
-
-/**
- * Table.version() was added in Spark 4.1.
- * A direct override would not compile before Spark 4.1. This trait supplies the contract
- * independently so the same implementation also overrides the default method in Spark 4.1+.
- */
-private[catalog] trait DeltaV2TableVersion {
-  def version(): String
 }
