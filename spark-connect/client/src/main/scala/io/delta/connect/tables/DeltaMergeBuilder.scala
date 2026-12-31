@@ -307,12 +307,16 @@ class DeltaMergeBuilder private(
     val extension = com.google.protobuf.Any.pack(relation)
     val sparkRelation = spark_proto.Relation.newBuilder().setExtension(extension).build()
     val resultDf = sparkSession.newDataFrame(_.mergeFrom(sparkRelation))
-    val resultSchema = resultDf.schema
     // Ensure this is actually executed instead of just passing the DataFrame directly back to
     // the caller, in case they just drop it. The return type used to be Unit so dropping is
     // likely common.
-    val result = resultDf.collect()
-    sparkSession.createDataFrame(Arrays.asList(result: _*), resultSchema)
+    // Take the schema from the result: `resultDf.schema` would send the merge to the server again.
+    val result = resultDf.collectResult()
+    try {
+      sparkSession.createDataFrame(Arrays.asList(result.toArray: _*), result.schema)
+    } finally {
+      result.close()
+    }
   }
 
   /**

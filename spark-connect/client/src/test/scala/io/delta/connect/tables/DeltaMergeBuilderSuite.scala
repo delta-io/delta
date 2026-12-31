@@ -63,6 +63,28 @@ class DeltaMergeBuilderSuite extends DeltaQueryTest with RemoteSparkSession {
     }
   }
 
+  test("merge runs once when the server does not cache plans") {
+    withTempPath { dir =>
+      val path = dir.getAbsolutePath
+      writeTargetTable(path)
+      val deltaTable = DeltaTable.forPath(spark, path)
+
+      withSQLConf("spark.connect.session.planCache.enabled" -> "false") {
+        val mergeOutput = deltaTable
+          .merge(testSource, "key = k")
+          .whenMatched().updateExpr(Map("value" -> "value + v"))
+          .execute()
+
+        assert(mergeOutput.columns === Array(
+          "num_affected_rows", "num_updated_rows", "num_deleted_rows", "num_inserted_rows"))
+        checkAnswer(mergeOutput, Seq(Row(2, 2, 0, 0)))
+        checkAnswer(
+          deltaTable.toDF,
+          Seq(Row("a", 0), Row("b", 2), Row("c", 3), Row("d", 4)))
+      }
+    }
+  }
+
   test("column expressions in merge conditions and assignments") {
     withTempPath { dir =>
       val path = dir.getAbsolutePath
