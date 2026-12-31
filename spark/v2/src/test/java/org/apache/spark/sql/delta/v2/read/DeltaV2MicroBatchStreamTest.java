@@ -3973,8 +3973,8 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
    * Restart after a committed batch, with schema tracking off. The batch ended just before a
    * metadata-only column rename, and nothing was committed after the rename. The next-offset
    * computation checks only the offset's version, which already has the new name. Only the restart
-   * check in {@code initMetadataTrackingAndCheckSchemaOnRestart} sees the old name that the batch
-   * read, and it must raise the error that V1 raises in its recovery getBatch.
+   * check in {@code restoreSchemaTrackingAtCommittedVersion} sees the old name that the batch read,
+   * and it must raise the error that V1 raises in its recovery getBatch.
    */
   @Test
   public void testSchemaEvolution_restartCheckSeesSchemaOfCommittedBatch(@TempDir File tempDir)
@@ -4074,6 +4074,58 @@ public class DeltaV2MicroBatchStreamTest extends DeltaV2TestBase {
       List<String> incompatibleColumns = Arrays.asList(e.incompatibleSchema().fieldNames());
       assertTrue(
           incompatibleColumns.contains("userId"), "Incompatible columns: " + incompatibleColumns);
+    } finally {
+      stream.stop();
+    }
+  }
+
+  /**
+   * A start offset at the beginning of an initial snapshot restores the schema tracking state at
+   * that snapshot's version, not at the version before it.
+   */
+  @Test
+  public void testLatestOffset_restoresSchemaTrackingAtInitialSnapshotVersion(@TempDir File tempDir)
+      throws Exception {
+    String testTablePath = tempDir.getAbsolutePath();
+    String testTableName = "test_restore_initial_snapshot_" + System.nanoTime();
+    createSchemaEvolutionTestTable(testTablePath, testTableName);
+    DeltaLog deltaLog = DeltaLog.forTable(spark, new Path(testTablePath));
+    long plannedVersion = deltaLog.unsafeVolatileSnapshot().version();
+    DeltaSourceOffset plannedStart =
+        new DeltaSourceOffset(
+            deltaLog.tableId(),
+            plannedVersion,
+            DeltaSourceOffset.BASE_INDEX(),
+            /* isInitialSnapshot= */ true);
+    // A new commit lands before the restart.
+    spark.sql(
+        String.format(
+            "INSERT INTO %s VALUES (3, 'Carol', 1.5, named_struct('col1', 41, 'col2', 'SF'))",
+            testTableName));
+
+    Configuration hadoopConf = new Configuration();
+    PathBasedSnapshotManager snapshotManager =
+        new PathBasedSnapshotManager(testTablePath, createKernelContext(hadoopConf));
+    String checkpointLocation = new File(tempDir, "checkpoint").getAbsolutePath();
+    DeltaSourceMetadataTrackingLog trackingLog =
+        createTrackingLog(
+            snapshotManager,
+            new File(tempDir, "schema_tracking").getAbsolutePath(),
+            checkpointLocation,
+            Collections.emptyMap());
+    DeltaV2MicroBatchStream stream =
+        createSchemaTrackingTestStream(
+            snapshotManager,
+            hadoopConf,
+            emptyDeltaOptions(),
+            testTablePath,
+            snapshotManager.loadLatestSnapshot().schema(),
+            Option.apply(trackingLog),
+            checkpointLocation);
+    try {
+      stream.latestOffset(plannedStart, ReadLimitConfig.noLimit().toReadLimit());
+      assertEquals(
+          plannedVersion, trackingLog.getCurrentTrackedMetadata().get().deltaCommitVersion());
     } finally {
       stream.stop();
     }

@@ -254,7 +254,7 @@ private[read] class DeltaV2MicroBatchStream(
       val startOffsetOpt: Option[DeltaSourceOffset] =
           if (isFirstBatch && deltaStartOffset == cachedInitialOffset) None
           else Some(deltaStartOffset)
-      startOffsetOpt.foreach(initMetadataTrackingAndCheckSchemaOnRestart)
+      startOffsetOpt.foreach(restoreSchemaTrackingAtStartOffset)
       initForTriggerAvailableNowIfNeeded(startOffsetOpt)
       // latestOffsetInternal yields None (null here) for an empty first batch, and the start
       // offset for an empty later batch or a continuation after a batch 0 rerun.
@@ -279,26 +279,17 @@ private[read] class DeltaV2MicroBatchStream(
   }
 
   /**
-   * Initializes the metadata tracking log and checks the read schema from `previousOffset`, for a
-   * restart after a committed batch. V1 does this in the recovery getBatch of that batch; Spark
-   * does not call planInputPartitions for it. V1 initializes the log and checks the schema over the
-   * committed batch range; V2 does both from the end version only. Runs before every next-offset
-   * computation (not before the starting offset of the first batch), but does nothing once the log
-   * is initialized and the schema is checked.
+   * Restores the schema tracking state at the schema version of `startOffset`, before each
+   * next-offset computation that has a start offset; it does nothing after the first. DSv2 has no
+   * recovery call for the last committed batch, so a restart restores the state here. Skips a
+   * start at BASE_INDEX of version 0 outside the initial snapshot, because no version precedes it.
    */
-  private def initMetadataTrackingAndCheckSchemaOnRestart(
-      previousOffset: DeltaSourceOffset): Unit = {
-    var startVersionForMetadataLogInit: Long = 0L
-    if (previousOffset.index == DeltaSourceOffset.BASE_INDEX) {
-      startVersionForMetadataLogInit = previousOffset.reservoirVersion - 1
-    } else {
-      startVersionForMetadataLogInit = previousOffset.reservoirVersion
+  private def restoreSchemaTrackingAtStartOffset(startOffset: DeltaSourceOffset): Unit = {
+    val followsReadVersion = startOffset.reservoirVersion > 0 ||
+        startOffset.index != DeltaSourceOffset.BASE_INDEX || startOffset.isInitialSnapshot
+    if (followsReadVersion) {
+      restoreSchemaTrackingAtCommittedVersion(DeltaSourceOffset.schemaVersionForOffset(startOffset))
     }
-    if (readyToInitializeMetadataTrackingEagerly) {
-      initializeMetadataTrackingAndExitStream(startVersionForMetadataLogInit)
-    }
-    checkReadIncompatibleSchemaChangeOnStreamStartOnce(
-        startVersionForMetadataLogInit, batchEndVersionOpt = None)
   }
 
   //////////

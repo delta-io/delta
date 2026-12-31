@@ -119,6 +119,26 @@ object DeltaSourceOffset extends Logging {
   val END_INDEX: Long = Long.MaxValue - 100
 
   /**
+   * The Delta version whose snapshot represents the schema "as of this offset". Decodes the
+   * streaming-end-of-batch boundary convention: an offset with `index == BASE_INDEX` and
+   * `isInitialSnapshot == false` means "consumed through `reservoirVersion - 1`; ready to start
+   * `reservoirVersion`" -- i.e. the schema-relevant version is `reservoirVersion - 1`, not
+   * `reservoirVersion` (which may not even exist in the table yet). For all other offsets, the
+   * source is mid-walk through `reservoirVersion`, so the schema-relevant version is
+   * `reservoirVersion` itself.
+   */
+  def schemaVersionForOffset(offset: DeltaSourceOffset): Long = {
+    val version = if (offset.index == BASE_INDEX && !offset.isInitialSnapshot) {
+      offset.reservoirVersion - 1L
+    } else {
+      offset.reservoirVersion
+    }
+    require(version >= 0L,
+      s"schemaVersionForOffset produced negative version $version for offset $offset")
+    version
+  }
+
+  /**
    * The ONLY external facing constructor to create a DeltaSourceOffset in memory.
    * @param reservoirId Table id
    * @param reservoirVersion Table commit version
