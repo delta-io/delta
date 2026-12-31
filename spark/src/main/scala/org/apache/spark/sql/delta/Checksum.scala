@@ -39,7 +39,7 @@ import org.apache.spark.sql.delta.storage.LogStore
 import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 import org.apache.spark.sql.util.ScalaExtensions._
-import com.fasterxml.jackson.annotation.JsonAlias
+import com.fasterxml.jackson.annotation.{JsonAlias, JsonProperty}
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize
 import org.apache.hadoop.fs.FileStatus
 import org.apache.hadoop.fs.Path
@@ -52,6 +52,9 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
 /**
  * Stats calculated within a snapshot, which we store along individual transactions for
  * verification.
+ *
+ * The counters that every writer stores are marked as required, because a missing one would be read
+ * as 0 otherwise. Older writers did not store `metadata` and `protocol`.
  *
  * @param txnId Optional transaction identifier
  * @param tableSizeBytes The size of the table in bytes
@@ -70,13 +73,17 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  */
 case class VersionChecksum(
     txnId: Option[String],
+    @JsonProperty(required = true)
     tableSizeBytes: Long,
+    @JsonProperty(required = true)
     numFiles: Long,
     @JsonDeserialize(contentAs = classOf[Long])
     numDeletedRecordsOpt: Option[Long],
     @JsonDeserialize(contentAs = classOf[Long])
     numDeletionVectorsOpt: Option[Long],
+    @JsonProperty(required = true)
     numMetadata: Long,
+    @JsonProperty(required = true)
     numProtocol: Long,
     @JsonDeserialize(contentAs = classOf[Long])
     inCommitTimestampOpt: Option[Long],
