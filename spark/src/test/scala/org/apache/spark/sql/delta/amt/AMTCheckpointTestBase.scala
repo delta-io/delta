@@ -302,7 +302,8 @@ trait AMTCheckpointTestBase
    */
   protected def withAllTypesTable(
       tableName: String,
-      maxEntriesPerLeaf: Int = entriesPerLeaf)(body: DeltaLog => Unit): Unit = {
+      maxEntriesPerLeaf: Int = entriesPerLeaf,
+      amtFeature: TableFeature = amtTableFeature)(body: DeltaLog => Unit): Unit = {
     // Every type, so the content-stats goldens cover the full set of data columns.
     val dataColumns: Seq[TestColumn] = allTypeColumns.values.toSeq
     withSQLConf(DeltaSQLConf.AMT_ENTRIES_PER_LEAF.key -> maxEntriesPerLeaf.toString) {
@@ -313,7 +314,8 @@ trait AMTCheckpointTestBase
           tableSchema =
             (dataColumns.map(_.columnDef("d_")) ++ partitionableTestColumns.map(_.columnDef("p_")))
               .mkString(", "),
-          partitionColumns = partitionableTestColumns.map("p_" + _.name))
+          partitionColumns = partitionableTestColumns.map("p_" + _.name),
+          amtFeature = amtFeature)
         body(deltaLogForName(tableName))
       }
     }

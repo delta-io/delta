@@ -16,6 +16,8 @@
 
 package org.apache.spark.sql.delta.amt
 
+import java.util.Objects
+
 import org.apache.spark.sql.delta.{AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature, CatalogManagedTableFeature, ColumnMappingTableFeature, DeletionVectorsTableFeature, DeltaColumnMapping, DeltaConfigs, DeltaLog, DomainMetadataTableFeature, RowTrackingFeature, TableFeature}
 import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, Metadata, Protocol}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -676,6 +678,14 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaT
           .select("content_stats").as[String].head()
         assert(readContentStats == null,
           s"partition-only stats became Delta data stats: $readContentStats")
+        // Without the tuple `writeStats` persists, so keeping it cannot pass.
+        val withoutTuple =
+          written.withColumn("partition", lit(null).cast(written.schema("partition").dataType))
+        val restoredPartition = AMTPartitionValues.fromContentStats(
+          withoutTuple, metadata.partitionSchema, protocol, nullForNonDataRows = true)
+          .select(col("partition").getField("p")).head().get(0)
+        assert(samePartitionValue(5, restoredPartition),
+          s"p expected partition value 5, read ${partitionValueString(restoredPartition)}")
         val statsJson = written.select(
           AMTContentStats.addFileStatsJson(spark, metadata, protocol)).as[String].head()
         assert(JsonUtils.mapper.readTree(statsJson) ==
@@ -1046,6 +1056,81 @@ class AMTContentStatsSuite extends AMTCheckpointTestBase with DataSkippingDeltaT
       Seq("minValues", "maxValues", "nullCount").foreach { stat =>
         assert(!json.has(stat) || !json.get(stat).has(physicalName),
           s"${add.path} add.stats.$stat has partition column $physicalName: ${add.stats}")
+      }
+    }
+  }
+
+  /**
+   * The partition columns of the equivalence test below, as (name, SQL type, value for row `id`):
+   * every partitionable type, with edge values (NaN, -0.0, the decimal precisions) of some.
+   */
+  private val equivalencePartitionColumns: Seq[(String, String, String)] = Seq(
+    ("p_bool", "BOOLEAN", "CAST(id % 2 AS BOOLEAN)"),
+    ("p_byte", "TINYINT", "CAST(id AS TINYINT)"),
+    ("p_short", "SMALLINT", "CAST(id AS SMALLINT)"),
+    ("p_int", "INT", "CAST(id AS INT)"),
+    ("p_long", "BIGINT", "CAST(id AS BIGINT)"),
+    ("p_float", "FLOAT", "CAST(id AS FLOAT)"),
+    ("p_float_nan", "FLOAT", "CAST('NaN' AS FLOAT)"),
+    ("p_float_negative_zero", "FLOAT", "CAST('-0.0' AS FLOAT)"),
+    ("p_double", "DOUBLE", "CAST(id AS DOUBLE)"),
+    ("p_double_nan", "DOUBLE", "CAST('NaN' AS DOUBLE)"),
+    ("p_double_negative_zero", "DOUBLE", "CAST('-0.0' AS DOUBLE)"),
+    ("p_decimal_9_2", "DECIMAL(9, 2)", "CAST('9999999.99' AS DECIMAL(9, 2))"),
+    ("p_decimal_12_3", "DECIMAL(12, 3)", "CAST('999999999.999' AS DECIMAL(12, 3))"),
+    ("p_decimal_38_10", "DECIMAL(38, 10)",
+      "CAST('9999999999999999999999999999.9999999999' AS DECIMAL(38, 10))"),
+    ("p_string", "STRING", "CONCAT('row-', CAST(id AS STRING))"),
+    ("p_char", "CHAR(5)", "'xy'"),
+    ("p_varchar", "VARCHAR(10)", "'xy'"),
+    ("p_binary", "BINARY", "CAST(CONCAT('binary-', CAST(id AS STRING)) AS BINARY)"),
+    ("p_date", "DATE", "DATE '2026-07-25' + CAST(id AS INT)"),
+    ("p_ts", "TIMESTAMP",
+      "TIMESTAMP '2026-07-25 01:02:03.123456' + MAKE_INTERVAL(0, 0, 0, CAST(id AS INT))"),
+    ("p_ntz", "TIMESTAMP_NTZ",
+      "CAST(TIMESTAMP_NTZ '2026-07-25 01:02:03.123456' + " +
+        "MAKE_INTERVAL(0, 0, 0, CAST(id AS INT)) AS TIMESTAMP_NTZ)"))
+
+  testAcrossAMTCheckpointScenarios(
+      "content_stats-derived partition values match persisted tuples for every type",
+      "amt_content_stats_partition_equivalence",
+      sqlConfs = leafPackingConfs ++ Seq(
+        DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true"),
+      tableSchema = ("id INT" +: equivalencePartitionColumns.map { case (name, sqlType, _) =>
+        s"$name $sqlType"
+      }).mkString(", "),
+      partitionColumns = equivalencePartitionColumns.map(_._1),
+      amtFeature = AdaptiveMetadataTableFeature)(
+      inlineCheckpointTriggerActionsOrSQL = insertFilesTrigger(
+        numFiles = leafPackedFiles,
+        columnExprs = "CAST(id AS INT)" +: equivalencePartitionColumns.map(_._3))) { context =>
+    val snapshot = context.postCheckpointSnapshot
+    val partitionSchema = snapshot.metadata.partitionSchema
+    val manifestPaths =
+      context.checkpoint.contentRoot.getAbsolutePath(context.provider.tableRoot).toString +:
+        context.provider.liveLeafManifestAbsolutePaths.map(_.toString)
+    withManifestDataEntries(manifestPaths) { entries =>
+      // Without the persisted tuple, so a per-type fallback to it cannot pass.
+      val derived = AMTPartitionValues.fromContentStats(
+        entries.withColumn("partition", lit(null).cast(entries.schema("partition").dataType)),
+        partitionSchema,
+        snapshot.protocol)
+      val storedByLocation = entries.select("location", "partition").collect()
+        .map(row => row.getString(0) -> row.get(1).asInstanceOf[Row]).toMap
+      val derivedByLocation = derived.select("location", "partition").collect()
+        .map(row => row.getString(0) -> row.get(1).asInstanceOf[Row]).toMap
+      assert(storedByLocation.keySet == derivedByLocation.keySet)
+      partitionSchema.fields.zipWithIndex.foreach { case (field, index) =>
+        val derivedType = derived.schema("partition").dataType.asInstanceOf[StructType](field.name)
+          .dataType
+        assert(derivedType == field.dataType,
+          s"${context.scenario.name}: ${field.name} changed type to $derivedType")
+        storedByLocation.foreach { case (location, stored) =>
+          val expected = stored.get(index)
+          val actual = derivedByLocation(location).get(index)
+          assert(Objects.deepEquals(expected, actual),
+            s"${context.scenario.name}: ${field.name} at $location expected $expected, got $actual")
+        }
       }
     }
   }

@@ -130,7 +130,12 @@ trait AMTManifestReaderImpl {
 
   /** The DATA entries of persisted manifest rows. */
   private[amt] def dataEntries(entries: DataFrame): DataFrame =
-    entries.where(col("content_type") === lit(AMTSingleAction.ContentType.Type.Data))
+    // Dev readers ignore the persisted `partition` tuple and read values from content_stats
+    // (see [[AMTPartitionValues.fromContentStats]]).
+    AMTPartitionValues.fromContentStats(
+      entries.where(col("content_type") === lit(AMTSingleAction.ContentType.Type.Data)),
+      metadata.partitionSchema,
+      protocol)
 
   /** The entries of persisted manifest rows whose status is one of `statuses`. */
   private[amt] def withStatuses(entries: DataFrame, statuses: Set[Int]): DataFrame =
