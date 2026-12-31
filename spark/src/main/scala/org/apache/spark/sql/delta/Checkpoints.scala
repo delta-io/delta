@@ -44,6 +44,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
 import org.apache.hadoop.mapred.{JobConf, TaskAttemptContextImpl, TaskAttemptID}
 import org.apache.hadoop.mapreduce.{Job, TaskType}
+import org.apache.parquet.hadoop.{ParquetFileWriter, ParquetOutputFormat}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.MDC
@@ -1552,7 +1553,8 @@ object Checkpoints
    *
    * Note: when `useRename` is false and `finalPath` has already been written by a
    * concurrent (zombie) task, the existing file is reused rather than failing the write --
-   * all writers of a given path are expected to produce identical content.
+   * all writers of a given path are expected to produce identical content. An incomplete file,
+   * which a failed attempt can leave behind, is replaced.
    *
    * @param df        DataFrame supplying the rows to write. Only its rows are used; the on-disk
    *                  schema is `outputSchema` (below).
@@ -1681,10 +1683,27 @@ object Checkpoints
       // This would leak resources but we don't have a way to abort the storage request here.
       writer.close()
     } catch {
-      case _: org.apache.hadoop.fs.FileAlreadyExistsException
+      case e: org.apache.hadoop.fs.FileAlreadyExistsException
           if !useRename && fs.exists(writePath) =>
-        // The file has been written by a zombie task. We can just use this file rather than
-        // failing the write.
+        if (isCompleteParquetFile(fs, writePath)) {
+          // The file has been written by a zombie task. We can just use this file rather than
+          // failing the write. Still read the rows, because the metrics of the checkpoint are
+          // collected while iterating over them.
+          rows.foreach(_ => rowsWrittenAccumulatorOpt.foreach(_.add(1)))
+        } else if (writerOpt.isEmpty) {
+          // A failed attempt left an incomplete file, and no row has been read yet. Overwrite the
+          // file. Deleting it first could remove a complete file that another writer has put there
+          // in the meantime.
+          val writer = new ParquetOutputFormat[InternalRow]()
+            .getRecordWriter(taskAttemptContext, writePath, ParquetFileWriter.Mode.OVERWRITE)
+          rows.foreach { row =>
+            rowsWrittenAccumulatorOpt.foreach(_.add(1))
+            writer.write(null, row)
+          }
+          writer.close(taskAttemptContext)
+        } else {
+          throw e
+        }
       case t: Throwable =>
         throw t
     }
@@ -1710,6 +1729,20 @@ object Checkpoints
     SerializableFileStatus.fromStatus(finalPathFileStatus)
   }
   // scalastyle:on argcount
+
+  /**
+   * Returns whether the file ends with the Parquet magic number, which a writer writes last. Fails
+   * if the file can't be read, so that it is not mistaken for an incomplete file.
+   */
+  private def isCompleteParquetFile(fs: FileSystem, path: Path): Boolean = {
+    val end = new Array[Byte](ParquetFileWriter.MAGIC.length)
+    val length = fs.getFileStatus(path).getLen
+    // A file also starts with the magic number, so it is not complete if it has nothing else.
+    length > end.length && {
+      Utils.tryWithResource(fs.open(path))(_.readFully(length - end.length, end))
+      Seq(ParquetFileWriter.MAGIC, ParquetFileWriter.EFMAGIC).exists(_.sameElements(end))
+    }
+  }
 
   /** Bounds the size of a [[LastCheckpointV2]] by removing any oversized optional fields */
   def trimLastCheckpointV2(

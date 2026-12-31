@@ -1981,6 +1981,42 @@ class V2CheckpointManifestOverwriteSuite
   }
 }
 
+/** Checkpoints on a log store that lets Delta write them directly to their final name. */
+class CheckpointsWithoutRenameSuite
+  extends QueryTest
+  with SharedSparkSession
+  with DeltaSQLCommandTest {
+
+  protected override def sparkConf: SparkConf =
+    super.sparkConf.set("spark.delta.logStore.class", classOf[OverwriteTrackingLogStore].getName)
+
+  for (numParts <- Seq(1, 2); incomplete <- Seq(true, false))
+  test("checkpoint over the file of an earlier attempt - " +
+      s"numParts = $numParts, incomplete = $incomplete") {
+    withSQLConf(DeltaSQLConf.DELTA_CHECKPOINT_PART_SIZE.key -> (10 / numParts).toString) {
+      withTempDir { dir =>
+        spark.range(100).repartition(10).write.format("delta").save(dir.getCanonicalPath)
+        val log = DeltaLog.forTable(spark, dir)
+        log.checkpoint()
+        val files = log.listFrom(0).filter(FileNames.isCheckpointFile).map(_.getPath).toSeq
+        assert(files.size == numParts)
+        if (incomplete) {
+          val content = FileUtils.readFileToByteArray(new File(files.head.toUri))
+          val out = files.head.getFileSystem(log.newDeltaHadoopConf()).create(files.head, true)
+          try out.write(content, 0, content.length / 2) finally out.close()
+        }
+
+        log.checkpoint()
+
+        DeltaLog.clearCache()
+        val snapshot = DeltaLog.forTable(spark, dir).update()
+        assert(snapshot.checkpointProvider.version == 0)
+        assert(snapshot.allFiles.count() == 10)
+      }
+    }
+  }
+}
+
 /** A fake GCS file system to verify delta checkpoints are written in a separate gcs thread. */
 class FakeGCSFileSystemValidatingCheckpoint extends RawLocalFileSystem {
   override def getScheme: String = "gs"
