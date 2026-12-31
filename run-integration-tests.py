@@ -383,12 +383,12 @@ def run_dynamodb_logstore_integration_tests(root_dir, version, test_name, extra_
             raise
 
 
-def run_s3_log_store_util_integration_tests():
-    print("\n\n##### Running S3LogStoreUtil tests #####")
+def run_log_store_util_integration_tests(provider, enabled_env_var, required_env_vars):
+    print("\n\n##### Running %sLogStoreUtil tests #####" % provider)
 
-    env = { "S3_LOG_STORE_UTIL_TEST_ENABLED": "true" }
-    assert os.environ.get("S3_LOG_STORE_UTIL_TEST_BUCKET") is not None, "S3_LOG_STORE_UTIL_TEST_BUCKET must be set"
-    assert os.environ.get("S3_LOG_STORE_UTIL_TEST_RUN_UID") is not None, "S3_LOG_STORE_UTIL_TEST_RUN_UID must be set"
+    env = {enabled_env_var: "true"}
+    for env_var in required_env_vars:
+        assert os.environ.get(env_var) is not None, "%s must be set" % env_var
 
     try:
         cmd = ["build/sbt", "project storage", "testOnly -- -n IntegrationTest"]
@@ -398,6 +398,20 @@ def run_s3_log_store_util_integration_tests():
     except:
         print("Failed IntegrationTests")
         raise
+
+def run_s3_log_store_util_integration_tests():
+    run_log_store_util_integration_tests(
+        "S3",
+        "S3_LOG_STORE_UTIL_TEST_ENABLED",
+        ("S3_LOG_STORE_UTIL_TEST_BUCKET", "S3_LOG_STORE_UTIL_TEST_RUN_UID"),
+    )
+
+def run_gcs_log_store_util_integration_tests():
+    run_log_store_util_integration_tests(
+        "GCS",
+        "GCS_LOG_STORE_UTIL_TEST_ENABLED",
+        ("GCS_LOG_STORE_UTIL_TEST_BUCKET", "GCS_LOG_STORE_UTIL_TEST_RUN_UID"),
+    )
 
 def run_flink_integration_tests():
     print("\n\n##### Running Flink tests #####")
@@ -695,6 +709,12 @@ if __name__ == "__main__":
         action="store_true",
         help="Run only S3LogStoreUtil tests")
     parser.add_argument(
+        "--gcs-log-store-util-only",
+        required=False,
+        default=False,
+        action="store_true",
+        help="Run only GCSLogStoreUtil tests")
+    parser.add_argument(
         "--flink-only",
         required=False,
         default=False,
@@ -894,6 +914,10 @@ if __name__ == "__main__":
 
     if args.s3_log_store_util_only:
         run_s3_log_store_util_integration_tests()
+        quit()
+
+    if args.gcs_log_store_util_only:
+        run_gcs_log_store_util_integration_tests()
         quit()
 
     if args.flink_only:
