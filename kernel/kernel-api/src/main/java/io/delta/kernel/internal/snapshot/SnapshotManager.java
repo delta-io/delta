@@ -585,7 +585,7 @@ public class SnapshotManager {
     // Step 11: Calculate the remaining LogSegment params //
     ////////////////////////////////////////////////////////
 
-    // Retain staged endpoint provenance at a checkpoint. Use the listed status for published files.
+    // Retain the staged path for timestamp reads when a checkpoint covers the commit.
     final FileStatus deltaAtEndVersion =
         allDeltasAfterCheckpoint.isEmpty()
             ? parsedLogDatas.stream()
@@ -594,6 +594,21 @@ public class SnapshotManager {
                 .map(ParsedLogData::getFileStatus)
                 .filter(file -> FileNames.isStagedDeltaFile(file.getPath()))
                 .findFirst()
+                .map(
+                    file -> {
+                      Path path = new Path(file.getPath());
+                      Path stagedDir = new Path(FileNames.stagedCommitDirectory(logPath));
+                      checkArgument(
+                          path.isAbsolute()
+                              && stagedDir.equals(new Path(logPath, path).getParent()),
+                          "Staged commit %s must belong to %s",
+                          path,
+                          stagedDir);
+                      return FileStatus.of(
+                          new Path(stagedDir, path.getName()).toString(),
+                          file.getSize(),
+                          file.getModificationTime());
+                    })
                 .orElseGet(() -> deltaAtCheckpointVersionOpt.get().getFileStatus())
             : ListUtils.getLast(allDeltasAfterCheckpoint).getFileStatus();
 

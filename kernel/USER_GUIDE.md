@@ -1190,33 +1190,14 @@ This section provides guidance on how to migrate your connector to the latest ve
 
 ### Migration from Delta Lake version 4.5.0 to 4.6.0
 
-#### Catalog-managed snapshot errors
+Supply `maxCatalogVersion` when a latest read resolves to a catalog-managed snapshot, a timestamp
+read uses a catalog-managed latest snapshot, or a request supplies a staged commit path, even after
+publication. Missing required bounds throw `MaxCatalogVersionException`. A bound selects the latest
+target, including a ratified downgrade. [SnapshotBuilder](kernel-api/src/main/java/io/delta/kernel/SnapshotBuilder.java) · [CommitRangeBuilder](kernel-api/src/main/java/io/delta/kernel/CommitRangeBuilder.java)
 
-`SnapshotBuilder.build` throws `MaxCatalogVersionException` if the caller omits a required catalog bound.
-
-- A latest read resolves to a catalog-managed snapshot.
-- A timestamp query is given a catalog-managed latest snapshot.
-- The caller supplies a staged commit path, even if that commit also has a published copy.
-
-A supplied `maxCatalogVersion` selects the version for a latest read, including a ratified
-downgrade. An explicit version request uses the requested version's history and must stay at or
-below any supplied bound. Connectors should supply the bound and ratified tail while the table is
-catalog-managed. Once a downgrade is published, a path-based latest read can discover subsequent
-filesystem commits.
-
-For a latest read without a catalog bound, a tail containing only published paths can resolve the
-snapshot at the end of the tail. A newer complete checkpoint can resolve a later version. If a
-timestamp query without a bound resolves past such a tail, Kernel replays the published log through
-the resolved version. Commit ranges can include published commits beyond a supplied tail. Pass
-`maxCatalogVersion` to both builders when they need to use the same ratified view.
-
-A timestamp query can also reuse the supplied latest snapshot's log segment when it selects the
-exact staged downgrade version and the caller supplies no new tail. Publish the downgrade through
-the catalog, then load a fresh snapshot before retrying checkpointing or starting filesystem writes.
-The original snapshot retains the publication watermark observed when it was loaded. Omit the old
-staged tail when reloading, or replace it with current catalog information and the appropriate
-catalog bound. Checkpointing a snapshot loaded with a catalog bound or tail skips automatic log
-cleanup.
+Publish a ratified downgrade through the catalog and reload before checkpointing or writing. A
+fresh path-based read can discover filesystem successors after publication. Checkpointing a
+snapshot loaded with a catalog bound or tail skips automatic log cleanup.
 
 ### Migration from Delta Lake version 4.4.0 to 4.5.0
 

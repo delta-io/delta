@@ -175,32 +175,43 @@ class CatalogManagedLogSegmentSuite extends AnyFunSuite with MockFileSystemClien
     ratifiedCommitVersions = 8L to 9L,
     expectedDeltaAndCommitVersionsOpt = Some(Nil))
 
-  test("use the listed status for an equivalent published checkpoint endpoint") {
-    // Given: listing finds a checkpoint and its published commit under the resolved log directory.
-    val version = 10L
-    val tablePath = new Path("file:" + dataPath)
-    val tableLogPath = new Path(tablePath, "_delta_log")
-    val checkpoint = singularCheckpointFileStatuses(Seq(version), tableLogPath).head
-    val published = deltaFileStatus(version, tableLogPath)
-    val catalogFile = FileStatus.of(published.getPath.replaceFirst("^file:", "FILE:"))
-    val tail = List[ParsedLogData](ParsedCatalogCommitData.forCatalogFileStatus(
-      tableLogPath.toString,
-      version,
-      catalogFile))
-    val engine = createMockFSListFromEngine(Seq(checkpoint, published))
+  for ((scheme, isStaged) <- Seq(("FILE:", false), ("", true), ("FILE:", true))) {
+    test(s"resolve checkpoint endpoint with scheme '$scheme' and staged=$isStaged") {
+      // Given: the catalog and the filesystem can spell the same local URI differently.
+      val version = 10L
+      val tablePath = new Path("file:" + dataPath)
+      val tableLogPath = new Path(tablePath, "_delta_log")
+      val checkpoint = singularCheckpointFileStatuses(Seq(version), tableLogPath).head
+      val published = deltaFileStatus(version, tableLogPath)
+      val expected = if (isStaged) {
+        FileStatus.of(FileNames.stagedCommitFile(tableLogPath, version), 11L, 42L)
+      } else {
+        published
+      }
+      val uri = expected.getPath.replaceFirst("^file:", scheme)
+      val catalogFile = if (isStaged) {
+        FileStatus.of(uri, expected.getSize, expected.getModificationTime)
+      } else {
+        FileStatus.of(uri)
+      }
+      val tail = List[ParsedLogData](ParsedCatalogCommitData.forCatalogFileStatus(
+        tableLogPath.toString,
+        version,
+        catalogFile))
 
-    // When: the catalog supplies an equivalent spelling of the checkpoint's endpoint.
-    val segment = new SnapshotManager(tablePath).getLogSegmentForVersion(
-      engine,
-      Optional.of(version),
-      tail.asJava,
-      Optional.empty(),
-      DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE)
+      // When: the supplied catalog commit is covered by the checkpoint.
+      val segment = new SnapshotManager(tablePath).getLogSegmentForVersion(
+        createMockFSListFromEngine(Seq(checkpoint, published)),
+        Optional.of(version),
+        tail.asJava,
+        Optional.empty(),
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE)
 
-    // Then: the endpoint and publication evidence come from the filesystem listing.
-    assert(segment.getDeltas.isEmpty)
-    assert(segment.getDeltaFileAtEndVersion === published)
-    assert(segment.getMaxPublishedDeltaVersion.get() === version)
+      // Then: the endpoint is qualified and publication comes from the listing.
+      assert(segment.getDeltas.isEmpty)
+      assert(segment.getDeltaFileAtEndVersion === expected)
+      assert(segment.getMaxPublishedDeltaVersion.get() === version)
+    }
   }
 
   // _delta_log: [          10.checkpoint+json, 11.json, 12.json, 13.json]
