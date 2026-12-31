@@ -289,6 +289,99 @@ class CDCReaderSuite
     }
   }
 
+  test("batch CDF fails when a commit file is missing inside the requested range") {
+    withSQLConf(
+        DeltaSQLConf.DELTA_GET_CHANGE_LOG_FILES_FAIL_ON_GAPS_IN_TESTS.key -> "false") {
+      withTempDir { dir =>
+        val path = dir.getAbsolutePath
+        for (v <- 0 to 8) {
+          if (v == 6) {
+            spark.sql(s"UPDATE delta.`$path` SET id = 600 WHERE id = 0")
+          } else {
+            spark.range(v, v + 1L, 1, 1).write.format("delta").mode("append")
+              .option("delta.checkpointInterval", "2").save(path)
+          }
+        }
+        def cdf(start: Int, end: Int): DataFrame = spark.read.format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", start).option("endingVersion", end).load(path)
+        def versions(df: DataFrame): Seq[Long] =
+          df.select(CDC_COMMIT_VERSION).distinct().collect().map(_.getLong(0)).sorted.toSeq
+
+        assert(versions(cdf(5, 8)) === Seq(5L, 6L, 7L, 8L))
+        // Delete the commit JSON for version 6 only. The checkpoint at version 6 stays, so the
+        // snapshot at version 8 is still readable.
+        val commit6 = new File(dir, "_delta_log/00000000000000000006.json")
+        assert(commit6.exists())
+        assert(commit6.delete())
+        DeltaLog.clearCache()
+
+        // Reading the missing version alone fails.
+        intercept[Exception] {
+          cdf(6, 6).collect()
+        }
+        // The wider range must not silently drop version 6 either.
+        val e = intercept[DeltaIllegalStateException] {
+          cdf(5, 8).collect()
+        }
+        assert(e.getErrorClass === "DELTA_VERSIONS_NOT_CONTIGUOUS")
+        // Same for the SQL table-valued function.
+        val sqlError = intercept[DeltaIllegalStateException] {
+          spark.sql(s"SELECT * FROM table_changes_by_path('$path', 5, 8)").collect()
+        }
+        assert(sqlError.getErrorClass === "DELTA_VERSIONS_NOT_CONTIGUOUS")
+      }
+    }
+  }
+
+  test("batch CDF fails when the commit file at the end of the requested range is missing") {
+    withSQLConf(
+        DeltaSQLConf.DELTA_GET_CHANGE_LOG_FILES_FAIL_ON_GAPS_IN_TESTS.key -> "false") {
+      withTempDir { dir =>
+        val path = dir.getAbsolutePath
+        for (v <- 0 to 8) {
+          spark.range(v, v + 1L, 1, 1).write.format("delta").mode("append")
+            .option("delta.checkpointInterval", "2").save(path)
+        }
+        def cdf(start: Int, end: Int): DataFrame = spark.read.format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", start).option("endingVersion", end).load(path)
+        def versions(df: DataFrame): Seq[Long] =
+          df.select(CDC_COMMIT_VERSION).distinct().collect().map(_.getLong(0)).sorted.toSeq
+
+        assert(versions(cdf(5, 100)) === Seq(5L, 6L, 7L, 8L))
+        // One more commit, so version 8 is no longer the latest and the table stays readable
+        // after its commit JSON is deleted.
+        spark.range(9, 10L, 1, 1).write.format("delta").mode("append")
+          .option("delta.checkpointInterval", "2").save(path)
+        val commit8 = new File(dir, "_delta_log/00000000000000000008.json")
+        assert(commit8.exists())
+        assert(commit8.delete())
+        DeltaLog.clearCache()
+        assert(spark.read.format("delta").load(path).count() === 10L)
+
+        // A range that ends before the missing commit is unaffected.
+        assert(versions(cdf(5, 7)) === Seq(5L, 6L, 7L))
+        // An explicit end at version 8 loads that version's snapshot, which already fails.
+        intercept[Exception] {
+          cdf(5, 8).collect()
+        }
+        // An end beyond version 8 does not load version 8, so without the continuity check
+        // version 8 would be silently dropped.
+        val e = intercept[DeltaIllegalStateException] {
+          cdf(5, 100).collect()
+        }
+        assert(e.getErrorClass === "DELTA_VERSIONS_NOT_CONTIGUOUS")
+        // No explicit end version: the read goes up to the latest version.
+        val noEndError = intercept[DeltaIllegalStateException] {
+          spark.read.format("delta").option("readChangeFeed", "true")
+            .option("startingVersion", 5).load(path).collect()
+        }
+        assert(noEndError.getErrorClass === "DELTA_VERSIONS_NOT_CONTIGUOUS")
+      }
+    }
+  }
+
   test("invalid range - end before start") {
     withTempDir { dir =>
       val log = DeltaLog.forTable(spark, dir.getAbsolutePath)
