@@ -350,6 +350,12 @@ of the corresponding commits.
 Instead of reading the individual commit files in range `[x, y]`, an implementation could choose to read
 the log compaction file `<x>.<y>.compacted.json` to speed up the snapshot construction.
 
+Writers MAY produce a zero-byte log compaction file when there are no actions to include after
+reconciling the commits in its range and omitting actions that log compaction files do not
+preserve. For example, a range of commits containing only `commitInfo` actions may produce a
+zero-byte log compaction file, because log compaction files do not preserve `commitInfo` actions.
+Such a file represents an empty action sequence for the entire inclusive range `[x, y]`.
+
 Example:
 Suppose we have `00000000000000000004.json` as:
 ```
@@ -386,6 +392,8 @@ Writers:
 Readers:
 - Can optionally consume log compactions, if available
 - The compaction replaces the corresponding commits during action reconciliation
+- Readers that consume a zero-byte log compaction file MUST treat it as containing zero actions
+  for its entire commit range
 
 ### Last Checkpoint File
 The Delta transaction log will often contain many (e.g. 10,000+) files.
