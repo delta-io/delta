@@ -19,8 +19,10 @@ package org.apache.spark.sql.delta
 import java.sql.Timestamp
 import java.text.SimpleDateFormat
 import java.util.{Date, Locale}
+import java.util.concurrent.ConcurrentLinkedQueue
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 import scala.language.implicitConversions
 
 import org.apache.spark.sql.delta.DeltaTestUtils.modifyCommitTimestamp
@@ -156,6 +158,63 @@ trait DeltaCDCStreamSuiteBase
           StopStream
         )
       }
+    }
+  }
+
+  test("restart replays the uncommitted first CDF batch after an append with a lower file limit") {
+    withTempDirs { (inputDir, checkpointDir, _) =>
+      val path = inputDir.getCanonicalPath
+      def append(id: Long): Unit =
+        spark.range(id, id + 1, 1, 1).write.format("delta").mode("append").save(path)
+
+      append(0)
+      append(1)
+      val log = DeltaLog.forTable(spark, path)
+      val snapshotVersion = log.update().version
+      val batches = new ConcurrentLinkedQueue[(Long, List[Row])]()
+      val failure = new IllegalStateException("stop before committing CDF batch 0")
+      def startQuery(maxFiles: Int, failBeforeCommit: Boolean): StreamingQuery = {
+        loadCDCStream(path, Map(DeltaOptions.MAX_FILES_PER_TRIGGER_OPTION -> maxFiles.toString))
+          .select("id", CDCReader.CDC_TYPE_COLUMN_NAME, CDCReader.CDC_COMMIT_VERSION)
+          .writeStream
+          .trigger(Trigger.AvailableNow())
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .foreachBatch { (batch: DataFrame, batchId: Long) =>
+            val rows = batch.collect().sortBy(_.getLong(0)).toList
+            if (rows.nonEmpty) batches.add(batchId -> rows)
+            if (failBeforeCommit) throw failure
+          }
+          .start()
+      }
+
+      val first = startQuery(maxFiles = 2, failBeforeCommit = true)
+      try {
+        val error = intercept[StreamingQueryException] {
+          first.awaitTermination(streamingTimeout.toMillis)
+        }
+        assert(error.getCause eq failure)
+      } finally {
+        first.stop()
+      }
+      val initialRows = List(Row(0L, "insert", snapshotVersion), Row(1L, "insert", snapshotVersion))
+      val batchZero = 0L -> initialRows
+      assert(batches.asScala.toList === List(batchZero))
+      batches.clear()
+
+      // The saved end still covers both files. Only the new commit belongs in the next batch.
+      append(2)
+      val appendVersion = log.update().version
+      val restarted = startQuery(maxFiles = 1, failBeforeCommit = false)
+      try {
+        assert(restarted.awaitTermination(streamingTimeout.toMillis))
+        val execution = restarted.asInstanceOf[StreamingQueryWrapper].streamingQuery
+        val sources = execution.committedOffsets.keysIterator.map(_.getClass.getSimpleName).toList
+        assert(sources === List(if (useDsv2) "DeltaV2MicroBatchStream" else "DeltaSource"))
+      } finally {
+        restarted.stop()
+      }
+      val batchOne = 1L -> List(Row(2L, "insert", appendVersion))
+      assert(batches.asScala.toList.sortBy(_._1) === List(batchZero, batchOne))
     }
   }
 

@@ -748,6 +748,26 @@ trait DeltaSourceOffsetLogic extends DeltaLogging with DeltaSourceMetadataEvolut
   }
 
   /**
+   * A planned first batch has no previous end offset. Without an explicit starting version or
+   * timestamp, recover its snapshot from the planned end: the table may advance before replay.
+   *
+   * @param startOffset the previous batch's end, or None for the first batch
+   * @return the version, exclusive file index and initial-snapshot flag for the scan
+   */
+  protected def extractStartingState(
+      startOffset: Option[DeltaSourceOffset],
+      endOffset: DeltaSourceOffset): (Long, Long, Boolean) = {
+    startOffset match {
+      case Some(start) => (start.reservoirVersion, start.index, start.isInitialSnapshot)
+      case None =>
+        val startingVersion = getStartingVersion
+        (DeltaStreamUtils.resolveFirstBatchStartVersion(endOffset, startingVersion),
+          DeltaSourceOffset.BASE_INDEX,
+          startingVersion.isEmpty)
+    }
+  }
+
+  /**
    * Get the changes starting from (startVersion, startIndex). The start point should not be
    * included in the result.
    *

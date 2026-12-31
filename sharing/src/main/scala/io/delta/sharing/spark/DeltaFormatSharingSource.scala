@@ -338,7 +338,7 @@ case class DeltaFormatSharingSource(
   }
 
   /**
-   * NOTE: need to match with the logic in DeltaSource.extractStartingState().
+   * Keep the planned batch start in sync with `DeltaSourceOffsetLogic.extractStartingState`.
    *
    * Get the starting offset used to send rpc to delta sharing server, to fetch needed files.
    * Use input startOffset when it's defined, otherwise use user defined starting version, otherwise

@@ -50,6 +50,7 @@ class DeltaV2CDCStreamSuite extends DeltaCDCStreamSuite with V2ForceTest {
     // ========== Core CDC streaming tests ==========
     "no startingVersion should result fetch the entire snapshot",
     "CDC initial snapshot should end at base index of next version",
+    "restart replays the uncommitted first CDF batch after an append with a lower file limit",
     "startingVersion = latest",
     "user provided startingVersion",
     "user provided startingTimestamp",
