@@ -81,8 +81,8 @@ public interface CommitRangeBuilder {
    * the log data must have a version greater than or equal to the end version).
    *
    * <p>A range with an unset end or a timestamp end can include published filesystem commits after
-   * the tail. For an unset end, {@link #withMaxEndVersion(long)} sets a version ceiling.
-   * {@link #withMaxCatalogVersion(long)} caps the range at the catalog's ratified version.
+   * the tail. For an unset end, {@link #withMaxEndVersion(long)} sets a version ceiling. {@link
+   * #withMaxCatalogVersion(long)} caps the range at the catalog's ratified version.
    *
    * @param logData the list of pre-parsed log data, must not be null
    * @return this builder instance configured with the specified log data
