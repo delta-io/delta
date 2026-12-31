@@ -18,14 +18,12 @@ package org.apache.spark.sql.delta.v2.tablemanager
 import org.apache.spark.sql.delta.{DeltaSingleCommit, Snapshot}
 import org.apache.spark.sql.delta.storage.{ClosableIterator, LogStore}
 import org.apache.spark.sql.delta.v2.exception.VersionNotFoundException
-import org.apache.spark.sql.delta.v2.interop.{DeltaV2QueryContext, DeltaV2SnapshotManager}
+import org.apache.spark.sql.delta.v2.interop.DeltaV2QueryContext
 import org.apache.spark.sql.delta.v2.interop.DeltaV2SnapshotManager.GetTableChangesParam
 import org.apache.spark.sql.delta.v2.kernel.KernelContext
 import io.delta.kernel.{CommitRange => KernelCommitRange}
 import io.delta.kernel.engine.{Engine => KernelEngine}
 import io.delta.kernel.internal.{DeltaHistoryManager => KernelDeltaHistoryManager}
-
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
 
 /**
  * Contract for a Delta table manager used by the DSv2 connector.
@@ -37,9 +35,6 @@ private[v2] trait DeltaV2TableManager {
 
   /** Returns the table-scoped log store. */
   private[v2] def logStore: LogStore
-
-  /** Returns a snapshot manager using the caller's current catalog metadata. */
-  private[v2] def snapshotManager(catalogTableOpt: Option[CatalogTable]): DeltaV2SnapshotManager
 
   /**
    * Gets an iterator over all commits in the inclusive version range as

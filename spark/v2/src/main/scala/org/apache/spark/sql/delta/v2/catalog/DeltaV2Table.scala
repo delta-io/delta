@@ -61,8 +61,7 @@ import org.apache.spark.sql.delta.v2.interop.{
   AbstractProtocol,
   DeltaV2OptimisticTransaction,
   DeltaV2QueryContext,
-  DeltaV2Snapshot,
-  DeltaV2SnapshotManager
+  DeltaV2Snapshot
 }
 import org.apache.spark.sql.delta.v2.read.DeltaV2ScanUtils
 import org.apache.spark.sql.delta.v2.read.cdc.CDCSchemaContext
@@ -362,15 +361,6 @@ class DeltaV2Table private (
    * having to build their own manager.
    */
   def getTableManager(): DeltaV2TableManager = tableManager
-
-  /**
-   * Returns a snapshot manager derived from the table manager and the catalog table this table was
-   * resolved from. Transitional: callers that still need a snapshot manager use this until they
-   * move to the query-context APIs on [[getTableManager]].
-   */
-  @deprecated("Use the query-context APIs on getTableManager instead")
-  def getSnapshotManager(): DeltaV2SnapshotManager =
-    tableManager.snapshotManager(queryContext.catalogTableOpt)
 
   /** The table protocol from the initial snapshot. */
   protected def protocol(): AbstractProtocol = initialSnapshotValue.protocol

@@ -21,12 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import java.io.File;
@@ -134,7 +131,7 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
 
   /**
    * Each epoch reloads the latest snapshot from the table manager with a query context that carries
-   * the write's catalog table, and never asks for a snapshot manager.
+   * the write's catalog table.
    */
   @Test
   public void testCommit_loadsLatestSnapshotWithQueryContext(@TempDir File tempDir)
@@ -169,8 +166,11 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
 
     ArgumentCaptor<DeltaV2QueryContext> contexts =
         ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-    verify(tableManager, atLeastOnce()).loadLatestSnapshot(contexts.capture(), eq(false));
-    verify(tableManager, never()).snapshotManager(any());
+    ArgumentCaptor<Boolean> stalenessAcceptable = ArgumentCaptor.forClass(Boolean.class);
+    // Two commits reload exactly twice, whatever the staleness setting.
+    verify(tableManager, times(2))
+        .loadLatestSnapshot(contexts.capture(), stalenessAcceptable.capture());
+    assertEquals(List.of(false, false), stalenessAcceptable.getAllValues());
     for (DeltaV2QueryContext context : contexts.getAllValues()) {
       assertSame(catalogTable, context.catalogTableOpt().get());
     }

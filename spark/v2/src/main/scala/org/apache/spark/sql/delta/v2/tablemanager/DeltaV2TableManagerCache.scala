@@ -44,13 +44,10 @@ private[tablemanager] class DeltaV2TableManagerCache(
     maxSize: Long,
     ttlMinutes: Long,
     ticker: Ticker = Ticker.systemTicker(),
-    managerFactory: (
-        DeltaV2TableManagerCache.CacheKey,
-        Option[CatalogTable]) => DeltaV2TableManager =
-      (key, catalog) => new DeltaV2TableManagerImpl(
+    managerFactory: DeltaV2TableManagerCache.CacheKey => DeltaV2TableManager =
+      key => new DeltaV2TableManagerImpl(
         key.path.getParent,
-        key.sessionInvariantFsOptions,
-        catalog)
+        key.sessionInvariantFsOptions)
 ) extends DeltaV2Logging {
   import DeltaV2TableManagerCache.CacheKey
 
@@ -98,7 +95,6 @@ private[tablemanager] class DeltaV2TableManagerCache(
   // the original Delta error class, SQLSTATE, and cause chain rather than exposing Guava wrappers.
   def getOrCreate(
       key: CacheKey,
-      initialCatalogTableOpt: Option[CatalogTable] = None,
       sqlConf: SQLConf = SQLConf.get
   ): DeltaV2TableManager = {
     lazy val redactedPath = redactPath(key.path.getParent, sqlConf)
@@ -106,7 +102,7 @@ private[tablemanager] class DeltaV2TableManagerCache(
       cache.get(key, () => {
         recordFrameProfile("tableManagerCache.createManager") {
           val createStartedAtNs = ticker.read()
-          val created = managerFactory(key, initialCatalogTableOpt)
+          val created = managerFactory(key)
           val elapsedMs = elapsedTimeMs(createStartedAtNs, ticker.read())
           logInfo(log"Created Delta V2 table manager for " +
             log"${MDC(DeltaLogKeys.PATH, redactedPath)} in " +
@@ -269,12 +265,9 @@ private[v2] object DeltaV2TableManagerCache extends DeltaV2Logging {
       val key = CacheKey.from(spark, dataPath, options, initialCatalogTableOpt)
       val sqlConf = spark.sessionState.conf
       if (!isEnabled(sqlConf)) {
-        return new DeltaV2TableManagerImpl(
-          key.path.getParent,
-          key.sessionInvariantFsOptions,
-          initialCatalogTableOpt)
+        return new DeltaV2TableManagerImpl(key.path.getParent, key.sessionInvariantFsOptions)
       }
-      getOrCreateInstance(sqlConf).getOrCreate(key, initialCatalogTableOpt, sqlConf)
+      getOrCreateInstance(sqlConf).getOrCreate(key, sqlConf)
     }
   }
 
@@ -283,17 +276,15 @@ private[v2] object DeltaV2TableManagerCache extends DeltaV2Logging {
    */
   private[tablemanager] def getOrCreate(
       sqlConf: SQLConf,
-      key: CacheKey,
-      initialCatalogTableOpt: Option[CatalogTable] = None
+      key: CacheKey
   ): DeltaV2TableManager = {
     recordFrameProfile("tableManagerCache.getOrCreate") {
       if (!isEnabled(sqlConf)) {
         return new DeltaV2TableManagerImpl(
           key.path.getParent,
-          key.sessionInvariantFsOptions,
-          initialCatalogTableOpt)
+          key.sessionInvariantFsOptions)
       }
-      getOrCreateInstance(sqlConf).getOrCreate(key, initialCatalogTableOpt, sqlConf)
+      getOrCreateInstance(sqlConf).getOrCreate(key, sqlConf)
     }
   }
 
