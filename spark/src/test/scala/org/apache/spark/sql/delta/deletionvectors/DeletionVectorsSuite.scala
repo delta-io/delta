@@ -20,12 +20,16 @@ import java.io.{File, FileNotFoundException}
 import java.net.URISyntaxException
 import java.util.UUID
 
-import org.apache.spark.sql.delta.{DeletionVectorsTableFeature, DeletionVectorsTestUtils, DeltaChecksumException, DeltaConfigs, DeltaLog, DeltaMetricsUtils, DeltaTestUtilsForTempViews}
+import scala.collection.mutable
+
+import org.apache.spark.sql.delta.{DeletionVectorsTableFeature, DeletionVectorsTestUtils, DeltaChecksumException, DeltaConfigs, DeltaLog, DeltaMetricsUtils, DeltaTableUtils, DeltaTestUtilsForTempViews, ScanWithDeletionVectors}
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, RemoveFile}
 import org.apache.spark.sql.delta.actions.DeletionVectorDescriptor._
 import org.apache.spark.sql.delta.deletionvectors.DeletionVectorsSuite._
+import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.stats.PrepareDeltaScanBase
 import org.apache.spark.sql.delta.test.{DeltaExceptionTestUtils, DeltaSQLCommandTest}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.util.JsonUtils
@@ -44,10 +48,12 @@ import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Subquery}
 import org.apache.spark.sql.execution.FileSourceScanLike
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
+import org.apache.spark.util.ThreadUtils
 
 class DeletionVectorsSuite extends QueryTest
   with SharedSparkSession
@@ -67,6 +73,16 @@ class DeletionVectorsSuite extends QueryTest
     // This is to generate a Parquet file with two row groups
     spark.sparkContext.hadoopConfiguration
     // scalastyle:on hadoopconfiguration
+  }
+
+  /** Registers a test with statistics skipping enabled, and the same test with it disabled. */
+  private def testWithAndWithoutStatsSkipping(testName: String)(testFun: => Unit): Unit = {
+    for (skippingEnabled <- BOOLEAN_DOMAIN) {
+      val suffix = if (skippingEnabled) "" else " - statistics skipping disabled"
+      test(testName + suffix) {
+        withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skippingEnabled.toString)(testFun)
+      }
+    }
   }
 
   test(s"read Delta table with deletion vectors") {
@@ -112,19 +128,113 @@ class DeletionVectorsSuite extends QueryTest
       .select("_metadata.file_path").distinct().count() == 22)
   }
 
-  test("throw error when non-pinned TahoeFileIndex snapshot is used") {
-    // Corner case where we still have non-pinned TahoeFileIndex when data skipping is disabled
+  test("read Delta table with deletion vectors when statistics skipping is disabled") {
     withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
-      def assertError(dataFrame: DataFrame): Unit = {
-        val ex = intercept[IllegalArgumentException] {
-          dataFrame.collect()
-        }
-        assert(ex.getMessage contains
-          "Cannot work with a non-pinned table snapshot of the TahoeFileIndex")
-      }
-      assertError(spark.read.format("delta").load(table1Path))
-      assertError(spark.read.format("delta").option("versionAsOf", "2").load(table1Path))
+      checkAnswer(spark.read.format("delta").load(table1Path), expectedTable1DataV4.toDF())
+      checkAnswer(
+        spark.read.format("delta").option("versionAsOf", "2").load(table1Path),
+        expectedTable1DataV2.toDF())
+      checkAnswer(
+        spark.read.format("delta").load(table3Path).where("partCol = 3"),
+        expectedTable3DataV4.toDF("id").withColumn("partCol", col("id") % 10)
+          .where("partCol = 3"))
     }
+  }
+
+  test("scan reads the snapshot it was planned with when statistics skipping is disabled") {
+    withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
+      withDeletionVectorsEnabled() {
+        withTempDir { dir =>
+          val path = dir.getCanonicalPath
+          spark.range(0, 10, 1, 1).write.format("delta").save(path)
+          val df = spark.read.format("delta").load(path)
+          // Plan the scan while the table has no deletion vectors.
+          df.queryExecution.executedPlan
+
+          sql(s"DELETE FROM delta.`$path` WHERE id < 5")
+          spark.range(10, 15).write.format("delta").mode("append").save(path)
+          assert(getFilesWithDeletionVectors(DeltaLog.forTable(spark, path)).nonEmpty)
+
+          // The planned scan reads neither the DELETE nor the append.
+          assert(df.collect().map(_.getLong(0)).sorted === (0L until 10L))
+        }
+      }
+    }
+  }
+
+  test("scans of a table in a query share a snapshot when statistics skipping is disabled") {
+    withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
+      withDeletionVectorsEnabled() {
+        withTempDir { dir =>
+          val table = s"delta.`${dir.getCanonicalPath}`"
+          spark.range(0, 10, 1, 1).write.format("delta").save(dir.getCanonicalPath)
+          sql(s"DELETE FROM $table WHERE id < 2")
+          val scannedVersions = mutable.ArrayBuffer[Long]()
+          val result = PrepareDeltaScanBase.withCallbackOnGetDeltaScanGenerator { generator =>
+            scannedVersions += generator.snapshotToScan.version
+            // Commit after each scan chooses its snapshot: no scan of the query may read it.
+            sql(s"INSERT INTO $table VALUES (10)")
+          } {
+            sql(s"SELECT (SELECT COUNT(*) FROM $table), (SELECT COUNT(*) FROM $table)").collect()
+          }
+          assert(result === Array(Row(8L, 8L)))
+          assert(scannedVersions.size === 2 && scannedVersions.toSet.size === 1)
+        }
+      }
+    }
+  }
+
+  test("MERGE reads one snapshot of its source when statistics skipping is disabled") {
+    withSQLConf(
+        DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false",
+        // Read the source in each phase of the MERGE instead of materializing it.
+        DeltaSQLConf.MERGE_MATERIALIZE_SOURCE.key -> DeltaSQLConf.MergeMaterializeSource.NONE) {
+      withDeletionVectorsEnabled() {
+        withTempDir { sourceDir =>
+          withTempDir { targetDir =>
+            val source = sourceDir.getCanonicalPath
+            val target = targetDir.getCanonicalPath
+            spark.range(0, 6, 1, 1).write.format("delta").save(source)
+            sql(s"DELETE FROM delta.`$source` WHERE id = 0")
+            spark.range(0, 3).write.format("delta").save(target)
+            val sourceLog = DeltaLog.forTable(spark, source)
+            val sourceVersions = mutable.ArrayBuffer[Long]()
+            PrepareDeltaScanBase.withCallbackOnGetDeltaScanGenerator { generator =>
+              if (generator.snapshotToScan.deltaLog.isSameLogAs(sourceLog)) {
+                sourceVersions += generator.snapshotToScan.version
+                if (sourceVersions.size == 1) {
+                  // Commit to the source after the first phase chooses its snapshot. Use another
+                  // thread, as the transaction of the MERGE is active in this one.
+                  ThreadUtils.runInNewThread("commit to MERGE source") {
+                    spark.range(10, 11).write.format("delta").mode("append").save(source)
+                  }
+                }
+              }
+            } {
+              sql(s"MERGE INTO delta.`$target` t USING delta.`$source` s ON t.id = s.id " +
+                "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *")
+            }
+            // Every phase reads the source without the concurrent commit.
+            assert(sourceVersions.size >= 2 && sourceVersions.toSet.size === 1)
+            checkAnswer(spark.read.format("delta").load(target), (0L until 6L).map(Row(_)))
+          }
+        }
+      }
+    }
+  }
+
+  test("deletion vectors require a pinned TahoeLogFileIndex") {
+    val relation = spark.read.format("delta").load(table2Path).queryExecution.analyzed
+      .collectFirst { case relation: LogicalRelation => relation }.get
+    val index = relation.relation.asInstanceOf[HadoopFsRelation].location
+      .asInstanceOf[TahoeLogFileIndex]
+    val e = intercept[IllegalArgumentException] {
+      ScanWithDeletionVectors.unapply(relation)
+    }
+    assert(e.getMessage.contains("Cannot work with a non-pinned table snapshot"))
+
+    val pinned = DeltaTableUtils.replaceFileIndex(relation, index.pinSnapshot(index.getSnapshot))
+    assert(ScanWithDeletionVectors.unapply(pinned.asInstanceOf[LogicalRelation]).isDefined)
   }
 
   test("read Delta table with deletion vectors with a filter") {
@@ -189,10 +299,13 @@ class DeletionVectorsSuite extends QueryTest
   // still get skipped (DeltaTableV2 declares V1_BATCH_WRITE), while V2 sinks like noop/Iceberg
   // now correctly flow through PrepareDeltaScan.
   //
-  // All tests below exercise this fix from slightly different angles.
+  // All tests below exercise this fix from slightly different angles. They also run with
+  // statistics skipping disabled, where they failed with the same error for another reason
+  // (https://github.com/delta-io/delta/issues/2443): PrepareDeltaScan left the TahoeLogFileIndex
+  // of every scan unpinned. It now pins it to a snapshot instead of preparing the scan.
   // ---------------------------------------------------------------------------------------------
 
-  test("read Delta table with DV, write to Data Source V2") {
+  testWithAndWithoutStatsSkipping("read Delta table with DV, write to Data Source V2") {
     // Original repro from the bug report: a plain DataFrame read from a DV-enabled Delta table
     // piped into a V2 sink without V1 fallback (`format("noop")`). Before the fix this threw
     // "Cannot work with a non-pinned table snapshot of the TahoeFileIndex" because the V2 write
@@ -210,7 +323,8 @@ class DeletionVectorsSuite extends QueryTest
     }
   }
 
-  test("read Delta table with DV, write to Data Source V2 - append mode") {
+  testWithAndWithoutStatsSkipping(
+      "read Delta table with DV, write to Data Source V2 - append mode") {
     // Same scenario as above with a different SaveMode. The bug being fixed is unrelated to
     // mode, so this provides additional coverage that PrepareDeltaScan correctly pins the
     // TahoeLogFileIndex for any V2 write whose target does not advertise V1_BATCH_WRITE.
@@ -218,14 +332,15 @@ class DeletionVectorsSuite extends QueryTest
       .write.format("noop").mode("append").save()
   }
 
-  test("read partitioned Delta table with DV, write to Data Source V2") {
+  testWithAndWithoutStatsSkipping("read partitioned Delta table with DV, write to Data Source V2") {
     // Exercises the fix with a partitioned source that has DVs, ensuring the partition
     // pruning paths still work end-to-end when the target is a V2 sink without V1 fallback.
     spark.read.format("delta").load(table3Path)
       .write.format("noop").mode("overwrite").save()
   }
 
-  test("read Delta table with DV via temp view, write to Data Source V2") {
+  testWithAndWithoutStatsSkipping(
+      "read Delta table with DV via temp view, write to Data Source V2") {
     // Routes the DV-enabled source through SQL / temp view resolution, exercising a
     // slightly different logical plan shape (SubqueryAlias above the relation) than the
     // direct DataFrame read above.
@@ -237,7 +352,7 @@ class DeletionVectorsSuite extends QueryTest
     }
   }
 
-  test("read Delta table with DV with filter, write to Data Source V2") {
+  testWithAndWithoutStatsSkipping("read Delta table with DV with filter, write to Data Source V2") {
     // Sanity-check that DV filtering of the source still produces the expected rows after
     // PrepareDeltaScan runs on this V2 plan: table2 has 0 and 9 deleted via DV, leaving
     // (1..8); the additional WHERE keeps only odd values, so 4 rows should remain.
@@ -246,7 +361,8 @@ class DeletionVectorsSuite extends QueryTest
     df.write.format("noop").mode("overwrite").save()
   }
 
-  test("read DV-enabled Delta source, V2 write to a separate Delta target") {
+  testWithAndWithoutStatsSkipping(
+      "read DV-enabled Delta source, V2 write to a separate Delta target") {
     // Delta-to-Delta V2 writes go through Spark's V1 batch write fallback because
     // DeltaTableV2 advertises V1_BATCH_WRITE. PrepareDeltaScan must still skip these V2
     // write plans so that the V1-fallback planning inside the OptimisticTransaction records
@@ -267,7 +383,7 @@ class DeletionVectorsSuite extends QueryTest
   // ---------------------------------------------------------------------------------------------
 
   for (optimizeMetadataQuery <- BOOLEAN_DOMAIN)
-    test("read Delta tables with DVs in subqueries: " +
+    testWithAndWithoutStatsSkipping("read Delta tables with DVs in subqueries: " +
       s"metadataQueryOptimizationEnabled=$optimizeMetadataQuery") {
       withSQLConf(DeltaSQLConf.DELTA_OPTIMIZE_METADATA_QUERY_ENABLED.key ->
         optimizeMetadataQuery.toString) {
@@ -291,7 +407,7 @@ class DeletionVectorsSuite extends QueryTest
       }
     }
 
-  test("insert into Delta table with DVs") {
+  testWithAndWithoutStatsSkipping("insert into Delta table with DVs") {
     withTempDir { tempDir =>
       val source1 = new File(table1Path)
       val source2 = new File(table2Path)
@@ -325,6 +441,18 @@ class DeletionVectorsSuite extends QueryTest
           s"SELECT * FROM delta.`${source1.getAbsolutePath}` UNION ALL " +
           s"SELECT * FROM delta.`${source2.getAbsolutePath}`")
       )
+    }
+  }
+
+  testWithAndWithoutStatsSkipping("insert into a Delta table with DVs from the same table") {
+    withTempDir { tempDir =>
+      val target = new File(tempDir, "selfInsertTest").getAbsolutePath
+      FileUtils.copyDirectory(new File(table2Path), new File(target))
+      // The V1 fallback of this V2 write reads the target table within its transaction.
+      sql(s"INSERT INTO delta.`$target` SELECT * FROM delta.`$target`")
+      checkAnswer(
+        spark.read.format("delta").load(target),
+        (expectedTable2DataV1 ++ expectedTable2DataV1).toDF())
     }
   }
 

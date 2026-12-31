@@ -19,9 +19,10 @@ package org.apache.spark.sql.delta
 import java.util.concurrent.CountDownLatch
 
 import org.apache.spark.sql.delta.ClassicColumnConversions._
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 
-import org.apache.spark.sql.{AnalysisException, QueryTest, Row, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.functions._
@@ -414,5 +415,99 @@ class SchemaValidationSuite
         .saveAsTable(tblName)
     }
   )
+
+  private def assertSchemaChangedSinceAnalysis(f: => Unit): Unit = {
+    val e = intercept[DeltaAnalysisException](f)
+    assert(e.getCondition === "DELTA_SCHEMA_CHANGE_SINCE_ANALYSIS")
+  }
+
+  for (skippingEnabled <- DeltaTestUtils.BOOLEAN_DOMAIN) {
+    val suffix = if (skippingEnabled) "" else " - statistics skipping disabled"
+
+    test("read - reorder partition columns after analysis" + suffix) {
+      withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skippingEnabled.toString) {
+        withTempDir { dir =>
+          val path = dir.getCanonicalPath
+          def overwrite(partitionColumns: String*): Unit = {
+            spark.range(1).select(lit(1).as("v"), lit(10).as("p"), lit(100).as("q"))
+              .write.format("delta").mode("overwrite").option("overwriteSchema", "true")
+              .partitionBy(partitionColumns: _*).save(path)
+          }
+          overwrite("p", "q")
+          val df = spark.read.format("delta").load(path)
+          overwrite("q", "p")
+          // Reading with the partition columns at analysis would swap the values of `p` and `q`.
+          assertSchemaChangedSinceAnalysis { df.collect() }
+          checkAnswer(spark.read.format("delta").load(path), Row(1, 10, 100))
+        }
+      }
+    }
+
+    test("read - transaction reads its snapshot of a table changed before analysis" + suffix) {
+      withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> skippingEnabled.toString) {
+        withTempDir { dir =>
+          val path = dir.getCanonicalPath
+          val table = s"delta.`$path`"
+          sql(s"CREATE TABLE $table (id INT) USING delta " +
+            "TBLPROPERTIES ('delta.columnMapping.mode' = 'none')")
+          sql(s"INSERT INTO $table VALUES (1)")
+          val txn = DeltaLog.forTable(spark, path).startTransaction()
+          sql(s"ALTER TABLE $table SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name', " +
+            "'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')")
+          sql(s"ALTER TABLE $table ADD COLUMNS (value INT)")
+          sql(s"INSERT INTO $table VALUES (2, 20)")
+          // Analyzed after the commits, the read is still valid on the older snapshot that the
+          // transaction scans.
+          val df = spark.read.format("delta").load(path)
+          OptimisticTransaction.withActive(txn) { checkAnswer(df, Row(1, null)) }
+        }
+      }
+    }
+  }
+
+  /**
+   * Creates a table with column mapping and returns a DataFrame that reads it, analyzed before a
+   * commit dropped a column and another one added a column with the same name.
+   */
+  private def readBeforeReplacingColumn(path: String): DataFrame = {
+    val table = s"delta.`$path`"
+    sql(s"CREATE TABLE $table (id INT, value INT) USING delta " +
+      "TBLPROPERTIES ('delta.columnMapping.mode' = 'name')")
+    sql(s"INSERT INTO $table VALUES (1, 10)")
+    val df = spark.read.format("delta").load(path)
+    sql(s"ALTER TABLE $table DROP COLUMN value")
+    sql(s"ALTER TABLE $table ADD COLUMNS (value INT)")
+    df
+  }
+
+  test("read - validate each scan of a table, with statistics skipping disabled") {
+    withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        val stale = readBeforeReplacingColumn(path)
+        val latest = spark.read.format("delta").load(path)
+        checkAnswer(latest, Row(1, null))
+        // Both scans read the same snapshot, where `stale` would read the dropped column.
+        assertSchemaChangedSinceAnalysis { latest.union(stale).collect() }
+        DeltaLog.forTable(spark, path).withNewTransaction { _ =>
+          assertSchemaChangedSinceAnalysis { latest.union(stale).collect() }
+        }
+      }
+    }
+  }
+
+  test("write - append a stale read of the same table, with statistics skipping disabled") {
+    withSQLConf(DeltaSQLConf.DELTA_STATS_SKIPPING.key -> "false") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        val stale = readBeforeReplacingColumn(path)
+        // The transaction of the write would read the dropped column into the new one.
+        assertSchemaChangedSinceAnalysis {
+          stale.write.format("delta").mode("append").save(path)
+        }
+        checkAnswer(spark.read.format("delta").load(path), Row(1, null))
+      }
+    }
+  }
 }
 

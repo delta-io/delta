@@ -114,10 +114,6 @@ trait DeleteSQLWithDeletionVectorsMixin extends DeleteSQLMixin
 
   override def excluded: Seq[String] = super.excluded ++
     Seq(
-      // The following two tests must fail when DV is used. Covered by another test case:
-      // "throw error when non-pinned TahoeFileIndex snapshot is used".
-      "data and partition columns - Partition=true Skipping=false",
-      "data and partition columns - Partition=false Skipping=false",
       // The scan schema contains additional row index filter columns.
       "nested schema pruning on data condition",
       // The number of records is not recomputed when using DVs
