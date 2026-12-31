@@ -21,7 +21,6 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -167,7 +166,11 @@ public class DeltaV2StreamingWriteTest extends DeltaV2TestBase {
 
     ArgumentCaptor<DeltaV2QueryContext> contexts =
         ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-    verify(tableManager, times(2)).loadLatestSnapshot(contexts.capture(), eq(false));
+    ArgumentCaptor<Boolean> stalenessAcceptable = ArgumentCaptor.forClass(Boolean.class);
+    // Two commits reload exactly twice, whatever the staleness setting.
+    verify(tableManager, times(2))
+        .loadLatestSnapshot(contexts.capture(), stalenessAcceptable.capture());
+    assertEquals(List.of(false, false), stalenessAcceptable.getAllValues());
     for (DeltaV2QueryContext context : contexts.getAllValues()) {
       assertSame(catalogTable, context.catalogTableOpt().get());
     }
