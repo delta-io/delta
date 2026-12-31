@@ -128,6 +128,7 @@ public class Checkpointer {
    *
    * <ul>
    *   <li>Snapshot was built as "latest" by intent (not time-traveled)
+   *   <li>The snapshot was loaded without a catalog bound or a ratified log tail
    *   <li>checkpointProtection feature is not enabled
    *   <li>delta.enableExpiredLogCleanup table property is set to true
    * </ul>
@@ -138,7 +139,10 @@ public class Checkpointer {
             .getProtocol()
             .getWriterFeatures()
             .contains(CHECKPOINT_PROTECTION_W_FEATURE.featureName());
+    // The catalog can limit a latest read to v5 even when v6 is published.
+    // Catalog-managed tables also require catalog permission for expired-log cleanup.
     return snapshot.wasBuiltAsLatest()
+        && !snapshot.hasCatalogProvidedContext()
         && EXPIRED_LOG_CLEANUP_ENABLED.fromMetadata(snapshot.getMetadata())
         && !hasCheckpointProtection;
   }

@@ -29,6 +29,7 @@ import io.delta.kernel.commit.Committer;
 import io.delta.kernel.commit.PublishFailedException;
 import io.delta.kernel.commit.PublishMetadata;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.KernelEngineException;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.internal.actions.CommitInfo;
 import io.delta.kernel.internal.actions.DomainMetadata;
@@ -57,7 +58,11 @@ import io.delta.kernel.statistics.TableStats;
 import io.delta.kernel.transaction.ReplaceTableTransactionBuilder;
 import io.delta.kernel.transaction.UpdateTableTransactionBuilder;
 import io.delta.kernel.types.StructType;
+import io.delta.kernel.utils.FileStatus;
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.NoSuchFileException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -103,6 +108,8 @@ public class SnapshotImpl implements Snapshot {
    */
   private final boolean wasBuiltAsLatest;
 
+  private final boolean hasCatalogProvidedContext;
+
   // TODO: Do not take in LogReplay as a constructor argument.
   // TODO: Also take in clustering columns for post-commit snapshot
   public SnapshotImpl(
@@ -115,6 +122,30 @@ public class SnapshotImpl implements Snapshot {
       Committer committer,
       SnapshotQueryContext snapshotContext,
       Optional<Long> inCommitTimestampOpt) {
+    this(
+        dataPath,
+        version,
+        lazyLogSegment,
+        logReplay,
+        protocol,
+        metadata,
+        committer,
+        snapshotContext,
+        inCommitTimestampOpt,
+        false /* hasCatalogProvidedContext */);
+  }
+
+  public SnapshotImpl(
+      Path dataPath,
+      long version,
+      Lazy<LogSegment> lazyLogSegment,
+      LogReplay logReplay,
+      Protocol protocol,
+      Metadata metadata,
+      Committer committer,
+      SnapshotQueryContext snapshotContext,
+      Optional<Long> inCommitTimestampOpt,
+      boolean hasCatalogProvidedContext) {
     checkArgument(version >= 0, "A snapshot cannot have version < 0");
     this.logPath = new Path(dataPath, "_delta_log");
     this.dataPath = dataPath;
@@ -125,6 +156,7 @@ public class SnapshotImpl implements Snapshot {
     this.metadata = requireNonNull(metadata);
     this.committer = committer;
     this.inCommitTimestampOpt = inCommitTimestampOpt;
+    this.hasCatalogProvidedContext = hasCatalogProvidedContext;
     // TODO: Post-commit snapshots build a version-based SnapshotQueryContext
     // (see TransactionImpl.buildPostCommitSnapshotOpt), so isLatestQuery() may be false even
     // when this snapshot is intended to be the latest version.
@@ -184,9 +216,7 @@ public class SnapshotImpl implements Snapshot {
   public long getTimestamp(Engine engine) {
     if (IN_COMMIT_TIMESTAMPS_ENABLED.fromMetadata(metadata)) {
       if (!inCommitTimestampOpt.isPresent()) {
-        final Optional<CommitInfo> commitInfoOpt =
-            CommitInfo.tryReadCommitInfoFromDeltaFile(
-                engine, getLogSegment().getDeltaFileAtEndVersion());
+        final Optional<CommitInfo> commitInfoOpt = readEndCommitInfo(engine);
         inCommitTimestampOpt =
             Optional.of(
                 CommitInfo.extractRequiredIctFromCommitInfoOpt(commitInfoOpt, version, dataPath));
@@ -194,6 +224,47 @@ public class SnapshotImpl implements Snapshot {
       return inCommitTimestampOpt.get();
     } else {
       return getLogSegment().getDeltaFileAtEndVersion().getModificationTime();
+    }
+  }
+
+  private Optional<CommitInfo> readEndCommitInfo(Engine engine) {
+    final FileStatus endpoint = getLogSegment().getDeltaFileAtEndVersion();
+    try {
+      return CommitInfo.tryReadCommitInfoFromDeltaFile(engine, endpoint);
+    } catch (KernelEngineException | UncheckedIOException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof UncheckedIOException) {
+        cause = cause.getCause();
+      }
+      if (!FileNames.isStagedDeltaFile(endpoint.getPath())
+          || !(cause instanceof FileNotFoundException || cause instanceof NoSuchFileException)) {
+        throw e;
+      }
+      if (stagedCommitExists(engine, endpoint.getPath())) {
+        throw e;
+      }
+      // Cleanup can remove the staged endpoint after publication and checkpointing. The published
+      // file at the same version contains the same immutable commit.
+      final String publishedPath = FileNames.deltaFile(logPath, version);
+      try {
+        final FileStatus publishedFile = engine.getFileSystemClient().getFileStatus(publishedPath);
+        return CommitInfo.tryReadCommitInfoFromDeltaFile(engine, publishedFile);
+      } catch (IOException ioe) {
+        throw new UncheckedIOException(
+            "Could not get file status for published commit " + publishedPath, ioe);
+      }
+    }
+  }
+
+  /** Some filesystems also report an open failure as {@link FileNotFoundException}. */
+  private static boolean stagedCommitExists(Engine engine, String path) {
+    try {
+      engine.getFileSystemClient().getFileStatus(path);
+      return true;
+    } catch (FileNotFoundException | NoSuchFileException e) {
+      return false;
+    } catch (IOException e) {
+      throw new UncheckedIOException("Could not get file status for staged commit " + path, e);
     }
   }
 
@@ -238,7 +309,7 @@ public class SnapshotImpl implements Snapshot {
 
     if (!allCatalogCommits.isEmpty()) {
       if (isFileSystemBasedTable) {
-        throw new IllegalStateException( // This case should be impossible
+        throw new IllegalStateException(
             "Cannot have catalog commits on a filesystem-managed table");
       }
 
@@ -331,12 +402,12 @@ public class SnapshotImpl implements Snapshot {
   }
 
   public void writeCheckpoint(Engine engine) throws IOException {
-    // Refuse to create a checkpoint if the table is CatalogManaged but the current snapshot is not
-    // published
-    if (TableFeatures.isCatalogManagedSupported(protocol)
-        && getLogSegment().getMaxPublishedDeltaVersion().orElse(-1L) < version) {
-      throw DeltaErrors.checkpointOnUnpublishedCommits(
-          getPath(), version, getLogSegment().getMaxPublishedDeltaVersion().orElse(-1L));
+    // A ratified downgrade can have a filesystem-managed protocol while its commit is staged.
+    final LogSegment logSegment = getLogSegment();
+    final long maxPublishedVersion = logSegment.getMaxPublishedDeltaVersion().orElse(-1L);
+    if (FileNames.isStagedDeltaFile(logSegment.getDeltaFileAtEndVersion().getPath())
+        && maxPublishedVersion < version) {
+      throw DeltaErrors.checkpointOnUnpublishedCommits(getPath(), version, maxPublishedVersion);
     }
     Checkpointer.checkpoint(engine, System::currentTimeMillis, this);
   }
@@ -370,6 +441,11 @@ public class SnapshotImpl implements Snapshot {
    */
   public boolean wasBuiltAsLatest() {
     return wasBuiltAsLatest;
+  }
+
+  /** Whether the snapshot was loaded with a catalog bound or a ratified log tail. */
+  public boolean hasCatalogProvidedContext() {
+    return hasCatalogProvidedContext;
   }
 
   public Protocol getProtocol() {

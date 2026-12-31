@@ -20,19 +20,18 @@ import java.util.Optional
 
 import scala.collection.JavaConverters._
 
-import io.delta.kernel.TableManager
-import io.delta.kernel.internal.actions.Protocol
-import io.delta.kernel.internal.files.ParsedCatalogCommitData
-import io.delta.kernel.internal.table.SnapshotBuilderImpl
+import io.delta.kernel.exceptions.KernelException
+import io.delta.kernel.internal.checkpoints.Checkpointer.DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE
+import io.delta.kernel.internal.files.{ParsedCatalogCommitData, ParsedLogData}
+import io.delta.kernel.internal.fs.Path
+import io.delta.kernel.internal.snapshot.SnapshotManager
 import io.delta.kernel.internal.util.FileNames
-import io.delta.kernel.test.{ActionUtils, MockFileSystemClientUtils}
-import io.delta.kernel.types.{IntegerType, StructType}
+import io.delta.kernel.test.MockFileSystemClientUtils
+import io.delta.kernel.utils.FileStatus
 
 import org.scalatest.funsuite.AnyFunSuite
 
-class CatalogManagedLogSegmentSuite extends AnyFunSuite
-    with MockFileSystemClientUtils
-    with ActionUtils {
+class CatalogManagedLogSegmentSuite extends AnyFunSuite with MockFileSystemClientUtils {
 
   implicit class OptionOps[T](option: Option[T]) {
     def asJava: Optional[T] = option match {
@@ -67,24 +66,21 @@ class CatalogManagedLogSegmentSuite extends AnyFunSuite
 
       val engine = createMockFSListFromEngine(checkpointFile ++ deltaFiles ++ crcFiles)
 
-      val testSchema = new StructType().add("c1", IntegerType.INTEGER);
-
-      val builder = TableManager
-        .loadSnapshot(dataPath.toString)
-        .asInstanceOf[SnapshotBuilderImpl]
-        .atVersion(versionToLoad)
-        .withProtocolAndMetadata(new Protocol(1, 2), testMetadata(testSchema))
-        .withLogData(ratifiedCommitParsedLogDatas.toList.asJava)
+      val snapshotManager = new SnapshotManager(dataPath)
+      def loadLogSegment() = snapshotManager.getLogSegmentForVersion(
+        engine,
+        Optional.of(versionToLoad),
+        ratifiedCommitParsedLogDatas.toList.asJava,
+        Optional.empty(),
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE)
 
       if (expectedExceptionClassOpt.isDefined) {
         val exception = intercept[Throwable] {
-          // Ensure we load the LogSegment to identify any gaps/issues
-          builder.build(engine).getLogSegment
+          loadLogSegment()
         }
         assert(expectedExceptionClassOpt.get.isInstance(exception))
       } else {
-        val snapshot = builder.build(engine)
-        val logSegment = snapshot.getLogSegment
+        val logSegment = loadLogSegment()
 
         val actualDeltaAndCommitFileStatuses = logSegment.getDeltas.asScala
 
@@ -172,32 +168,71 @@ class CatalogManagedLogSegmentSuite extends AnyFunSuite
   // _delta_log: [                          10.checkpoint+json, 11.json, 12.json]
   // catalog:    [8.uuid.json, 9.uuid.json                                      ]
   testLogSegment(
-    testName = "Build RT with ratified commits that are before first checkpoint",
-    versionToLoad = 12L,
+    testName = "Load a complete checkpoint beyond the supplied catalog commits",
+    versionToLoad = 10L,
     checkpointVersionOpt = Some(10L),
     deltaVersions = 10L to 12L,
     ratifiedCommitVersions = 8L to 9L,
-    expectedDeltaAndCommitVersionsOpt = Some(11L to 12L))
+    expectedDeltaAndCommitVersionsOpt = Some(Nil))
+
+  for ((scheme, isStaged) <- Seq(("FILE:", false), ("", true), ("FILE:", true))) {
+    test(s"resolve checkpoint endpoint with scheme '$scheme' and staged=$isStaged") {
+      // Given: the catalog and the filesystem can spell the same local URI differently.
+      val version = 10L
+      val tablePath = new Path("file:" + dataPath)
+      val tableLogPath = new Path(tablePath, "_delta_log")
+      val checkpoint = singularCheckpointFileStatuses(Seq(version), tableLogPath).head
+      val published = deltaFileStatus(version, tableLogPath)
+      val expected = if (isStaged) {
+        FileStatus.of(FileNames.stagedCommitFile(tableLogPath, version), 11L, 42L)
+      } else {
+        published
+      }
+      val uri = expected.getPath.replaceFirst("^file:", scheme)
+      val catalogFile = if (isStaged) {
+        FileStatus.of(uri, expected.getSize, expected.getModificationTime)
+      } else {
+        FileStatus.of(uri)
+      }
+      val tail = List[ParsedLogData](ParsedCatalogCommitData.forCatalogFileStatus(
+        tableLogPath.toString,
+        version,
+        catalogFile))
+
+      // When: the supplied catalog commit is covered by the checkpoint.
+      val segment = new SnapshotManager(tablePath).getLogSegmentForVersion(
+        createMockFSListFromEngine(Seq(checkpoint, published)),
+        Optional.of(version),
+        tail.asJava,
+        Optional.empty(),
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE)
+
+      // Then: the endpoint is qualified and publication comes from the listing.
+      assert(segment.getDeltas.isEmpty)
+      assert(segment.getDeltaFileAtEndVersion === expected)
+      assert(segment.getMaxPublishedDeltaVersion.get() === version)
+    }
+  }
 
   // _delta_log: [          10.checkpoint+json, 11.json, 12.json, 13.json]
   // catalog:    [9.uuid.json, 10.uuid.json, 11.uuid.json                ]
   testLogSegment(
-    testName = "Build RT with ratified commits that overlap w first checkpoint + deltas",
-    versionToLoad = 13L,
+    testName = "Build a segment when the catalog tail overlaps the checkpoint",
+    versionToLoad = 11L,
     checkpointVersionOpt = Some(10L),
     deltaVersions = 10L to 13L,
     ratifiedCommitVersions = 9L to 11L,
-    expectedDeltaAndCommitVersionsOpt = Some(11L to 13L))
+    expectedDeltaAndCommitVersionsOpt = Some(Seq(11L)))
 
   // _delta_log: [10.checkpoint+json, 11.json, 12.json, 13.json, 14.json, 15.json]
   // catalog:    [                  11.uuid.json, 12.uuid.json, 13.uuid.json     ]
   testLogSegment(
-    testName = "Build RT with ratified commits that are contained within first checkpoint + deltas",
+    testName = "A catalog tail does not replay a filesystem suffix beyond the tail",
     versionToLoad = 15L,
     checkpointVersionOpt = Some(10L),
     deltaVersions = 10L to 15L,
     ratifiedCommitVersions = 11L to 13L,
-    expectedDeltaAndCommitVersionsOpt = Some(11L to 15L))
+    expectedExceptionClassOpt = Some(classOf[KernelException]))
 
   // _delta_log: [             10.checkpoint+json, 11.json, 12.json                      ]
   // catalog:    [9.uuid.json, 10.uuid.json 11.uuid.json, 12.uuid.json, 13.uuid.json     ]

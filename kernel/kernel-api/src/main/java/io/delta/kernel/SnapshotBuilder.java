@@ -33,9 +33,9 @@ import java.util.List;
  * Kernel will automatically fill any missing information needed to construct the {@link Snapshot}
  * by reading from the filesystem as needed.
  *
- * <p>If no version is specified, the builder will resolve to the latest version. Depending on the
- * {@link ParsedLogData} provided, Kernel can avoid expensive filesystem operations to improve
- * performance.
+ * <p>Specify a version or timestamp to read historical state. For a latest read, a supplied catalog
+ * bound selects the version. Without a bound, Kernel uses the filesystem and any supplied catalog
+ * tail to resolve the version.
  */
 @Experimental
 public interface SnapshotBuilder {
@@ -83,8 +83,12 @@ public interface SnapshotBuilder {
    * <p>This method is mutually exclusive with {@link #atVersion(long)}. If both are called, an
    * {@link IllegalArgumentException} will be thrown.
    *
+   * <p>If the timestamp resolves to the version of the supplied snapshot and its end commit is
+   * still staged, Kernel can reuse that snapshot's log segment when no new tail is supplied.
+   *
    * @param millisSinceEpochUTC timestamp to resolve the snapshot for in milliseconds since the unix
    *     epoch
+   * @param latestSnapshot the latest snapshot in the requested view of this table
    * @return a new builder instance configured for the specified timestamp
    */
   SnapshotBuilder atTimestamp(long millisSinceEpochUTC, Snapshot latestSnapshot);
@@ -106,14 +110,24 @@ public interface SnapshotBuilder {
   SnapshotBuilder withCommitter(Committer committer);
 
   /**
-   * Provides parsed log data to optimize table resolution.
+   * Supplies a tail of file-based ratified catalog commits, sorted and contiguous by version.
    *
-   * <p>When log data is provided, Kernel can avoid reading from the filesystem for information that
-   * is already available in the parsed data, improving performance. Currently, only file-based
-   * ratified catalog commits are supported, sorted and contiguous by version. Each commit may be
-   * staged or already published.
+   * <p>The tail replaces filesystem commits from its first version onward during replay. A tail
+   * containing a staged path requires {@link #withMaxCatalogVersion(long)}, even if that commit has
+   * a published copy.
    *
-   * @param logData the parsed log data to use for optimization
+   * <p>Without a catalog bound, a published-only tail can determine the version for a latest read.
+   * A complete checkpoint after the tail can resolve a newer version. If a timestamp query without
+   * a bound resolves beyond the end of a published-only tail, Kernel replays from the filesystem.
+   *
+   * <p>Without a bound, an explicit version after the tail requires a complete checkpoint at the
+   * requested version. Omit the published-only tail to replay later published commits for an
+   * explicit version.
+   *
+   * <p>A {@link CommitRangeBuilder} can include published commits after the tail. Supply the
+   * catalog's ratified version to both builders when they need to use the same catalog view.
+   *
+   * @param logData the file-based ratified catalog commits
    * @return a new builder instance with the provided log data
    */
   SnapshotBuilder withLogData(List<ParsedLogData> logData);
@@ -139,9 +153,14 @@ public interface SnapshotBuilder {
    * the latest ratified version of the table. This ensures that any snapshot resolution operations
    * respect the catalog's view of the table state.
    *
-   * <p>Important: This method is required for catalog-managed tables and must not be used for
-   * file-system managed tables. A {@link MaxCatalogVersionException} will be thrown at build time
-   * if this constraint is violated.
+   * <p>For a latest query, a supplied bound selects the version to load, including a ratified
+   * downgrade to filesystem management. {@link #build(Engine)} requires a bound when a latest read
+   * resolves to a catalog-managed snapshot, a timestamp query is given a catalog-managed latest
+   * snapshot, or the caller supplies a staged commit path.
+   *
+   * <p>Connectors must supply catalog context while the table is catalog-managed. An explicit
+   * version query uses the requested version's history; its protocol alone does not require a
+   * bound.
    *
    * <p>When specified, the following additional constraints are enforced:
    *
@@ -150,11 +169,8 @@ public interface SnapshotBuilder {
    *       than or equal to the max catalog version.
    *   <li>If {@link #atTimestamp(long, Snapshot)} is used for time travel, the provided {@code
    *       latestSnapshot} must have a version equal to the max catalog version.
-   *   <li>If {@link #withLogData(List)} is provided and {@link #atVersion(long)} is used, the log
-   *       data must include the requested version (i.e., the tail of the log data must have a
-   *       version greater than or equal to the requested version).
-   *   <li>If {@link #withLogData(List)} is provided and no version is specified (resolving to
-   *       latest), the log data must end with the max catalog version.
+   *   <li>A nonempty tail for {@link #atVersion(long)} must end at or beyond the requested version.
+   *   <li>A nonempty tail for latest or timestamp reads must end at the max catalog version.
    * </ul>
    *
    * @param version the maximum table version known by the catalog (must be {@code >= 0})
@@ -171,8 +187,8 @@ public interface SnapshotBuilder {
    *
    * @param engine the engine to use for filesystem operations
    * @return the resolved snapshot instance
-   * @throws MaxCatalogVersionException if a catalog-managed snapshot is loaded without a maximum
-   *     catalog version, or a filesystem-managed snapshot is loaded with one
+   * @throws MaxCatalogVersionException if a required catalog bound is missing, as described in
+   *     {@link #withMaxCatalogVersion(long)}
    */
   Snapshot build(Engine engine);
 }

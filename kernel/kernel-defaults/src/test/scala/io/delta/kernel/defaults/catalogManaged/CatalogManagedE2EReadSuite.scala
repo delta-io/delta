@@ -16,22 +16,38 @@
 
 package io.delta.kernel.defaults.catalogManaged
 
+import java.io.{FileNotFoundException, IOException}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, NoSuchFileException, Paths}
+import java.nio.file.attribute.FileTime
+import java.util.ArrayList
+
 import scala.collection.JavaConverters._
 
-import io.delta.kernel.{SnapshotBuilder, TableManager}
+import io.delta.kernel.{CommitRange, SnapshotBuilder, TableManager}
 import io.delta.kernel.CommitRangeBuilder.CommitBoundary
+import io.delta.kernel.Snapshot.ChecksumWriteMode
+import io.delta.kernel.defaults.MetricsEngine
+import io.delta.kernel.defaults.engine.fileio.InputFile
 import io.delta.kernel.defaults.engine.hadoopio.HadoopFileIO
+import io.delta.kernel.defaults.internal.json.JsonUtils
 import io.delta.kernel.defaults.utils.{TestRow, TestUtilsWithTableManagerAPIs, WriteUtilsWithV2Builders}
-import io.delta.kernel.exceptions.{KernelException, MaxCatalogVersionException}
-import io.delta.kernel.internal.DeltaHistoryManager
+import io.delta.kernel.engine.Engine
+import io.delta.kernel.exceptions.{KernelEngineException, KernelException, MaxCatalogVersionException, UnsupportedProtocolVersionException, UnsupportedTableFeatureException, VersionToLoadAfterLatestCommitException}
+import io.delta.kernel.expressions.Literal
+import io.delta.kernel.internal.{DeltaHistoryManager, SnapshotImpl}
+import io.delta.kernel.internal.DeltaLogActionUtils.DeltaAction
+import io.delta.kernel.internal.actions.Protocol
+import io.delta.kernel.internal.actions.SingleAction.{createMetadataSingleAction, createProtocolSingleAction}
 import io.delta.kernel.internal.commitrange.CommitRangeImpl
 import io.delta.kernel.internal.files.{ParsedCatalogCommitData, ParsedLogData}
 import io.delta.kernel.internal.fs.Path
 import io.delta.kernel.internal.table.SnapshotBuilderImpl
-import io.delta.kernel.internal.tablefeatures.TableFeatures.{isCatalogManagedSupported, CATALOG_MANAGED_RW_FEATURE, IN_COMMIT_TIMESTAMP_W_FEATURE, TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION}
+import io.delta.kernel.internal.tablefeatures.TableFeatures.{isCatalogManagedSupported, CATALOG_MANAGED_RW_FEATURE, CHECKPOINT_PROTECTION_W_FEATURE, IN_COMMIT_TIMESTAMP_W_FEATURE, TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION}
 import io.delta.kernel.internal.util.FileNames
-import io.delta.kernel.utils.FileStatus
+import io.delta.kernel.utils.{CloseableIterator, FileStatus}
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.conf.Configuration
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -309,42 +325,636 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
     }
   }
 
-  // We test this in the unit tests as well, but since those use the withProtocolAndMetadata API
-  // we also test it here with a real table where we load the P&M from the log
-  test("reading a catalogManaged table without providing maxCatalogVersion fails") {
-    withCatalogOwnedPreviewTestTable { (tablePath, parsedLogData) =>
-      // With logData
-      val latestError = intercept[MaxCatalogVersionException] {
-        TableManager
-          .loadSnapshot(tablePath)
-          .withLogData(parsedLogData.asJava)
-          .build(defaultEngine)
+  private val catalogManaged = CATALOG_MANAGED_RW_FEATURE.featureName()
+  private val checkpointProtection = CHECKPOINT_PROTECTION_W_FEATURE.featureName()
+  private val protectBeforeVersion = "delta.requireCheckpointProtectionBeforeVersion"
+
+  private class CatalogManagedTransitionHistory(
+      val tablePath: String,
+      catalogManagedAtVersion: Seq[Boolean],
+      removedRowAtDowngrade: Option[(Int, Int)]) {
+    private val logPath = new Path(tablePath, "_delta_log")
+    private val fileIO = new HadoopFileIO(new Configuration())
+
+    def overwriteCommit(path: java.nio.file.Path, actions: Seq[String]): Unit = {
+      val output = fileIO.newOutputFile(path.toString).create(false)
+      try output.write(actions.mkString("", "\n", "\n").getBytes(UTF_8))
+      finally output.close()
+    }
+
+    def commitFile(version: Long): java.nio.file.Path =
+      Paths.get(FileNames.deltaFile(logPath, version))
+
+    def stageCommit(version: Long): ParsedLogData = {
+      Files.createDirectories(Paths.get(FileNames.stagedCommitDirectory(logPath)))
+      val path = FileNames.stagedCommitFile(logPath, version)
+      val publishedPath = commitFile(version).toString
+      fileIO.copyFileAtomically(publishedPath, path, false)
+      assert(fileIO.delete(publishedPath))
+      ParsedLogData.forFileStatus(fileIO.getFileStatus(path))
+    }
+
+    def publish(commit: ParsedLogData): Unit = {
+      fileIO.copyFileAtomically(
+        commit.getFileStatus.getPath,
+        commitFile(commit.getVersion).toString,
+        false)
+    }
+
+    def publishedCatalogCommit(version: Long): ParsedLogData = {
+      val fs = defaultEngine.getFileSystemClient
+      val resolved = fs.resolvePath(commitFile(version).toString)
+      ParsedCatalogCommitData.forCatalogFileStatus(
+        fs.resolvePath(logPath.toString),
+        version,
+        fs.getFileStatus(resolved))
+    }
+
+    def snapshot(
+        version: Option[Long] = None,
+        bound: Option[Long] = None,
+        tail: List[ParsedLogData] = Nil,
+        engine: Engine = defaultEngine): SnapshotImpl = {
+      val builder = TableManager.loadSnapshot(tablePath).withLogData(tail.asJava)
+      version.foreach(builder.atVersion(_))
+      bound.foreach(builder.withMaxCatalogVersion(_))
+      builder.build(engine).asInstanceOf[SnapshotImpl]
+    }
+
+    def checkSnapshot(snapshot: SnapshotImpl, version: Int): Unit = {
+      assert(snapshot.getVersion === version.toLong)
+      assert(isCatalogManagedSupported(snapshot.getProtocol) === catalogManagedAtVersion(version))
+      assert(snapshot.getSchema === testSchema)
+      val rows = (1 to version).filterNot { id =>
+        removedRowAtDowngrade.exists { case (downgradeVersion, removedId) =>
+          version >= downgradeVersion && id == removedId
+        }
       }
-      assert(latestError.getMessage === "Must provide maxCatalogVersion for catalogManaged tables")
-      // Without logData (and with time-travel-version)
-      val versionError = intercept[MaxCatalogVersionException] {
-        TableManager
-          .loadSnapshot(tablePath)
-          .atVersion(0)
-          .build(defaultEngine)
-      }
-      assert(versionError.getMessage === "Must provide maxCatalogVersion for catalogManaged tables")
+      checkAnswer(readSnapshot(snapshot), rows.map(TestRow(_)))
     }
   }
 
-  test("reading a file-system managed table and providing maxCatalogVersion fails") {
-    withTempDirAndEngine { (tablePath, engine) =>
-      // Create a basic file-system managed table
-      createEmptyTable(tablePath = tablePath, schema = testSchema)
-      // Try to read it and provide the maxCatalogVersion
-      val error = intercept[MaxCatalogVersionException] {
-        TableManager
-          .loadSnapshot(tablePath)
-          .withMaxCatalogVersion(0)
-          .build(engine)
+  /** Writes real data first, then sets protocol actions to simulate catalog management changes. */
+  private def withTransitionHistory(
+      catalogManagedAtVersion: Seq[Boolean],
+      protectedDowngrade: Option[Int] = None,
+      unsupportedReaderAt: Option[Int] = None,
+      removedRowAtDowngrade: Option[(Int, Int)] = None)(
+      run: CatalogManagedTransitionHistory => Unit): Unit = {
+    withTempDir { dir =>
+      val tablePath = dir.getCanonicalPath
+      val history = new CatalogManagedTransitionHistory(
+        tablePath,
+        catalogManagedAtVersion,
+        removedRowAtDowngrade)
+      createEmptyTable(
+        tablePath = tablePath,
+        schema = testSchema,
+        tableProperties = Map("delta.enableInCommitTimestamps" -> "true"))
+      val initialMetadata = history.snapshot().getMetadata
+      for (version <- 1 until catalogManagedAtVersion.length) {
+        val data = generateData(
+          testSchema,
+          Seq("id"),
+          Map("id" -> Literal.ofInt(version)),
+          batchSize = 1,
+          numBatches = 1)
+        appendData(tablePath = tablePath, data = Seq(Map.empty[String, Literal] -> data))
       }
-      assert(error.getMessage ===
-        "Should not provide maxCatalogVersion for file-system managed tables")
+
+      val logPath = new Path(tablePath, "_delta_log")
+      val jsonMapper = new ObjectMapper()
+      for ((managed, version) <- catalogManagedAtVersion.zipWithIndex) {
+        val readerFeatures = (if (managed) Set(catalogManaged) else Set.empty[String]) ++
+          unsupportedReaderAt.filter(_ == version).map(_ => "testUnsupportedReaderFeature")
+        val writerFeatures = readerFeatures + IN_COMMIT_TIMESTAMP_W_FEATURE.featureName() ++
+          protectedDowngrade.filter(_ <= version).map(_ => checkpointProtection)
+        val protocol = new Protocol(
+          TABLE_FEATURES_MIN_READER_VERSION,
+          TABLE_FEATURES_MIN_WRITER_VERSION,
+          readerFeatures.asJava,
+          writerFeatures.asJava)
+        val protocolAction = JsonUtils.rowToJson(createProtocolSingleAction(protocol.toRow))
+        val metadataAction = protectedDowngrade.filter(_ == version).map { v =>
+          JsonUtils.rowToJson(createMetadataSingleAction(
+            initialMetadata.withMergedConfiguration(
+              Map(protectBeforeVersion -> s"$v").asJava).toRow))
+        }
+        val removeAction = removedRowAtDowngrade.collect {
+          case (downgrade, removedVersion) if downgrade == version =>
+            val add = Files.readAllLines(history.commitFile(removedVersion), UTF_8).asScala
+              .find(_.startsWith("""{"add":""")).get
+            val path = jsonMapper.readTree(add).get("add").get("path")
+            s"""{"remove":{"path":$path,"dataChange":true}}"""
+        }
+        val file = history.commitFile(version)
+        val oldActions = Files.readAllLines(file, UTF_8).asScala.filterNot(
+          _.startsWith("""{"protocol":"""))
+        val actions = oldActions.toList ++ Seq(protocolAction) ++ metadataAction ++ removeAction
+        history.overwriteCommit(file, actions)
+        Files.deleteIfExists(Paths.get(FileNames.checksumFile(logPath, version).toString))
+      }
+
+      run(history)
+    }
+  }
+
+  for (
+    (name, catalogHistory, bound) <- Seq(
+      ("filesystem", Seq(false, false, false, false), 3L),
+      ("catalog", Seq(true, true, true, true), 3L),
+      ("upgrade", Seq(false, false, true, true), 3L),
+      ("downgrade", Seq(true, true, false, false), 2L),
+      ("upgrade then downgrade", Seq(false, true, false, false), 2L),
+      ("downgrade then upgrade", Seq(true, false, true, true), 3L),
+      ("upgrade then downgrade then upgrade", Seq(false, true, false, true), 3L))
+  ) {
+    test(s"catalog bound and requested version across $name") {
+      withTransitionHistory(catalogHistory) { history =>
+        for {
+          target <- None +: catalogHistory.indices.map(i => Some(i.toLong))
+          limit <- Seq(None, Some(bound))
+        } {
+          withClue(s"target=$target maxCatalogVersion=$limit: ") {
+            if (target.exists(v => limit.exists(v > _))) {
+              intercept[IllegalArgumentException](history.snapshot(target, limit))
+            } else if (target.isEmpty && limit.isEmpty && catalogHistory.last) {
+              intercept[MaxCatalogVersionException](history.snapshot())
+            } else {
+              val expected = target.orElse(limit).getOrElse(catalogHistory.length.toLong - 1)
+              history.checkSnapshot(history.snapshot(target, limit), expected.toInt)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for {
+    checkpointed <- Seq(false, true)
+    published <- Seq(false, true)
+  } {
+    test(s"ratified downgrade replay: checkpointed=$checkpointed, published=$published") {
+      withTransitionHistory(Seq(true, true, false), removedRowAtDowngrade = Some(2 -> 1)) {
+        history =>
+          if (checkpointed) {
+            history.snapshot(Some(1)).writeCheckpoint(defaultEngine)
+          }
+          val staged = history.stageCommit(2)
+          if (published) {
+            history.publish(staged)
+          }
+
+          for (version <- Seq(None, Some(0L), Some(2L))) {
+            intercept[MaxCatalogVersionException] {
+              history.snapshot(version, tail = List(staged))
+            }
+          }
+          intercept[IllegalArgumentException] {
+            history.snapshot(Some(2), Some(1), List(staged))
+          }
+          for (bound <- Seq(2L, 3L)) {
+            history.checkSnapshot(history.snapshot(Some(2), Some(bound), List(staged)), 2)
+          }
+
+          var listingCalls = 0
+          val fileIO = new HadoopFileIO(new Configuration()) {
+            override def listFrom(path: String): CloseableIterator[FileStatus] = {
+              listingCalls += 1
+              super.listFrom(path)
+            }
+          }
+          val engine = new MetricsEngine(fileIO)
+          val snapshot = history.snapshot(bound = Some(2), tail = List(staged), engine = engine)
+          assert(listingCalls === 1)
+          val segment = snapshot.getLogSegment
+          assert(segment.getDeltaFileAtEndVersion.getPath === staged.getFileStatus.getPath)
+          assert(engine.getJsonHandler.getVersionsRead.contains(2L))
+          assert(engine.getJsonHandler.getVersionsRead.forall(_ <= 2))
+          assert(engine.getParquetHandler.getVersionsRead === (if (checkpointed) Seq(1L) else Nil))
+          history.checkSnapshot(snapshot, 2)
+
+          val downgradeTimestamp = snapshot.getTimestamp(defaultEngine)
+          def atDowngradeTimestamp(): SnapshotBuilder = TableManager.loadSnapshot(history.tablePath)
+            .atTimestamp(downgradeTimestamp, snapshot)
+
+          if (published) {
+            history.checkSnapshot(history.snapshot(bound = Some(2)), 2)
+            history.checkSnapshot(
+              history.snapshot(tail = List(history.publishedCatalogCommit(2))),
+              2)
+            snapshot.writeCheckpoint(defaultEngine)
+          } else {
+            // A staged file absent from the catalog tail cannot resolve a bound at the downgrade.
+            intercept[KernelException](history.snapshot(bound = Some(2)))
+            history.checkSnapshot(history.snapshot(bound = Some(1)), 1)
+            intercept[MaxCatalogVersionException](history.snapshot())
+
+            val v1 = history.snapshot(Some(1))
+            val timestampSnapshot = TableManager.loadSnapshot(history.tablePath)
+              .atTimestamp(v1.getTimestamp(defaultEngine), snapshot)
+              .build(defaultEngine).asInstanceOf[SnapshotImpl]
+            history.checkSnapshot(timestampSnapshot, 1)
+
+            // The supplied snapshot can resolve the exact staged version without a new tail.
+            val exact = atDowngradeTimestamp().build(defaultEngine).asInstanceOf[SnapshotImpl]
+            assert(exact.getLogSegment eq segment)
+            history.checkSnapshot(exact, 2)
+            history.checkSnapshot(
+              atDowngradeTimestamp().withMaxCatalogVersion(2)
+                .build(defaultEngine).asInstanceOf[SnapshotImpl],
+              2)
+
+            val withStagedPath = atDowngradeTimestamp().withLogData(List(staged).asJava)
+            intercept[MaxCatalogVersionException](withStagedPath.build(defaultEngine))
+            history.checkSnapshot(
+              withStagedPath.withMaxCatalogVersion(2).build(defaultEngine)
+                .asInstanceOf[SnapshotImpl],
+              2)
+
+            val error = intercept[KernelException](snapshot.writeCheckpoint(defaultEngine))
+            assert(error.getMessage.contains("has unpublished commits"))
+            history.publish(staged)
+            history.snapshot(bound = Some(2), tail = List(staged)).writeCheckpoint(defaultEngine)
+          }
+
+          val reloaded = history.snapshot(Some(2))
+          assert(reloaded.getLogSegment.getCheckpointVersionOpt.get() === 2L)
+          history.checkSnapshot(reloaded, 2)
+
+          val withCatalogEndpoint = history.snapshot(bound = Some(2), tail = List(staged))
+          assert(withCatalogEndpoint.getLogSegment.getCheckpointVersionOpt.get() === 2L)
+          assert(
+            withCatalogEndpoint.getLogSegment.getDeltaFileAtEndVersion.getPath ===
+              staged.getFileStatus.getPath)
+
+          // A published copy can still serve an exact read after staged-file cleanup.
+          Files.delete(Paths.get(new Path(staged.getFileStatus.getPath).toUri))
+          assert(withCatalogEndpoint.getTimestamp(defaultEngine) === downgradeTimestamp)
+          val afterCleanup = atDowngradeTimestamp().build(defaultEngine).asInstanceOf[SnapshotImpl]
+          assert(FileNames.isPublishedDeltaFile(
+            afterCleanup.getLogSegment.getDeltaFileAtEndVersion.getPath))
+          history.checkSnapshot(afterCleanup, 2)
+      }
+    }
+  }
+
+  for {
+    checkpointAtEndpoint <- Seq(false, true)
+    publishedBeforeLoad <- Seq(false, true)
+    // A checkpoint at the endpoint requires that commit to have been published already.
+    if !checkpointAtEndpoint || publishedBeforeLoad
+  } {
+    test(s"cold staged endpoint timestamp after cleanup: checkpoint=$checkpointAtEndpoint, " +
+      s"publishedBeforeLoad=$publishedBeforeLoad") {
+      withTransitionHistory(Seq(true, true, false)) { history =>
+        // Given: a cold snapshot retaining an authoritative staged endpoint.
+        val expected = history.snapshot(Some(2)).getTimestamp(defaultEngine)
+        if (checkpointAtEndpoint) history.snapshot(Some(2)).writeCheckpoint(defaultEngine)
+        val staged = history.stageCommit(2)
+        if (publishedBeforeLoad) history.publish(staged)
+        val snapshot = history.snapshot(bound = Some(2), tail = List(staged))
+        assert(snapshot.getLogSegment.getCheckpointVersionOpt.isPresent === checkpointAtEndpoint)
+        assert(snapshot.getLogSegment.getDeltaFileAtEndVersion === staged.getFileStatus)
+
+        // When: publication and a checkpoint make the staged endpoint eligible for cleanup.
+        if (!publishedBeforeLoad) history.publish(staged)
+        if (!checkpointAtEndpoint) history.snapshot(Some(2)).writeCheckpoint(defaultEngine)
+        Files.delete(Paths.get(new Path(staged.getFileStatus.getPath).toUri))
+
+        // Then: the first timestamp read uses the immutable published copy, even if listing at
+        // snapshot construction preceded publication.
+        val lengthCheckingFileIO = new HadoopFileIO(new Configuration()) {
+          override def newInputFile(path: String, size: Long): InputFile = {
+            if (FileNames.isPublishedDeltaFile(path)) {
+              assert(size === Files.size(Paths.get(new Path(path).toUri)))
+            }
+            super.newInputFile(path, size)
+          }
+        }
+        assert(snapshot.getTimestamp(new MetricsEngine(lengthCheckingFileIO)) === expected)
+      }
+    }
+  }
+
+  test("staged timestamp failures do not silently switch to the published endpoint") {
+    withTransitionHistory(Seq(true, true, false)) { history =>
+      val expected = history.snapshot(Some(2)).getTimestamp(defaultEngine)
+      val staged = history.stageCommit(2)
+      history.publish(staged)
+      val snapshot = history.snapshot(bound = Some(2), tail = List(staged))
+      val stagedPath = staged.getFileStatus.getPath
+
+      // A staged file can still have readable metadata when its open fails.
+      for (
+        failure <- Seq(
+          new IOException("injected staged read failure"),
+          new FileNotFoundException("injected staged open failure"),
+          new NoSuchFileException("injected missing backing file"))
+      ) {
+        val failingFileIO = new HadoopFileIO(new Configuration()) {
+          override def newInputFile(path: String, size: Long): InputFile = {
+            if (path == stagedPath) throw failure
+            super.newInputFile(path, size)
+          }
+        }
+        val error = intercept[KernelEngineException] {
+          snapshot.getTimestamp(new MetricsEngine(failingFileIO))
+        }
+        assert(error.getCause eq failure)
+      }
+
+      // A present but malformed staged file remains authoritative; do not mask data errors.
+      val stagedFile = Paths.get(new Path(stagedPath).toUri)
+      val contents = Files.readAllLines(stagedFile, UTF_8).asScala.toList
+      history.overwriteCommit(stagedFile, Seq("invalid json"))
+      intercept[RuntimeException](snapshot.getTimestamp(defaultEngine))
+      history.overwriteCommit(stagedFile, contents)
+      assert(snapshot.getTimestamp(defaultEngine) === expected)
+    }
+  }
+
+  test("lazy version reads use the catalog tail validated by build") {
+    withTransitionHistory(Seq(true, true, false)) { history =>
+      val staged = history.stageCommit(2)
+      history.publish(staged)
+      val published = history.snapshot(Some(2))
+      val tail = new ArrayList[ParsedLogData]()
+      // Given: an explicit snapshot with injected metadata, whose replay starts on first use.
+      val snapshot = TableManager.loadSnapshot(history.tablePath)
+        .atVersion(2)
+        .withProtocolAndMetadata(published.getProtocol, published.getMetadata)
+        .withLogData(tail)
+        .build(defaultEngine).asInstanceOf[SnapshotImpl]
+
+      // When: the caller adds a staged entry to the original list after build.
+      tail.add(staged)
+
+      // Then: replay still uses the published path selected by the validated empty tail.
+      assert(
+        FileNames.isPublishedDeltaFile(snapshot.getLogSegment.getDeltaFileAtEndVersion.getPath))
+      history.checkSnapshot(snapshot, 2)
+    }
+  }
+
+  test("a later timestamp setter cannot redirect a lazy version read to a staged snapshot") {
+    withTransitionHistory(Seq(true, true, false)) { history =>
+      val staged = history.stageCommit(2)
+      val latest = history.snapshot(bound = Some(2), tail = List(staged))
+      val builder = TableManager.loadSnapshot(history.tablePath)
+        .atVersion(2)
+        .withProtocolAndMetadata(latest.getProtocol, latest.getMetadata)
+      val versionSnapshot = builder.build(defaultEngine)
+
+      // When: the builder is reconfigured after the explicit snapshot was created.
+      builder.atTimestamp(latest.getTimestamp(defaultEngine), latest)
+
+      // Then: the explicit snapshot still uses a fresh version load.
+      intercept[VersionToLoadAfterLatestCommitException] {
+        versionSnapshot.getTimestamp(defaultEngine)
+      }
+    }
+  }
+
+  test("published history remains readable when the catalog ratifies a re-upgrade") {
+    withTransitionHistory(Seq(false, true, false, true)) { history =>
+      // Given: an upgrade, a published downgrade, and a ratified but unpublished re-upgrade.
+      val reupgrade = history.stageCommit(3)
+      val tail = List(reupgrade)
+      history.checkSnapshot(history.snapshot(), 2)
+      history.checkSnapshot(history.snapshot(Some(0), Some(1)), 0)
+
+      for (version <- 0 to 2) {
+        history.checkSnapshot(history.snapshot(Some(version.toLong), Some(3), tail), version)
+        history.checkSnapshot(history.snapshot(Some(version.toLong)), version)
+      }
+      intercept[MaxCatalogVersionException](history.snapshot(tail = tail))
+      history.checkSnapshot(history.snapshot(bound = Some(3), tail = tail), 3)
+
+      history.publish(reupgrade)
+      intercept[MaxCatalogVersionException](history.snapshot())
+      history.checkSnapshot(history.snapshot(Some(3)), 3)
+    }
+  }
+
+  for {
+    managedAtTip <- Seq(false, true)
+    withTail <- Seq(false, true)
+  } {
+    test(s"checkpointing catalog context leaves expired history intact: " +
+      s"managedAtTip=$managedAtTip, withTail=$withTail") {
+      val versions = if (managedAtTip) Seq(false, true, true) else Seq(false, true, false, true)
+      withTransitionHistory(versions) { history =>
+        // Given: cleanup is enabled, and earlier commits and a checkpoint have expired.
+        history.snapshot(Some(1)).writeCheckpoint(defaultEngine)
+        val logPath = new Path(history.tablePath, "_delta_log")
+        val checkpoint = Paths.get(FileNames.checkpointFileSingular(logPath, 1).toString)
+        val expired = FileTime.fromMillis(0)
+        Seq(history.commitFile(0), history.commitFile(1), checkpoint).foreach { file =>
+          Files.setLastModifiedTime(file, expired)
+        }
+
+        // When: checkpointing either the catalog-managed tip or a bounded downgrade view.
+        val snapshot = history.snapshot(
+          bound = if (managedAtTip || !withTail) Some(2) else None,
+          tail = if (withTail) List(history.publishedCatalogCommit(2)) else Nil)
+        assert(snapshot.wasBuiltAsLatest())
+        assert(snapshot.getTableProperties.getOrDefault("delta.enableExpiredLogCleanup", "true")
+          === "true")
+        snapshot.writeCheckpoint(defaultEngine)
+
+        // Then: catalog context suppresses automatic cleanup for both kinds of snapshot.
+        assert(Files.exists(Paths.get(FileNames.checkpointFileSingular(logPath, 2).toString)))
+        assert(Files.exists(history.commitFile(0)))
+      }
+    }
+  }
+
+  test("published-only catalog tail is authoritative for snapshot replay") {
+    withTransitionHistory(Seq(false, true, true, true, true, false, false)) { history =>
+      // Given a published filesystem successor to the catalog tail at v5.
+      val tail = List(history.publishedCatalogCommit(5))
+      val latest = history.snapshot()
+      history.checkSnapshot(latest, 6)
+
+      val timestampSnapshot = TableManager.loadSnapshot(history.tablePath)
+        .atTimestamp(latest.getTimestamp(defaultEngine), latest)
+        .withLogData(tail.asJava)
+        .build(defaultEngine).asInstanceOf[SnapshotImpl]
+      history.checkSnapshot(timestampSnapshot, 6)
+
+      val rangeBuilder =
+        TableManager.loadCommitRange(history.tablePath, CommitBoundary.atVersion(5))
+          .withLogData(tail.asJava)
+      assert(rangeBuilder.build(defaultEngine).getEndVersion === 6L)
+      assert(rangeBuilder.withMaxCatalogVersion(5).build(defaultEngine).getEndVersion === 5L)
+
+      for (version <- Seq(5L, 6L)) {
+        history.snapshot(Some(version)).writeChecksum(defaultEngine, ChecksumWriteMode.FULL)
+      }
+      val logPath = new Path(history.tablePath, "_delta_log")
+      val laterCompaction = Paths.get(FileNames.logCompactionPath(logPath, 5, 6).toString)
+      Files.write(laterCompaction, Seq("{}").asJava, UTF_8)
+
+      val boundedByTail = history.snapshot(tail = tail)
+      history.checkSnapshot(boundedByTail, 5)
+      assert(boundedByTail.getLogSegment.getCompactions.isEmpty)
+      assert(FileNames.checksumVersion(
+        new Path(boundedByTail.getLogSegment.getLastSeenChecksum.get().getPath))
+        === 5L)
+      history.checkSnapshot(history.snapshot(bound = Some(5)), 5)
+      intercept[KernelException](history.snapshot(Some(6), tail = tail))
+      intercept[IllegalArgumentException](history.snapshot(Some(6), Some(5)))
+
+      Files.delete(laterCompaction)
+      // A complete checkpoint can advance a latest snapshot past the published-only tail.
+      history.snapshot(Some(6)).writeCheckpoint(defaultEngine)
+      history.checkSnapshot(history.snapshot(tail = tail), 6)
+      history.checkSnapshot(history.snapshot(bound = Some(5), tail = tail), 5)
+    }
+  }
+
+  for (published <- Seq(false, true)) {
+    test(s"version time travel ignores a later unreadable protocol: published=$published") {
+      withTransitionHistory(Seq(false, true, true), unsupportedReaderAt = Some(2)) { history =>
+        val tail = if (published) Nil else List(history.stageCommit(1), history.stageCommit(2))
+        intercept[UnsupportedTableFeatureException](history.snapshot(bound = Some(2), tail = tail))
+
+        val engine = new MetricsEngine(new HadoopFileIO(new Configuration()))
+        val tails = if (published) Seq(Nil) else Seq(Nil, tail.take(1), tail)
+        for (catalogTail <- tails) {
+          engine.resetMetrics()
+          history.checkSnapshot(history.snapshot(Some(0), Some(2), catalogTail, engine), 0)
+          assert(engine.getJsonHandler.getVersionsRead === Seq(0L))
+        }
+        history.checkSnapshot(history.snapshot(Some(0)), 0)
+      }
+    }
+  }
+
+  test("timestamp time travel requires a bound for a catalog-managed latest snapshot") {
+    withTransitionHistory(Seq(false, true)) { history =>
+      val timestamp = history.snapshot(Some(0)).getTimestamp(defaultEngine)
+      val latest = history.snapshot(bound = Some(1))
+      val builder = TableManager.loadSnapshot(history.tablePath).atTimestamp(timestamp, latest)
+      val engine = new MetricsEngine(new HadoopFileIO(new Configuration()))
+      intercept[MaxCatalogVersionException](builder.build(engine))
+      assert(engine.getJsonHandler.getVersionsRead.isEmpty)
+      history.checkSnapshot(
+        builder.withMaxCatalogVersion(1).build(engine).asInstanceOf[SnapshotImpl],
+        0)
+    }
+  }
+
+  for (
+    (damage, replacement, errorType) <- Seq(
+      ("missing", None, classOf[KernelEngineException]),
+      ("malformed JSON", Some("{"), classOf[KernelEngineException]),
+      (
+        "unsupported protocol",
+        Some(JsonUtils.rowToJson(createProtocolSingleAction(
+          new Protocol(TABLE_FEATURES_MIN_READER_VERSION + 1, TABLE_FEATURES_MIN_WRITER_VERSION)
+            .toRow))),
+        classOf[UnsupportedProtocolVersionException]))
+  ) {
+    test(s"fresh replay rejects a staged downgrade with $damage") {
+      withTransitionHistory(Seq(true, false)) { history =>
+        val staged = history.stageCommit(1)
+        history.publish(staged)
+        history.checkSnapshot(history.snapshot(bound = Some(1), tail = List(staged)), 1)
+        val path = Paths.get(new Path(staged.getFileStatus.getPath).toUri)
+        replacement match {
+          case Some(action) => history.overwriteCommit(path, Seq(action))
+          case None => Files.delete(path)
+        }
+
+        val error = intercept[Exception] {
+          history.snapshot(bound = Some(1), tail = List(staged))
+        }
+        assert(errorType.isInstance(error), s"Unexpected replay error: $error")
+        if (replacement.isEmpty) {
+          assert(error.getMessage.contains(path.getFileName.toString))
+        }
+        history.checkSnapshot(history.snapshot(bound = Some(1)), 1)
+      }
+    }
+  }
+
+  test("downgrade retains checkpoint protection metadata and readable checkpoints") {
+    withTransitionHistory(Seq(false, true, true, false, false), protectedDowngrade = Some(3)) {
+      history =>
+        history.snapshot(Some(2)).writeCheckpoint(defaultEngine)
+        history.snapshot(Some(3)).writeCheckpoint(defaultEngine)
+
+        val latest = history.snapshot()
+        val beforeDowngrade = history.snapshot(Some(2))
+        history.checkSnapshot(latest, 4)
+        history.checkSnapshot(beforeDowngrade, 2)
+        assert(latest.getProtocol.getWriterFeatures.contains(checkpointProtection))
+        assert(latest.getTableProperties.get(protectBeforeVersion) === "3")
+        assert(latest.getLogSegment.getCheckpointVersionOpt.get() === 3L)
+        assert(beforeDowngrade.getLogSegment.getCheckpointVersionOpt.get() === 2L)
+    }
+  }
+
+  test("commit ranges read each version across upgrade and downgrade in order") {
+    def versions(range: CommitRange): Seq[Long] = {
+      val actions =
+        range.getCommitActions(defaultEngine, Set(DeltaAction.ADD, DeltaAction.PROTOCOL).asJava)
+      try actions.asScala.map { commit =>
+          try {
+            val batches = commit.getActions()
+            var adds = 0
+            var protocols = List.empty[Protocol]
+            try batches.asScala.foreach { batch =>
+                val rows = batch.getRows()
+                try rows.asScala.foreach { row =>
+                    val addIndex = row.getSchema.indexOf("add")
+                    val protocolIndex = row.getSchema.indexOf("protocol")
+                    if (!row.isNullAt(addIndex)) {
+                      assert(row.getStruct(addIndex).getString(0).nonEmpty)
+                      adds += 1
+                    }
+                    if (!row.isNullAt(protocolIndex)) {
+                      protocols :+= Protocol.fromRow(row.getStruct(protocolIndex))
+                    }
+                  }
+                finally {
+                  rows.close()
+                  (0 until batch.getSchema.length()).foreach(batch.getColumnVector(_).close())
+                }
+              }
+            finally batches.close()
+            assert(adds === (if (commit.getVersion == 0) 0 else 1))
+            assert(protocols.size === 1)
+            assert(isCatalogManagedSupported(protocols.head) ===
+              Set(1L, 2L).contains(commit.getVersion))
+            commit.getVersion
+          } finally commit.close()
+        }.toList
+      finally actions.close()
+    }
+
+    withTransitionHistory(Seq(false, true, true, false, false)) { history =>
+      val pending = (2L to 4L).map(history.stageCommit)
+      val beforeDowngrade = TableManager.loadCommitRange(
+        history.tablePath,
+        CommitBoundary.atVersion(0))
+        .withEndBoundary(CommitBoundary.atVersion(2))
+        .withMaxCatalogVersion(2)
+        .withLogData(List(pending.head).asJava)
+        .build(defaultEngine)
+      assert(versions(beforeDowngrade) === Seq(0L, 1L, 2L))
+
+      pending.foreach(history.publish)
+      val afterDowngrade = TableManager.loadCommitRange(
+        history.tablePath,
+        CommitBoundary.atVersion(3)).build(defaultEngine)
+      val fullRange = TableManager.loadCommitRange(history.tablePath, CommitBoundary.atVersion(0))
+        .withEndBoundary(CommitBoundary.atVersion(4))
+        .build(defaultEngine)
+      assert(versions(afterDowngrade) === Seq(3L, 4L))
+      assert(versions(fullRange) === Seq(0L, 1L, 2L, 3L, 4L))
     }
   }
 
@@ -420,7 +1030,6 @@ class CatalogManagedE2EReadSuite extends AnyFunSuite
     withCatalogOwnedPreviewTestTable { (resourceTablePath, resourceLogData) =>
       // It doesn't matter if the checkpoint actually exists; we just want to check that during
       // log segment building we try to read _last_checkpoint
-      import io.delta.kernel.defaults.MetricsEngine
       val engine = new MetricsEngine(new HadoopFileIO(new Configuration()))
       val snapshot = TableManager
         .loadSnapshot(resourceTablePath)

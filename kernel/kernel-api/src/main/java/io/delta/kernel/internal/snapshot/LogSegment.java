@@ -180,10 +180,15 @@ public class LogSegment {
 
     validateDeltaAtEndVersion(version, deltaAtEndVersion);
 
-    // Make sure input delta commits (JSON file), checkpoints and log compactions are valid.
+    // Validate ownership of all retained log files, including the endpoint covered by a checkpoint.
     assertLogFilesBelongToTable(
         logPath,
-        Stream.concat(checkpoints.stream(), Stream.concat(deltas.stream(), compactions.stream()))
+        Stream.of(
+                checkpoints.stream(),
+                deltas.stream(),
+                compactions.stream(),
+                Stream.of(deltaAtEndVersion))
+            .flatMap(stream -> stream)
             .collect(Collectors.toList()));
 
     ////////////////////////////////
@@ -618,13 +623,16 @@ public class LogSegment {
    */
   @VisibleForTesting
   static void assertLogFilesBelongToTable(Path logPath, List<FileStatus> allFiles) {
-    String logPathStr = logPath.toString(); // fully qualified path
     for (FileStatus fileStatus : allFiles) {
-      String filePath = fileStatus.getPath();
-      if (!filePath.startsWith(logPathStr)) {
+      final Path filePath = new Path(fileStatus.getPath());
+      Path parent = filePath.getParent();
+      while (parent != null && !logPath.equals(parent)) {
+        parent = parent.getParent();
+      }
+      if (parent == null) {
         throw new RuntimeException(
             String.format(
-                "File (%s) doesn't belong in the transaction log at %s.", filePath, logPathStr));
+                "File (%s) doesn't belong in the transaction log at %s.", filePath, logPath));
       }
     }
   }

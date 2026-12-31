@@ -20,6 +20,7 @@ import static io.delta.kernel.internal.util.Utils.resolvePath;
 
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.VersionToLoadAfterLatestCommitException;
 import io.delta.kernel.internal.DeltaErrors;
 import io.delta.kernel.internal.DeltaHistoryManager;
 import io.delta.kernel.internal.SnapshotImpl;
@@ -32,6 +33,7 @@ import io.delta.kernel.internal.files.ParsedCatalogCommitData;
 import io.delta.kernel.internal.files.ParsedLogData;
 import io.delta.kernel.internal.fs.Path;
 import io.delta.kernel.internal.lang.Lazy;
+import io.delta.kernel.internal.lang.ListUtils;
 import io.delta.kernel.internal.metrics.SnapshotMetrics;
 import io.delta.kernel.internal.metrics.SnapshotQueryContext;
 import io.delta.kernel.internal.replay.LogReplay;
@@ -39,7 +41,9 @@ import io.delta.kernel.internal.replay.ProtocolMetadataLogReplay;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.snapshot.SnapshotManager;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
+import io.delta.kernel.internal.util.FileNames;
 import io.delta.kernel.utils.FileStatus;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -208,9 +212,12 @@ public class SnapshotFactory {
       metadata = result.metadata;
     }
 
-    // We require maxCatalogVersion to be provided for catalogManaged tables. We cannot validate
-    // this earlier since we need to first load the protocol.
-    validateMaxCatalogVersionPresence(protocol);
+    if (snapshotCtx.isLatestQuery()
+        && !ctx.maxCatalogVersion.isPresent()
+        && TableFeatures.isCatalogManagedSupported(protocol)) {
+      throw DeltaErrors.maxCatalogVersionError(
+          "Must provide maxCatalogVersion for catalogManaged tables");
+    }
 
     // TODO: When LogReplay becomes static utilities, we can create it inside of SnapshotImpl
     final LogReplay logReplay = new LogReplay(engine, tablePath, lazyLogSegment, lazyCrcInfo);
@@ -224,7 +231,8 @@ public class SnapshotFactory {
         metadata,
         ctx.committerOpt.orElse(DefaultFileSystemManagedTableOnlyCommitter.INSTANCE),
         snapshotCtx,
-        Optional.empty() /* inCommitTimestampOpt */);
+        Optional.empty() /* inCommitTimestampOpt */,
+        ctx.maxCatalogVersion.isPresent() || !ctx.logDatas.isEmpty());
   }
 
   private SnapshotQueryContext getSnapshotQueryContext() {
@@ -240,27 +248,56 @@ public class SnapshotFactory {
 
   private Lazy<LogSegment> getLazyLogSegment(
       Engine engine, SnapshotQueryContext snapshotCtx, Optional<Long> timeTravelVersion) {
+    // An unbounded timestamp lookup can resolve past a published-only tail. Replay the published
+    // log to that target. The builder requires a catalog bound whenever the tail has staged paths.
+    final boolean timestampAfterPublishedTail =
+        ctx.timestampQueryContextOpt.isPresent()
+            && !ctx.maxCatalogVersion.isPresent()
+            && !ctx.logDatas.isEmpty()
+            && timeTravelVersion.get() > ListUtils.getLast(ctx.logDatas).getVersion();
+    final List<ParsedLogData> replayLogData =
+        timestampAfterPublishedTail ? Collections.emptyList() : ctx.logDatas;
+
     return new Lazy<>(
         () -> {
           final LogSegment logSegment =
               snapshotCtx
                   .getSnapshotMetrics()
                   .loadLogSegmentTotalDurationTimer
-                  .time(
-                      () ->
-                          new SnapshotManager(tablePath)
-                              .getLogSegmentForVersion(
-                                  engine,
-                                  timeTravelVersion,
-                                  ctx.logDatas,
-                                  ctx.maxCatalogVersion,
-                                  ctx.checkpointSearchBatchSize));
+                  .time(() -> loadLogSegment(engine, timeTravelVersion, replayLogData));
 
           snapshotCtx.setResolvedVersion(logSegment.getVersion());
           snapshotCtx.setCheckpointVersion(logSegment.getCheckpointVersionOpt());
 
           return logSegment;
         });
+  }
+
+  private LogSegment loadLogSegment(
+      Engine engine, Optional<Long> timeTravelVersion, List<ParsedLogData> replayLogData) {
+    try {
+      return new SnapshotManager(tablePath)
+          .getLogSegmentForVersion(
+              engine,
+              timeTravelVersion,
+              replayLogData,
+              ctx.maxCatalogVersion,
+              ctx.checkpointSearchBatchSize);
+    } catch (VersionToLoadAfterLatestCommitException e) {
+      // Prefer fresh replay so publication and cleanup can replace the staged path. If the
+      // target is still unpublished, the supplied snapshot can replay its own version.
+      return ctx.timestampQueryContextOpt
+          .map(query -> query._1)
+          .filter(
+              latestSnapshot ->
+                  ctx.logDatas.isEmpty()
+                      && latestSnapshot.getVersion() == timeTravelVersion.get()
+                      && tablePath.equals(latestSnapshot.getDataPath()))
+          .map(SnapshotImpl::getLogSegment)
+          .filter(
+              segment -> FileNames.isStagedDeltaFile(segment.getDeltaFileAtEndVersion().getPath()))
+          .orElseThrow(() -> e);
+    }
   }
 
   private Optional<Long> getTargetTimeTravelVersion(
@@ -277,17 +314,5 @@ public class SnapshotFactory {
       return ctx.versionOpt;
     }
     return Optional.empty();
-  }
-
-  private void validateMaxCatalogVersionPresence(Protocol protocol) {
-    boolean isCatalogManaged = TableFeatures.isCatalogManagedSupported(protocol);
-    if (isCatalogManaged && !ctx.maxCatalogVersion.isPresent()) {
-      throw DeltaErrors.maxCatalogVersionError(
-          "Must provide maxCatalogVersion for catalogManaged tables");
-    }
-    if (!isCatalogManaged && ctx.maxCatalogVersion.isPresent()) {
-      throw DeltaErrors.maxCatalogVersionError(
-          "Should not provide maxCatalogVersion for file-system managed tables");
-    }
   }
 }

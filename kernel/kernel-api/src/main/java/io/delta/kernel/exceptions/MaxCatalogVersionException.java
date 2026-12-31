@@ -18,13 +18,9 @@ package io.delta.kernel.exceptions;
 import io.delta.kernel.annotation.Evolving;
 
 /**
- * Thrown when the presence of a maximum catalog version does not match the snapshot's table
- * protocol. Catalog-managed snapshots require a maximum catalog version; filesystem-managed
- * snapshots must not have one.
- *
- * <p>This mismatch can occur when a table changes between catalog-managed and filesystem-managed
- * modes. It can also indicate incorrect snapshot builder inputs, so it does not by itself establish
- * that a transition occurred or that retrying will succeed.
+ * Thrown when a snapshot builder is missing a required maximum catalog version. A bound is required
+ * for latest reads that resolve to a catalog-managed snapshot, timestamp reads with a
+ * catalog-managed latest snapshot, and reads with caller-supplied staged commit paths.
  *
  * @since 4.5.0
  */

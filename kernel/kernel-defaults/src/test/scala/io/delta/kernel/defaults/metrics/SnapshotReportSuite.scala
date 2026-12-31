@@ -23,6 +23,7 @@ import io.delta.kernel._
 import io.delta.kernel.defaults.test.{AbstractTableManagerAdapter, LegacyTableManagerAdapter}
 import io.delta.kernel.defaults.utils.WriteUtils
 import io.delta.kernel.engine._
+import io.delta.kernel.exceptions.MaxCatalogVersionException
 import io.delta.kernel.expressions.Literal
 import io.delta.kernel.internal.fs.Path
 import io.delta.kernel.internal.metrics.Timer
@@ -76,6 +77,34 @@ class LegacySnapshotReportSuite extends AbstractSnapshotReportSuite {
 class TableManagerSnapshotReportSuite extends AbstractSnapshotReportSuite {
   import io.delta.kernel.defaults.test.TableManagerAdapter
   override def tableManager: AbstractTableManagerAdapter = new TableManagerAdapter()
+
+  test("snapshot reports reflect request success or failure across catalog bounds") {
+    withTempDir { root =>
+      createEmptyTable(tablePath = root.getPath, schema = testSchema)
+      val (bounded, _, _) = getSnapshotReport(
+        (engine, path) => TableManager.loadSnapshot(path).withMaxCatalogVersion(0).build(engine),
+        root.getPath,
+        expectedReportCount = 1,
+        expectException = false)
+      assert(bounded.getVersion.get() === 0L)
+
+      val catalogPath = getTestResourceFilePath("catalog-owned-preview")
+      val (historical, _, _) = getSnapshotReport(
+        (engine, path) => TableManager.loadSnapshot(path).atVersion(0).build(engine),
+        catalogPath,
+        expectedReportCount = 1,
+        expectException = false)
+      assert(historical.getVersion.get() === 0L)
+
+      val (latest, _, failure) = getSnapshotReport(
+        (engine, path) => TableManager.loadSnapshot(path).build(engine),
+        catalogPath,
+        expectedReportCount = 1,
+        expectException = true)
+      assert(failure.exists(_.isInstanceOf[MaxCatalogVersionException]))
+      assert(latest.getException.get().isInstanceOf[MaxCatalogVersionException])
+    }
+  }
 }
 
 abstract class AbstractSnapshotReportSuite

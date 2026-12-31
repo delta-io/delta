@@ -42,6 +42,7 @@ import io.delta.kernel.internal.util.Tuple2;
 import io.delta.kernel.utils.FileStatus;
 import java.util.*;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -214,8 +215,8 @@ public class SnapshotManager {
    *
    * @param timeTravelVersionOpt the version to time-travel to for a time-travel query
    * @param parsedLogDatas the parsed log data from the catalog
-   * @param maxCatalogVersionOpt the maximum version ratified by the catalog for catalog managed
-   *     tables. Empty for file-system managed tables.
+   * @param maxCatalogVersionOpt the maximum version ratified by the catalog, when supplied. Selects
+   *     the target for a latest read, including a ratified downgrade to filesystem management.
    */
   public LogSegment getLogSegmentForVersion(
       Engine engine,
@@ -223,8 +224,7 @@ public class SnapshotManager {
       List<ParsedLogData> parsedLogDatas,
       Optional<Long> maxCatalogVersionOpt,
       int checkpointSearchBatchSize) {
-    // This is the actual version we want to load. For "latest" (aka non-time-travel) queries for
-    // catalogManaged tables we want to load the maxCatalogVersion
+    // An explicit version or catalog bound selects the version to load.
     final Optional<Long> versionToLoadOpt =
         timeTravelVersionOpt.isPresent() ? timeTravelVersionOpt : maxCatalogVersionOpt;
     final String versionToLoadStr = versionToLoadOpt.map(String::valueOf).orElse("latest");
@@ -454,27 +454,9 @@ public class SnapshotManager {
 
     logDebugParsedLogDatas("allDeltasAfterCheckpoint", allDeltasAfterCheckpoint);
 
-    //////////////////////////////////////////////////////////////////////////////////
-    // Step 7: Grab all compactions in range [$latestCompleteCheckpointVersion + 1, //
-    //         $versionToLoad]                                                      //
-    //////////////////////////////////////////////////////////////////////////////////
-
-    final List<FileStatus> compactionsAfterCheckpoint =
-        listedCompactionFileStatuses.stream()
-            .filter(
-                fs -> {
-                  final Tuple2<Long, Long> compactionVersions =
-                      FileNames.logCompactionVersions(new Path(fs.getPath()));
-                  return latestCompleteCheckpointVersion + 1 <= compactionVersions._1
-                      && compactionVersions._2 <= versionToLoad;
-                })
-            .collect(Collectors.toList());
-
-    logDebugFileStatuses("compactionsAfterCheckpoint", compactionsAfterCheckpoint);
-
-    ////////////////////////////////////////////////////////////////////
-    // Step 8: Determine the version of the snapshot we can now load. //
-    ////////////////////////////////////////////////////////////////////
+    //////////////////////////////////////////////////////////////////
+    // Step 7: Determine the version of the snapshot we can now load. //
+    //////////////////////////////////////////////////////////////////
 
     final long newVersion =
         allDeltasAfterCheckpoint.isEmpty()
@@ -482,6 +464,23 @@ public class SnapshotManager {
             : ListUtils.getLast(allDeltasAfterCheckpoint).getVersion();
 
     logger.info("New version to load: {}", newVersion);
+
+    /////////////////////////////////////////////////////////////////////////////////
+    // Step 8: Keep compactions between the checkpoint and the resolved version. //
+    /////////////////////////////////////////////////////////////////////////////////
+
+    final List<FileStatus> compactionsAfterCheckpoint =
+        listedCompactionFileStatuses.stream()
+            .filter(
+                fs -> {
+                  final Tuple2<Long, Long> compactionVersions =
+                      FileNames.logCompactionVersions(new Path(fs.getPath()));
+                  return latestCompleteCheckpointVersion < compactionVersions._1
+                      && compactionVersions._2 <= newVersion;
+                })
+            .collect(Collectors.toList());
+
+    logDebugFileStatuses("compactionsAfterCheckpoint", compactionsAfterCheckpoint);
 
     /////////////////////////////////////////////
     // Step 9: Perform some basic validations. //
@@ -586,23 +585,45 @@ public class SnapshotManager {
     // Step 11: Calculate the remaining LogSegment params //
     ////////////////////////////////////////////////////////
 
-    // If our LogSegment has deltas (allDeltasAfterCheckpoint), we use the last delta.
-    // Else, our LogSegment only has a checkpoint, and we have checked above that if there's a
-    // checkpoint then the `deltaAtCheckpointVersionOpt` exists.
+    // Retain the staged path for timestamp reads when a checkpoint covers the commit.
     final FileStatus deltaAtEndVersion =
         allDeltasAfterCheckpoint.isEmpty()
-            ? deltaAtCheckpointVersionOpt.get().getFileStatus()
+            ? parsedLogDatas.stream()
+                .filter(data -> data.getVersion() == newVersion)
+                .filter(data -> data instanceof ParsedCatalogCommitData && data.isFile())
+                .map(ParsedLogData::getFileStatus)
+                .filter(file -> FileNames.isStagedDeltaFile(file.getPath()))
+                .findFirst()
+                .map(
+                    file -> {
+                      Path path = new Path(file.getPath());
+                      Path stagedDir = new Path(FileNames.stagedCommitDirectory(logPath));
+                      checkArgument(
+                          path.isAbsolute()
+                              && stagedDir.equals(new Path(logPath, path).getParent()),
+                          "Staged commit %s must belong to %s",
+                          path,
+                          stagedDir);
+                      return FileStatus.of(
+                          new Path(stagedDir, path.getName()).toString(),
+                          file.getSize(),
+                          file.getModificationTime());
+                    })
+                .orElseGet(() -> deltaAtCheckpointVersionOpt.get().getFileStatus())
             : ListUtils.getLast(allDeltasAfterCheckpoint).getFileStatus();
 
     final Optional<Long> maxPublishedDeltaVersion =
         allPublishedDeltas.stream().map(ParsedPublishedDeltaData::getVersion).max(Long::compareTo);
 
     Optional<FileStatus> lastSeenChecksumFile = Optional.empty();
-    if (!listedChecksumFileStatuses.isEmpty()) {
-      FileStatus latestChecksum = ListUtils.getLast(listedChecksumFileStatuses);
-      long checksumVersion = FileNames.checksumVersion(new Path(latestChecksum.getPath()));
-      if (checksumVersion >= latestCompleteCheckpointVersion) {
-        lastSeenChecksumFile = Optional.of(latestChecksum);
+    for (int i = listedChecksumFileStatuses.size() - 1; i >= 0; i--) {
+      FileStatus checksum = listedChecksumFileStatuses.get(i);
+      long checksumVersion = FileNames.checksumVersion(new Path(checksum.getPath()));
+      if (checksumVersion <= newVersion) {
+        if (checksumVersion >= latestCompleteCheckpointVersion) {
+          lastSeenChecksumFile = Optional.of(checksum);
+        }
+        break;
       }
     }
 
@@ -656,8 +677,7 @@ public class SnapshotManager {
    *   <li>Assumes that {@code parsedLogDatas} is sorted and contiguous.
    *   <li>[delta-io/delta#4765] For now, only accepts parsedLogData of type {@link
    *       ParsedCatalogCommitData} (written to file).
-   *   <li>If there is both a published Delta and a ratified staged commit for the same version,
-   *       prioritizes the ratified staged commit
+   *   <li>A supplied catalog tail replaces filesystem commits starting at the first tail version.
    * </ul>
    */
   private List<ParsedDeltaData> getAllDeltasAfterCheckpointWithCatalogPriority(
@@ -665,31 +685,21 @@ public class SnapshotManager {
       List<ParsedLogData> parsedLogDatas,
       long latestCompleteCheckpointVersion,
       long versionToLoad) {
-    final List<ParsedDeltaData> allPublishedDeltasAfterCheckpoint =
+    final Optional<Long> catalogStart =
+        parsedLogDatas.stream().findFirst().map(ParsedLogData::getVersion);
+    final Stream<ParsedPublishedDeltaData> filesystemPrefix =
         allPublishedDeltas.stream()
-            .filter(ParsedLogData::isFile)
-            .filter(
-                x ->
-                    latestCompleteCheckpointVersion < x.getVersion()
-                        && x.getVersion() <= versionToLoad)
-            .collect(Collectors.toList());
-
-    if (parsedLogDatas.isEmpty()) {
-      return allPublishedDeltasAfterCheckpoint;
-    }
-
-    final List<ParsedDeltaData> allRatifiedCommitsAfterCheckpoint =
+            .filter(delta -> !catalogStart.isPresent() || delta.getVersion() < catalogStart.get());
+    final Stream<ParsedCatalogCommitData> catalogTail =
         parsedLogDatas.stream()
-            .filter(x -> x instanceof ParsedCatalogCommitData && x.isFile())
-            .filter(
-                x ->
-                    latestCompleteCheckpointVersion < x.getVersion()
-                        && x.getVersion() <= versionToLoad)
-            .map(ParsedCatalogCommitData.class::cast)
-            .collect(Collectors.toList());
-
-    return LogDataUtils.combinePublishedAndRatifiedDeltasWithCatalogPriority(
-        allPublishedDeltasAfterCheckpoint, allRatifiedCommitsAfterCheckpoint);
+            .filter(data -> data instanceof ParsedCatalogCommitData && data.isFile())
+            .map(ParsedCatalogCommitData.class::cast);
+    return Stream.concat(filesystemPrefix, catalogTail)
+        .filter(
+            delta ->
+                latestCompleteCheckpointVersion < delta.getVersion()
+                    && delta.getVersion() <= versionToLoad)
+        .collect(Collectors.toList());
   }
 
   /**
