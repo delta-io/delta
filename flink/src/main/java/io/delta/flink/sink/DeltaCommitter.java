@@ -88,6 +88,27 @@ public class DeltaCommitter implements Committer<DeltaCommittable> {
   public void commit(Collection<CommitRequest<DeltaCommittable>> committables)
       throws IOException, InterruptedException {
     LOG.debug("Starting commit");
+    String targetTableId = DeltaCommittable.targetTableId(deltaTable);
+    // Validate the entire replay batch before applying any transaction to this destination.
+    // Version 1 committables lack provenance; preserve their existing restore semantics.
+    for (CommitRequest<DeltaCommittable> request : committables) {
+      DeltaCommittable committable = request.getCommittable();
+      String originalTarget = committable.getTargetTableId();
+      if (!committable.getDeltaActions().isEmpty()
+          && originalTarget != null
+          && !originalTarget.equals(targetTableId)) {
+        IllegalStateException error =
+            new IllegalStateException(
+                "Cannot commit restored Delta actions for table "
+                    + originalTarget
+                    + " to table "
+                    + targetTableId
+                    + ". Restore with the original destination to finish pending commits.");
+        request.signalFailedWithKnownReason(error);
+        metricGroup.getNumCommittablesFailureCounter().inc();
+        throw error;
+      }
+    }
     committables.stream()
         .collect(
             Collectors.groupingBy(

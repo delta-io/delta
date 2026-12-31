@@ -30,14 +30,25 @@ import io.delta.kernel.internal.actions.SingleAction;
 import io.delta.kernel.internal.util.Utils;
 import io.delta.kernel.types.*;
 import io.delta.kernel.utils.CloseableIterable;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.StreamSupport;
 import org.apache.flink.api.connector.sink2.Committer;
 import org.apache.flink.api.connector.sink2.mocks.MockCommitRequest;
+import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.apache.flink.runtime.metrics.groups.InternalSinkCommitterMetricGroup;
 import org.apache.flink.runtime.metrics.groups.UnregisteredMetricGroups;
+import org.apache.flink.streaming.api.connector.sink2.CommittableMessage;
+import org.apache.flink.streaming.api.connector.sink2.CommittableMessageTypeInfo;
+import org.apache.flink.streaming.api.connector.sink2.CommittableWithLineage;
+import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
+import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
+import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
+import org.apache.flink.table.types.logical.IntType;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -217,6 +228,110 @@ class DeltaCommitterTest extends TestHelper {
             }
           } finally {
             table.close();
+          }
+        });
+  }
+
+  @Test
+  void testRestoredCheckpointCannotCommitToDifferentTable() {
+    withTempDir(
+        dir -> {
+          Path sourcePath = Files.createDirectory(dir.toPath().resolve("source"));
+          Path targetPath = Files.createDirectory(dir.toPath().resolve("target"));
+          StructType schema = new StructType().add("id", IntegerType.INTEGER);
+          DeltaSinkConf conf = new DeltaSinkConf(schema, Map.of());
+          try (HadoopTable source =
+                  new HadoopTable(sourcePath.toUri(), Map.of(), schema, List.of());
+              HadoopTable target =
+                  new HadoopTable(targetPath.toUri(), Map.of(), schema, List.of())) {
+            source.open();
+            target.open();
+            DeltaSinkWriter writer =
+                new DeltaSinkWriter.Builder()
+                    .withJobId("original-job")
+                    .withSubtaskId(0)
+                    .withAttemptNumber(0)
+                    .withDeltaTable(source)
+                    .withConf(conf)
+                    .withInputSerializer(new RowDataSerializer(new IntType()))
+                    .withMetricGroup(UnregisteredMetricsGroup.createSinkWriterMetricGroup())
+                    .build();
+            writer.write(GenericRowData.of(1), new TestSinkWriterContext(0, 0));
+            Collection<DeltaWriterResult> results = writer.prepareCommit();
+            assertEquals(1, results.size());
+
+            DeltaWriterResultAggregator aggregator = new DeltaWriterResultAggregator();
+            DeltaCommittable pending;
+            OneInputStreamOperatorTestHarness<
+                    CommittableMessage<DeltaWriterResult>, CommittableMessage<DeltaCommittable>>
+                harness = new OneInputStreamOperatorTestHarness<>(aggregator);
+            harness.setup(
+                CommittableMessageTypeInfo.of(DeltaCommittable.Serializer::new)
+                    .createSerializer(harness.getExecutionConfig().getSerializerConfig()));
+            try {
+              harness.open();
+              DeltaWriterResult.Serializer writerSerializer = new DeltaWriterResult.Serializer();
+              for (DeltaWriterResult result : results) {
+                DeltaWriterResult replayed =
+                    writerSerializer.deserialize(
+                        writerSerializer.getVersion(), writerSerializer.serialize(result));
+                harness.processElement(
+                    new StreamRecord<>(new CommittableWithLineage<>(replayed, 1L, 0)));
+              }
+              aggregator.prepareSnapshotPreBarrier(1L);
+              CommittableWithLineage<?> message =
+                  assertInstanceOf(
+                      CommittableWithLineage.class, harness.extractOutputValues().get(1));
+              pending = assertInstanceOf(DeltaCommittable.class, message.getCommittable());
+            } finally {
+              harness.close();
+            }
+
+            assertEquals(1, pending.getDeltaActions().size());
+            AddFile addFile =
+                new AddFile(
+                    pending.getDeltaActions().get(0).getStruct(SingleAction.ADD_FILE_ORDINAL));
+            assertTrue(Files.exists(sourcePath.resolve(addFile.getPath())));
+            assertFalse(Files.exists(targetPath.resolve(addFile.getPath())));
+
+            // Flink would deserialize the pending committable from checkpoint state after restore.
+            DeltaCommittable.Serializer serializer = new DeltaCommittable.Serializer();
+            DeltaCommittable recovered =
+                serializer.deserialize(serializer.getVersion(), serializer.serialize(pending));
+            DeltaCommitter wrongDestination =
+                new DeltaCommitter.Builder()
+                    .withDeltaTable(target)
+                    .withMetricGroup(metricGroup)
+                    .withConf(conf)
+                    .build();
+            IllegalStateException failure =
+                assertThrows(
+                    IllegalStateException.class,
+                    () -> wrongDestination.commit(List.of(new MockCommitRequest<>(recovered))));
+            assertTrue(failure.getMessage().contains("Restore with the original destination"));
+            verifyTableContent(
+                targetPath.toString(),
+                (version, files, props) -> {
+                  assertEquals(0L, version);
+                  assertFalse(files.iterator().hasNext());
+                });
+
+            // Restoring the same checkpoint to its original table remains valid and idempotent.
+            DeltaCommitter originalDestination =
+                new DeltaCommitter.Builder()
+                    .withDeltaTable(source)
+                    .withMetricGroup(metricGroup)
+                    .withConf(conf)
+                    .build();
+            for (int attempt = 0; attempt < 2; attempt++) {
+              originalDestination.commit(List.of(new MockCommitRequest<>(recovered)));
+              verifyTableContent(
+                  sourcePath.toString(),
+                  (version, files, props) -> {
+                    assertEquals(1L, version);
+                    assertEquals(1L, StreamSupport.stream(files.spliterator(), false).count());
+                  });
+            }
           }
         });
   }

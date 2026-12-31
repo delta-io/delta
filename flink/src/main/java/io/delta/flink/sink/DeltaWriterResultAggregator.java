@@ -101,7 +101,8 @@ public class DeltaWriterResultAggregator
             getRuntimeContext().getOperatorUniqueID(),
             checkpointId,
             merged.getDeltaActions(),
-            merged.getContext());
+            merged.getContext(),
+            merged.getTargetTableId());
     CommittableMessage<DeltaCommittable> summary =
         new CommittableSummary<>(0, 1, checkpointId, 1, 1, 0);
     output.collect(new StreamRecord<>(summary));

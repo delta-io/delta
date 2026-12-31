@@ -16,6 +16,8 @@
 
 package io.delta.flink.sink;
 
+import io.delta.flink.table.AbstractKernelTable;
+import io.delta.flink.table.DeltaTable;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.internal.json.JsonUtils;
 import io.delta.kernel.internal.actions.SingleAction;
@@ -60,17 +62,43 @@ public class DeltaCommittable {
   private final List<Row> deltaActions;
   private final WriterResultContext context;
 
+  // Null for committables created before destination identity was serialized.
+  private final String targetTableId;
+
   public DeltaCommittable(
       String jobId,
       String operatorId,
       long checkpointId,
       List<Row> deltaActions,
       WriterResultContext context) {
+    this(jobId, operatorId, checkpointId, deltaActions, context, null);
+  }
+
+  public DeltaCommittable(
+      String jobId,
+      String operatorId,
+      long checkpointId,
+      List<Row> deltaActions,
+      WriterResultContext context,
+      String targetTableId) {
     this.jobId = jobId;
     this.operatorId = operatorId;
     this.checkpointId = checkpointId;
     this.deltaActions = deltaActions;
     this.context = context;
+    this.targetTableId = targetTableId;
+  }
+
+  public String getTargetTableId() {
+    return targetTableId;
+  }
+
+  // Use the resolved storage location for Kernel-backed tables rather than a catalog name.
+  static String targetTableId(DeltaTable table) {
+    if (table instanceof AbstractKernelTable) {
+      return ((AbstractKernelTable) table).getTablePath().toString();
+    }
+    return table.getId();
   }
 
   public String getJobId() {
@@ -114,7 +142,7 @@ public class DeltaCommittable {
   static class Serializer implements SimpleVersionedSerializer<DeltaCommittable> {
     @Override
     public int getVersion() {
-      return 1;
+      return 2;
     }
 
     @Override
@@ -132,6 +160,10 @@ public class DeltaCommittable {
           // TODO use more efficient serialize
           out.writeUTF(JsonUtils.rowToJson(row));
         }
+        out.writeBoolean(obj.getTargetTableId() != null);
+        if (obj.getTargetTableId() != null) {
+          out.writeUTF(obj.getTargetTableId());
+        }
         out.flush();
         return bos.toByteArray();
       }
@@ -139,6 +171,9 @@ public class DeltaCommittable {
 
     @Override
     public DeltaCommittable deserialize(int version, byte[] serialized) throws IOException {
+      if (version != 1 && version != 2) {
+        throw new IOException("Unsupported DeltaCommittable version: " + version);
+      }
       try (ByteArrayInputStream bis = new ByteArrayInputStream(serialized);
           ObjectInputStream in = new ObjectInputStream(bis)) {
         final String jobId = in.readUTF();
@@ -151,7 +186,9 @@ public class DeltaCommittable {
           final String actionJson = in.readUTF();
           actions.add(JsonUtils.rowFromJson(actionJson, SingleAction.FULL_SCHEMA));
         }
-        return new DeltaCommittable(jobId, operatorId, checkpointId, actions, context);
+        String targetTableId = version == 2 && in.readBoolean() ? in.readUTF() : null;
+        return new DeltaCommittable(
+            jobId, operatorId, checkpointId, actions, context, targetTableId);
       } catch (ClassNotFoundException e) {
         throw new RuntimeException(e);
       }
