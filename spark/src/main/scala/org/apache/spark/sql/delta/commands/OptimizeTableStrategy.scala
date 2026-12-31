@@ -107,23 +107,35 @@ object OptimizeTableStrategy {
       sparkSession: SparkSession,
       snapshot: Snapshot,
       optimizeContext: DeltaOptimizeContext,
-      zOrderBy: Seq[String]): OptimizeTableStrategy = getMode(snapshot, zOrderBy) match {
-    case OptimizeTableMode.CLUSTERING =>
-      ClusteringStrategy(
-        sparkSession,
-        ClusteringColumnInfo.extractLogicalNames(snapshot),
-        optimizeContext)
-    case OptimizeTableMode.ZORDER => ZOrderStrategy(sparkSession, zOrderBy)
-    case OptimizeTableMode.COMPACTION =>
-      CompactionStrategy(sparkSession, optimizeContext)
-    case other => throw new UnsupportedOperationException(s"Unsupported mode $other")
-  }
+      zOrderBy: Seq[String]): OptimizeTableStrategy =
+    apply(sparkSession, snapshot, optimizeContext, zOrderBy, isAutoCompact = false)
 
-  private def getMode(snapshot: Snapshot, zOrderBy: Seq[String]): OptimizeTableMode.Value = {
+  def apply(
+      sparkSession: SparkSession,
+      snapshot: Snapshot,
+      optimizeContext: DeltaOptimizeContext,
+      zOrderBy: Seq[String],
+      isAutoCompact: Boolean): OptimizeTableStrategy =
+    getMode(snapshot, zOrderBy, isAutoCompact) match {
+      case OptimizeTableMode.CLUSTERING =>
+        ClusteringStrategy(
+          sparkSession,
+          ClusteringColumnInfo.extractLogicalNames(snapshot),
+          optimizeContext)
+      case OptimizeTableMode.ZORDER => ZOrderStrategy(sparkSession, zOrderBy)
+      case OptimizeTableMode.COMPACTION =>
+        CompactionStrategy(sparkSession, optimizeContext)
+      case other => throw new UnsupportedOperationException(s"Unsupported mode $other")
+    }
+
+  private def getMode(
+      snapshot: Snapshot,
+      zOrderBy: Seq[String],
+      isAutoCompact: Boolean): OptimizeTableMode.Value = {
     val isClusteredTable = ClusteredTableUtils.isSupported(snapshot.protocol)
     val hasClusteringColumns = ClusteringColumnInfo.extractLogicalNames(snapshot).nonEmpty
     val isZOrderBy = zOrderBy.nonEmpty
-    if (isClusteredTable && hasClusteringColumns) {
+    if (isClusteredTable && hasClusteringColumns && !isAutoCompact) {
       assert(!isZOrderBy)
       OptimizeTableMode.CLUSTERING
     } else if (isZOrderBy) {

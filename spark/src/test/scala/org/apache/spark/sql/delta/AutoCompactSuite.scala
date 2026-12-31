@@ -384,6 +384,115 @@ class AutoCompactExecutionSuite extends
     assert(metrics.numFilesAdded == 1)
   }
 
+  test("auto compact on liquid-clustered table compacts only unclustered small files") {
+    withTempDir { tempDir =>
+      val dir = tempDir.getCanonicalPath
+      val table = s"delta.`$dir`"
+      withSQLConf(DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "false") {
+        sql(s"CREATE TABLE $table (id BIGINT, payload STRING) USING DELTA CLUSTER BY (id)")
+        spark.range(1000)
+          .selectExpr("id", "sha2(cast(id as string), 256) AS payload")
+          .write.format("delta").mode("append").save(dir)
+        sql(s"OPTIMIZE $table").collect()
+      }
+
+      val deltaLog = DeltaLog.forTable(spark, dir)
+      val clusteredFiles = deltaLog.update().allFiles.collect()
+      assert(clusteredFiles.nonEmpty)
+      assert(clusteredFiles.forall(_.clusteringProvider.contains("liquid")))
+      val originalClusteredPaths = clusteredFiles.map(_.path).toSet
+      val threshold = clusteredFiles.map(_.size).min / 2
+
+      // Append 2 small unclustered files with auto-compaction enabled.
+      withSQLConf(
+        DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_NUM_FILES.key -> "0",
+        DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_FILE_SIZE.key -> threshold.toString,
+        DeltaSQLConf.DELTA_AUTO_COMPACT_MAX_FILE_SIZE.key -> (threshold * 2).toString,
+        DeltaSQLConf.DELTA_AUTO_COMPACT_MODIFIED_PARTITIONS_ONLY_ENABLED.key -> "false"
+      ) {
+        spark.range(1000, 1002, 1, 2)
+          .selectExpr("id", "cast(id as string) AS payload")
+          .write.format("delta").mode("append").save(dir)
+      }
+
+      val afterACFiles = deltaLog.update().allFiles.collect()
+      val afterACPaths = afterACFiles.map(_.path).toSet
+      // Previously clustered files above minFileSize must NOT be rewritten.
+      assert(originalClusteredPaths.subsetOf(afterACPaths),
+        "Auto compaction must not rewrite already-clustered files")
+      // Only the 2 small appended files should have been compacted into 1 unclustered file.
+      val newUnclusteredFiles = afterACFiles.filterNot(f => originalClusteredPaths.contains(f.path))
+      assert(newUnclusteredFiles.length === 1)
+      assert(newUnclusteredFiles.head.clusteringProvider.isEmpty)
+
+      val lastEvent = deltaLog.history.getHistory(Some(1)).head
+      assert(lastEvent.operation === "OPTIMIZE")
+      assert(lastEvent.operationParameters("auto") === "true")
+      assert(lastEvent.operationParameters("clusterBy") === "[]")
+      assert(lastEvent.operationMetrics.get("numRemovedFiles") === "2")
+      assert(lastEvent.operationMetrics.get("numAddedFiles") === "1")
+      assert(spark.read.format("delta").load(dir).count() === 1002)
+
+      // Subsequent explicit OPTIMIZE should still cluster the compacted unclustered file.
+      withSQLConf(DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "false") {
+        sql(s"OPTIMIZE $table").collect()
+      }
+      val afterOptimizeFiles = deltaLog.update().allFiles.collect()
+      assert(afterOptimizeFiles.forall(_.clusteringProvider.contains("liquid")))
+      val optimizeEvent = deltaLog.history.getHistory(Some(1)).head
+      assert(optimizeEvent.operation === "OPTIMIZE")
+      assert(optimizeEvent.operationParameters("auto") === "false")
+      assert(optimizeEvent.operationParameters("clusterBy") === """["id"]""")
+      assert(spark.read.format("delta").load(dir).count() === 1002)
+    }
+  }
+
+  test("auto compact on liquid-clustered table preserves small already-clustered files") {
+    withTempDir { tempDir =>
+      val dir = tempDir.getCanonicalPath
+      val table = s"delta.`$dir`"
+      withSQLConf(DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "false") {
+        sql(s"CREATE TABLE $table (id BIGINT, payload STRING) USING DELTA CLUSTER BY (id)")
+        spark.range(100)
+          .selectExpr("id", "cast(id as string) AS payload")
+          .write.format("delta").mode("append").save(dir)
+        sql(s"OPTIMIZE $table").collect()
+      }
+
+      val deltaLog = DeltaLog.forTable(spark, dir)
+      val clusteredFiles = deltaLog.update().allFiles.collect()
+      assert(clusteredFiles.nonEmpty)
+      assert(clusteredFiles.forall(_.clusteringProvider.contains("liquid")))
+      val originalClusteredPaths = clusteredFiles.map(_.path).toSet
+      // Set minFileSize larger than the existing clustered files so we verify that
+      // already-clustered files are preserved even when smaller than minFileSize.
+      val largeThreshold = clusteredFiles.map(_.size).max * 10
+
+      withSQLConf(
+        DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_NUM_FILES.key -> "0",
+        DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_FILE_SIZE.key -> largeThreshold.toString,
+        DeltaSQLConf.DELTA_AUTO_COMPACT_MAX_FILE_SIZE.key -> (largeThreshold * 2).toString,
+        DeltaSQLConf.DELTA_AUTO_COMPACT_MODIFIED_PARTITIONS_ONLY_ENABLED.key -> "false"
+      ) {
+        spark.range(100, 102, 1, 2)
+          .selectExpr("id", "cast(id as string) AS payload")
+          .write.format("delta").mode("append").save(dir)
+      }
+
+      val afterACFiles = deltaLog.update().allFiles.collect()
+      assert(originalClusteredPaths.subsetOf(afterACFiles.map(_.path).toSet),
+        "Auto compaction must preserve small already-clustered files")
+      val lastEvent = deltaLog.history.getHistory(Some(1)).head
+      assert(lastEvent.operation === "OPTIMIZE")
+      assert(lastEvent.operationParameters("auto") === "true")
+      assert(lastEvent.operationMetrics.get("numRemovedFiles") === "2")
+      assert(lastEvent.operationMetrics.get("numAddedFiles") === "1")
+      assert(spark.read.format("delta").load(dir).count() === 102)
+    }
+  }
+
   private def setTableProperty(log: DeltaLog, key: String, value: String): Unit = {
     spark.sql(s"ALTER TABLE delta.`${log.dataPath}` SET TBLPROPERTIES " +
       s"($key = $value)")
