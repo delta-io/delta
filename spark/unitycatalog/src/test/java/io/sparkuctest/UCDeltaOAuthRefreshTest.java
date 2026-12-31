@@ -19,40 +19,46 @@ package io.sparkuctest;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.auth0.jwt.JWT;
 import io.sparkuctest.mock.MockOAuthBroker;
 import io.unitycatalog.client.ApiClient;
+import io.unitycatalog.client.ApiClientBuilder;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CatalogsApi;
 import io.unitycatalog.client.api.GrantsApi;
+import io.unitycatalog.client.auth.TokenProvider;
 import io.unitycatalog.client.model.PermissionsChange;
 import io.unitycatalog.client.model.Privilege;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdatePermissions;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Date;
 import java.util.List;
+import java.util.Map;
+import java.util.Properties;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledIf;
 
-/**
- * Exercises OAuth access-token renewal. With a token lifetime well under the connector's ~30s
- * renewal lead, the OAuthTokenProvider re-runs the client-credentials grant on essentially every
- * authenticated call, so a handful of table operations must drive more than one token issuance at
- * the broker.
- *
- * <p>Scope and limitation (token expiration is a deferred problem): this verifies only that the
- * connector RE-FETCHES a token (the issued-token count grows). It is open-loop: it cannot verify
- * that a non-renewed token would actually be rejected, nor any server-side expiry enforcement,
- * because UC-internal tokens currently carry no exp claim and UC never expires them. The lifetime
- * that triggers renewal here is the broker's advertised expires_in, not anything UC issues. So this
- * proves the client renews, not that renewal is required or that expiry is enforced.
- *
- * <p>TODO(https://github.com/delta-io/delta/issues/7111): once UC-internal tokens carry an exp
- * claim (and UC enforces expiry), close the loop by asserting that a non-renewed token is rejected.
- */
+/** Verifies that the connector renews OAuth access tokens and UC rejects expired tokens. */
 @DisabledIf(
     value = "isUCRemoteConfigured",
     disabledReason =
         "Requires the local mock OAuth broker; a remote UC server has no broker to count issuance.")
 public class UCDeltaOAuthRefreshTest extends UCDeltaTableIntegrationBaseTest {
+
+  private static final Duration ACCESS_TOKEN_LIFETIME = Duration.ofSeconds(10);
+
+  /** Slack past exp for UC to start rejecting the token (JWT exp has one-second granularity). */
+  private static final Duration EXPIRY_REJECTION_GRACE = Duration.ofSeconds(5);
+
+  /** Shorten UC's token lifetime from its 24h default so expiry is observable in a test. */
+  @Override
+  protected Properties serverProperties() {
+    Properties props = super.serverProperties();
+    props.setProperty("server.access-token-timeout", ACCESS_TOKEN_LIFETIME.toString());
+    return props;
+  }
 
   /** Cap the advertised lifetime at 1s so the token is always due for renewal. */
   @Override
@@ -62,6 +68,33 @@ public class UCDeltaOAuthRefreshTest extends UCDeltaTableIntegrationBaseTest {
 
   @Test
   public void renewsTokenAcrossOperations() throws Exception {
+    UnityCatalogInfo uc = unityCatalogInfo();
+    // Fetch the frozen token before counting renewals from the Spark operations.
+    String frozenToken =
+        TokenProvider.create(
+                Map.of(
+                    "type", "oauth",
+                    "oauth.uri", uc.oauthTokenUri(),
+                    "oauth.clientId", uc.oauthClientId(),
+                    "oauth.clientSecret", uc.oauthClientSecret()))
+            .accessToken();
+    Date exp = JWT.decode(frozenToken).getExpiresAt();
+    assertThat(exp).as("UC-internal access token carries an exp claim").isNotNull();
+    Instant expiresAt = exp.toInstant();
+    assertThat(Duration.between(Instant.now(), expiresAt))
+        .as("remaining lifetime of the UC-internal access token")
+        .isPositive()
+        .isLessThanOrEqualTo(ACCESS_TOKEN_LIFETIME.plusSeconds(2));
+    CatalogsApi frozenCatalogs =
+        new CatalogsApi(
+            ApiClientBuilder.create()
+                .uri(uc.serverUri())
+                .tokenProvider(TokenProvider.create(Map.of("type", "static", "token", frozenToken)))
+                .build());
+    assertThat(frozenCatalogs.getCatalogWithHttpInfo(uc.catalogName(), false).getStatusCode())
+        .as("UC accepts the frozen token before it expires")
+        .isEqualTo(200);
+
     int before = oauthIssuedTokenCount();
     // Captured mid-run (inside the lambda) to show the count keeps growing across operations.
     int[] afterFirstOp = {0};
@@ -91,9 +124,8 @@ public class UCDeltaOAuthRefreshTest extends UCDeltaTableIntegrationBaseTest {
         .isGreaterThan(afterFirstOp[0]);
 
     // The OAuth user can use its catalog, but it must not have admin access to metastore grants.
-    ApiClient client = unityCatalogInfo().createApiClient();
-    assertThat(
-            new CatalogsApi(client).getCatalog(unityCatalogInfo().catalogName(), false).getOwner())
+    ApiClient client = uc.createApiClient();
+    assertThat(new CatalogsApi(client).getCatalog(uc.catalogName(), false).getOwner())
         .isEqualTo(MockOAuthBroker.SUBJECT);
     UpdatePermissions grantRequest =
         new UpdatePermissions()
@@ -109,5 +141,38 @@ public class UCDeltaOAuthRefreshTest extends UCDeltaTableIntegrationBaseTest {
               assertThat(error.getCode()).isEqualTo(403);
               assertThat(error.getResponseBody()).contains("PERMISSION_DENIED", "Access denied.");
             });
+
+    assertThat(awaitRejection(frozenCatalogs, uc.catalogName(), expiresAt).getCode())
+        .as("UC rejects the frozen token once it has expired")
+        .isEqualTo(401);
+    CatalogsApi freshCatalogs = new CatalogsApi(uc.createApiClient());
+    assertThat(freshCatalogs.getCatalogWithHttpInfo(uc.catalogName(), false).getStatusCode())
+        .as("a renewing OAuth client still succeeds after the frozen token expired")
+        .isEqualTo(200);
+  }
+
+  /**
+   * Waits until {@code expiresAt}, then polls {@code getCatalog} until UC rejects the call or
+   * {@link #EXPIRY_REJECTION_GRACE} past {@code expiresAt} elapses. Returns the rejection.
+   */
+  private static ApiException awaitRejection(
+      CatalogsApi catalogs, String catalogName, Instant expiresAt) throws InterruptedException {
+    Instant deadline = expiresAt.plus(EXPIRY_REJECTION_GRACE);
+    long untilExpiry = Duration.between(Instant.now(), expiresAt).toMillis();
+    if (untilExpiry > 0) {
+      Thread.sleep(untilExpiry);
+    }
+    while (true) {
+      try {
+        catalogs.getCatalog(catalogName, false);
+      } catch (ApiException e) {
+        return e;
+      }
+      if (Instant.now().isAfter(deadline)) {
+        throw new AssertionError(
+            "UC still accepted the access token " + EXPIRY_REJECTION_GRACE + " after its exp");
+      }
+      Thread.sleep(250);
+    }
   }
 }

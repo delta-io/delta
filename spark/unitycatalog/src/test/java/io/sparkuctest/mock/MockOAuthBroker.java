@@ -211,10 +211,7 @@ public class MockOAuthBroker {
     try {
       String idToken = mintIdToken();
       ExchangedToken exchanged = exchangeForInternalToken(idToken);
-      // Advertise the smaller of UC's expires_in (if any) and the broker's max lifetime. UC OSS
-      // returns no expires_in today, so the max is used; if a future UC returns a longer expiry the
-      // cap still applies, so a low test cap keeps forcing renewal. (The UC-internal token carries
-      // no exp claim, so server-side expiry is not testable yet; only client-side renewal is.)
+      // Cap the advertised lifetime without changing the token's signed exp claim.
       long expiresInSeconds =
           exchanged.expiresInSeconds != null
               ? Math.min(exchanged.expiresInSeconds, maxLifetimeSeconds)
@@ -302,8 +299,6 @@ public class MockOAuthBroker {
       if (accessToken == null || accessToken.asText().isEmpty()) {
         throw new IllegalStateException("token-exchange response missing access_token");
       }
-      // UC OSS does not advertise token expiry today; take expires_in if a future version does,
-      // otherwise leave it null so the caller falls back to its own lifetime.
       JsonNode expiresIn = body.get("expires_in");
       Long expiresInSeconds = expiresIn != null && expiresIn.isNumber() ? expiresIn.asLong() : null;
       return new ExchangedToken(accessToken.asText(), expiresInSeconds);
