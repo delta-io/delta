@@ -20,6 +20,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.{SchemaMergingUtils, SchemaUtils}
+import org.apache.spark.sql.delta.shims.ObjectTypeShims.StructOrObject
 import org.apache.spark.sql.util.ScalaExtensions._
 
 import org.apache.spark.sql.types._
@@ -238,7 +239,7 @@ private[delta] object TypeWideningMetadata extends DeltaLogging {
     case (_: NullType, _) => Seq.empty
     // Don't recurse inside structs, `collectTypeChanges` should be called directly on each struct
     // fields instead to only collect type changes inside these fields.
-    case (_: StructType, _: StructType) => Seq.empty
+    case (StructOrObject(_), StructOrObject(_)) => Seq.empty
     case _ =>
       deltaAssert(!logNonWideningChanges || fromType == toType,
         name = "typeWidening.unexpectedTypeChange",

@@ -24,6 +24,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.DataFrameUtils
+import org.apache.spark.sql.delta.shims.{ObjectTypeShims, SparkApiShims}
 import org.apache.spark.sql.delta.skipping.clustering.{ClusteredTableUtils, ClusteringColumnInfo}
 import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.delta._
@@ -225,9 +226,9 @@ class DeltaTableV2 private(
 
   private lazy val tableSchema: StructType = {
     val baseSchema = cdcRelation.map(_.schema).getOrElse(initialSnapshot.schema)
-    DeltaTableUtils.removeInternalDeltaMetadata(
+    ObjectTypeShims.decode(DeltaTableUtils.removeInternalDeltaMetadata(
       spark, DeltaTableUtils.removeInternalWriterMetadata(spark, baseSchema)
-    )
+    ))
   }
 
   override def schema(): StructType = tableSchema
@@ -337,12 +338,7 @@ class DeltaTableV2 private(
   /** Creates a [[LogicalRelation]] that represents this table */
   lazy val toLogicalRelation: LogicalRelation = {
     val relation = this.toBaseRelation
-    LogicalRelation(
-      relation,
-      toAttributes(relation.schema),
-      ttSafeCatalogTable,
-      isStreaming = false,
-      stream = None)
+    SparkApiShims.logicalRelation(relation, toAttributes(relation.schema), ttSafeCatalogTable)
   }
 
   /** Creates a [[DataFrame]] that uses the requested spark session to read from this table */

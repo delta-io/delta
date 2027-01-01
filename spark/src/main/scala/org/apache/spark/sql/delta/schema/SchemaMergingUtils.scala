@@ -19,7 +19,8 @@ package org.apache.spark.sql.delta.schema
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.delta.{DeltaAnalysisException, TypeWideningMode}
-import org.apache.spark.sql.delta.shims.GeoTypesShim
+import org.apache.spark.sql.delta.shims.{GeoTypesShim, ObjectTypeShims}
+import org.apache.spark.sql.delta.shims.ObjectTypeShims.{ObjectAttributes, StructOrObject}
 
 import org.apache.spark.sql.catalyst.analysis.{Resolver, TypeCoercion, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.expressions.Literal
@@ -55,7 +56,7 @@ object SchemaMergingUtils {
   def explode(schema: StructType): Seq[(Seq[String], StructField)] = {
     def recurseIntoComplexTypes(complexType: DataType): Seq[(Seq[String], StructField)] = {
       complexType match {
-        case s: StructType => explode(s)
+        case StructOrObject(s) => explode(s)
         case a: ArrayType => recurseIntoComplexTypes(a.elementType)
           .map { case (path, field) => (Seq("element") ++ path, field) }
         case m: MapType =>
@@ -68,7 +69,7 @@ object SchemaMergingUtils {
     }
 
     schema.flatMap {
-      case f @ StructField(name, s: StructType, _, _) =>
+      case f @ StructField(name, StructOrObject(s), _, _) =>
         Seq((Seq(name), f)) ++
           explode(s).map { case (path, field) => (Seq(name) ++ path, field) }
       case f @ StructField(name, a: ArrayType, _, _) =>
@@ -236,6 +237,26 @@ object SchemaMergingUtils {
 
           // Create the merged struct, the new fields are appended at the end of the struct.
           StructType(updatedCurrentFields ++ newFields)
+        // The names and their order are part of an OBJECT type, and nothing in it evolves.
+        case (ObjectAttributes(_), _) if keepExistingType => current
+        case (ObjectAttributes(currentAttributes), ObjectAttributes(updateAttributes))
+            if !allowOverride =>
+          val sameNames =
+            currentAttributes.fieldNames.sameElements(updateAttributes.fieldNames)
+          if (!sameNames || mergeDataTypes(
+              currentAttributes,
+              updateAttributes,
+              allowImplicitConversions,
+              keepExistingType,
+              TypeWideningMode.NoTypeWidening,
+              caseSensitive,
+              allowOverride,
+              overrideMetadata = false) != currentAttributes) {
+            throw new DeltaAnalysisException(
+              errorClass = "DELTA_MERGE_INCOMPATIBLE_DATATYPE",
+              messageParameters = Array(current.sql, update.sql))
+          }
+          current
         case (ArrayType(currentElementType, currentContainsNull),
         ArrayType(updateElementType, _)) =>
           ArrayType(
@@ -356,6 +377,8 @@ object SchemaMergingUtils {
             // maintain the old name as we recurse into the subfields
             newField.copy(dataType = transform(path :+ field.name, newField.dataType))
           })
+        case ObjectAttributes(attributes) =>
+          ObjectTypeShims.objectType(transform(path, attributes))
         case ArrayType(elementType, containsNull) =>
           ArrayType(transform(path :+ "element", elementType), containsNull)
         case MapType(keyType, valueType, valueContainsNull) =>
@@ -437,6 +460,10 @@ object SchemaMergingUtils {
               case None => newField
             }
           })
+        case (ObjectAttributes(attributes), StructOrObject(otherStruct)) =>
+          ObjectTypeShims.objectType(transform(path, attributes, otherStruct))
+        case (struct: StructType, ObjectAttributes(otherStruct)) =>
+          transform(path, struct, otherStruct)
         case (map: MapType, otherMap: MapType) =>
           map.copy(
             keyType = transform(path :+ "key", map.keyType, otherMap.keyType),
@@ -488,6 +515,10 @@ object SchemaMergingUtils {
               (toField.nullable || !fromField.nullable) &&
               equalsIgnoreCaseAndCompatibleNullability(fromField.dataType, toField.dataType)
           }
+
+      case (ObjectAttributes(fromAttributes), ObjectAttributes(toAttributes)) =>
+        fromAttributes.fieldNames.sameElements(toAttributes.fieldNames) &&
+          equalsIgnoreCaseAndCompatibleNullability(fromAttributes, toAttributes)
 
       case (fromDataType, toDataType) => fromDataType == toDataType
     }

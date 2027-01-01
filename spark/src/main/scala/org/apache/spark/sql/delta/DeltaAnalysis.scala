@@ -58,7 +58,7 @@ import org.apache.spark.sql.catalyst.plans.logical.RestoreTableStatement
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.delta.shims.StreamingRelationV2Shim
+import org.apache.spark.sql.delta.shims.{SparkApiShims, StreamingRelationV2Shim}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttribute
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
@@ -519,7 +519,8 @@ class DeltaAnalysis(protected val session: SparkSession)
             cloneStatement.target,
             CloneParquetSource(tableIdent, catalogTable, session), cloneStatement)
 
-        case HiveTableRelation(catalogTable, _, _, _, _) =>
+        case hiveRelation: HiveTableRelation =>
+          val catalogTable = hiveRelation.tableMeta
           if (!ConvertToDeltaCommand.isHiveStyleParquetTable(catalogTable)) {
             throw DeltaErrors.cloneFromUnsupportedSource(
               catalogTable.identifier.unquotedString,
@@ -622,9 +623,9 @@ class DeltaAnalysis(protected val session: SparkSession)
 
     // DML - TODO: Remove these Delta-specific DML logical plans and use Spark's plans directly
 
-    case d @ DeleteFromTable(table, condition) if d.childrenResolved =>
+    case d: DeleteFromTable if d.childrenResolved =>
       // rewrites Delta from V2 to V1
-      val newTarget = stripTempViewWrapper(table).transformUp { case DeltaRelation(lr) => lr }
+      val newTarget = stripTempViewWrapper(d.table).transformUp { case DeltaRelation(lr) => lr }
       val indices = newTarget.collect {
         case DeltaFullTable(_, index) => index
       }
@@ -633,19 +634,19 @@ class DeltaAnalysis(protected val session: SparkSession)
         d
       } else if (indices.size == 1 && indices(0).deltaLog.tableExists) {
         // It is a well-defined Delta table with a schema
-        DeltaDelete(newTarget, Some(condition))
+        DeltaDelete(newTarget, Some(d.condition))
       } else {
         // Not a well-defined Delta table
         throw DeltaErrors.notADeltaSourceException("DELETE", Some(d))
       }
 
-    case u @ UpdateTable(table, assignments, condition) if u.childrenResolved =>
-      val (cols, expressions) = assignments.map(a => a.key -> a.value).unzip
+    case u: UpdateTable if u.childrenResolved =>
+      val (cols, expressions) = u.assignments.map(a => a.key -> a.value).unzip
       // rewrites Delta from V2 to V1
-      val newTable = stripTempViewWrapper(table).transformUp { case DeltaRelation(lr) => lr }
+      val newTable = stripTempViewWrapper(u.table).transformUp { case DeltaRelation(lr) => lr }
         newTable.collectLeaves().headOption match {
           case Some(DeltaFullTable(_, index)) =>
-            DeltaUpdateTable(newTable, cols, expressions, condition)
+            DeltaUpdateTable(newTable, cols, expressions, u.condition)
           case o =>
             // not a Delta table
             u
@@ -1211,7 +1212,7 @@ object DeltaRelation extends DeltaLogging {
       } else {
         v2Relation.output
       }
-      LogicalRelation(relation, output, d.ttSafeCatalogTable, isStreaming = false, stream = None)
+      SparkApiShims.logicalRelation(relation, output, d.ttSafeCatalogTable)
     }
   }
 }

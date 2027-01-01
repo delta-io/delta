@@ -28,7 +28,7 @@ import org.apache.spark.sql.delta.hooks.AutoCompact
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.perf.DeltaOptimizedWriterExec
 import org.apache.spark.sql.delta.schema._
-import org.apache.spark.sql.delta.shims.VariantShreddingShims
+import org.apache.spark.sql.delta.shims.{ObjectTypeShims, VariantShreddingShims}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.sources.DeltaSQLConf.DELTA_COLLECT_STATS_USING_TABLE_SCHEMA
 import org.apache.spark.sql.delta.stats.{
@@ -145,7 +145,7 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
           // We need the original query execution if this is a streaming query, because
           // `normalizedData` may add a new projection and change its type.
           data.queryExecution,
-          metadata.schema,
+          ObjectTypeShims.decode(metadata.schema),
           normalizedData,
           nullAsDefault)
       } else {
@@ -305,6 +305,13 @@ trait TransactionalWrite extends DeltaLogging { self: OptimisticTransactionImpl 
     // schema should be normalized, therefore we can do an equality check
     val outputStatsCollectionSchema = dataFrameOutput
       .filterNot(c => partitionColNames.contains(c.name))
+      // Statistics are collected for the fields of a STRUCT. An OBJECT has the same row layout.
+      .map {
+        case c if ObjectTypeShims.hasObject(c.dataType) =>
+          val stored = ObjectTypeShims.encode(new StructType().add(c.name, c.dataType))
+          c.withDataType(stored.head.dataType)
+        case c => c
+      }
 
     // The tableStatsCollectionSchema comes from table schema
     val statsTableSchema = toAttributes(metadata.schema)

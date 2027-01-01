@@ -23,6 +23,7 @@ import org.apache.spark.sql.delta.DeltaIllegalStateException
 import org.apache.spark.sql.delta.constraints.Constraints.{Check, NotNull}
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.SchemaUtils
+import org.apache.spark.sql.delta.shims.ObjectTypeShims.StructOrObject
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.AnalysisHelper
 
@@ -37,7 +38,6 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy, UnaryExecNode}
-import org.apache.spark.sql.types.StructType
 
 /**
  * Operator that validates that records satisfy provided constraints before they are written into
@@ -145,7 +145,8 @@ object DeltaInvariantCheckerExec extends DeltaLogging {
         try {
           val nested = column.tail.foldLeft[Expression](topLevelRef) { case (e, fieldName) =>
             e.dataType match {
-              case StructType(fields) =>
+              case StructOrObject(struct) =>
+                val fields = struct.fields
                 val ordinal = fields.indexWhere(f =>
                   SchemaUtils.DELTA_COL_RESOLVER(f.name, fieldName))
                 if (ordinal == -1) {

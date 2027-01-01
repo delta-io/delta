@@ -39,6 +39,7 @@ import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.delta.metering.{DeltaLogging, DeltaLoggingProvider, ThrottledEventLogger}
 import org.apache.spark.sql.delta.redirect.RedirectFeature
 import org.apache.spark.sql.delta.schema.{SchemaMergingUtils, SchemaUtils}
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.sources._
 import org.apache.spark.sql.delta.storage.ClosableIterator._
 import org.apache.spark.sql.delta.storage.LogStoreProvider
@@ -905,9 +906,9 @@ class DeltaLog private(
       // We pass all table columns as `dataSchema` so that Spark will preserve the partition
       // column locations. Otherwise, for any partition columns not in `dataSchema`, Spark would
       // just append them to the end of `dataSchema`.
-      dataSchema = DeltaTableUtils.removeInternalDeltaMetadata(
+      dataSchema = ObjectTypeShims.decode(DeltaTableUtils.removeInternalDeltaMetadata(
         spark, DeltaTableUtils.removeInternalWriterMetadata(spark, dataSchema)
-      ),
+      )),
       bucketSpec = bucketSpec,
       fileFormat(snapshot.protocol, snapshot.metadata),
       // `metadata.format.options` is not set today. Even if we support it in future, we shouldn't

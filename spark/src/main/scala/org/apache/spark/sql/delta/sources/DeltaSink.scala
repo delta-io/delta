@@ -27,6 +27,7 @@ import org.apache.spark.sql.delta.catalog.DeltaV2TableMarker
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
 import org.apache.spark.sql.delta.schema.{ImplicitMetadataOperation, SchemaMergingUtils, SchemaUtils}
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.sources.DeltaSQLConf.AllowAutomaticWideningMode
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 import org.apache.hadoop.fs.Path
@@ -204,7 +205,7 @@ case class DeltaSink(
         TypeWideningMode.NoTypeWidening
       }
     SchemaMergingUtils.mergeSchemas(
-      metadata.schema,
+      ObjectTypeShims.decode(metadata.schema),
       dataSchema,
       allowImplicitConversions = true,
       typeWideningMode = typeWideningMode

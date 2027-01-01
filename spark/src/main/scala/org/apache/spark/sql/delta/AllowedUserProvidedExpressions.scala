@@ -18,7 +18,7 @@ package org.apache.spark.sql.delta
 
 import scala.reflect.ClassTag
 
-import org.apache.spark.sql.delta.shims.GeoTypesShim
+import org.apache.spark.sql.delta.shims.{GeoTypesShim, ObjectTypeShims}
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
@@ -340,7 +340,7 @@ object AllowedUserProvidedExpressions {
     classOf[CommonExpressionRef],
     expression[AttributeReference]("col"),
     expression[Literal]("lit")
-  ) ++ AllowedUserProvidedExpressionsShims.additionalExpressions
+  ) ++ ObjectTypeShims.functions ++ AllowedUserProvidedExpressionsShims.additionalExpressions
 
   val checkConstraintExpressions: Set[Class[_]] = Set(
     expression[Contains]("contains"),

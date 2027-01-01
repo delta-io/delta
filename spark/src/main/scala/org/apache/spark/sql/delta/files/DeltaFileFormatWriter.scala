@@ -21,7 +21,7 @@ import java.util.{Date, UUID}
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.DeltaOptions
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
-import org.apache.spark.sql.delta.shims.DataSourceUtilsShims
+import org.apache.spark.sql.delta.shims.{DataSourceUtilsShims, SparkApiShims}
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
@@ -379,7 +379,7 @@ object DeltaFileFormatWriter extends Logging {
     val maxWriters = sparkSession.sessionState.conf.maxConcurrentOutputFileWriters
     val concurrentWritersEnabled = maxWriters > 0 && sortColumns.isEmpty
     if (concurrentWritersEnabled) {
-      Some(ConcurrentOutputWriterSpec(maxWriters, () => sortPlan.createSorter()))
+      Some(ConcurrentOutputWriterSpec(maxWriters, SparkApiShims.sorterFactory(sortPlan)))
     } else {
       None
     }

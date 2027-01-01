@@ -17,6 +17,7 @@
 package org.apache.spark.sql.delta
 
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol, TableFeatureProtocolUtils}
+import org.apache.spark.sql.delta.shims.ObjectTypeShims.StructOrObject
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.v2.interop.{AbstractMetadata, AbstractProtocol}
 
@@ -210,7 +211,7 @@ object TypeWidening {
    * whether one of the nested fields was widened.
    */
   def containsWideningTypeChanges(from: DataType, to: DataType): Boolean = (from, to) match {
-    case (from: StructType, to: StructType) =>
+    case (StructOrObject(from), StructOrObject(to)) =>
       TypeWideningMetadata.collectTypeChanges(from, to).nonEmpty
     case (from: MapType, to: MapType) =>
       containsWideningTypeChanges(from.keyType, to.keyType) ||

@@ -24,6 +24,7 @@ import scala.util.control.NonFatal
 import org.apache.spark.sql.delta.DataFrameUtils
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.v2.interop.AbstractProtocol
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeFileIndex}
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
@@ -204,7 +205,8 @@ object GeneratedColumn extends DeltaLogging with AnalysisHelper {
     val allowedBaseColumns = schema
       .filterNot(_.name == fieldName) // Can't reference itself
       .filterNot(isGeneratedColumn) // Can't reference other generated columns
-    val relation = new LocalRelation(toAttributes(StructType(allowedBaseColumns)))
+    val relation = new LocalRelation(
+      toAttributes(ObjectTypeShims.decode(StructType(allowedBaseColumns))))
     try {
       val analyzer: Analyzer = spark.sessionState.analyzer
       val analyzed = analyzer.execute(Project(Seq(Alias(expression, fieldName)()), relation))
@@ -241,7 +243,8 @@ object GeneratedColumn extends DeltaLogging with AnalysisHelper {
     // errors:
     // - Refer to a non existent column in a generation expression.
     // - Refer to a generated column in another one.
-    val relation = new LocalRelation(toAttributes(StructType(normalColumns)))
+    val relation = new LocalRelation(
+      toAttributes(ObjectTypeShims.decode(StructType(normalColumns))))
     val selectExprs = generatedColumns.map { f =>
       getGenerationExpressionStr(f) match {
         case Some(exprString) =>
@@ -292,11 +295,12 @@ object GeneratedColumn extends DeltaLogging with AnalysisHelper {
         throw DeltaErrors.generatedColumnsUnsupportedExpression(expr)
     }
     // Compare the columns types defined in the schema and the expression types.
-    generatedColumns.zip(dfWithExprs.schema).foreach { case (column, expr) =>
-      if (!DataType.equalsIgnoreNullability(column.dataType, expr.dataType)) {
-        throw DeltaErrors.generatedColumnsExprTypeMismatch(
-          column.name, column.dataType, expr.dataType)
-      }
+    ObjectTypeShims.decode(StructType(generatedColumns)).zip(dfWithExprs.schema).foreach {
+      case (column, expr) =>
+        if (!DataType.equalsIgnoreNullability(column.dataType, expr.dataType)) {
+          throw DeltaErrors.generatedColumnsExprTypeMismatch(
+            column.name, column.dataType, expr.dataType)
+        }
     }
   }
 
@@ -311,7 +315,8 @@ object GeneratedColumn extends DeltaLogging with AnalysisHelper {
       return Set.empty
     }
 
-    val df = DataFrameUtils.ofRows(SparkSession.active, new LocalRelation(toAttributes(schema)))
+    val df = DataFrameUtils.ofRows(
+      SparkSession.active, new LocalRelation(toAttributes(ObjectTypeShims.decode(schema))))
     val generatedColumnsAndColumnsUsedByGeneratedColumns =
       df.select(generationExprs: _*).queryExecution.analyzed match {
         case Project(exprs, _) =>
@@ -381,7 +386,8 @@ object GeneratedColumn extends DeltaLogging with AnalysisHelper {
       }
     }
 
-    val df = DataFrameUtils.ofRows(SparkSession.active, new LocalRelation(toAttributes(schema)))
+    val df = DataFrameUtils.ofRows(
+      SparkSession.active, new LocalRelation(toAttributes(ObjectTypeShims.decode(schema))))
     val extractedPartitionExprs =
       df.select(partitionGenerationExprs: _*).queryExecution.analyzed match {
         case Project(exprs, _) =>

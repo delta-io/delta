@@ -27,6 +27,7 @@ import scala.collection.mutable
 
 import io.delta.storage.commit.uccommitcoordinator.UCCommitCoordinatorClient.UC_TABLE_ID_KEY
 import io.delta.storage.commit.uccommitcoordinator.UCCommitCoordinatorClient.UC_TABLE_ID_KEY_OLD
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.skipping.clustering.ClusteredTableUtils
 import org.apache.spark.sql.delta.skipping.clustering.temp.{ClusterBy, ClusterBySpec}
 import org.apache.spark.sql.delta.skipping.clustering.temp.{ClusterByTransform => TempClusterByTransform}
@@ -146,6 +147,7 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
     capabilities.add(TableCatalogCapability.SUPPORT_COLUMN_DEFAULT_VALUE)
     capabilities.add(TableCatalogCapability.SUPPORTS_CREATE_TABLE_WITH_GENERATED_COLUMNS)
     capabilities.add(TableCatalogCapability.SUPPORTS_CREATE_TABLE_WITH_IDENTITY_COLUMNS)
+    ObjectTypeShims.catalogCapability.foreach(c => capabilities.add(c))
     capabilities
   }
 
@@ -216,7 +218,7 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
       operation: TableCreationModes.CreationMode
     ): Table = recordFrameProfile(
         "DeltaCatalog", "createDeltaTable") {
-    var newSchema = convertColumnMetadata(inputSchema)
+    var newSchema = convertColumnMetadata(ObjectTypeShims.encode(inputSchema))
     // `delta.*` properties carried forward from a catalog-managed REPLACE that this Delta version
     // does not recognize arrive tagged with [[AbstractDeltaCatalogClient.CARRY_FORWARD_PREFIX]].
     // Collect them (prefix stripped) and exclude the tagged entries from `tableProperties` -- the
@@ -1233,7 +1235,8 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
         }
         field
       }
-      AlterTableReplaceColumnsDeltaCommand(tableToUpdate, structFields).run(spark)
+      AlterTableReplaceColumnsDeltaCommand(
+        tableToUpdate, ObjectTypeShims.encode(StructType(structFields))).run(spark)
       return loadTable(ident)
     }
 
@@ -1340,6 +1343,16 @@ class AbstractDeltaCatalog extends DelegatingCatalogExtension
           case dataType: UpdateColumnType =>
             val field = dataType.fieldNames()
             val spec = getColumn(field)
+            // `spec` has the stored type, in which an OBJECT is a STRUCT.
+            ObjectTypeShims.decode(schema).findNestedField(
+              field, includeCollections = true, spark.sessionState.conf.resolver
+            ).map(_._2).filter(f => SchemaUtils.changesObjects(f.dataType, dataType.newDataType()))
+              .foreach { oldField =>
+                throw DeltaErrors.alterTableChangeColumnException(
+                  fieldPath = UnresolvedAttribute(field).name,
+                  oldField = oldField,
+                  newField = oldField.copy(dataType = dataType.newDataType()))
+              }
             val newField = SchemaUtils.setFieldDataTypeCharVarcharSafe(
               spec.newColumn, dataType.newDataType())
             columnUpdates(field) = spec.copy(newColumn = newField)

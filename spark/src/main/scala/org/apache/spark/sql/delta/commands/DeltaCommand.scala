@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit.NANOSECONDS
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.{DeltaAnalysisException, DeltaErrors, DeltaLog, DeltaOptions, DeltaTableIdentifier, DeltaTableUtils, NumRecordsStats, OptimisticTransaction, ResolvedPathBasedNonDeltaTable}
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.catalog.{DeltaTableV2, IcebergTablePlaceHolder}
@@ -167,7 +168,7 @@ trait DeltaCommand extends DeltaLogging with DeltaCommandInvariants {
     HadoopFsRelation(
       fileIndex,
       partitionSchema = txn.metadata.partitionSchema,
-      dataSchema = txn.metadata.schema,
+      dataSchema = ObjectTypeShims.decode(txn.metadata.schema),
       bucketSpec = None,
       deltaLog.fileFormat(txn.protocol, txn.metadata),
       txn.metadata.format.options)(spark)

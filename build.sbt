@@ -820,7 +820,10 @@ val unityCatalogVersion: String = sys.props.getOrElse(
 // is the artifact name without the Scala suffix - sbt's `%%` appends `_2.13` for dep
 // resolution; the canary check below appends `_2.13` explicitly for the Ivy/Maven path.
 val unityCatalogSparkArtifactName: String =
-  s"unitycatalog-spark_${CrossSparkVersions.getSparkVersionSpec().shortVersion}"
+  s"unitycatalog-spark_${(CrossSparkVersions.getSparkVersionSpec().shortVersion match {
+    case "5.0" => "4.3" // Unity Catalog has no build for Spark master
+    case v => v
+  })}"
 
 /**
  * Returns true when `current` is at least `target`. Numeric segments only; suffix after
