@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.TargetOnlyStructFieldBehavior
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -128,70 +129,10 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
       case Literal(nul, NullType) => Literal(nul, dataType)
       case otherExpr =>
         (fromExpression.dataType, dataType) match {
-          case (ArrayType(fromEt: StructType, fromNullable),
+          case (from @ ArrayType(fromEt: StructType, fromNullable),
               to @ ArrayType(toEt: StructType, toNullable))
               if !(DataTypeUtils.sameType(fromEt, toEt) && fromNullable == toNullable) =>
-            fromExpression match {
-              // If fromExpression is an array function returning an array, cast the
-              // underlying array first and then perform the function on the transformed array.
-              case ArrayUnion(leftExpression, rightExpression) =>
-                val castedLeft =
-                  castIfNeeded(leftExpression, dataType, castingBehavior, columnName)
-                val castedRight =
-                  castIfNeeded(rightExpression, dataType, castingBehavior, columnName)
-                ArrayUnion(castedLeft, castedRight)
-
-              case ArrayIntersect(leftExpression, rightExpression) =>
-                val castedLeft =
-                  castIfNeeded(leftExpression, dataType, castingBehavior, columnName)
-                val castedRight =
-                  castIfNeeded(rightExpression, dataType, castingBehavior, columnName)
-                ArrayIntersect(castedLeft, castedRight)
-
-              case ArrayExcept(leftExpression, rightExpression) =>
-                val castedLeft =
-                  castIfNeeded(leftExpression, dataType, castingBehavior, columnName)
-                val castedRight =
-                  castIfNeeded(rightExpression, dataType, castingBehavior, columnName)
-                ArrayExcept(castedLeft, castedRight)
-
-              case ArrayRemove(leftExpression, rightExpression) =>
-                val castedLeft =
-                  castIfNeeded(leftExpression, dataType, castingBehavior, columnName)
-                // ArrayRemove removes all elements that equal to element from the given array.
-                // In this case, the element to be removed also needs to be casted into the target
-                // array's element type.
-                val castedRight =
-                  castIfNeeded(rightExpression, toEt, castingBehavior, columnName)
-                ArrayRemove(castedLeft, castedRight)
-
-              case ArrayDistinct(expression) =>
-                val castedExpr =
-                  castIfNeeded(expression, dataType, castingBehavior, columnName)
-                ArrayDistinct(castedExpr)
-
-              case _ =>
-                // generate a lambda function to cast each array item into to element struct type.
-                val structConverter: (Expression, Expression) => Expression = (_, i) =>
-                  castIfNeeded(
-                  GetArrayItem(fromExpression, i), toEt, castingBehavior, columnName)
-                val transformLambdaFunc = {
-                  val elementVar = NamedLambdaVariable("elementVar", toEt, toNullable)
-                  val indexVar = NamedLambdaVariable("indexVar", IntegerType, false)
-                  LambdaFunction(structConverter(elementVar, indexVar), Seq(elementVar, indexVar))
-                }
-                // Transforms every element in the array using the lambda function.
-                // Because castIfNeeded is called recursively for array elements, which
-                // generates nullable expression, ArrayTransform will generate an ArrayType with
-                // containsNull as true. Thus, the ArrayType to be casted to need to have
-                // containsNull as true to avoid casting failures.
-                cast(
-                  ArrayTransform(fromExpression, transformLambdaFunc),
-                  to.asNullable,
-                  castingBehavior,
-                  columnName
-                )
-            }
+            castArrayByName(fromExpression, from, to, castingBehavior, columnName)
           case (from: ArrayType, to: ArrayType)
               if from != to &&
                 castingBehavior.isInstanceOf[MergeOrUpdateCastingBehavior] &&
@@ -323,34 +264,54 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
     }
   }
 
-  /** Convert uncovered array shapes while retaining each descendant collection's controls. */
+  /** Convert an array element by element, retaining each descendant collection's controls. */
   private def castArrayByName(
       fromExpression: Expression,
       from: ArrayType,
       to: ArrayType,
       castingBehavior: CastingBehavior,
       columnName: String): Expression = {
+    val checkNullElements =
+      UpdateExpressionsSupport.checkNullElements(from.containsNull, to.containsNull)
+    // Set and removal operations can drop a null element, so their operands are converted as if
+    // the column allowed null elements, and their result is checked instead.
     def castArray(expression: Expression): Expression =
-      castIfNeeded(expression, to, castingBehavior, columnName)
+      castIfNeeded(expression, to.copy(containsNull = true), castingBehavior, columnName)
+    def checkResult(array: Expression): Expression =
+      if (checkNullElements) failOnNullElements(array, columnName) else array
 
-    // As for direct arrays of structs, convert operands before applying set/removal operations.
+    // Convert operands before applying set/removal operations.
     fromExpression match {
-      case ArrayUnion(left, right) => ArrayUnion(castArray(left), castArray(right))
-      case ArrayIntersect(left, right) => ArrayIntersect(castArray(left), castArray(right))
-      case ArrayExcept(left, right) => ArrayExcept(castArray(left), castArray(right))
+      case ArrayUnion(left, right) => checkResult(ArrayUnion(castArray(left), castArray(right)))
+      case ArrayIntersect(left, right) =>
+        checkResult(ArrayIntersect(castArray(left), castArray(right)))
+      case ArrayExcept(left, right) => checkResult(ArrayExcept(castArray(left), castArray(right)))
       case ArrayRemove(left, right) =>
-        ArrayRemove(
-          castArray(left), castIfNeeded(right, to.elementType, castingBehavior, columnName))
-      case ArrayDistinct(child) => ArrayDistinct(castArray(child))
+        checkResult(ArrayRemove(
+          castArray(left), castIfNeeded(right, to.elementType, castingBehavior, columnName)))
+      case ArrayDistinct(child) => checkResult(ArrayDistinct(castArray(child)))
       case _ =>
-        val element = NamedLambdaVariable("element", from.elementType, from.containsNull)
-        val converted = castIfNeeded(element, to.elementType, castingBehavior, columnName)
+        // Nullable even when the array's type has no null elements, so that a null element
+        // breaking that type is converted as a null.
+        val element = NamedLambdaVariable("element", from.elementType, nullable = true)
+        val checkedElement =
+          if (checkNullElements) UpdateExpressionsSupport.nullElementCheck(element, columnName)
+          else element
+        val converted = castIfNeeded(checkedElement, to.elementType, castingBehavior, columnName)
         cast(
           ArrayTransform(fromExpression, LambdaFunction(converted, Seq(element))),
           to.asNullable,
           castingBehavior,
           columnName)
     }
+  }
+
+  /** Fails on a null element of `array`, whose column's type has no null elements. */
+  private def failOnNullElements(array: Expression, columnName: String): Expression = {
+    val elementType = array.dataType.asInstanceOf[ArrayType].elementType
+    val element = NamedLambdaVariable("element", elementType, nullable = true)
+    val checkedElement = UpdateExpressionsSupport.nullElementCheck(element, columnName)
+    ArrayTransform(array, LambdaFunction(checkedElement, Seq(element)))
   }
 
   /**
@@ -847,6 +808,25 @@ case class CheckOverflowInTableWrite(child: Expression, columnName: String)
 }
 
 object UpdateExpressionsSupport {
+
+  /**
+   * Whether a null element of an array fails: where both the array's and the column's types rule
+   * out null elements, writing it would break the column's type.
+   */
+  def checkNullElements(arrayContainsNull: Boolean, columnContainsNull: Boolean): Boolean = {
+    val typesRuleOutNulls = !arrayContainsNull && !columnContainsNull
+    typesRuleOutNulls
+  }
+
+  /** `element`, or the error for a null element of the array of the column `columnName`. */
+  def nullElementCheck(element: Expression, columnName: String): Expression =
+    If(
+      IsNull(element),
+      RaiseError(
+        Literal("NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT"),
+        CreateMap(Seq(Literal("columnPath"), Literal(toSQLId(Seq(columnName))))),
+        element.dataType),
+      element)
 
   /**
    * Returns true if preserving null source structs for whole-struct assignments is enabled.

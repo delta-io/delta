@@ -27,9 +27,10 @@ import org.apache.spark.sql.delta.test.shims.UnsupportedTableOperationErrorShims
 
 import org.apache.spark.{SparkThrowable, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
+import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.execution.FileSourceScanLike
 import org.apache.spark.sql.execution.datasources.FileFormat
-import org.apache.spark.sql.functions.{lit, struct}
+import org.apache.spark.sql.functions.{lit, struct, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.types._
@@ -818,6 +819,82 @@ trait UpdateBaseMiscTests extends UpdateBaseMixin {
       }
 
       assert(e.getMessage.contains("cannot cast"))
+    }
+  }
+
+  test("nested data resolution order - array of struct with reordered fields resolves by name") {
+    withConf(DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key -> "true") {
+      checkUpdateJson(
+        target = """
+          {"a": [{"c": 'C0', "d": 'D0'}], "z": 10}
+          {"a": [{"c": 'C9', "d": 'D9'}], "z": 20}""",
+        updateWhere = "z = 10",
+        set =
+          "a = array(named_struct('d', '1', 'c', '2'), named_struct('d', '3', 'c', '4'))" :: Nil,
+        expected = """
+          {"a": [{"c": '2', "d": '1'}, {"c": '4', "d": '3'}], "z": 10}
+          {"a": [{"c": 'C9', "d": 'D9'}], "z": 20}""")
+    }
+  }
+
+  test("nested data - an assigned array of struct keeps a null element its type forbids") {
+    // The UDF's type says that its array and the array's elements are never null, but it returns
+    // a null element.
+    spark.udf.register(
+      "arrayWithNullElement",
+      udf(
+        new UDF1[Integer, Seq[Row]] { override def call(value: Integer): Seq[Row] = Seq(null) },
+        ArrayType(new StructType().add("d", StringType).add("c", StringType), containsNull = false)
+      ).asNonNullable())
+    withConf(
+      DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key -> "true",
+      DeltaSQLConf.DELTA_MERGE_PRESERVE_NULL_SOURCE_STRUCTS.key -> "true") {
+      // The table's array allows null elements.
+      checkUpdateJson(
+        target = """
+          {"a": [{"c": 'C0', "d": 'D0'}], "z": 10}
+          {"a": [{"c": 'C9', "d": 'D9'}], "z": 20}""",
+        updateWhere = "z = 10",
+        set = "a = arrayWithNullElement(1)" :: Nil,
+        expected = """
+          {"a": [null], "z": 10}
+          {"a": [{"c": 'C9', "d": 'D9'}], "z": 20}""")
+    }
+  }
+
+  test("nested data - an assigned array of struct fails on a null element its column forbids") {
+    // The UDF's type says that its array and the array's elements are never null, but it returns
+    // a null element.
+    spark.udf.register(
+      "arrayWithNullElement",
+      udf(
+        new UDF1[Integer, Seq[Row]] { override def call(value: Integer): Seq[Row] = Seq(null) },
+        ArrayType(
+          new StructType().add("d", StringType).add("c", StringType),
+          containsNull = false)
+      ).asNonNullable())
+    def update(): Unit = sql("UPDATE t SET a = arrayWithNullElement(1)")
+    val column =
+      ArrayType(new StructType().add("c", StringType).add("d", StringType), containsNull = false)
+    withConf(
+      DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key -> "true",
+      DeltaSQLConf.DELTA_MERGE_PRESERVE_NULL_SOURCE_STRUCTS.key -> "true") {
+      withTable("t") {
+        spark.catalog.createTable(
+          "t", "delta", new StructType().add("a", column), Map.empty[String, String])
+        // The table's array rules out null elements too.
+        assert(spark.table("t").schema("a").dataType === column)
+        sql("INSERT INTO t VALUES (array(named_struct('c', 'C0', 'd', 'D0')))")
+        val errors = Iterator.iterate[Throwable](intercept[Exception](update()))(_.getCause)
+          .takeWhile(_ != null).collect { case e: SparkThrowable => e }.toSeq
+        checkError(
+          errors.find(_.getCondition == "NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT")
+            .getOrElse(fail(s"No null element error among ${errors.map(_.getCondition)}")),
+          condition = "NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT",
+          sqlState = Some("42000"),
+          parameters = Map("columnPath" -> "`a`"))
+        checkAnswer(spark.table("t"), Row(Seq(Row("C0", "D0"))))
+      }
     }
   }
 

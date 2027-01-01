@@ -28,8 +28,9 @@ import org.apache.spark.sql.delta.test.shims.StreamingTestShims.MemoryStream
 
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkThrowable}
 import org.apache.spark.sql.{DataFrame, Encoder, Row}
+import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.errors.QueryExecutionErrors.toSQLType
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.streaming.{OutputMode, StreamingQueryException, Trigger}
@@ -278,6 +279,49 @@ class DeltaSinkImplicitCastSuite extends DeltaSinkImplicitCastSuiteBase
       stream.write((-12, 3))("array(_1, _2) AS a")
       assert(stream.currentSchema("a").dataType === ArrayType(IntegerType))
       checkAnswer(stream.read(), Row(Seq(17, 57)) :: Row(Seq(-12, 3)) :: Nil)
+    }
+  }
+
+  test("implicit cast in array of struct reorders fields by name and casts their types") {
+    // Writing a LONG `b` into the table's INT `b` depends on the store assignment policy.
+    withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+      withDeltaStream[(Int, Int)] { stream =>
+        val arrayOfStruct = ArrayType(new StructType().add("a", IntegerType).add("b", IntegerType))
+        stream.write((17, 57))("array(named_struct('a', _1, 'b', _2)) AS arr")
+        assert(stream.currentSchema("arr").dataType === arrayOfStruct)
+        checkAnswer(stream.read(), Row(Seq(Row(17, 57))))
+
+        // The fields are in another order than the table's, and `b` has another type.
+        stream.write((-12, 3))(
+          "array(named_struct('b', CAST(_2 AS LONG), 'a', _1), " +
+            "named_struct('b', 5L, 'a', 4)) AS arr")
+        assert(stream.currentSchema("arr").dataType === arrayOfStruct)
+        checkAnswer(
+          stream.read(),
+          Row(Seq(Row(17, 57))) :: Row(Seq(Row(-12, 3), Row(4, 5))) :: Nil)
+      }
+    }
+  }
+
+  test("implicit cast keeps a null element of an array typed without null elements") {
+    // The UDF's type says that its array and the array's elements are never null, but it returns
+    // a null element. Its LONG `b` makes the sink cast the array to the table's type.
+    spark.udf.register(
+      "arrayWithNullElement",
+      udf(
+        new UDF1[Integer, Seq[Row]] { override def call(value: Integer): Seq[Row] = Seq(null) },
+        ArrayType(new StructType().add("b", LongType).add("a", IntegerType), containsNull = false)
+      ).asNonNullable())
+    // Writing a LONG `b` into the table's INT `b` depends on the store assignment policy.
+    withSQLConf(
+        DeltaSQLConf.DELTA_MERGE_PRESERVE_NULL_SOURCE_STRUCTS.key -> "true",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+      withDeltaStream[Int] { stream =>
+        stream.write(17)("array(named_struct('a', value, 'b', value)) AS arr")
+        // The table's array allows null elements.
+        stream.write(23)("arrayWithNullElement(value) AS arr")
+        checkAnswer(stream.read(), Row(Seq(Row(17, 17))) :: Row(Seq(null)) :: Nil)
+      }
     }
   }
 
