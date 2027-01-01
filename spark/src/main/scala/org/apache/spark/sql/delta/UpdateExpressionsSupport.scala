@@ -271,9 +271,8 @@ trait UpdateExpressionsSupport extends SQLConfHelper with AnalysisHelper with De
       to: ArrayType,
       castingBehavior: CastingBehavior,
       columnName: String): Expression = {
-    // A null element that both the array's and the column's types rule out would break the
-    // column's type, so it fails.
-    val checkNullElements = !from.containsNull && !to.containsNull
+    val checkNullElements =
+      UpdateExpressionsSupport.checkNullElements(from.containsNull, to.containsNull)
     // Set and removal operations can drop a null element, so their operands are converted as if
     // the column allowed null elements, and their result is checked instead.
     def castArray(expression: Expression): Expression =
@@ -809,6 +808,15 @@ case class CheckOverflowInTableWrite(child: Expression, columnName: String)
 }
 
 object UpdateExpressionsSupport {
+
+  /**
+   * Whether a null element of an array fails: where both the array's and the column's types rule
+   * out null elements, writing it would break the column's type.
+   */
+  def checkNullElements(arrayContainsNull: Boolean, columnContainsNull: Boolean): Boolean = {
+    val typesRuleOutNulls = !arrayContainsNull && !columnContainsNull
+    typesRuleOutNulls
+  }
 
   /** `element`, or the error for a null element of the array of the column `columnName`. */
   def nullElementCheck(element: Expression, columnName: String): Expression =

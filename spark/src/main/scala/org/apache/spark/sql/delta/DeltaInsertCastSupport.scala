@@ -622,17 +622,13 @@ trait DeltaInsertCastSupport extends DeltaLogging {
     ArrayTransform(parent, transformLambdaFunc)
   }
 
-  /**
-   * `element` of an array, or a check that fails on a null one where both the array's and the
-   * column's types rule out null elements, as writing it would break the column's type.
-   */
+  /** `element` of an array, or where `checkNullElements` holds, a check failing on a null one. */
   private def checkedArrayElement(
       element: NamedLambdaVariable,
       arrayContainsNull: Boolean,
       columnContainsNull: Boolean,
       columnName: String): NamedExpression = {
-    val checkNullElements = !arrayContainsNull && !columnContainsNull
-    if (checkNullElements) {
+    if (UpdateExpressionsSupport.checkNullElements(arrayContainsNull, columnContainsNull)) {
       Alias(UpdateExpressionsSupport.nullElementCheck(element, columnName), element.name)()
     } else {
       element

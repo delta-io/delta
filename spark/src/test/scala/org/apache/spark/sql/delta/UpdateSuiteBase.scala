@@ -862,6 +862,42 @@ trait UpdateBaseMiscTests extends UpdateBaseMixin {
     }
   }
 
+  test("nested data - an assigned array of struct fails on a null element its column forbids") {
+    // The UDF's type says that its array and the array's elements are never null, but it returns
+    // a null element.
+    spark.udf.register(
+      "arrayWithNullElement",
+      udf(
+        new UDF1[Integer, Seq[Row]] { override def call(value: Integer): Seq[Row] = Seq(null) },
+        ArrayType(
+          new StructType().add("d", StringType).add("c", StringType),
+          containsNull = false)
+      ).asNonNullable())
+    def update(): Unit = sql("UPDATE t SET a = arrayWithNullElement(1)")
+    val column =
+      ArrayType(new StructType().add("c", StringType).add("d", StringType), containsNull = false)
+    withConf(
+      DeltaSQLConf.DELTA_RESOLVE_MERGE_UPDATE_STRUCTS_BY_NAME.key -> "true",
+      DeltaSQLConf.DELTA_MERGE_PRESERVE_NULL_SOURCE_STRUCTS.key -> "true") {
+      withTable("t") {
+        spark.catalog.createTable(
+          "t", "delta", new StructType().add("a", column), Map.empty[String, String])
+        // The table's array rules out null elements too.
+        assert(spark.table("t").schema("a").dataType === column)
+        sql("INSERT INTO t VALUES (array(named_struct('c', 'C0', 'd', 'D0')))")
+        val errors = Iterator.iterate[Throwable](intercept[Exception](update()))(_.getCause)
+          .takeWhile(_ != null).collect { case e: SparkThrowable => e }.toSeq
+        checkError(
+          errors.find(_.getCondition == "NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT")
+            .getOrElse(fail(s"No null element error among ${errors.map(_.getCondition)}")),
+          condition = "NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT",
+          sqlState = Some("42000"),
+          parameters = Map("columnPath" -> "`a`"))
+        checkAnswer(spark.table("t"), Row(Seq(Row("C0", "D0"))))
+      }
+    }
+  }
+
   testQuietly("nested data - negative case") {
     val targetDF = spark.read.json("""
         {"a": {"c": {"d": 'random', "e": 'str'}, "g": 1}, "z": 10}

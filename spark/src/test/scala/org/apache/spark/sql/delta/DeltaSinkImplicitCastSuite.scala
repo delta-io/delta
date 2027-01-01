@@ -282,7 +282,7 @@ class DeltaSinkImplicitCastSuite extends DeltaSinkImplicitCastSuiteBase
     }
   }
 
-  test("implicit cast in array of struct") {
+  test("implicit cast in array of struct reorders fields by name and casts their types") {
     // Writing a LONG `b` into the table's INT `b` depends on the store assignment policy.
     withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
       withDeltaStream[(Int, Int)] { stream =>
