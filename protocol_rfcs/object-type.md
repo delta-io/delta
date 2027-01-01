@@ -40,7 +40,7 @@ The Delta schema can't express this difference. An engine that has an object typ
 | Version checksum (`.crc`) | None, because there are no new fields. |
 | Action reconciliation | None, because there are no new actions. |
 | Row tracking | None, because rows are not affected. |
-| Change data feed | Change data files store an object as a struct, like data files. |
+| Change data feed | Change data files store an object as a struct, like data files. If a struct becomes an object within the range of a read, or the reverse, all rows have the type from the schema that the reader uses. See [Reader Requirements](#reader-requirements-for-object-type). |
 | Domain metadata | None, because the feature doesn't use it. |
 | In-commit timestamps | None. |
 | Type widening | The attributes of an object can be widened like the fields of a struct. `delta.typeChanges` is separate from the marker. |
@@ -119,6 +119,8 @@ When the feature is supported, readers that have an object type:
 
 All other readers read the columns as structs. The data files, statistics and partition values of a table don't depend on `__OBJECTS`.
 
+A change data feed or a stream can cover versions in which a struct is an object and versions in which it is not. The values are stored in the same way, so readers can use one schema for all these versions. The `__OBJECTS` keys of this schema decide the type of all returned values, including the pre-images and post-images of a commit that changes `__OBJECTS`. A reader that can't change its output type, such as a running stream, MAY fail at a commit that changes `__OBJECTS`, and continue from there with the new schema after a restart.
+
 When the feature is not supported, readers MUST ignore `__OBJECTS`.
 
 ## Writer Requirements for Object Type
@@ -129,7 +131,8 @@ When the feature is supported, writers:
 - MUST keep `__OBJECTS` in the metadata of a field when they change the table schema, including when they rename or move the field, or when they clone or restore the table.
 - MUST update `__OBJECTS` when they change the type of a field such that a path doesn't lead to the same object any more. They MUST remove the key if no path is left.
 - MAY change a struct to an object, or an object to a struct, by changing only `__OBJECTS`. Data files don't have to be rewritten.
-- MUST NOT write `__OBJECTS` to the schema of a table that doesn't support the feature.
+
+When the feature is not supported, writers that know it MUST NOT add `__OBJECTS` to the table schema without also adding the feature. They MAY remove `__OBJECTS` keys that are already there.
 
 ## Removing the feature
 
