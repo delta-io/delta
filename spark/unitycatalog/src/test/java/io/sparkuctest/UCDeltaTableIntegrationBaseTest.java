@@ -161,6 +161,17 @@ public abstract class UCDeltaTableIntegrationBaseTest extends UnityCatalogSuppor
       conf.set("spark.hadoop.fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
     } else {
       conf.set("spark.hadoop.fs.s3.impl", S3CredentialFileSystem.class.getName());
+      if (authMode() == AuthMode.OAUTH) {
+        conf.set(
+            "spark.hadoop." + S3CredentialFileSystem.EXPECTED_ACCESS_KEY,
+            UnityCatalogSupport.FAKE_STS_ACCESS_KEY);
+        conf.set(
+            "spark.hadoop." + S3CredentialFileSystem.EXPECTED_SECRET_KEY,
+            UnityCatalogSupport.FAKE_STS_SECRET_KEY);
+        conf.set(
+            "spark.hadoop." + S3CredentialFileSystem.EXPECTED_SESSION_TOKEN,
+            UnityCatalogSupport.FAKE_STS_SESSION_TOKEN);
+      }
     }
 
     // Set the catalog specific configs.

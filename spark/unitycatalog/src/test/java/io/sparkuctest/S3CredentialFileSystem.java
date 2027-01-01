@@ -42,6 +42,11 @@ public class S3CredentialFileSystem extends RawLocalFileSystem {
   // Same as org.apache.hadoop.fs.s3a.Constants#AWS_CREDENTIALS_PROVIDER.
   private static final String S3A_CREDENTIALS_PROVIDER = "fs.s3a.aws.credentials.provider";
 
+  // Hadoop config keys overriding the expected credentials (defaults to per-bucket static keys).
+  static final String EXPECTED_ACCESS_KEY = "fs.s3.test.expected.access.key";
+  static final String EXPECTED_SECRET_KEY = "fs.s3.test.expected.secret.key";
+  static final String EXPECTED_SESSION_TOKEN = "fs.s3.test.expected.session.token";
+
   /** Set to {@code false} to skip credential assertions (useful for debugging). */
   public static boolean credentialCheckEnabled = true;
 
@@ -134,16 +139,22 @@ public class S3CredentialFileSystem extends RawLocalFileSystem {
   /** Verifies UC-vended credentials via AwsCredentialsProvider or static Hadoop properties. */
   private void assertCredentials() {
     Configuration conf = getConf();
+    String expectedAccessKey =
+        conf.get(EXPECTED_ACCESS_KEY, UnityCatalogSupport.FAKE_S3_ACCESS_KEY);
+    String expectedSecretKey =
+        conf.get(EXPECTED_SECRET_KEY, UnityCatalogSupport.FAKE_S3_SECRET_KEY);
+    String expectedSessionToken =
+        conf.get(EXPECTED_SESSION_TOKEN, UnityCatalogSupport.FAKE_S3_SESSION_TOKEN);
     AwsCredentialsProvider p = resolveProvider(conf);
     if (p != null) {
       AwsSessionCredentials creds = (AwsSessionCredentials) p.resolveCredentials();
-      assertThat(creds.accessKeyId()).isEqualTo("fakeAccessKey");
-      assertThat(creds.secretAccessKey()).isEqualTo("fakeSecretKey");
-      assertThat(creds.sessionToken()).isEqualTo("fakeSessionToken");
+      assertThat(creds.accessKeyId()).isEqualTo(expectedAccessKey);
+      assertThat(creds.secretAccessKey()).isEqualTo(expectedSecretKey);
+      assertThat(creds.sessionToken()).isEqualTo(expectedSessionToken);
     } else {
-      assertThat(conf.get("fs.s3a.access.key")).isEqualTo("fakeAccessKey");
-      assertThat(conf.get("fs.s3a.secret.key")).isEqualTo("fakeSecretKey");
-      assertThat(conf.get("fs.s3a.session.token")).isEqualTo("fakeSessionToken");
+      assertThat(conf.get("fs.s3a.access.key")).isEqualTo(expectedAccessKey);
+      assertThat(conf.get("fs.s3a.secret.key")).isEqualTo(expectedSecretKey);
+      assertThat(conf.get("fs.s3a.session.token")).isEqualTo(expectedSessionToken);
     }
   }
 
