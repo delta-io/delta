@@ -145,6 +145,7 @@ first. Version bits remain embedded; no additional version field is stored.
 Readers MUST:
 
 - Check feature support before interpreting a snapshot with this feature.
+- MUST fail if the table schema contains `uuid` at any nesting depth and `uuidType-dev` is not listed in both `readerFeatures` and `writerFeatures`.
 - Preserve all 128 bits. Readers MUST NOT reject UUID values based on their version or variant
   bits; this does not relax validation of the physical encoding or textual syntax.
 - Use the table schema as authority, rather than infer UUID from arbitrary strings or bytes.
