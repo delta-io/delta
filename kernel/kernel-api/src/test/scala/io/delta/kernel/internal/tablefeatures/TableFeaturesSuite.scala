@@ -73,7 +73,8 @@ class TableFeaturesSuite extends AnyFunSuite {
     "clustering",
     "materializePartitionColumns",
     "collations",
-    "collations-preview")
+    "collations-preview",
+    "objectType-dev")
 
   val legacyFeatures = Seq(
     "appendOnly",
@@ -320,7 +321,8 @@ class TableFeaturesSuite extends AnyFunSuite {
       "materializePartitionColumns",
       "collations",
       "collations-preview",
-      "geospatial")
+      "geospatial",
+      "objectType-dev")
 
     assert(results.map(_.featureName()).toSet == expected.toSet)
   }

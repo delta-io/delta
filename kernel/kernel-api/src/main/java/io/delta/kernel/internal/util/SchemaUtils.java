@@ -100,6 +100,7 @@ public class SchemaUtils {
     }
 
     validateSupportedType(schema);
+    ObjectTypes.validate(schema);
     ColumnDefaults.validateSchema(schema, isColumnDefaultEnabled, isIcebergCompatV3Enabled);
   }
 

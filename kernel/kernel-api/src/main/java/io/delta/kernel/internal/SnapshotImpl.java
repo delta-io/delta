@@ -50,6 +50,7 @@ import io.delta.kernel.internal.replay.LogReplay;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
 import io.delta.kernel.internal.util.FileNames;
+import io.delta.kernel.internal.util.ObjectTypes;
 import io.delta.kernel.internal.util.VectorUtils;
 import io.delta.kernel.metrics.SnapshotReport;
 import io.delta.kernel.statistics.SnapshotStatistics;
@@ -122,7 +123,7 @@ public class SnapshotImpl implements Snapshot {
     this.lazyLogSegment = lazyLogSegment;
     this.logReplay = logReplay;
     this.protocol = requireNonNull(protocol);
-    this.metadata = requireNonNull(metadata);
+    this.metadata = ObjectTypes.checkOrRemoveMarkers(protocol, requireNonNull(metadata));
     this.committer = committer;
     this.inCommitTimestampOpt = inCommitTimestampOpt;
     // TODO: Post-commit snapshots build a version-based SnapshotQueryContext

@@ -29,6 +29,7 @@ import io.delta.kernel.internal.TableConfig;
 import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
 import io.delta.kernel.internal.util.CaseInsensitiveMap;
+import io.delta.kernel.internal.util.ObjectTypes;
 import io.delta.kernel.internal.util.SchemaIterable;
 import io.delta.kernel.internal.util.Tuple2;
 import io.delta.kernel.types.*;
@@ -586,6 +587,21 @@ public class TableFeatures {
     }
   }
 
+  /** Structs whose field names are part of the type. */
+  public static final TableFeature OBJECT_TYPE_W_FEATURE = new ObjectTypeTableFeature();
+
+  private static class ObjectTypeTableFeature extends TableFeature.WriterFeature
+      implements FeatureAutoEnabledByMetadata {
+    ObjectTypeTableFeature() {
+      super("objectType-dev", /* minWriterVersion = */ 7);
+    }
+
+    @Override
+    public boolean metadataRequiresFeatureToBeEnabled(Protocol protocol, Metadata metadata) {
+      return ObjectTypes.hasObjects(metadata.getSchema());
+    }
+  }
+
   /////////////////////////////////////////////////////////////////////////////////
   /// END: Define the {@link TableFeature}s                                     ///
   /////////////////////////////////////////////////////////////////////////////////
@@ -633,7 +649,8 @@ public class TableFeatures {
               ICEBERG_WRITER_COMPAT_V3,
               COLLATIONS_PREVIEW_W_FEATURE,
               COLLATIONS_W_FEATURE,
-              GEOSPATIAL_RW_FEATURE));
+              GEOSPATIAL_RW_FEATURE,
+              OBJECT_TYPE_W_FEATURE));
 
   public static final Map<String, TableFeature> TABLE_FEATURE_MAP =
       Collections.unmodifiableMap(
