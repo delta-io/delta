@@ -27,6 +27,7 @@ import org.apache.spark.sql.delta.DeltaErrors
 import org.apache.spark.sql.delta.Relocated._
 import org.apache.spark.sql.delta.TypeWideningMode
 import org.apache.spark.sql.delta.schema.SchemaUtils
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.util.{DateTimeUtils, TimestampFormatter}
 
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
@@ -190,6 +191,11 @@ object DeltaStreamUtils {
       oldPartitionColumns: Seq[String],
       backfilling: Boolean,
       readOptions: SchemaReadOptions): SchemaCompatibilityResult = {
+    // An OBJECT is stored as a STRUCT, so files from before a change between the two can be read
+    // with either type. Compare the stored form for them. A running stream can't change the type
+    // of its output, so it has to restart.
+    val storedDataSchema = ObjectTypeShims.encode(dataSchema)
+    val storedReadSchema = ObjectTypeShims.encode(readSchema)
     // We forbid the case when the data schema is nullable while the read schema is NOT
     // nullable, or in other words, `readSchema` should not tighten nullability from `dataSchema`,
     // because we don't ever want to read back any nulls when the read schema is non-nullable.
@@ -219,8 +225,8 @@ object DeltaStreamUtils {
     }
 
     if (!SchemaUtils.isReadCompatible(
-      existingSchema = dataSchema,
-      readSchema = readSchema,
+      existingSchema = if (backfilling) storedDataSchema else dataSchema,
+      readSchema = if (backfilling) storedReadSchema else readSchema,
       forbidTightenNullability = shouldForbidTightenNullability,
       allowMissingColumns = shouldAllowMissingColumns,
       typeWideningMode = forwardTypeWideningMode,
@@ -243,8 +249,8 @@ object DeltaStreamUtils {
       // and if it works (including that `dataSchema` should not tighten the nullability
       // constraint from `readSchema`), it is a retryable exception.
       val retryable = !backfilling && SchemaUtils.isReadCompatible(
-        existingSchema = readSchema,
-        readSchema = dataSchema,
+        existingSchema = storedReadSchema,
+        readSchema = storedDataSchema,
         forbidTightenNullability = shouldForbidTightenNullability,
         typeWideningMode = backwardTypeWideningMode
       )

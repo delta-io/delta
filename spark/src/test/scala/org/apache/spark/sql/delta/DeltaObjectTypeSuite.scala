@@ -377,6 +377,132 @@ class DeltaObjectTypeSuite extends DeltaSQLCommandTest {
     }
   }
 
+  /** Makes the column `o` an OBJECT or a STRUCT by changing only the table schema. */
+  private def changeMarker(table: String, toObject: Boolean): Unit = {
+    val txn = DeltaLog.forTable(spark, TableIdentifier(table)).startTransaction()
+    val schema = StructType(txn.metadata.schema.map { f =>
+      val builder = new MetadataBuilder().withMetadata(f.metadata).remove("__OBJECTS")
+      if (f.name == "o" && toObject) builder.putStringArray("__OBJECTS", Array(""))
+      f.copy(metadata = builder.build())
+    })
+    txn.updateMetadata(txn.metadata.copy(schemaString = schema.json))
+    txn.commit(Nil, DeltaOperations.ManualUpdate)
+  }
+
+  private def value(isObject: Boolean, a: Int, b: String): String =
+    if (isObject) s"object('a', $a, 'b', '$b')" else s"named_struct('a', $a, 'b', '$b')"
+
+  private def typeName(isObject: Boolean): String =
+    if (isObject) simple else "struct<a:int,b:string>"
+
+  private def createBeforeChange(toObject: Boolean): Unit = {
+    sql(s"CREATE TABLE t (id INT, o ${typeName(!toObject).replace(":", " ")}) USING delta " +
+      "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
+    sql(s"INSERT INTO t VALUES (1, ${value(!toObject, 1, "x")})")
+  }
+
+  test("table feature") {
+    withTable("t", "t2") {
+      def supported(t: String): Boolean = DeltaLog.forTable(spark, TableIdentifier(t)).update()
+        .protocol.writerFeatureNames.contains("objectType-dev")
+      createSimple("t")
+      assert(supported("t"))
+      sql("CREATE TABLE t2 (id INT, s STRUCT<a INT>) USING delta")
+      assert(!supported("t2"))
+      sql("ALTER TABLE t2 ADD COLUMN l ARRAY<OBJECT<a INT>>")
+      assert(supported("t2"))
+      assert(DeltaLog.forTable(spark, TableIdentifier("t2")).update().protocol
+        .readerFeatureNames.isEmpty)
+    }
+  }
+
+  Seq(true, false).foreach { toObject =>
+    val change = s"change to ${if (toObject) "OBJECT" else "STRUCT"}"
+
+    test(s"change data feed across a $change") {
+      withTable("t") {
+        createBeforeChange(toObject)
+        changeMarker("t", toObject)
+        sql(s"INSERT INTO t VALUES (2, ${value(toObject, 2, "y")})")
+        sql(s"UPDATE t SET o = ${value(toObject, 7, "z")} WHERE id = 1")
+        // All rows have the current type, also those from before the change.
+        val first = Row(1, Row(1, "x"), "insert")
+        val rest = Seq(Row(2, Row(2, "y"), "insert"), Row(1, Row(1, "x"), "update_preimage"),
+          Row(1, Row(7, "z"), "update_postimage"))
+        Seq("1" -> (first +: rest), "1, 1" -> Seq(first), "2" -> rest).foreach {
+          case (range, expected) =>
+            val df = sql(s"SELECT id, o, _change_type FROM table_changes('t', $range)")
+            assert(df.schema("o").dataType.simpleString === typeName(toObject), range)
+            checkAnswer(df, expected)
+        }
+        // Time travel uses the schema of the version.
+        val old = sql("SELECT * FROM t VERSION AS OF 1")
+        assert(old.schema("o").dataType.simpleString === typeName(!toObject))
+        checkAnswer(old, Row(1, Row(1, "x")))
+      }
+    }
+
+    test(s"change data feed with a $change and data in the same commit") {
+      withTable("t") {
+        createBeforeChange(toObject)
+        sql(s"SELECT 1 AS id, ${value(toObject, 1, "x")} AS o").write.format("delta")
+          .mode("overwrite").option("overwriteSchema", "true").saveAsTable("t")
+        val df = sql("SELECT id, o, _change_type FROM table_changes('t', 2)")
+        assert(df.schema("o").dataType.simpleString === typeName(toObject))
+        checkAnswer(df, Seq("delete", "insert").map(Row(1, Row(1, "x"), _)))
+      }
+    }
+
+    Seq(true, false).foreach { cdf =>
+      test(s"streaming across a $change, change data feed = $cdf") {
+        withTable("t") {
+          withTempDir { dir =>
+            createBeforeChange(toObject)
+            val seen = scala.collection.mutable.Buffer.empty[(String, Row)]
+            def start(checkpoint: String): org.apache.spark.sql.streaming.StreamingQuery = {
+              val addRows = (df: org.apache.spark.sql.DataFrame, _: Long) => {
+                val dataType = df.schema("o").dataType.simpleString
+                val rows = df.select("id", "o").collect()
+                seen.synchronized(seen ++= rows.map(dataType -> _))
+                ()
+              }
+              spark.readStream.option("readChangeFeed", cdf.toString)
+                .option("startingVersion", "0").table("t")
+                .writeStream.option("checkpointLocation", s"$dir/$checkpoint")
+                .foreachBatch(addRows).start()
+            }
+            def take(): Seq[(String, Row)] = {
+              val res = seen.toList
+              seen.clear()
+              res
+            }
+            val q = start("1")
+            try {
+              q.processAllAvailable()
+              assert(take() === Seq(typeName(!toObject) -> Row(1, Row(1, "x"))))
+              changeMarker("t", toObject)
+              sql(s"INSERT INTO t VALUES (2, ${value(toObject, 2, "y")})")
+              // The type of a running stream is fixed.
+              val e = intercept[org.apache.spark.sql.streaming.StreamingQueryException](
+                q.processAllAvailable())
+              assert(e.getMessage.contains("DELTA_SCHEMA_CHANGED"), e.getMessage)
+              assert(take().isEmpty)
+            } finally q.stop()
+            // It continues with the new type after a restart.
+            val restarted = start("1")
+            try restarted.processAllAvailable() finally restarted.stop()
+            assert(take() === Seq(typeName(toObject) -> Row(2, Row(2, "y"))))
+            // A new stream returns the rows from before the change with the new type.
+            val fromStart = start("2")
+            try fromStart.processAllAvailable() finally fromStart.stop()
+            assert(take().sortBy(_._2.getInt(0)) === Seq(
+              typeName(toObject) -> Row(1, Row(1, "x")), typeName(toObject) -> Row(2, Row(2, "y"))))
+          }
+        }
+      }
+    }
+  }
+
   test("streaming read and write") {
     withTable("t", "t2") {
       createSimple("t")

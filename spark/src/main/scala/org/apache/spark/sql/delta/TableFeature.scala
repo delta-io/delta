@@ -30,6 +30,7 @@ import org.apache.spark.sql.delta.constraints.{Constraints, Invariants}
 import org.apache.spark.sql.delta.redirect.{RedirectReaderWriter, RedirectWriterOnly}
 import org.apache.spark.sql.delta.schema.SchemaMergingUtils
 import org.apache.spark.sql.delta.schema.SchemaUtils
+import org.apache.spark.sql.delta.shims.ObjectTypeShims
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.{Utils => DeltaUtils}
 
@@ -445,6 +446,8 @@ object TableFeature {
     // Both AMT features are always registered, so every client can read and write their tables;
     // their SQL confs only gate creating them (see `AdaptiveMetadataTableFeatureBase`).
     features ++= AdaptiveMetadataTableFeatureBase.features
+    // A client without an OBJECT type can't check the names of attributes, so it must not write.
+    if (ObjectTypeShims.catalogCapability.isDefined) features += ObjectTypeTableFeature
     val featureMap = features.map(f => f.name.toLowerCase(Locale.ROOT) -> f).toMap
     require(features.size == featureMap.size, "Lowercase feature names must not duplicate.")
     featureMap
@@ -729,6 +732,19 @@ object TimestampNTZTableFeature extends ReaderWriterFeature(name = "timestampNtz
     SchemaUtils.checkForTimestampNTZColumnsRecursively(metadata.schema)
   }
   override def failConcurrentTransactionsAtUpgrade: Boolean = false
+}
+
+/**
+ * Feature for OBJECT columns. They are stored as STRUCT columns with a marker in the metadata of
+ * the field, so readers don't need the feature.
+ */
+object ObjectTypeTableFeature extends WriterFeature(name = "objectType-dev")
+    with FeatureAutomaticallyEnabledByMetadata {
+  override def automaticallyUpdateProtocolOfExistingTables: Boolean = true
+
+  override def metadataRequiresFeatureToBeEnabled(
+      protocol: Protocol, metadata: Metadata, spark: SparkSession): Boolean =
+    ObjectTypeShims.hasObject(ObjectTypeShims.decode(metadata.schema))
 }
 
 object RedirectReaderWriterFeature
