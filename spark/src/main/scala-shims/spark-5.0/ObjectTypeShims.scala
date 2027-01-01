@@ -22,7 +22,7 @@ import org.apache.spark.sql.connector.catalog.TableCatalogCapability
 import org.apache.spark.sql.types.{DataType, SqlObjectType, StructType}
 
 /**
- * Shim for the OBJECT type (`SqlObjectType`), which exists since Spark 5.0.
+ * Shim for the OBJECT type (`SqlObjectType`), which no released Spark version has yet.
  *
  * In the Delta log, an OBJECT is a STRUCT with a marker in the metadata of the field that has it.
  * `Metadata.schema`, and the statistics derived from it, have this stored form. Relations, queries
