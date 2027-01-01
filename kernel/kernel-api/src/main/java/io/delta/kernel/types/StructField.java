@@ -58,6 +58,7 @@ public class StructField {
       createMetadataColumn(DEFAULT_ROW_INDEX_COLUMN_NAME, MetadataColumnSpec.ROW_INDEX);
 
   public static final String COLLATIONS_METADATA_KEY = "__COLLATIONS";
+  public static final String OBJECTS_METADATA_KEY = "__OBJECTS";
   public static final String FROM_TYPE_KEY = "fromType";
   public static final String TO_TYPE_KEY = "toType";
   public static final String FIELD_PATH_KEY = "fieldPath";
@@ -173,6 +174,19 @@ public class StructField {
    */
   public List<TypeChange> getTypeChanges() {
     return Collections.unmodifiableList(typeChanges);
+  }
+
+  /**
+   * Returns the paths of the structs in the type of this field that are objects. The names of the
+   * fields of an object are part of its type. A path has the segments {@code element}, {@code key}
+   * and {@code value}, separated by dots. The empty path is the type of this field itself. A path
+   * doesn't lead into the fields of a struct: these have their own paths.
+   */
+  public List<String> getObjectPaths() {
+    String[] paths = metadata.getStringArray(OBJECTS_METADATA_KEY);
+    return paths == null
+        ? Collections.emptyList()
+        : Collections.unmodifiableList(Arrays.asList(paths));
   }
 
   public boolean isMetadataColumn() {
