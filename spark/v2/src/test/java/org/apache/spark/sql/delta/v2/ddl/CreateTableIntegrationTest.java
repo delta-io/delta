@@ -18,8 +18,10 @@ package org.apache.spark.sql.delta.v2.ddl;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.delta.kernel.Snapshot;
+import io.delta.kernel.TableManager;
 import io.delta.kernel.Transaction;
 import io.delta.kernel.TransactionCommitResult;
+import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
@@ -32,6 +34,7 @@ import java.util.Map;
 import java.util.Optional;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.expressions.Expressions;
 import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.types.DataTypes;
@@ -70,6 +73,9 @@ public class CreateTableIntegrationTest {
     assertTrue(nameField.isNullable());
 
     assertTrue(snapshot.getPartitionColumnNames().isEmpty());
+    assertTrue(getDescription(snapshot).isEmpty());
+    Snapshot reloaded = TableManager.loadSnapshot(tablePath).build(request.engine());
+    assertTrue(getDescription(reloaded).isEmpty());
     assertTrue(
         Files.exists(Path.of(tablePath, "_delta_log", "00000000000000000000.json")),
         "Version 0 commit file should exist");
@@ -108,6 +114,42 @@ public class CreateTableIntegrationTest {
     assertNull(snapshot.getTableProperties().get("provider"));
     assertNull(snapshot.getTableProperties().get("comment"));
     assertEquals(Optional.of("test comment"), request.comment());
+    assertEquals(Optional.of("test comment"), getDescription(snapshot));
+    Snapshot reloaded = TableManager.loadSnapshot(tablePath).build(request.engine());
+    assertEquals(Optional.of("test comment"), getDescription(reloaded));
+  }
+
+  @Test
+  public void testCreateTable_withCommentOnly(@TempDir File tempDir) {
+    String tablePath = new File(tempDir, "comment_only").getAbsolutePath();
+    StructType schema = new StructType().add("id", DataTypes.IntegerType, false);
+    Map<String, String> properties = new HashMap<>();
+    properties.put(TableCatalog.PROP_LOCATION, tablePath);
+    properties.put(TableCatalog.PROP_COMMENT, "table description");
+
+    DDLRequestContext request =
+        CreateTableBuilder.prepare(
+            ident("commented"),
+            "test_catalog",
+            schema,
+            new Transform[0],
+            properties,
+            new Configuration(),
+            Optional.empty());
+    assertTrue(request.properties().isEmpty());
+    assertTrue(request.dataLayoutSpec().hasNoDataLayoutSpec());
+    assertEquals(Optional.of("table description"), request.comment());
+
+    TransactionCommitResult result = commitCreateTable(request);
+    assertEquals(0, result.getVersion());
+
+    Snapshot snapshot = result.getPostCommitSnapshot().orElseThrow();
+    assertEquals(Optional.of("table description"), getDescription(snapshot));
+    assertNull(snapshot.getTableProperties().get(TableCatalog.PROP_COMMENT));
+
+    Snapshot reloaded = TableManager.loadSnapshot(tablePath).build(request.engine());
+    assertEquals(Optional.of("table description"), getDescription(reloaded));
+    assertNull(reloaded.getTableProperties().get(TableCatalog.PROP_COMMENT));
   }
 
   @Test
@@ -156,6 +198,10 @@ public class CreateTableIntegrationTest {
         properties,
         new Configuration(),
         Optional.empty());
+  }
+
+  private static Optional<String> getDescription(Snapshot snapshot) {
+    return ((SnapshotImpl) snapshot).getMetadata().getDescription();
   }
 
   private static Identifier ident(String name) {
