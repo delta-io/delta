@@ -21,11 +21,13 @@ import java.util.Locale
 import org.apache.spark.sql.delta.{
   AdaptiveMetadataPreviewTableFeature,
   AdaptiveMetadataTableFeature,
-  CatalogOwnedTableFeature,
+  AdaptiveMetadataTableFeatureBase,
+  CatalogManagedTableFeature,
   ColumnMappingTableFeature,
   DeletionVectorsTableFeature,
   DeltaAnalysisException,
   DeltaConfigs,
+  DeltaIllegalStateException,
   DeltaLog,
   DeltaOperations,
   DeltaTableFeatureException,
@@ -39,10 +41,11 @@ import org.apache.spark.sql.delta.{
   V2CheckpointTableFeature
 }
 import org.apache.spark.sql.delta.actions.TableFeatureProtocolUtils._
-import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTestBaseSuite
+import org.apache.spark.sql.delta.coordinatedcommits.CatalogManagedTestBaseSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 
@@ -50,8 +53,13 @@ class AdaptiveMetadataTableFeatureSuite
   extends QueryTest
   with DeltaSQLTestUtils
   with DeltaSQLCommandTest
-  with CatalogOwnedTestBaseSuite
+  with CatalogManagedTestBaseSuite
   with DeltaTableProvider {
+
+  // The tests below check the v2Checkpoint rules with `AMT_ALLOW_V2_CHECKPOINT` off; the test
+  // that turns it on says so.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(DeltaSQLConf.AMT_ALLOW_V2_CHECKPOINT.key, "false")
 
   // Register the in-memory commit coordinator so catalog-managed tables can be created locally.
   override def catalogOwnedCoordinatorBackfillBatchSize: Option[Int] = Some(2)
@@ -77,18 +85,23 @@ class AdaptiveMetadataTableFeatureSuite
   private def protocolOf(tableName: String) =
     DeltaLog.forTableWithSnapshot(spark, new TableIdentifier(tableName))._2.protocol
 
+  private def snapshotOf(tableName: String) =
+    DeltaLog.forTableWithSnapshot(spark, new TableIdentifier(tableName))._2
+
   test("feature is a ReaderWriterFeature and a RemovableFeature") {
     assert(AdaptiveMetadataPreviewTableFeature.isReaderWriterFeature)
     assert(AdaptiveMetadataPreviewTableFeature.isInstanceOf[RemovableFeature])
   }
 
-  test("feature is not automatically enabled by metadata") {
+  test("only adaptiveMetadata-dev is enabled by the AMT property on existing tables") {
+    assert(AdaptiveMetadataTableFeature.isInstanceOf[FeatureAutomaticallyEnabledByMetadata])
+    assert(AdaptiveMetadataTableFeature.automaticallyUpdateProtocolOfExistingTables)
     assert(!AdaptiveMetadataPreviewTableFeature.isInstanceOf[FeatureAutomaticallyEnabledByMetadata])
   }
 
   test("feature requires catalogManaged, rowTracking, domainMetadata, DVs and column mapping") {
     assert(AdaptiveMetadataPreviewTableFeature.requiredFeatures === Set(
-      CatalogOwnedTableFeature,
+      CatalogManagedTableFeature,
       RowTrackingFeature,
       DomainMetadataTableFeature,
       DeletionVectorsTableFeature,
@@ -106,7 +119,8 @@ class AdaptiveMetadataTableFeatureSuite
       val protocol = protocolOf("amt_supported")
       assert(protocol.isFeatureSupported(AdaptiveMetadataPreviewTableFeature),
         s"Protocol must record adaptiveMetadata-preview as supported. Got: $protocol")
-      assert(AMTUtils.amtEnabled(metadataOf("amt_supported"), protocol),
+      assert(
+        AMTUtils.amtEnabled(metadataOf("amt_supported"), protocol, isPreviewCompatible = true),
         s"AMTUtils.amtEnabled must report the table as AMT-enabled. Got: $protocol")
       // Every required feature (and their transitive dependencies) must be present.
       dependentFeatures(AdaptiveMetadataPreviewTableFeature).foreach { f =>
@@ -214,13 +228,29 @@ class AdaptiveMetadataTableFeatureSuite
     }
   }
 
+  test("the table can have v2Checkpoint while AMT_ALLOW_V2_CHECKPOINT is on") {
+    withSQLConf(DeltaSQLConf.AMT_ALLOW_V2_CHECKPOINT.key -> "true") {
+      withTable("amt_v2_create", "amt_v2_alter") {
+        createAdaptiveMetadataTable(
+          "amt_v2_create", Map(DeltaConfigs.CHECKPOINT_POLICY.key -> "v2"))
+        assert(protocolOf("amt_v2_create").isFeatureSupported(V2CheckpointTableFeature))
+
+        createAdaptiveMetadataTable("amt_v2_alter")
+        assert(!protocolOf("amt_v2_alter").isFeatureSupported(V2CheckpointTableFeature))
+        sql(s"ALTER TABLE amt_v2_alter SET TBLPROPERTIES " +
+          s"('${DeltaConfigs.CHECKPOINT_POLICY.key}' = 'v2')")
+        assert(protocolOf("amt_v2_alter").isFeatureSupported(V2CheckpointTableFeature))
+      }
+    }
+  }
+
   /**
    * Creates a non-AMT table by name that has everything else REPLACE needs to add AMT: REPLACE
    * cannot make a table catalog-managed or change its column mapping mode, and AMT needs both.
    */
   private def createNonAMTTableForReplace(tableName: String, checkpointPolicy: String): Unit = {
     sql(s"CREATE TABLE $tableName (id INT) USING $tableProvider " +
-      s"TBLPROPERTIES ('${propertyKey(CatalogOwnedTableFeature)}' = '$FEATURE_PROP_SUPPORTED', " +
+      s"TBLPROPERTIES ('${propertyKey(CatalogManagedTableFeature)}' = '$FEATURE_PROP_SUPPORTED', " +
       s"'${DeltaConfigs.COLUMN_MAPPING_MODE.key}' = 'id', " +
       s"'${DeltaConfigs.CHECKPOINT_POLICY.key}' = '$checkpointPolicy')")
   }
@@ -308,14 +338,18 @@ class AdaptiveMetadataTableFeatureSuite
     }
   }
 
-  test("creating the table with non-id column mapping mode is rejected") {
-    withTable("amt_bad_mode") {
-      val ex = intercept[DeltaAnalysisException] {
-        createAdaptiveMetadataTable(
-          "amt_bad_mode", Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> "name"))
+  AdaptiveMetadataTableFeatureBase.features.foreach { amtFeature =>
+    test(s"creating the table with non-id column mapping mode is rejected: ${amtFeature.name}") {
+      withConf(DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true") {
+        withTable("amt_bad_mode") {
+          val ex = intercept[DeltaAnalysisException] {
+            createAdaptiveMetadataTable("amt_bad_mode",
+              Map(DeltaConfigs.COLUMN_MAPPING_MODE.key -> "name"), feature = amtFeature)
+          }
+          assert(ex.getErrorClass === "DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE",
+            s"Unexpected error: ${ex.getMessage}")
+        }
       }
-      assert(ex.getErrorClass === "DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE",
-        s"Unexpected error: ${ex.getMessage}")
     }
   }
 
@@ -380,9 +414,15 @@ class AdaptiveMetadataTableFeatureSuite
         withTable(tableName) {
           if (creatable) {
             createAdaptiveMetadataTable(tableName, feature = feature)
-            val protocol = protocolOf(tableName)
+            val snapshot = snapshotOf(tableName)
+            val protocol = snapshot.protocol
             assert(protocol.isFeatureSupported(feature), s"Got: $protocol")
-            assert(AMTUtils.amtEnabled(metadataOf(tableName), protocol), s"Got: $protocol")
+            assert(AMTUtils.amtEnabled(snapshot, isPreviewCompatible = true), s"Got: $protocol")
+            // Callers that are not preview compatible only see `adaptiveMetadata-dev` tables.
+            assert(
+              AMTUtils.amtEnabled(snapshot, isPreviewCompatible = false) ==
+                (feature == AdaptiveMetadataTableFeature),
+              s"Got: $protocol")
           } else {
             checkError(
               intercept[DeltaAnalysisException] {
@@ -459,16 +499,49 @@ class AdaptiveMetadataTableFeatureSuite
     }
   }
 
-  Seq(AdaptiveMetadataPreviewTableFeature, AdaptiveMetadataTableFeature).foreach { feature =>
-    test(s"dropping the ${feature.name} feature names it in the error") {
-      withSQLConf(DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true") {
-        withTable("amt_drop_feature") {
-          createAdaptiveMetadataTable("amt_drop_feature", feature = feature)
-          val ex = intercept[UnsupportedOperationException] {
-            sql(s"ALTER TABLE amt_drop_feature DROP FEATURE '${feature.name}'")
+  test(s"dropping the ${AdaptiveMetadataPreviewTableFeature.name} feature names it in the error") {
+    val name = AdaptiveMetadataPreviewTableFeature.name
+    withTable("amt_drop_feature") {
+      createAdaptiveMetadataTable("amt_drop_feature", feature = AdaptiveMetadataPreviewTableFeature)
+      val ex = intercept[UnsupportedOperationException] {
+        sql(s"ALTER TABLE amt_drop_feature DROP FEATURE '$name'")
+      }
+      assert(ex.getMessage.contains(s"Dropping the $name table feature"),
+        s"Unexpected error: ${ex.getMessage}")
+    }
+  }
+
+  AdaptiveMetadataTableFeatureBase.features.foreach { amtFeature =>
+    test(s"dropping a feature that ${amtFeature.name} requires is rejected") {
+      withConf(
+          DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true",
+          DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_PREVIEW_ENABLED.key -> "true") {
+        withTable("amt_drop_required") {
+          createAdaptiveMetadataTable("amt_drop_required", feature = amtFeature)
+          val protocolBefore = protocolOf("amt_drop_required")
+          // Each required feature, with the features on this table that block its drop.
+          val expectedDependents: Map[TableFeature, Set[String]] = Map(
+            CatalogManagedTableFeature -> Set(amtFeature.name),
+            RowTrackingFeature -> Set(amtFeature.name),
+            DomainMetadataTableFeature -> Set(amtFeature.name, RowTrackingFeature.name),
+            DeletionVectorsTableFeature -> Set(amtFeature.name),
+            ColumnMappingTableFeature -> Set(amtFeature.name))
+          assert(expectedDependents.keySet == amtFeature.requiredFeatures)
+          expectedDependents.foreach { case (required, dependentFeatures) =>
+            // The error lists the dependent features in no fixed order, so accept any order.
+            // Feature names hold no regex metacharacters.
+            val inAnyOrder =
+              dependentFeatures.toSeq.permutations.map(_.mkString(", ")).mkString("|")
+            checkError(
+              intercept[DeltaTableFeatureException] {
+                sql(s"ALTER TABLE amt_drop_required DROP FEATURE '${required.name}'")
+              },
+              condition = "DELTA_FEATURE_DROP_DEPENDENT_FEATURE",
+              sqlState = Some("55000"),
+              parameters = Map("feature" -> required.name, "dependentFeatures" -> inAnyOrder),
+              matchPVals = true)
           }
-          assert(ex.getMessage.contains(s"Dropping the ${feature.name} table feature"),
-            s"Unexpected error: ${ex.getMessage}")
+          assert(protocolOf("amt_drop_required") == protocolBefore)
         }
       }
     }
@@ -501,6 +574,23 @@ class AdaptiveMetadataTableFeatureSuite
           },
           condition = "DELTA_ADAPTIVE_METADATA_NOT_ENABLED",
           parameters = Map("feature" -> AdaptiveMetadataTableFeature.name))
+      }
+    }
+  }
+
+  test("an initial commit with an AMT session default requires Metadata") {
+    withSQLConf(
+        defaultPropertyKey(AdaptiveMetadataTableFeature) -> FEATURE_PROP_SUPPORTED,
+        DeltaSQLConf.V4_ADAPTIVE_METADATA_TABLE_ENABLED.key -> "true",
+        DeltaSQLConf.DELTA_COMMIT_VALIDATION_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val txn = DeltaLog.forTable(spark, dir.getCanonicalPath).startTransaction()
+        checkError(
+          intercept[DeltaIllegalStateException] {
+            txn.commit(Nil, DeltaOperations.ManualUpdate)
+          },
+          condition = "DELTA_METADATA_ABSENT",
+          parameters = Map.empty)
       }
     }
   }

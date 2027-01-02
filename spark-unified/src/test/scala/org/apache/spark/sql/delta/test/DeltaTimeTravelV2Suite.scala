@@ -17,6 +17,11 @@
 package org.apache.spark.sql.delta.test
 
 import org.apache.spark.sql.delta.DeltaTimeTravelSuite
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table
+
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 
 /**
  * Runs the DSv1 [[DeltaTimeTravelSuite]] under the STRICT V2 connector.
@@ -50,7 +55,12 @@ class DeltaTimeTravelV2Suite extends DeltaTimeTravelSuite with V2ForceTest {
     // Catalog reads.
     "SPARK-41154: Correct relation caching for queries with time travel spec",
     "timestamp as of expression for table in database",
-    "Dataframe-based time travel works with different timestamp precisions"
+    "Dataframe-based time travel works with different timestamp precisions",
+    // Deleted-file retention on catalog time travel is enforced by the shared check.
+    "Block time travel beyond deletedFileRetention",
+    // Deleted-file retention on catalog time travel, against a fresh latest version.
+    "V2 time travel checks retention against a fresh latest version",
+    "V2 time travel to a newer latest version succeeds at zero retention"
   )
 
   override protected def shouldFailTests: Set[String] = Set(
@@ -70,9 +80,70 @@ class DeltaTimeTravelV2Suite extends DeltaTimeTravelSuite with V2ForceTest {
     "time travel with schema changes - should instantiate old schema",
     "time travel with partition changes - should instantiate old schema",
     // Write / maintenance surfaces not supported.
-    "Block time travel beyond deletedFileRetention",
     "Block CDC beyond deletedFileRetention",
     "Block restore table beyond deletedFileRetention",
     "Block clone table beyond deletedFileRetention"
   )
+
+  private val enforceRetentionKey =
+    DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION.key
+  private val stalenessLimitKey = DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key
+
+  private def latestVersion(tbl: String): Long = runSetup {
+    sql(s"DESCRIBE HISTORY $tbl").selectExpr("max(version)").head().getLong(0)
+  }
+
+  private def loadCatalogTable(tbl: String): DeltaV2Table = {
+    val catalog = spark.sessionState.catalogManager.currentCatalog.asInstanceOf[TableCatalog]
+    catalog.loadTable(Identifier.of(Array(spark.catalog.currentDatabase), tbl))
+      .asInstanceOf[DeltaV2Table]
+  }
+
+  /**
+   * For stalenessLimit 0 and 1h: sets zero retention, loads the catalog table, time travels to its
+   * latest version, and commits a new version through V1. Then runs `check` with the table name,
+   * the table loaded before that commit, and the version that was the latest before it.
+   */
+  private def withExternalCommitAfterLatest(
+      check: (String, DeltaV2Table, Long) => Unit): Unit = {
+    // A nonzero stalenessLimit lets the cached latest trail the table.
+    Seq("0", "1h").foreach { stalenessLimit =>
+      withTestTable { (tbl, _, _) =>
+        withSQLConf(enforceRetentionKey -> "true", stalenessLimitKey -> stalenessLimit) {
+          // With zero retention, every version older than the latest is beyond retention.
+          setupSql(s"ALTER TABLE $tbl " +
+            s"SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 0 HOURS')")
+          val oldLatestVersion = latestVersion(tbl)
+          // SQL time travel loads the latest table, then pins it with withVersion. Do the two
+          // steps separately to put a commit between them.
+          val latestTable = loadCatalogTable(tbl)
+          // Time travel to the latest version is always allowed, even with zero retention.
+          latestTable.withVersion(oldLatestVersion)
+          // Another writer commits a new version. A V1 commit does not refresh the V2 cache.
+          setupSql(s"INSERT INTO $tbl VALUES (100)")
+          check(tbl, latestTable, oldLatestVersion)
+        }
+      }
+    }
+  }
+
+  test("V2 time travel checks retention against a fresh latest version") {
+    withExternalCommitAfterLatest { (_, latestTable, oldLatestVersion) =>
+      // The cache may still hold oldLatestVersion. Like V1's DeltaLog.update, V2 must compare
+      // with the new latest version and reject oldLatestVersion.
+      checkError(
+        intercept[AnalysisException](latestTable.withVersion(oldLatestVersion)),
+        "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION",
+        sqlState = "0AKDC",
+        parameters = Map("deletedFileRetention" -> "0"))
+    }
+  }
+
+  test("V2 time travel to a newer latest version succeeds at zero retention") {
+    withExternalCommitAfterLatest { (tbl, latestTable, _) =>
+      // The new latest version is allowed too. A stale latest would compare as older and reject
+      // it, because its commit is older than zero retention.
+      latestTable.withVersion(latestVersion(tbl))
+    }
+  }
 }

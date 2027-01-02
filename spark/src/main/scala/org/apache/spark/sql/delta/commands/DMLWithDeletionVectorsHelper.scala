@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregation.BitmapAggregator
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.{DataFrameUtils, DeltaLog, DeltaParquetFileFormat, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.DeltaParquetFileFormat._
-import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, FileAction}
+import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, FileAction, RemoveFile}
 import org.apache.spark.sql.delta.deletionvectors.{RoaringBitmapArray, RoaringBitmapArrayFormat, StoredBitmap}
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeFileIndex}
 import org.apache.spark.sql.delta.metering.DeltaLogging
@@ -207,8 +207,12 @@ object DMLWithDeletionVectorsHelper extends DeltaCommand {
         deletionVector = fileWithDVInfo.newDeletionVector,
         updateStats = false
       )}
-    val (dvAddFiles, dvRemoveFiles) = dvUpdates.unzip
-    val dvAddFilesWithStats = getActionsWithStats(spark, dvAddFiles, snapshot, stringTruncateLength)
+    val dvAddFiles = dvUpdates.iterator.map(_._1).toIndexedSeq
+    val dvRemoveFiles = dvUpdates.iterator.map(_._2).toArray
+    val pairActions = spark.conf.get(DeltaSQLConf.DELTA_DV_AWARE_FILE_METRICS_ENABLED)
+    val dvAddFilesWithStats = getActionsWithStats(
+      spark, dvAddFiles, snapshot, stringTruncateLength,
+      if (pairActions) Some(dvRemoveFiles) else None)
 
     var (numDeletionVectorsAdded, numDeletionVectorsRemoved, numDeletionVectorsUpdated) =
       dvUpdates.foldLeft((0L, 0L, 0L)) { case ((added, removed, updated), (addFile, removeFile)) =>
@@ -226,7 +230,8 @@ object DMLWithDeletionVectorsHelper extends DeltaCommand {
       "numDeletionVectorsAdded" -> numDeletionVectorsAdded,
       "numDeletionVectorsRemoved" -> numDeletionVectorsRemoved,
       "numDeletionVectorsUpdated" -> numDeletionVectorsUpdated)
-    (fullyRemoved ++ dvAddFilesWithStats ++ dvRemoveFiles, metricMap)
+    val updates = if (pairActions) dvAddFilesWithStats else dvAddFilesWithStats ++ dvRemoveFiles
+    (fullyRemoved ++ updates, metricMap)
   }
 
   /** Fetch stats for `addFiles`. */
@@ -234,13 +239,22 @@ object DMLWithDeletionVectorsHelper extends DeltaCommand {
       spark: SparkSession,
       addFilesWithNewDvs: Seq[AddFile],
       snapshot: Snapshot,
-      stringTruncateLength: Int): Seq[AddFile] = {
+      stringTruncateLength: Int,
+      pairedRemoves: Option[Array[RemoveFile]]): Seq[FileAction] = {
     import org.apache.spark.sql.delta.implicits._
 
     if (addFilesWithNewDvs.isEmpty) return Seq.empty
 
     val selectionPathAndStatsCols = Seq(col("path"), col("stats"))
-    val addFilesWithNewDvsDf = addFilesWithNewDvs.toDF(spark)
+    lazy val addFilesWithNewDvsDf = addFilesWithNewDvs.toDF(spark)
+    lazy val indexedAdds = addFilesWithNewDvs.toIndexedSeq
+    // The statistics join can return results in any order. Carry the original ordinal so each
+    // updated add can be emitted alongside its own remove without a driver-side path index.
+    lazy val indexedPaths = spark.createDataset(
+      indexedAdds.indices.map(i => (indexedAdds(i).path, i)))(
+      Encoders.tuple(Encoders.STRING, Encoders.scalaInt)).toDF("path", "ordinal")
+    val paths = if (pairedRemoves.isDefined) indexedPaths.select("path")
+      else addFilesWithNewDvsDf.select("path")
 
     // These files originate from snapshot.filesForScan which resets column statistics.
     // Since these object don't carry stats and tags, if we were to use them as result actions of
@@ -251,7 +265,7 @@ object DMLWithDeletionVectorsHelper extends DeltaCommand {
 
     // Find the current metadata with stats for all files with new DV
     val addFileWithStatsDf = snapshot.withStats
-      .join(addFilesWithNewDvsDf.select("path"), "path")
+      .join(paths, "path")
 
     // Update the existing stats to set the tightBounds to false and also set the appropriate
     // null count. We want to set the bounds before the AddFile has DV descriptor attached.
@@ -289,6 +303,28 @@ object DMLWithDeletionVectorsHelper extends DeltaCommand {
 
     val allAddFilesWithUpdatedStats =
       (filesWithExistingStats ++ filesWithFetchedStats).toSeq.toDF(spark)
+
+    if (pairedRemoves.isDefined) {
+      // This is the original removal array. Null a slot once its removal has been emitted.
+      val remaining = pairedRemoves.get
+      val actions = Vector.newBuilder[FileAction]
+      val stats = indexedPaths
+        .join(allAddFilesWithUpdatedStats.select(selectionPathAndStatsCols: _*), "path")
+        .select("ordinal", "stats").as(Encoders.tuple(Encoders.scalaInt, Encoders.STRING))
+      val updated =
+          stats.collect()
+      updated.foreach { case (index, fileStats) =>
+        val remove = remaining(index)
+        if (remove != null) {
+          actions += remove
+          remaining(index) = null
+        }
+        actions += indexedAdds(index).copy(stats = fileStats)
+      }
+      // Keep any original removal whose add was absent from the stats join.
+      actions ++= remaining.iterator.filter(_ != null)
+      return actions.result()
+    }
 
     // Now join the allAddFilesWithUpdatedStats with addFilesWithNewDvs
     // so that the updated stats are joined with the new DV info

@@ -27,14 +27,13 @@ import com.databricks.spark.util.{Log4jUsageLogger, MetricDefinitions, UsageReco
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.amt.AMTPassthrough
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedMaintenanceIncompatible, CatalogOwnedTestBaseSuite}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedMaintenanceIncompatible, CatalogManagedTestBaseSuite}
 import org.apache.spark.sql.delta.deletionvectors.DeletionVectorsSuite
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.storage.LocalLogStore
 import org.apache.spark.sql.delta.test.{DeltaSQLCommandTest, DeltaSQLTestUtils}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.shims.VariantStatsShims
-import org.apache.spark.sql.delta.test.shims.VariantShreddingTestShims
 import org.apache.spark.sql.delta.util.{Codec, DeltaCommitFileProvider, DeltaStatsJsonUtils, JsonUtils}
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.commons.io.FileUtils
@@ -59,7 +58,7 @@ class CheckpointsSuite
   with DeltaCheckpointTestUtils
   with DeltaSQLCommandTest
   with DeltaSQLTestUtils
-  with CatalogOwnedTestBaseSuite {
+  with CatalogManagedTestBaseSuite {
 
   def testDifferentV2Checkpoints(testName: String)(f: => Unit): Unit = {
     for (checkpointFormat <- Seq(V2Checkpoint.Format.JSON.name, V2Checkpoint.Format.PARQUET.name)) {
@@ -115,7 +114,7 @@ class CheckpointsSuite
 
   test("checkpoint metadata - checkpoint schema above the configured threshold are not" +
       " written to LAST_CHECKPOINT") {
-    withClassicCheckpointPolicyForCatalogOwned {
+    withClassicCheckpointPolicyForCatalogManaged {
       withTempTable(createTable = false) { tableName =>
         spark.range(10).write.format("delta").saveAsTable(tableName)
         val deltaLog = DeltaLog.forTable(spark, TableIdentifier(tableName))
@@ -322,7 +321,7 @@ class CheckpointsSuite
           "fs.gs.impl.disable.cache" -> "true") {
         val gsPath = s"gs://${tempDir.getCanonicalPath}"
         val writer = spark.range(1).write.format("delta")
-        if (catalogOwnedDefaultCreationEnabledInTests) {
+        if (catalogManagedDefaultCreationEnabledInTests) {
           // Setting checkpointPolicy=classic because this test is intended for v1 checkpoint only.
           writer.option(DeltaConfigs.CHECKPOINT_POLICY.key, "classic")
         }
@@ -346,7 +345,7 @@ class CheckpointsSuite
   }
 
   test("multipart checkpoints") {
-    withClassicCheckpointPolicyForCatalogOwned {
+    withClassicCheckpointPolicyForCatalogManaged {
       withTempTable(createTable = false) { tableName =>
         withSQLConf(
           DeltaSQLConf.DELTA_CHECKPOINT_PART_SIZE.key -> "10",
@@ -584,7 +583,7 @@ class CheckpointsSuite
               "protocol",
               "domainMetadata")
           // For CCv1.5 table, v2 checkpoints is enabled by default.
-          if (catalogOwnedDefaultCreationEnabledInTests) {
+          if (catalogManagedDefaultCreationEnabledInTests) {
             // V2 checkpoint's schema is shared by sidecar files (contains all file actions)
             // and the main v2 checkpoint file (contains all non-file actions).
             // So file actions (e.g. `txn`, `add`, `remove`) are not included in the main v2
@@ -671,7 +670,7 @@ class CheckpointsSuite
   }
 
   test("checkpoint does not contain remove.tags and remove.numRecords") {
-    withClassicCheckpointPolicyForCatalogOwned {
+    withClassicCheckpointPolicyForCatalogManaged {
       withTempDir { tempDir =>
         val expectedRemoveFileSchema = Seq(
           "path",
@@ -725,7 +724,7 @@ class CheckpointsSuite
   }
 
   test("non-AMT tables do not persist AMT-only AddFile fields") {
-    withClassicCheckpointPolicyForCatalogOwned {
+    withClassicCheckpointPolicyForCatalogManaged {
       withTempDir { tempDir =>
         val tablePath = tempDir.getAbsolutePath
         spark.range(end = 10).write.format("delta").mode("overwrite").save(tablePath)
@@ -811,7 +810,7 @@ class CheckpointsSuite
       }
 
       // Make sure the contents are the same
-      import testImplicits._
+      import deltaImplicits._
       checkAnswer(
         spark.sql(s"SELECT * FROM delta.`${target.getAbsolutePath}`"),
         (DeletionVectorsSuite.expectedTable1DataV4 ++ newData).toSeq.toDF())
@@ -944,7 +943,8 @@ class CheckpointsSuite
 
       // For CCv1.5 table, row tracking is enabled by default, there will be an extra
       // DomainMetadata added by RowTracking as a non file action.
-      val domainMetadataAddedByRowTracking = if (catalogOwnedDefaultCreationEnabledInTests) 1 else 0
+      val domainMetadataAddedByRowTracking =
+        if (catalogManagedDefaultCreationEnabledInTests) 1 else 0
       // Append 1 AddFile [AddFile-2]
       val lc1 = writeCheckpoint(adds = 1, nonFileActionThreshold = 10, sidecarActionThreshold = 10)
       assert(lc1.v2Checkpoint.nonEmpty)
@@ -1451,8 +1451,6 @@ class CheckpointsSuite
 
   test("DML with DVs corrupts variant stats when collectVariantDataSkippingStats is disabled") {
     // This test reads from golden files containing the variant logical type annotation
-    assume(VariantShreddingTestShims.variantInferShreddingSchemaSupported,
-      "parse_json requires Spark 4.1+")
 
     // This test verifies that when:
     // 1. A table has variant stats
@@ -1546,8 +1544,6 @@ class CheckpointsSuite
 
   test("DML with DVs preserves variant stats when collectVariantDataSkippingStats is enabled") {
     // This test reads from golden files containing the variant logical type annotation
-    assume(VariantShreddingTestShims.variantInferShreddingSchemaSupported,
-      "parse_json requires Spark 4.1+")
 
     // This test verifies that when:
     // 1. A table has variant stats
@@ -1662,8 +1658,6 @@ class CheckpointsSuite
   test("DML with DVs preserves nested variant stats " +
       "when collectVariantDataSkippingStats is enabled") {
     // This test reads from golden files containing the variant logical type annotation
-    assume(VariantShreddingTestShims.variantInferShreddingSchemaSupported,
-      "parse_json requires Spark 4.1+")
 
     // This test verifies that variant stats for a variant column nested inside a struct
     // (schema: i int, s struct<v variant>) are preserved after DML operations with DVs.
@@ -1786,8 +1780,6 @@ class CheckpointsSuite
   test("DML with DVs preserves variant and struct stats " +
       "when collectVariantDataSkippingStats is enabled") {
     // This test reads from golden files containing the variant logical type annotation
-    assume(VariantShreddingTestShims.variantInferShreddingSchemaSupported,
-      "parse_json requires Spark 4.1+")
 
     // This test verifies that for a table with both variant and struct columns
     // (schema: v variant, s struct<i int, j string>), stats are preserved for ALL columns

@@ -1,0 +1,2 @@
+io.delta.kernel.internal.jvm.spi.JvmTableManagerSpi
+io.delta.kernel.internal.ffi.jnr.spi.JnrTableManagerSpi

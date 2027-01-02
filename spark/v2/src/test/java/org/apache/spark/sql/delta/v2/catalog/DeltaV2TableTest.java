@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
@@ -36,6 +37,7 @@ import static org.mockito.Mockito.when;
 import java.io.File;
 import java.lang.reflect.Method;
 import java.net.URI;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -43,6 +45,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.function.BiFunction;
@@ -61,6 +64,7 @@ import org.apache.spark.sql.connector.catalog.MetadataColumn;
 import org.apache.spark.sql.connector.catalog.SupportsWrite;
 import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.connector.write.LogicalWriteInfo;
+import org.apache.spark.sql.delta.DeltaLog;
 import org.apache.spark.sql.delta.DeltaOptions;
 import org.apache.spark.sql.delta.Snapshot;
 import org.apache.spark.sql.delta.catalog.DeltaTableV2;
@@ -85,6 +89,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import scala.Option;
@@ -735,7 +740,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
         mockConstruction(
             CachedSnapshotManager.class,
             (mock, context) -> {
-              when(mock.loadLatestSnapshot(any(DeltaV2QueryContext.class)))
+              when(mock.loadLatestSnapshot(any(DeltaV2QueryContext.class), anyBoolean()))
                   .thenReturn(realSnapshot);
               when(mock.loadLatestSnapshot()).thenThrow(legacyApiError);
             })) {
@@ -757,7 +762,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
       CachedSnapshotManager manager = mockedManagers.constructed().get(0);
       ArgumentCaptor<DeltaV2QueryContext> queryContextCaptor =
           ArgumentCaptor.forClass(DeltaV2QueryContext.class);
-      verify(manager, atLeastOnce()).loadLatestSnapshot(queryContextCaptor.capture());
+      verify(manager, atLeastOnce()).loadLatestSnapshot(queryContextCaptor.capture(), anyBoolean());
       verify(manager, never()).loadLatestSnapshot();
       DeltaV2QueryContext queryContext = queryContextCaptor.getValue();
       assertTrue(queryContext.catalogTableOpt().isDefined());
@@ -793,7 +798,7 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
   private static void assertLatestSnapshot(
       DeltaV2Table table, SparkSession activeSession, long expectedVersion, long expectedFiles) {
     DeltaV2QueryContext queryContext = DeltaV2QueryContext$.MODULE$.apply(table.getCatalogTable());
-    Snapshot snapshot = table.getTableManager().loadLatestSnapshot(queryContext);
+    Snapshot snapshot = table.getTableManager().loadLatestSnapshot(queryContext, false);
     Dataset<?> allFiles = snapshot.allFiles();
     assertEquals(expectedVersion, snapshot.version());
     assertSame(activeSession, allFiles.sparkSession());
@@ -1048,6 +1053,84 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
     assertEquals("name", schema.fields()[1].name());
   }
 
+  @ParameterizedTest(name = "firstRemainingCommitHasFiles={0}")
+  @ValueSource(booleans = {false, true})
+  public void schemaTrackingAfterTrackedCommitCleanup(
+      boolean firstRemainingCommitHasFiles, @TempDir File tempDir) throws Exception {
+    withSQLConf(
+        DeltaSQLConf.DELTA_STREAMING_ENABLE_SCHEMA_TRACKING().key(),
+        "true",
+        () ->
+            withSQLConf(
+                DeltaSQLConf.DELTA_STREAMING_ENABLE_SCHEMA_TRACKING_MERGE_CONSECUTIVE_CHANGES()
+                    .key(),
+                "true",
+                () -> checkTrackedCommitCleanup(firstRemainingCommitHasFiles, tempDir)));
+  }
+
+  private void checkTrackedCommitCleanup(boolean firstRemainingCommitHasFiles, File tempDir)
+      throws Exception {
+    String path = new File(tempDir, "table").getAbsolutePath();
+    String schemaLogPath = new File(tempDir, "schema_log").getAbsolutePath();
+    String tableName = "schema_merge_" + System.nanoTime();
+    try {
+      spark.sql(
+          String.format(
+              "CREATE TABLE %s (id INT, name STRING) USING delta PARTITIONED BY (id) LOCATION '%s' "
+                  + "TBLPROPERTIES ('delta.columnMapping.mode' = 'name')",
+              tableName, path));
+      PathBasedSnapshotManager manager = new PathBasedSnapshotManager(path, createKernelContext());
+      Snapshot initial = manager.loadSnapshotAt(0L);
+      DeltaSourceMetadataTrackingLog log =
+          DeltaSourceMetadataTrackingLog.create(
+              spark,
+              schemaLogPath,
+              initial.metadata().id(),
+              path,
+              scala.collection.immutable.Map$.MODULE$.empty(),
+              Option.empty(),
+              /* mergeConsecutiveSchemaChanges= */ false,
+              /* consecutiveSchemaChangesMerger= */ Option.empty(),
+              /* initMetadataLogEagerly= */ true);
+      log.writeNewMetadata(
+          PersistedMetadata.apply(
+              initial.metadata().id(),
+              0L,
+              initial.metadata(),
+              initial.protocol(),
+              path + "/_delta_log/_streaming_metadata"),
+          /* replaceCurrent= */ false);
+
+      spark.sql(
+          String.format(
+              firstRemainingCommitHasFiles
+                  ? "INSERT INTO %s VALUES (1, 'Alice')"
+                  : "ALTER TABLE %s ADD COLUMNS (c3 INT)",
+              tableName));
+      // Keep the earliest remaining snapshot reconstructable after removing the tracked commit.
+      DeltaLog.forTable(spark, new Path(path)).createCheckpointAtVersion(1L);
+      spark.sql(String.format("ALTER TABLE %s RENAME COLUMN id TO id_renamed", tableName));
+      Snapshot expected = firstRemainingCommitHasFiles ? initial : manager.loadSnapshotAt(2L);
+      Files.delete(new File(path, "_delta_log/00000000000000000000.json").toPath());
+
+      // Analysis must skip the missing commit, but cannot merge past a file action.
+      DeltaV2Table table =
+          new DeltaV2Table(
+              Identifier.of(new String[] {"default"}, tableName),
+              path,
+              Map.of(DeltaOptions.SCHEMA_TRACKING_LOCATION(), schemaLogPath));
+      assertEquals(Set.of(expected.schema().fieldNames()), Set.of(table.schema().fieldNames()));
+      PersistedMetadata latest = log.getLatestMetadata().get();
+      assertEquals(expected.version(), latest.deltaCommitVersion());
+      assertEquals(expected.metadata().schema(), latest.dataSchema());
+      assertEquals(expected.metadata().partitionSchema(), latest.partitionSchema());
+      assertEquals(
+          PersistedMetadata.toProtocolJson(expected.protocol()), latest.protocolJson().get());
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + tableName);
+    }
+  }
+
   /**
    * Verifies that pre-seeded persisted metadata (older snapshot, fewer columns) overrides the
    * current snapshot schema (which has been evolved with ALTER TABLE).
@@ -1198,6 +1281,26 @@ public class DeltaV2TableTest extends DeltaV2TestBase {
           assertEquals(
               "Schema tracking location is not supported for Delta streaming source",
               ex.getMessage());
+        });
+  }
+
+  /**
+   * A table whose reader version Kernel does not support fails at construction with V1's error, so
+   * a new query on it fails like V1 before a stream starts.
+   */
+  @Test
+  public void testConstructorFailsLikeV1OnUnsupportedProtocol(@TempDir File tempDir)
+      throws Exception {
+    String path = tempDir.getAbsolutePath();
+    String tableName = "unsupported_protocol_table";
+    withTable(
+        new String[] {tableName},
+        () -> {
+          spark.sql(
+              String.format("CREATE TABLE %s (id INT) USING delta LOCATION '%s'", tableName, path));
+          spark.sql(String.format("INSERT INTO %s VALUES (1)", tableName));
+          Identifier identifier = Identifier.of(new String[] {"default"}, tableName);
+          assertFailsLikeV1OnUnsupportedProtocol(tempDir, () -> new DeltaV2Table(identifier, path));
         });
   }
 

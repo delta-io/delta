@@ -128,15 +128,6 @@ public final class DeltaErrors {
     return new KernelException(message);
   }
 
-  public static InvalidTableException missingCommitVersion(String tablePath, long version) {
-    return new InvalidTableException(
-        tablePath,
-        String.format(
-            "versions are not contiguous: "
-                + "Table version %d is missing or unavailable for this log operation.",
-            version));
-  }
-
   public static KernelException commitActionIterationNotSupported() {
     return new KernelException(
         "Commit action iteration is not supported for a range built with commit range validation "
@@ -240,6 +231,11 @@ public final class DeltaErrors {
                 + "Max known published version is %d",
             tablePath, version, maxPublishedVersion);
     return new KernelException(message);
+  }
+
+  public static KernelException voidTypeDataWriteNotSupported() {
+    return new KernelException(
+        "Writing data files to a table whose schema contains a VOID type is not supported yet.");
   }
 
   public static KernelException unsupportedDataType(DataType dataType) {
@@ -474,11 +470,6 @@ public final class DeltaErrors {
     return new ProtocolChangedException(attemptVersion);
   }
 
-  public static KernelException voidTypeEncountered() {
-    return new KernelException(
-        "Failed to parse the schema. Encountered unsupported Delta data type: VOID");
-  }
-
   public static KernelException cannotModifyTableProperty(String key) {
     String msg =
         format("The Delta table property '%s' is an internal property and cannot be updated.", key);
@@ -562,6 +553,23 @@ public final class DeltaErrors {
         String.format(
             "Cannot modify append-only table. Table `%s` has configuration %s=true.",
             tablePath, TableConfig.APPEND_ONLY_ENABLED.getKey()));
+  }
+
+  public static KernelException cannotRemoveFilesInBlindAppend(String tablePath) {
+    return new KernelException(
+        String.format(
+            "Cannot remove files in a blind append. The transaction was built with "
+                + "withBlindAppend() and tried to remove a file from table `%s`.",
+            tablePath));
+  }
+
+  public static KernelException cannotAddFilesWithoutDataChangeInBlindAppend(String tablePath) {
+    return new KernelException(
+        String.format(
+            "Cannot add files with dataChange=false in a blind append. The transaction was built "
+                + "with withBlindAppend() and tried to add a file with dataChange=false to "
+                + "table `%s`.",
+            tablePath));
   }
 
   public static KernelException cdfMixedAddRemoveNotSupported(String tablePath) {

@@ -48,6 +48,13 @@ class DeltaV2SourceSuite extends DeltaSourceSuite with V2ForceTest {
     )
   }
 
+  /**
+   * V1 cannot parse a reader version of 3 or more without reader features, so V2 writes its own
+   * protocol, which Kernel rejects by version.
+   */
+  override protected def unsupportedReaderProtocolJson: String =
+    """{"protocol":{"minReaderVersion":4,"minWriterVersion":2}}"""
+
   override protected def shouldPassTests: Set[String] = DeltaV2SourceSuite.PassingTests
 
   override protected def shouldFailTests: Set[String] = DeltaV2SourceSuite.FailingTests
@@ -63,6 +70,8 @@ object DeltaV2SourceSuite {
   val PassingTests: Set[String] = Set(
     // ========== Core streaming tests ==========
     "basic",
+    "protocol-metadata mismatch fails a stream that starts on the table",
+    "protocol-metadata mismatch committed after a batch fails the running stream",
     "session time zone reads timestamp partitions",
     "malformed partition values in commits read as null",
     "new commits arrive after stream initialization - with explicit startingVersion",
@@ -90,6 +99,7 @@ object DeltaV2SourceSuite {
     "read options [skipChangeCommits]: ignores delete, skips change",
     "read options [ignoreChanges]: ignores delete, includes change AddFiles",
     "read options [ignoreFileDeletion] (deprecated): equivalent to ignoreChanges",
+    "read options [ignoreFileDeletion] (deprecated): records its deprecation event",
     "read options [ignoreDeletes, ignoreChanges]: equivalent to ignoreChanges",
     "read options [ignoreChanges, skipChangeCommits]: equivalent to skipChangeCommits",
     "read options [ignoreDeletes, skipChangeCommits]: equivalent to skipChangeCommits",
@@ -97,9 +107,22 @@ object DeltaV2SourceSuite {
       "equivalent to skipChangeCommits",
 
     // === Commit/Checkpoint file missing detection ===
-    "incremental: first commit file missing, fails",
-    "incremental: commit file gap between versions, fails",
-    "incremental: first commit file missing, failOnDataLoss=false succeeds",
+    "failOnDataLoss=true: plan new batch, missing commits=[3], no later commit",
+    "failOnDataLoss=true: plan new batch, missing commits=[1, 2, 3], no later commit",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[3], no later commit",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1, 2, 3], no later commit",
+    "failOnDataLoss=false: plan new batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[2], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[3], no later commit",
+    "failOnDataLoss=false: plan new batch, missing commits=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=false: plan new batch, missing commits=[1, 2, 3], no later commit",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[2], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[3], no later commit",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=false: retry uncommitted batch, missing commits=[1, 2, 3], no later commit",
     "initial snapshot: commit file missing but checkpoint intact, succeeds",
     "initial snapshot: checkpoint missing but all commit files intact, succeeds",
     "initial snapshot: both checkpoint and commit file missing, fails",
@@ -128,6 +151,9 @@ object DeltaV2SourceSuite {
     "maxFilesPerTrigger",
     "maxBytesPerTrigger: process at least one file",
     "maxFilesPerTrigger: change and restart",
+    "restart reruns a planned but uncommitted first batch, then reads the rest",
+    "restart reruns an uncommitted first batch with startingVersion, then reads the rest",
+    "Trigger.AvailableNow with startingVersion, then a restart reads only the new version",
     "maxFilesPerTrigger: invalid parameter",
     "maxFilesPerTrigger: ignored when using Trigger.Once",
     "maxFilesPerTrigger: Trigger.AvailableNow respects read limits",
@@ -169,6 +195,18 @@ object DeltaV2SourceSuite {
   )
 
   val FailingTests: Set[String] = Set(
+    // With failOnDataLoss=true, report DELTA_MISSING_FILES_UNEXPECTED_VERSION.
+    "failOnDataLoss=true: plan new batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=true: plan new batch, missing commits=[2], commit 4 exists",
+    "failOnDataLoss=true: plan new batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=true: plan new batch, missing commits=[1, 2, 3], commit 4 exists",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1], commit 4 exists",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[2], commit 4 exists",
+    // These two retries request commits through version 3. V1 uses the next surviving
+    // commit (4) as earliestVersion in the gap error.
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[3], commit 4 exists",
+    "failOnDataLoss=true: retry uncommitted batch, missing commits=[1, 2, 3], commit 4 exists",
+
     // === Null Type Column Handling ===
     "streaming delta source should not drop null columns",
     "streaming delta source should drop null columns without feature flag",
@@ -183,10 +221,6 @@ object DeltaV2SourceSuite {
     // nullability change fails instead of adopting the current table schema.
     "handling nullability schema changes",
 
-    // === Data Loss Detection ===
-    // V2 only tolerates missing start versions with failOnDataLoss=false; mid-log gaps still
-    // throw InvalidTableException because non-contiguous versions are not a log-retention scenario.
-    "incremental: commit file gap between versions, failOnDataLoss=false succeeds",
     // These tests directly use DeltaSource, not applicable to the v2 path.
     "fail on missing trailing commit - trailing commit disappears between latestOffset and" +
       " getBatch readChangeFeed=true midVersionEndOffset=true",

@@ -19,11 +19,10 @@ package org.apache.spark.sql.delta.catalog
 import org.apache.spark.sql.delta.{DeltaErrors, DeltaV2Mode}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.v2.catalog.DeltaV2Table
-import org.apache.spark.sql.delta.v2.read.changelog.DeltaV2Changelog
+import org.apache.spark.sql.delta.v2.read.changelog.{DeltaV2Changelog, DeltaV2ChangelogRange}
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.catalog.{Changelog, ChangelogContext, Identifier, TableCatalog}
-import org.apache.spark.sql.connector.catalog.ChangelogRange.{TimestampRange, UnboundedRange, VersionRange}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 /**
@@ -38,7 +37,7 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  * `loadTable`. Read-time CDF only flows through the V2 connector, so in `AUTO`/`STRICT` mode (see
  * [[DeltaV2Mode.shouldRouteChangelogToV2]]) the table is re-resolved to a [[DeltaV2Table]] for the
  * CHANGES read; in `NONE` mode it is rejected. It then resolves the requested [[ChangelogRange]]
- * against the table's snapshot manager, and wraps everything into a [[DeltaV2Changelog]].
+ * with [[DeltaV2ChangelogRange]], and wraps everything into a [[DeltaV2Changelog]].
  * All connector-level work (loading snapshots, validating row tracking, inspecting metadata
  * actions) is deferred to the read path inside [[DeltaV2Changelog]].
  *
@@ -70,7 +69,7 @@ trait ChangelogSupport extends TableCatalog {
       case other =>
         DeltaErrors.throwChangelogRequiresV2Table(ident.toString, other.getClass.getName)
     }
-    val (startVersion, endVersion) = resolveRange(deltaV2Table, context.range())
+    val (startVersion, endVersion) = DeltaV2ChangelogRange.resolve(deltaV2Table, context.range())
     new DeltaV2Changelog(ident.name(), deltaV2Table, startVersion, endVersion)
   }
 
@@ -87,71 +86,5 @@ trait ChangelogSupport extends TableCatalog {
     } else {
       new DeltaV2Table(ident, table.path.toString)
     }
-  }
-
-  /**
-   * Resolves a [[ChangelogRange]] against the snapshot manager owned by the resolved table.
-   *
-   * <p>Returned bounds have inclusivity already applied (exclusive start adds 1, exclusive end
-   * subtracts 1) and are validated. `UnboundedRange` is rejected on batch reads.
-   */
-  private def resolveRange(
-      deltaV2Table: DeltaV2Table,
-      range: org.apache.spark.sql.connector.catalog.ChangelogRange): (Long, Long) = {
-    val snapshotManager = deltaV2Table.getSnapshotManager
-    val latestVersion = snapshotManager.loadLatestSnapshot().version
-    range match {
-      case vr: VersionRange =>
-        val rawStart = vr.startingVersion().toLong
-        val rawEnd: Long =
-          if (vr.endingVersion().isPresent) vr.endingVersion().get.toLong else latestVersion
-        adjustBounds(
-          rawStart, rawEnd, vr.startingBoundInclusive(), vr.endingBoundInclusive(), latestVersion)
-      case tr: TimestampRange =>
-        // TimestampRange carries Catalyst micros. The kernel API takes millis.
-        val rawStart = snapshotManager
-          .getActiveCommitAtTime(
-            tr.startingTimestamp / 1000,
-            /* canReturnLastCommit */ false,
-            /* mustBeRecreatable */ true,
-            /* canReturnEarliestCommit */ false)
-          .getVersion
-        val rawEnd: Long = if (tr.endingTimestamp.isPresent) {
-          snapshotManager
-            .getActiveCommitAtTime(
-              tr.endingTimestamp.get / 1000,
-              /* canReturnLastCommit */ true,
-              /* mustBeRecreatable */ true,
-              /* canReturnEarliestCommit */ false)
-            .getVersion
-        } else {
-          latestVersion
-        }
-        adjustBounds(
-          rawStart, rawEnd, tr.startingBoundInclusive(), tr.endingBoundInclusive(), latestVersion)
-      case _: UnboundedRange =>
-        DeltaErrors.throwChangelogUnboundedRange()
-    }
-  }
-
-  /**
-   * Apply per-bound inclusivity (`+1` / `-1`) and verify the resulting range is non-empty and
-   * within the table's commit history.
-   */
-  private def adjustBounds(
-      start: Long,
-      end: Long,
-      startInclusive: Boolean,
-      endInclusive: Boolean,
-      latest: Long): (Long, Long) = {
-    val adjustedStart = if (startInclusive) start else start + 1
-    val adjustedEnd = if (endInclusive) end else end - 1
-    if (adjustedStart > adjustedEnd) {
-      throw DeltaErrors.endBeforeStartVersionInCDC(adjustedStart, adjustedEnd)
-    }
-    if (adjustedStart > latest) {
-      throw DeltaErrors.startVersionAfterLatestVersion(adjustedStart, latest)
-    }
-    (adjustedStart, adjustedEnd)
   }
 }

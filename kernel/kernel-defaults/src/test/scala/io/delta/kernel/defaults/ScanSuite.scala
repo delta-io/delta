@@ -257,6 +257,23 @@ class ScanSuite extends AnyFunSuite with TestUtils
       lessThan(nestedCol("a.b.c"), ofInt(1)) // a.b.c < 1
     ))
 
+  // d stats are min = max = -0.0 and f stats are min = max = 0.0, so each direction of the
+  // signed zero comparison is covered against the stats and the literal.
+  testSkipping(
+    "data skipping - float/double stats compare -0.0 and 0.0 as equal",
+    """{"d": -0.0, "f": 0.0}""",
+    schema = SparkStructType.fromDDL("d DOUBLE, f FLOAT"),
+    hits = Seq(
+      equals(col("d"), ofDouble(0.0)), // d = 0.0
+      greaterThanOrEqual(col("d"), ofDouble(0.0)), // d >= 0.0
+      equals(col("f"), ofFloat(-0.0f)), // f = -0.0
+      lessThanOrEqual(col("f"), ofFloat(-0.0f)) // f <= -0.0
+    ),
+    misses = Seq(
+      lessThan(col("d"), ofDouble(0.0)), // d < 0.0
+      greaterThan(col("f"), ofFloat(-0.0f)) // f > -0.0
+    ))
+
   private def longString(str: String) = str * 1000
 
   testSkipping(

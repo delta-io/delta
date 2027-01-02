@@ -119,6 +119,7 @@ trait DeltaLogKeysBase {
   case object PATHS4 extends DeltaLogKey
   case object PROTOCOL extends DeltaLogKey
   case object QUERY_ID extends DeltaLogKey
+  case object READ_MODE extends DeltaLogKey
   case object SCHEMA extends DeltaLogKey
   case object SCHEMA_DIFF extends DeltaLogKey
   case object SNAPSHOT extends DeltaLogKey

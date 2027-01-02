@@ -31,6 +31,12 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2RelationShim
 trait DeltaV2TableMarker {
   def getCatalogTable(): Optional[CatalogTable]
   def getTablePath(): Path
+
+  /**
+   * The metadata table id and qualified data path of the snapshot loaded at analysis.
+   * This identity remains tied to that snapshot even if the underlying table is replaced.
+   */
+  def compositeId: (String, Path)
 }
 
 object DeltaV2TableMarker {

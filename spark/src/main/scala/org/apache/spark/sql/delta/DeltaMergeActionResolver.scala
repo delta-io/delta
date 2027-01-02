@@ -63,12 +63,13 @@ trait DeltaMergeActionResolverBase {
       // Allow schema evolution for update and insert non-star when the column is not in
       // the target.
       case _: AnalysisException if shouldTryUnresolvedTargetExprOnSource =>
-        ResolveDeltaMergeInto.resolveSingleExprOrFail(
+        val keyResolvedOnSource = ResolveDeltaMergeInto.resolveSingleExprOrFail(
           resolveExprsFn = resolveExprsFn,
           expr = unresolvedAttribute,
           plansToResolveExpr = Seq(source),
           mergeClauseTypeStr = mergeClauseTypeStr
         )
+        ResolveDeltaMergeInto.relaxSourceResolvedKeyNullability(keyResolvedOnSource, target, conf)
     }
   }
 
@@ -207,7 +208,7 @@ class BatchedDeltaMergeActionResolver(
         exprs = remainingUnresolvedExprs,
         plansToResolveExprs = Seq(source),
         mergeClauseTypeStr = mergeClauseTypeStr
-      )
+      ).map(ResolveDeltaMergeInto.relaxSourceResolvedKeyNullability(_, target, conf))
 
       // Put the expressions that we resolved using the source back into the resolution result
       // in the correct locations. The order needs to be preserved so that we can match it with

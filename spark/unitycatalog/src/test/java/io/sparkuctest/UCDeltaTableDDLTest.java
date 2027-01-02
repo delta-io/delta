@@ -45,11 +45,11 @@ public class UCDeltaTableDDLTest extends UCDeltaTableIntegrationBaseTest {
           partitioned ? "part" : null,
           tableType,
           tableName -> {
-            Map<String, String> snapshotBefore = stableTableProperties(tableName);
             for (String truncateTarget : truncateTargets(tableName, tableType)) {
               sql(
                   "INSERT INTO %s VALUES (1, 'alpha', 0), (2, 'beta', 1), (3, 'gamma', 1)",
                   tableName);
+              Map<String, String> snapshotBefore = stableTableProperties(tableName);
               truncateTable(truncateTarget);
               check(tableName, List.of());
               assertPreservedTableSnapshot(tableName, snapshotBefore);

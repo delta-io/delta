@@ -24,7 +24,7 @@ import scala.collection.mutable
 import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.actions.TableFeatureProtocolUtils._
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogOwnedCommitCoordinatorProvider, InMemoryCommitCoordinatorBuilder}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedCommitCoordinatorProvider, InMemoryCommitCoordinatorBuilder}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.test.DeltaSQLCommandTest
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
@@ -79,9 +79,12 @@ class DeltaTableFeatureSuite
     }
     collect(ru.typeOf[TableFeature].typeSymbol)
 
-    val registeredFeatures = TableFeature.allSupportedFeaturesMap.values
-      .map(_.getClass.getSimpleName.stripSuffix("$")) // remove '$' from object names
-      .toSet
+    val registeredFeatures = withSQLConf(
+        DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "true") {
+      TableFeature.allSupportedFeaturesMap.values
+        .map(_.getClass.getSimpleName.stripSuffix("$")) // remove '$' from object names
+        .toSet
+    }
     val notRegisteredFeatures = subClassNames.diff(registeredFeatures)
 
     assert(
@@ -506,16 +509,16 @@ class DeltaTableFeatureSuite
     val table = "tbl"
     DeltaLog.clearCache()
     withTable(table) {
-      CatalogOwnedCommitCoordinatorProvider.clearBuilders()
+      CatalogManagedCommitCoordinatorProvider.clearBuilders()
       try {
-        CatalogOwnedCommitCoordinatorProvider.registerBuilder(
+        CatalogManagedCommitCoordinatorProvider.registerBuilder(
           "spark_catalog", InMemoryCommitCoordinatorBuilder(batchSize = 100))
         spark.range(0).write.format("delta")
-          .option(propertyKey(CatalogOwnedTableFeature), "supported")
+          .option(propertyKey(CatalogManagedTableFeature), "supported")
           .saveAsTable(table)
         val log = DeltaLog.forTable(spark, TableIdentifier(table))
         val featureName = TestRemovableReaderWriterFeature.name
-        assert(log.update().isCatalogOwned)
+        assert(log.update().isCatalogManaged)
         assert(!log.update().protocol.readerAndWriterFeatureNames.contains(featureName))
 
         // Add TestRemovableReaderWriterFeature to the table in unbackfilled delta files
@@ -562,7 +565,7 @@ class DeltaTableFeatureSuite
         sql(s"ALTER TABLE $table DROP FEATURE $featureName")
         assert(!log.update().protocol.readerAndWriterFeatureNames.contains(featureName))
       } finally {
-        CatalogOwnedCommitCoordinatorProvider.clearBuilders()
+        CatalogManagedCommitCoordinatorProvider.clearBuilders()
       }
     }
   }

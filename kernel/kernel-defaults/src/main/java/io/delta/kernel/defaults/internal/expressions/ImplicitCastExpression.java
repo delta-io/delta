@@ -21,8 +21,10 @@ import static java.util.Objects.requireNonNull;
 
 import io.delta.kernel.data.ColumnVector;
 import io.delta.kernel.defaults.engine.DefaultExpressionHandler;
+import io.delta.kernel.defaults.internal.data.vector.DefaultConstantVector;
 import io.delta.kernel.expressions.Expression;
 import io.delta.kernel.types.DataType;
+import io.delta.kernel.types.VoidType;
 import java.util.*;
 
 /**
@@ -37,6 +39,7 @@ import java.util.*;
  *   <li>{@code int} to {@code long, float, double}
  *   <li>{@code long} to {@code float, double}
  *   <li>{@code float} to {@code double}
+ *   <li>{@code void} to any type: the result is all nulls
  * </ul>
  *
  * <p>The above list is not exhaustive. Based on the need, we can add more casts.
@@ -92,6 +95,9 @@ final class ImplicitCastExpression implements Expression {
         return new LongUpConverter(outputType, input);
       case "float":
         return new FloatUpConverter(outputType, input);
+      case "void":
+        // VOID values are always null.
+        return new DefaultConstantVector(outputType, input.getSize(), null);
       default:
         throw new UnsupportedOperationException(
             format("Cast from %s is not supported", fromTypeStr));
@@ -118,6 +124,9 @@ final class ImplicitCastExpression implements Expression {
   static boolean canCastTo(DataType from, DataType to) {
     // TODO: The type name should be a first class method on `DataType` instead of getting it
     // using the `toString`.
+    if (from instanceof VoidType) {
+      return true;
+    }
     String fromStr = from.toString();
     String toStr = to.toString();
     return UP_CASTABLE_TYPE_TABLE.containsKey(fromStr)

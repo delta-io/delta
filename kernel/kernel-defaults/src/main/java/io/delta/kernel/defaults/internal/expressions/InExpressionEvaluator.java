@@ -28,51 +28,55 @@ import io.delta.kernel.internal.util.VectorUtils;
 import io.delta.kernel.types.*;
 import io.delta.kernel.types.CollationIdentifier;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
-import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /** Utility methods to evaluate {@code IN} expression. */
 public class InExpressionEvaluator {
 
-  private static final Map<Class<? extends DataType>, BiFunction<Object, Object, Integer>>
-      COMPARATORS = createComparatorMap();
+  /**
+   * Maps a non-null value to a key whose {@code equals}/{@code hashCode} hold exactly when the
+   * values are equal under the comparison semantics of the type, so that the IN list can be probed
+   * with a hash set instead of being compared element by element for every row.
+   */
+  private static final Map<Class<? extends DataType>, Function<Object, Object>> HASH_KEY_FUNCTIONS =
+      createHashKeyFunctionMap();
 
-  private static Map<Class<? extends DataType>, BiFunction<Object, Object, Integer>>
-      createComparatorMap() {
-    Map<Class<? extends DataType>, BiFunction<Object, Object, Integer>> map = new HashMap<>();
-    map.put(BooleanType.class, (v1, v2) -> Boolean.compare((Boolean) v1, (Boolean) v2));
-    map.put(
-        ByteType.class,
-        (v1, v2) -> Byte.compare(((Number) v1).byteValue(), ((Number) v2).byteValue()));
-    map.put(
-        ShortType.class,
-        (v1, v2) -> Short.compare(((Number) v1).shortValue(), ((Number) v2).shortValue()));
-    map.put(
-        IntegerType.class,
-        (v1, v2) -> Integer.compare(((Number) v1).intValue(), ((Number) v2).intValue()));
-    map.put(
-        DateType.class,
-        (v1, v2) -> Integer.compare(((Number) v1).intValue(), ((Number) v2).intValue()));
-    map.put(
-        LongType.class,
-        (v1, v2) -> Long.compare(((Number) v1).longValue(), ((Number) v2).longValue()));
-    map.put(
-        TimestampType.class,
-        (v1, v2) -> Long.compare(((Number) v1).longValue(), ((Number) v2).longValue()));
-    map.put(
-        TimestampNTZType.class,
-        (v1, v2) -> Long.compare(((Number) v1).longValue(), ((Number) v2).longValue()));
+  private static Map<Class<? extends DataType>, Function<Object, Object>>
+      createHashKeyFunctionMap() {
+    Map<Class<? extends DataType>, Function<Object, Object>> map = new HashMap<>();
+    map.put(BooleanType.class, v -> (Boolean) v);
+    map.put(ByteType.class, v -> ((Number) v).byteValue());
+    map.put(ShortType.class, v -> ((Number) v).shortValue());
+    map.put(IntegerType.class, v -> ((Number) v).intValue());
+    map.put(DateType.class, v -> ((Number) v).intValue());
+    map.put(LongType.class, v -> ((Number) v).longValue());
+    map.put(TimestampType.class, v -> ((Number) v).longValue());
+    map.put(TimestampNTZType.class, v -> ((Number) v).longValue());
+    // Key equality must match compareFloats/compareDoubles: SQL treats both zeros as equal.
+    // Boxed equality already treats all NaNs as equal, as do the comparators.
     map.put(
         FloatType.class,
-        (v1, v2) -> Float.compare(((Number) v1).floatValue(), ((Number) v2).floatValue()));
+        v -> {
+          float f = ((Number) v).floatValue();
+          return f == 0.0f ? 0.0f : f;
+        });
     map.put(
         DoubleType.class,
-        (v1, v2) -> Double.compare(((Number) v1).doubleValue(), ((Number) v2).doubleValue()));
-    map.put(
-        DecimalType.class,
-        (v1, v2) -> BIGDECIMAL_COMPARATOR.compare((BigDecimal) v1, (BigDecimal) v2));
-    map.put(StringType.class, (v1, v2) -> STRING_COMPARATOR.compare((String) v1, (String) v2));
-    map.put(BinaryType.class, (v1, v2) -> BINARY_COMPARTOR.compare((byte[]) v1, (byte[]) v2));
+        v -> {
+          double d = ((Number) v).doubleValue();
+          return d == 0.0 ? 0.0 : d;
+        });
+    // BigDecimal.equals is scale-sensitive, unlike compareTo.
+    map.put(DecimalType.class, v -> ((BigDecimal) v).stripTrailingZeros());
+    // Keyed like DefaultExpressionUtils.STRING_COMPARATOR, which also compares UTF-8 bytes:
+    // encoding can make distinct strings equal (e.g., unpaired surrogates), so both need to
+    // change together if string comparison semantics ever change.
+    map.put(StringType.class, v -> ByteBuffer.wrap(((String) v).getBytes(StandardCharsets.UTF_8)));
+    // byte[] uses identity equals; ByteBuffer compares contents.
+    map.put(BinaryType.class, v -> ByteBuffer.wrap((byte[]) v));
     return Collections.unmodifiableMap(map);
   }
 
@@ -95,9 +99,12 @@ public class InExpressionEvaluator {
     }
   }
 
-  /** Evaluates the IN expression on the given column vectors. */
-  static ColumnVector eval(List<ColumnVector> childrenVectors) {
-    return new InColumnVector(childrenVectors);
+  /**
+   * Evaluates the IN expression on the given value vector. {@code in} must be the output of {@link
+   * #validateAndTransform}, so every IN list element is a {@link Literal}.
+   */
+  static ColumnVector eval(In in, ColumnVector valueVector) {
+    return new InColumnVector(valueVector, in.getInListElements());
   }
 
   ////////////////////
@@ -200,42 +207,44 @@ public class InExpressionEvaluator {
     }
   }
 
-  private static boolean compareValues(Object value1, Object value2, DataType valueType) {
-    Preconditions.checkArgument(value1 != null || value2 != null);
-    if (value1 == null || value2 == null) {
-      return false;
-    }
-    return getComparator(valueType).apply(value1, value2) == 0;
-  }
-
-  private static BiFunction<Object, Object, Integer> getComparator(DataType dataType) {
-    BiFunction<Object, Object, Integer> comparator = COMPARATORS.get(dataType.getClass());
-    if (comparator == null) {
-      throw new UnsupportedOperationException(
-          "No comparator available for data type: " + dataType.getClass().getSimpleName());
-    }
-    return comparator;
-  }
-
   /** Column vector implementation for IN expression evaluation. */
   private static class InColumnVector implements ColumnVector {
     private final ColumnVector valueVector;
-    private final List<ColumnVector> inListVectors;
+    private final Function<Object, Object> hashKeyFunction;
+    private final Set<Object> inListKeys;
+    private final boolean inListHasNonNull;
+    private final boolean inListHasNull;
 
-    InColumnVector(List<ColumnVector> childrenVectors) {
-      this.valueVector = childrenVectors.get(0);
-      this.inListVectors = childrenVectors.subList(1, childrenVectors.size());
+    InColumnVector(ColumnVector valueVector, List<Expression> inListElements) {
+      this.valueVector = valueVector;
 
-      // Validate type compatibility once during construction rather than for each row
       DataType valueType = valueVector.getDataType();
-      for (ColumnVector inListVector : inListVectors) {
+      this.hashKeyFunction = HASH_KEY_FUNCTIONS.get(valueType.getClass());
+      // Pre-sized to avoid rehashing while building large IN lists.
+      this.inListKeys = new HashSet<>((int) (inListElements.size() / 0.75f) + 1);
+      boolean hasNonNull = false;
+      boolean hasNull = false;
+      for (Expression element : inListElements) {
+        Literal inListLiteral = (Literal) element;
+        // Validate type compatibility once during construction rather than for each row
         Preconditions.checkArgument(
-            valueType.equivalent(inListVector.getDataType()),
-            String.format(
-                "Type mismatch in IN expression: value type %s is not equivalent to "
-                    + "list element type %s",
-                valueType, inListVector.getDataType()));
+            valueType.equivalent(inListLiteral.getDataType()),
+            "Type mismatch in IN expression: value type %s is not equivalent to "
+                + "list element type %s",
+            valueType,
+            inListLiteral.getDataType());
+        Object inListValue = inListLiteral.getValue();
+        if (inListValue == null) {
+          hasNull = true;
+        } else {
+          hasNonNull = true;
+          if (hashKeyFunction != null) {
+            inListKeys.add(hashKeyFunction.apply(inListValue));
+          }
+        }
       }
+      this.inListHasNonNull = hasNonNull;
+      this.inListHasNull = hasNull;
     }
 
     @Override
@@ -251,7 +260,6 @@ public class InExpressionEvaluator {
     @Override
     public void close() {
       Utils.closeCloseables(valueVector);
-      inListVectors.forEach(Utils::closeCloseables);
     }
 
     @Override
@@ -264,38 +272,38 @@ public class InExpressionEvaluator {
 
     @Override
     public boolean isNullAt(int rowId) {
+      // With no nulls in the IN list, the result is null exactly when the input value is
+      // null, so skip the hash probe that getBoolean repeats.
+      if (!inListHasNull && hashKeyFunction != null) {
+        return valueVector.isNullAt(rowId);
+      }
       return !evaluateInLogic(rowId).isPresent();
     }
 
     private Optional<Boolean> evaluateInLogic(int rowId) {
-      if (valueVector.isNullAt(rowId)) {
-        return Optional.empty();
-      }
-
-      Object valueToFind =
-          VectorUtils.getValueAsObject(valueVector, valueVector.getDataType(), rowId);
-
-      // Track if we encounter any null values in the IN list
       // SQL semantics:
       // - If value matches any element, return true (e.g., 5 IN {0, 4, null, 5} = true)
       // - If value is null OR (no matches found AND any null in list), return null
       //   (e.g., null IN {1, 2} = null, 3 IN {1, null, 2} = null)
       // - If value is not null AND no matches found AND no nulls in list, return false
       //   (e.g., 3 IN {1, 2} = false)
-      boolean foundNull = false;
+      if (valueVector.isNullAt(rowId)) {
+        return Optional.empty();
+      }
 
-      for (ColumnVector inListVector : inListVectors) {
-        if (inListVector.isNullAt(rowId)) {
-          foundNull = true;
-        } else {
-          Object inListValue =
-              VectorUtils.getValueAsObject(inListVector, inListVector.getDataType(), rowId);
-          if (compareValues(valueToFind, inListValue, valueVector.getDataType())) {
-            return Optional.of(true);
-          }
+      Object valueToFind =
+          VectorUtils.getValueAsObject(valueVector, valueVector.getDataType(), rowId);
+      if (inListHasNonNull) {
+        if (hashKeyFunction == null) {
+          throw new UnsupportedOperationException(
+              "No comparator available for data type: "
+                  + valueVector.getDataType().getClass().getSimpleName());
+        }
+        if (inListKeys.contains(hashKeyFunction.apply(valueToFind))) {
+          return Optional.of(true);
         }
       }
-      return foundNull ? Optional.empty() : Optional.of(false);
+      return inListHasNull ? Optional.empty() : Optional.of(false);
     }
   }
 

@@ -5,7 +5,7 @@
 # Optional:
 #   SPARK_SOURCE_REF=<git-ref-or-sha, default: master>
 #   SPARK_COMMIT=<git-sha> compatibility alias for SPARK_SOURCE_REF
-#   SPARK_VERSION=<compatibility line, default: 4.2>
+#   SPARK_VERSION=<compatibility line, default: 4.3>
 #   SPARK_BASE_VERSION=<artifact base version; default read from Spark version.sbt>
 #   SPARK_ARTIFACT_VERSION=<exact local Maven version to publish>
 #   SPARK_REPO=<git URL, default: https://github.com/apache/spark.git>
@@ -21,7 +21,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SPARK_SOURCE_REF="${SPARK_SOURCE_REF:-${SPARK_COMMIT:-master}}"
 SPARK_REPO="${SPARK_REPO:-https://github.com/apache/spark.git}"
 SPARK_DIR="${SPARK_DIR:-/tmp/spark}"
-SPARK_VERSION="${SPARK_VERSION:-4.2}"
+SPARK_VERSION="${SPARK_VERSION:-4.3}"
 SPARK_MVN_PROFILES="${SPARK_MVN_PROFILES:--Pscala-2.13 -Phive -Phive-thriftserver -Pconnect}"
 SPARK_MVN_GOALS="${SPARK_MVN_GOALS:-install}"
 SPARK_MVN_EXTRA_ARGS="${SPARK_MVN_EXTRA_ARGS:-}"

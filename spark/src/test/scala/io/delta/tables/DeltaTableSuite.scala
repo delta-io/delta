@@ -558,58 +558,56 @@ class DeltaTableHadoopOptionsSuite extends QueryTest
   }
 
   test("restoreTable - with filesystem options") {
-    withSQLConf("spark.databricks.service.checkSerialization" -> "false") {
-      withTempDir { dir =>
-        val path = fakeFileSystemPath(dir)
-        val fsOptions = fakeFileSystemOptions
+    withTempDir { dir =>
+      val path = fakeFileSystemPath(dir)
+      val fsOptions = fakeFileSystemOptions
 
-        val df1 = Seq(1, 2, 3).toDF("id")
-        val df2 = Seq(4, 5).toDF("id")
-        val df3 = Seq(6, 7).toDF("id")
+      val df1 = Seq(1, 2, 3).toDF("id")
+      val df2 = Seq(4, 5).toDF("id")
+      val df3 = Seq(6, 7).toDF("id")
 
-        // version 0.
-        df1.write.format("delta").options(fsOptions).save(path)
-        val deltaLog = DeltaLog.forTable(spark, new Path(path), fsOptions)
-        assert(deltaLog.snapshot.version == 0)
+      // version 0.
+      df1.write.format("delta").options(fsOptions).save(path)
+      val deltaLog = DeltaLog.forTable(spark, new Path(path), fsOptions)
+      assert(deltaLog.snapshot.version == 0)
 
-        // version 1.
-        df2.write.format("delta").options(fsOptions).mode("append").save(path)
-        deltaLog.update()
-        assert(deltaLog.snapshot.version == 1)
+      // version 1.
+      df2.write.format("delta").options(fsOptions).mode("append").save(path)
+      deltaLog.update()
+      assert(deltaLog.snapshot.version == 1)
 
-        // version 2.
-        df3.write.format("delta").options(fsOptions).mode("append").save(path)
-        deltaLog.update()
-        assert(deltaLog.snapshot.version == 2)
+      // version 2.
+      df3.write.format("delta").options(fsOptions).mode("append").save(path)
+      deltaLog.update()
+      assert(deltaLog.snapshot.version == 2)
 
-        checkAnswer(
-          spark.read.format("delta").options(fsOptions).load(path),
-          df1.union(df2).union(df3))
+      checkAnswer(
+        spark.read.format("delta").options(fsOptions).load(path),
+        df1.union(df2).union(df3))
 
-        val deltaTable = io.delta.tables.DeltaTable.forPath(spark, path, fsOptions)
-        deltaTable.restoreToVersion(1)
+      val deltaTable = io.delta.tables.DeltaTable.forPath(spark, path, fsOptions)
+      deltaTable.restoreToVersion(1)
 
-        checkAnswer(
-          spark.read.format("delta").options(fsOptions).load(path),
-          df1.union(df2)
-        )
+      checkAnswer(
+        spark.read.format("delta").options(fsOptions).load(path),
+        df1.union(df2)
+      )
 
-        // set the time to first file with a early time and verify the delta table can be restored
-        // to it.
-        val desiredTime = new Timestamp(System.currentTimeMillis() - 5.days.toMillis)
+      // set the time to first file with a early time and verify the delta table can be restored
+      // to it.
+      val desiredTime = new Timestamp(System.currentTimeMillis() - 5.days.toMillis)
 
-        val logPath = new Path(dir.getCanonicalPath, "_delta_log")
-        val file = new File(FileNames.unsafeDeltaFile(logPath, 0).toString)
-        assert(file.setLastModified(desiredTime.getTime))
+      val logPath = new Path(dir.getCanonicalPath, "_delta_log")
+      val file = new File(FileNames.unsafeDeltaFile(logPath, 0).toString)
+      assert(file.setLastModified(desiredTime.getTime))
 
-        val deltaTable2 = io.delta.tables.DeltaTable.forPath(spark, path, fsOptions)
-        deltaTable2.restoreToTimestamp(desiredTime.toString)
+      val deltaTable2 = io.delta.tables.DeltaTable.forPath(spark, path, fsOptions)
+      deltaTable2.restoreToTimestamp(desiredTime.toString)
 
-        checkAnswer(
-          spark.read.format("delta").options(fsOptions).load(path),
-          df1
-        )
-      }
+      checkAnswer(
+        spark.read.format("delta").options(fsOptions).load(path),
+        df1
+      )
     }
   }
 

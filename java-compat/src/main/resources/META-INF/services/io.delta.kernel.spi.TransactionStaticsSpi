@@ -1,0 +1,2 @@
+io.delta.kernel.internal.ffi.jnr.spi.JnrTransactionStaticsSpi
+io.delta.kernel.internal.jvm.spi.JvmTransactionStaticsSpi

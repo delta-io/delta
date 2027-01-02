@@ -28,7 +28,7 @@ import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.actions.Action.logSchema
 import org.apache.spark.sql.delta.amt.{AMTCheckpointProvider, AMTCheckpointProviderBase, AMTUsageLogs, AMTUtils}
 import org.apache.spark.sql.delta.ClassicColumnConversions._
-import org.apache.spark.sql.delta.coordinatedcommits.{CatalogOwnedTableUtils, CommitCoordinatorClient, CommitCoordinatorProvider, CoordinatedCommitsUsageLogs, CoordinatedCommitsUtils, TableCommitCoordinatorClient}
+import org.apache.spark.sql.delta.coordinatedcommits.{CatalogManagedTableUtils, CoordinatedCommitsUtils}
 import org.apache.spark.sql.delta.expressions.EncodeNestedVariantAsZ85String
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.{DeltaLogging, DeltaLoggingProvider}
@@ -44,7 +44,6 @@ import org.apache.spark.sql.delta.util.DeltaCommitFileProvider
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.delta.util.StateCache
 import org.apache.spark.sql.util.ScalaExtensions._
-import io.delta.storage.commit.CommitCoordinatorClient
 import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.parquet.format.converter.ParquetMetadataConverter.NO_FILTER
 import org.apache.parquet.hadoop.Footer
@@ -82,11 +81,14 @@ trait SnapshotDescriptor extends DeltaLoggingProvider {
   protected[delta] def numOfFilesIfKnown: Option[Long]
   protected[delta] def sizeInBytesIfKnown: Option[Long]
 
-  /** Whether the table has [[CatalogOwnedTableFeature]] enabled */
-  def isCatalogOwned: Boolean = {
+  /** Whether the table has [[CatalogManagedTableFeature]] enabled */
+  def isCatalogManaged: Boolean = {
     version >= 0 &&
-      protocol.readerAndWriterFeatureNames.contains(CatalogOwnedTableFeature.name)
+      protocol.readerAndWriterFeatureNames.contains(CatalogManagedTableFeature.name)
   }
+
+  // The old name, kept until its callers use the new one.
+  def isCatalogOwned: Boolean = isCatalogManaged
 
   /**
    * Recording tags for this snapshot, anchored to the snapshot's own `metadata.id` (as opposed to
@@ -95,6 +97,32 @@ trait SnapshotDescriptor extends DeltaLoggingProvider {
   override def getCommonTags: Map[TagDefinition, String] =
     deltaLog.getCommonTags(Try(metadata.id).getOrElse(null))
 }
+
+object SnapshotDescriptor {
+  /**
+   * Overlay the read metadata, protocol, and version on `base`. Copy its `dataPath`, `logPath`,
+   * `numOfFilesIfKnown`, and `sizeInBytesIfKnown`. Delegate the parameterless `getCommonTags`
+   * and `deltaLog` to `base` when called.
+   * `readMetadata` must describe the same table as `base`, possibly at a different version.
+   */
+  private[delta] def withReadMetadata(
+      base: SnapshotDescriptor,
+      readMetadata: Metadata,
+      readProtocol: Protocol,
+      readVersion: Long): SnapshotDescriptor = new SnapshotDescriptor {
+    override val metadata: Metadata = readMetadata
+    override val protocol: Protocol = readProtocol
+    override val version: Long = readVersion
+    override val dataPath: Path = base.dataPath
+    override val logPath: Path = base.logPath
+    override val numOfFilesIfKnown: Option[Long] = base.numOfFilesIfKnown
+    override val sizeInBytesIfKnown: Option[Long] = base.sizeInBytesIfKnown
+    override def getCommonTags: Map[TagDefinition, String] = base.getCommonTags
+    // TODO: Remove deltaLog from SnapshotDescriptor. V1 CDC still uses this getter.
+    override def deltaLog: DeltaLog = base.deltaLog
+  }
+}
+
 
 /**
  * An immutable snapshot of the state of the log at some delta version. Internally
@@ -238,7 +266,7 @@ class Snapshot(
 
   /** Returns the lastManifestCommit reliably for this snapshot's version. */
   lazy val lastManifestCommitOpt: Option[LastManifestCommit] =
-    Option.when(AMTUtils.amtEnabled(this)) {
+    Option.when(AMTUtils.amtSupported(protocol, isPreviewCompatible = true)) {
       _reconstructedProtocolMetadataICTAndLMC.bestEffortLastManifestCommit.orElse {
         // Only fallback to direct CommitInfo read if there are no trailing deltas.
         // This avoids unnecessary I/O when there isn't any AMT checkpoint yet.
@@ -415,60 +443,6 @@ class Snapshot(
       protocol, metadata, inCommitTimestamp, lastManifestCommit)
   }
 
-  /**
-   * [[CommitCoordinatorClient]] for the given delta table as of this snapshot.
-   * - This should not be None when a coordinator has been configured for this table. However, if
-   *   the configured coordinator implementation has not been registered, this will be None. In such
-   *   cases, the user will see potentially stale reads for the table. For strict enforcement of
-   *   coordinated commits, the user can set the configuration
-   *   [[DeltaSQLConf.COORDINATED_COMMITS_IGNORE_MISSING_COORDINATOR_IMPLEMENTATION]] to false.
-   * - This must be None when coordinated commits is disabled.
-   */
-  // `protected` so a subclass without a V1 deltaLog (e.g. DeltaV2Snapshot) can override this to
-  // skip the coordinator lookup, which dereferences `deltaLog`, `metadata`, and `protocol`. The
-  // backing `val` initializer runs during the superclass constructor (Scala does not skip an
-  // overridden `val`'s superclass initializer), so the hook is a `def` to dispatch to the subclass
-  // override at construction time.
-  protected def computeTableCommitCoordinatorClientOpt: Option[TableCommitCoordinatorClient] = {
-    val failIfImplUnavailable =
-      !spark.conf.get(DeltaSQLConf.COORDINATED_COMMITS_IGNORE_MISSING_COORDINATOR_IMPLEMENTATION)
-    CoordinatedCommitsUtils.getTableCommitCoordinator(
-      spark,
-      deltaLog,
-      this,
-      failIfImplUnavailable
-    )
-  }
-  val tableCommitCoordinatorClientOpt: Option[TableCommitCoordinatorClient] =
-    computeTableCommitCoordinatorClientOpt
-
-  /**
-   * Returns the [[TableCommitCoordinatorClient]] that should be used for any type of mutation
-   * operation on the table. This includes, data writes, backfills etc.
-   * This method will throw an error if the configured coordinator could not be instantiated.
-   * @return [[TableCommitCoordinatorClient]] if the table is configured for coordinated commits,
-   *         None if the table is not configured for coordinated commits.
-   */
-  def getTableCommitCoordinatorForWrites: Option[TableCommitCoordinatorClient] = {
-    val coordinatorOpt = tableCommitCoordinatorClientOpt
-      val coordinatorName =
-        DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.fromMetaData(metadata)
-      if (coordinatorName.isDefined && coordinatorOpt.isEmpty) {
-        recordDeltaEvent(
-          deltaLog,
-          CoordinatedCommitsUsageLogs.COMMIT_COORDINATOR_MISSING_IMPLEMENTATION_WRITE,
-          data = Map(
-            "commitCoordinatorName" -> coordinatorName.get,
-            "registeredCommitCoordinators" ->
-              CommitCoordinatorProvider.getRegisteredCoordinatorNames.mkString(", "),
-            "readVersion" -> version.toString
-          )
-        )
-        throw DeltaErrors.unsupportedWritesWithMissingCoordinators(coordinatorName.get)
-      }
-      coordinatorOpt
-  }
-
   /** Number of columns to collect stats on for data skipping */
   override lazy val statsColumnSpec: DeltaStatsColumnSpec =
     StatisticsCollection.configuredDeltaStatsColumnSpec(metadata)
@@ -517,7 +491,7 @@ class Snapshot(
       case _ => None
     }
 
-    if (!AMTUtils.amtEnabled(this)) {
+    if (!AMTUtils.amtSupported(protocol, isPreviewCompatible = true)) {
       deltaAssert(
         check = amtCheckpointProviderOpt.isEmpty,
         name = AMTUsageLogs.AMT_CHECKPOINT_PROVIDER_WITH_FEATURE_DISABLED,
@@ -572,6 +546,11 @@ class Snapshot(
       // When that undiscoverable manifest commit is the first manifest commit, lastManifestCommit
       // does not exist, so this is not a violation.
       case (Some(amtCp), None) => ()
+      // A downgrade writes classic or V2 checkpoints after the pre-downgrade commit, while each
+      // commit still carries lastManifestCommit until the drop commit.
+      case (None, Some(lmc))
+          if AMTUtils.amtState(metadata, protocol) == AMTUtils.Downgrading &&
+            logSegment.checkpointProvider.version > lmc.contentRootVersion => ()
       // But when the lastManifestCommit is present but the AMT checkpoint provider is missing,
       // that's a mismatch.
       case (None, Some(lmc)) =>
@@ -819,7 +798,7 @@ class Snapshot(
    * and dropped from the snapshot.
    */
   private[delta] def minSetTransactionRetentionTimestamp: Option[Long] = {
-    DeltaLog.minSetTransactionRetentionInterval(metadata).map(deltaLog.clock.getTimeMillis() - _)
+    DeltaLog.minSetTransactionRetentionTimestamp(metadata, deltaLog.clock)
   }
 
   private[delta] def getNumPartitions: Int = {
@@ -879,6 +858,8 @@ class Snapshot(
 
   def outputAttributeSchema: StructType = metadata.dataSchema
 
+  def outputUsesPhysicalNames: Boolean = false
+
   /** Returns the schema of the columns written out to file (overridden in write path) */
   def dataSchema: StructType = metadata.dataSchema
 
@@ -900,11 +881,9 @@ class Snapshot(
 
   /** Ensures that commit files are backfilled up to the current version in the snapshot. */
   def ensureCommitFilesBackfilled(catalogTableOpt: Option[CatalogTable]): Unit = {
-    val tableCommitCoordinatorClientOpt = if (isCatalogOwned) {
-      CatalogOwnedTableUtils.populateTableCommitCoordinatorFromCatalog(spark, catalogTableOpt, this)
-    } else {
-      getTableCommitCoordinatorForWrites
-    }
+    val tableCommitCoordinatorClientOpt =
+      CatalogManagedTableUtils.populateTableCommitCoordinatorFromCatalog(
+        spark, catalogTableOpt, this)
     val tableCommitCoordinatorClient = tableCommitCoordinatorClientOpt.getOrElse {
       return
     }
@@ -969,6 +948,54 @@ object Snapshot extends DeltaLogging {
    * delta-side reads so the two DataFrames can be unioned.
    */
   val pAndMQuerySchema: StructType = Action.logSchema(Set("protocol", "metaData", "commitInfo"))
+
+  /**
+   * Fails with an internal error if a key appears more than once in `keys`. `keys` are the appIds
+   * of the setTransactions or the domains of the domainMetadata (`kind`) at `version` of
+   * `deltaLog`, taken from the result of [[Snapshot.setTransactions]] or
+   * [[Snapshot.domainMetadata]] or from a checksum about to be written for that version. Such a
+   * result is ambiguous: a caller could read either entry of a duplicated key. The check runs on
+   * the driver over the result only, so it reads nothing, and it is skipped, without building
+   * `keys`, when [[DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS]] is off.
+   *
+   * The error and its assertion event carry only the number of duplicated keys, never the keys:
+   * txn appIds and user domain names are set by the customer.
+   *
+   * @return true when the check ran and passed, false when it was skipped because the conf is
+   *         off (the caller then must not remember the result as checked).
+   */
+  private[delta] def assertNoDuplicateKeys(
+      spark: SparkSession,
+      deltaLog: DeltaLog,
+      version: Long,
+      kind: String,
+      keys: => Seq[String]): Boolean = {
+    if (!spark.sessionState.conf.getConf(
+        DeltaSQLConf.DELTA_SNAPSHOT_REJECT_DUPLICATE_TXN_AND_DOMAIN_KEYS)) {
+      return false
+    }
+    // Build the key list only when the check is on.
+    val keyList = keys
+    if (keyList.toSet.size != keyList.size) {
+      val numDuplicates =
+        keyList.groupBy(identity).count { case (_, entries) => entries.size > 1 }
+      val message = s"The snapshot at version $version has $numDuplicates duplicated keys in " +
+        s"its $kind."
+      deltaAssertAndThrow(
+        check = false,
+        name = "snapshot.duplicateTxnOrDomainKeys",
+        msg = message,
+        throwable = new DeltaIllegalStateException(
+          errorClass = "INTERNAL_ERROR",
+          messageParameters = Array(message)),
+        deltaLog = deltaLog,
+        data = Map(
+          "version" -> version,
+          "kind" -> kind,
+          "numDuplicates" -> numDuplicates))
+    }
+    true
+  }
 
   private val defaultNumSnapshotPartitions: Int = 50
 
@@ -1075,7 +1102,8 @@ object Snapshot extends DeltaLogging {
     // back-reference-free list that matches state reconstruction.
     // The tree is checked even when the read snapshot is not AMT because the commit that upgrades
     // the table to AMT can land a leaf bearing tree.
-    if ((AMTUtils.amtEnabled(snapshot) || effectiveLatestAMTCheckpointAtCommitVersion.isDefined) &&
+    if ((AMTUtils.amtSupported(snapshot.protocol, isPreviewCompatible = true) ||
+        effectiveLatestAMTCheckpointAtCommitVersion.isDefined) &&
         !AMTUtils.isRootOnlyCheckpoint(effectiveLatestAMTCheckpointAtCommitVersion)) {
       return false
     }
@@ -1191,12 +1219,6 @@ class DummySnapshot(
   /* A dummy snapshot never has a manifest commit. */
   override lazy val lastManifestCommitOpt: Option[LastManifestCommit] = None
   _computedStateTriggered = true
-
-  // The [[InitialSnapshot]] is not backed by any external commit-coordinator.
-  override val tableCommitCoordinatorClientOpt: Option[TableCommitCoordinatorClient] = None
-
-  // Commit 0 cannot be performed through a commit coordinator.
-  override def getTableCommitCoordinatorForWrites: Option[TableCommitCoordinatorClient] = None
 
   override def timestamp: Long = -1L
 }

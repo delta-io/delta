@@ -26,9 +26,9 @@ import scala.reflect.ClassTag
 
 // scalastyle:off import.ordering.noEmptyLine
 import com.databricks.spark.util.{Log4jUsageLogger, UsageRecord}
-import org.apache.spark.sql.delta.{DeltaConfigs, DeltaIllegalArgumentException, DeltaLog, LogSegment, Snapshot}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, LogSegment, Snapshot}
 import org.apache.spark.sql.delta.CommitCoordinatorGetCommitsFailedException
-import org.apache.spark.sql.delta.DeltaConfigs.{COORDINATED_COMMITS_COORDINATOR_CONF, COORDINATED_COMMITS_COORDINATOR_NAME, COORDINATED_COMMITS_TABLE_CONF}
+import org.apache.spark.sql.delta.DeltaConfigs.COORDINATED_COMMITS_TABLE_CONF
 import org.apache.spark.sql.delta.DeltaTestUtils.createTestAddFile
 import org.apache.spark.sql.delta.actions.{CommitInfo, DomainMetadata, Metadata, Protocol}
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogTrackedInfo

@@ -47,9 +47,11 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
   private Optional<SetTransaction> setTxnOpt = Optional.empty();
   private Optional<Map<String, String>> tablePropertiesAddedOpt = Optional.empty();
   private Optional<Set<String>> tablePropertiesRemovedOpt = Optional.empty();
+  private Optional<String> descriptionOpt = Optional.empty();
   private Optional<StructType> updatedSchemaOpt = Optional.empty();
   private Optional<List<Column>> inputLogicalClusteringColumnsOpt = Optional.empty();
   private Optional<Integer> userProvidedMaxRetries = Optional.empty();
+  private boolean isBlindAppend = false;
 
   /** Number of commits between producing a log compaction file. */
   private int logCompactionInterval = 0;
@@ -91,6 +93,12 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
   }
 
   @Override
+  public UpdateTableTransactionBuilder withDescription(String description) {
+    this.descriptionOpt = Optional.of(requireNonNull(description, "description cannot be null"));
+    return this;
+  }
+
+  @Override
   public UpdateTableTransactionBuilder withClusteringColumns(List<Column> clusteringColumns) {
     if (snapshot.getPartitionColumnNames().size() > 0) {
       throw DeltaErrors.enablingClusteringOnPartitionedTableNotAllowed(
@@ -109,6 +117,12 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
             transactionVersion,
             Optional.of(txnBuilderStartTime));
     this.setTxnOpt = Optional.of(txnId);
+    return this;
+  }
+
+  @Override
+  public UpdateTableTransactionBuilder withBlindAppend() {
+    this.isBlindAppend = true;
     return this;
   }
 
@@ -150,8 +164,13 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
             snapshot,
             tablePropertiesAddedOpt,
             tablePropertiesRemovedOpt,
+            descriptionOpt,
             updatedSchemaOpt,
             inputLogicalClusteringColumnsOpt);
+    checkArgument(
+        !isBlindAppend
+            || (!txnMetadata.newMetadata.isPresent() && !txnMetadata.newProtocol.isPresent()),
+        "withBlindAppend() does not support metadata or protocol changes");
 
     return new TransactionImpl(
         false /* isCreateOrReplace */,
@@ -159,6 +178,7 @@ public class UpdateTableTransactionBuilderImpl implements UpdateTableTransaction
         Optional.of(snapshot),
         engineInfo,
         operation,
+        isBlindAppend,
         txnMetadata.newProtocol,
         txnMetadata.newMetadata,
         snapshot.getCommitter(),

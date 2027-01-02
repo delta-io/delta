@@ -22,6 +22,8 @@ import org.apache.spark.sql.delta.actions._
 import org.apache.spark.sql.delta.actions.DomainMetadata
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
+import org.apache.spark.sql.delta.storage.ClosableIterator
+import org.apache.spark.sql.delta.storage.ClosableIterator._
 import org.apache.spark.sql.delta.DeltaErrors
 
 import org.apache.spark.internal.MDC
@@ -172,12 +174,28 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
             case remove: RemoveFile => remove.deletionVector != null
             case _ => false
           }
-          if (hasDeletionVectors || isInlineManifestCommit) {
+          val hasAddsAndRemoves =
+            filteredFiles.exists(_.add != null) && filteredFiles.exists(_.remove != null)
+          val admitMixedCommitAtomically = hasAddsAndRemoves && spark.sessionState.conf.getConf(
+            DeltaSQLConf.STREAMING_CDF_ADMIT_MIXED_COMMITS_ATOMICALLY)
+          if (hasDeletionVectors || isInlineManifestCommit || admitMixedCommitAtomically) {
             // We cannot split up add/remove pairs with Deletion Vectors, because we will get the
             // wrong result. Same goes for an inline AMT manifest commit, as CDF actions may not
             // in the same order before and after single commit read enablement.
+            // We also cannot split a commit with both adds and removes (for example, INSERT
+            // OVERWRITE): a sink that applies the batches in order would see the inserts and the
+            // deletes in separate batches and could end with wrong data.
             // So in this case we behave as above with CDC files and either admit all or none.
             if (admissionControl.admit(filteredFiles)) {
+              if (admitMixedCommitAtomically && !hasDeletionVectors && !isInlineManifestCommit &&
+                  (admissionControl.filesToTake < 0 || admissionControl.bytesToTake < 0)) {
+                val dataFiles = filteredFiles.filter(_.hasFileAction)
+                logInfo(log"Admitted the CDF commit at " +
+                  log"version=${MDC(DeltaLogKeys.VERSION, dataFiles.head.version)}, which has " +
+                  log"both adds and removes, as one unit past the rate limit: " +
+                  log"numFiles=${MDC(DeltaLogKeys.NUM_FILES, dataFiles.size.toLong)}, " +
+                  log"numBytes=${MDC(DeltaLogKeys.NUM_BYTES, dataFiles.map(_.getFileSize).sum)}")
+              }
               filteredFiles.toIterator
             } else {
               Iterator()
@@ -209,30 +227,18 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
       startIndex: Long,
       isInitialSnapshot: Boolean,
       endOffset: DeltaSourceOffset): DataFrame = {
-    val changes = getFileChangesForCDC(
-      startVersion, startIndex, isInitialSnapshot, limits = None, Some(endOffset))
-
     // Versions before startVersion have already been processed, so we treat
     // startVersion - 1 as already "seen".
     var maxVersionSeen = startVersion - 1
-    // The last commit version we expect the iterator to cover.
-    // If endOffset.index < 0, we don't need to read any file from
-    // endOffset.reservoirVersion, so the last version we must see is one before it.
-    // Similarly if start >= end (no data to read from that version), subtract 1.
-    val lastExpectedVersion = if (endOffset.index >= 0 &&
-      (startVersion < endOffset.reservoirVersion || startIndex < endOffset.index)) {
-      endOffset.reservoirVersion
-    } else {
-      endOffset.reservoirVersion - 1
-    }
-    // iterator will be materialized during CDCReader.changesToDF
-    val groupedFileAndCommitInfoActions =
-      changes.map { case (v, indexFiles, commitInfoOpt) =>
+    val changes = getFileChangesForCDC(
+      startVersion, startIndex, isInitialSnapshot, limits = None, Some(endOffset))
+    val (result, duration) = Utils.timeTakenMs(changes.processAndClose { commits =>
+      // CDCReader.changesToDF consumes the grouped actions.
+      val groupedFileAndCommitInfoActions = commits.map { case (v, indexFiles, commitInfoOpt) =>
         maxVersionSeen = v
         (v, indexFiles.filter(_.hasFileAction).map(_.getFileAction).toSeq ++ commitInfoOpt)
       }
 
-    val (result, duration) = Utils.timeTakenMs {
       // CDCReader calls getSnapshotAt directly instead of using DeltaSource's wrapper, which can
       // result in FileNotFoundExceptions from the Delta log. We wrap these to present a clearer
       // error message.
@@ -251,15 +257,9 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
         case e: FileNotFoundException =>
           throw DeltaErrors.logFileNotFoundExceptionForStreamingSource(e)
       }
-    }
-    if (spark.sessionState.conf.getConf(DeltaSQLConf.STREAMING_TRAILING_COMMIT_VALIDATION) &&
-        maxVersionSeen < lastExpectedVersion) {
-      recordTrailingCommitMissingEvent(
-        startVersion, startIndex, isInitialSnapshot, endOffset,
-        lastExpectedVersion, maxVersionSeen, isStreamingCDC = true)
-      throw DeltaErrors.streamingTrailingCommitMissing(
-        lastExpectedVersion, maxVersionSeen)
-    }
+    })
+    validateTrailingCommit(
+      startVersion, startIndex, isInitialSnapshot, endOffset, maxVersionSeen)
     logInfo(log"Getting CDC dataFrame for delta_log_path=" +
       log"${MDC(DeltaLogKeys.PATH, snapshotAtSourceInit.logPath)} with " +
       log"startVersion=${MDC(DeltaLogKeys.START_VERSION, startVersion)}, " +
@@ -285,21 +285,17 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
       limits: Option[DeltaSource.AdmissionLimits],
       endOffset: Option[DeltaSourceOffset],
       verifyMetadataAction: Boolean = true
-  ): Iterator[(Long, Iterator[IndexedFile], Option[CommitInfo])] = {
+  ): ClosableIterator[(Long, Iterator[IndexedFile], Option[CommitInfo])] = {
 
     /** Returns matching files that were added on or after startVersion among delta logs. */
     def filterAndIndexDeltaLogs(
-        startVersion: Long): Iterator[(Long, IndexedChangeFileSeq, Option[CommitInfo])] = {
+        startVersion: Long): ClosableIterator[(Long, IndexedChangeFileSeq, Option[CommitInfo])] = {
       // TODO: handle the case when failOnDataLoss = false and we are missing change log files
       //    in that case, we need to recompute the start snapshot and evolve the schema if needed
       require(options.failOnDataLoss || !trackingMetadataChange,
         "Using schema from schema tracking log cannot tolerate missing commit files.")
-      deltaLog.getChanges(
-          startVersion,
-          catalogTableOpt,
-          options.failOnDataLoss,
-          skipNoDataChangeFileActions = true)
-          .map { case (version, actions) =>
+      val commits = streamingBackend.getCommitActionsForCDC(startVersion, options.failOnDataLoss)
+      commits.withClose(_.map { case (version, actions) =>
         // skipIndexedFile must be applied after creating IndexedFile so that
         // IndexedFile.index is consistent across all versions.
         val (fileActions, skipIndexedFile, metadataOpt, protocolOpt, commitInfoOpt) =
@@ -337,7 +333,7 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
         (version,
           new IndexedChangeFileSeq(itr, isInitialSnapshot = false, isInlineManifestCommit),
           commitInfoOpt)
-      }
+      })
     }
 
     /** Verifies that provided version is <= endOffset version, if defined. */
@@ -351,7 +347,7 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
     }
 
     val (result, duration) = Utils.timeTakenMs {
-      val iter: Iterator[(Long, IndexedChangeFileSeq, Option[CommitInfo])] =
+      val iter: ClosableIterator[(Long, IndexedChangeFileSeq, Option[CommitInfo])] =
         if (isInitialSnapshot) {
           // If we are reading change data from the start of the table we need to
           // get the latest snapshot of the table as well.
@@ -376,7 +372,9 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
             ictOnlyCommitInfo
           ))
 
-          snapshotItr ++ filterAndIndexDeltaLogs(fromVersion + 1)
+          // Open the log listing after the snapshot group and close whichever iterator is active.
+          Iterator(() => snapshotItr.toClosable, () => filterAndIndexDeltaLogs(fromVersion + 1))
+            .flatMapWithClose(open => open())
         } else {
           filterAndIndexDeltaLogs(fromVersion)
         }
@@ -384,11 +382,11 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
       // In this case, filterFiles will consume the available capacity. We use takeWhile
       // to stop the iteration when we reach the limit or if endOffset is specified and the
       // endVersion is reached which will save us from reading unnecessary log files.
-      iter.takeWhile { case (version, _, _) =>
+      iter.withClose(_.takeWhile { case (version, _, _) =>
         limits.forall(_.hasCapacity) && versionLessThanEndOffset(version, endOffset)
       }.map { case (version, indexItr, ci) =>
         (version, indexItr.filterFiles(fromVersion, fromIndex, limits, endOffset), ci)
-      }
+      })
     }
 
     logInfo(log"Getting CDC file changes for delta_log_path=" +
@@ -441,6 +439,7 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
           checkAndCacheMetadata(m)
           false
         case p: Protocol =>
+          // TODO: Call streamingBackend.protocolRead for commits with explicit CDC files.
           protocolAction = Some(p)
           false
         case _ => false
@@ -461,7 +460,7 @@ trait DeltaSourceCDCSupport { self: DeltaSource =>
           checkAndCacheMetadata(m)
           false
         case protocol: Protocol =>
-          deltaLog.protocolRead(protocol)
+          streamingBackend.protocolRead(protocol, readSnapshotDescriptor)
           assert(protocolAction.isEmpty,
             "Should not encounter two protocol actions in the same commit")
           protocolAction = Some(protocol)

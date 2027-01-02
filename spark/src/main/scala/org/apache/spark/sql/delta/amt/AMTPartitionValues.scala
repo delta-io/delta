@@ -18,6 +18,7 @@ package org.apache.spark.sql.delta.amt
 
 import org.apache.spark.sql.delta.ClassicColumnConversions._
 import org.apache.spark.sql.delta.DeltaColumnMapping
+import org.apache.spark.sql.delta.actions.Protocol
 import org.apache.spark.sql.delta.util.PartitionUtils
 
 import org.apache.spark.sql.{Column, DataFrame}
@@ -134,4 +135,57 @@ private[amt] object AMTPartitionValues {
     df.select(df.columns.map { name =>
       if (name == "partition") partition.as(name) else col(name)
     }: _*)
+
+  /**
+   * The `partition` column of persisted DATA entry rows as an adaptiveMetadata-dev table reads it:
+   * the partition columns' content_stats lower bounds (see
+   * [[AMTContentStats.partitionLowerBound]]), typed as the persisted partition struct. A null
+   * partition value has a stats struct without bounds and reads as null. Preview tables read their
+   * persisted `partition`, and an unpartitioned table's rows carry no `partition` at all, so `df`
+   * passes through unchanged in both cases. Entries without the stats are rejected (see
+   * [[requirePartitionStats]]).
+   *
+   * @param nullForNonDataRows give the non-DATA rows of `df` a null `partition` (a `CASE WHEN`
+   *                           that a filter on the values cannot be pushed through, so leave it
+   *                           off when `df` is already restricted to DATA entries)
+   */
+  def fromContentStats(
+      df: DataFrame,
+      partitionSchema: StructType,
+      protocol: Protocol,
+      nullForNonDataRows: Boolean = false): DataFrame =
+    if (!hasPartitionStats(partitionSchema, protocol)) {
+      df
+    } else {
+      val derived = struct(partitionSchema.map { field =>
+        AMTContentStats.partitionLowerBound(field).as(field.name)
+      }: _*)
+      val isData = col("content_type") === lit(AMTSingleAction.ContentType.Type.Data)
+      val values = if (nullForNonDataRows) when(isData, derived) else derived
+      replacePartition(requirePartitionStats(df, partitionSchema), values)
+    }
+
+  /**
+   * Fails the read of a DATA entry of an adaptiveMetadata-dev table whose `content_stats` lacks a
+   * partition column's stats struct, as the RFC requires. A null partition value is not such an
+   * entry: it is a stats struct without bounds. Like the checks of
+   * [[AMTManifestReader.selectAddFileEntries]], this is a filter that reads the stats structs
+   * whether or not the query uses the partition values. The check is best-effort: a predicate on
+   * the partition values can drop a malformed entry's row before this filter sees it.
+   */
+  private def requirePartitionStats(df: DataFrame, partitionSchema: StructType): DataFrame = {
+    val isData = col("content_type") === lit(AMTSingleAction.ContentType.Type.Data)
+    val valid = partitionSchema.fields.toSeq.foldRight(lit(true)) { (field, valid) =>
+      when(isData && AMTContentStats.partitionStats(field).isNull,
+        AMTManifestReader.malformedEntry(
+          lit(s"content_stats has no stats for partition column '${field.name}'. An " +
+            "adaptiveMetadata-dev DATA entry must record the stats of every partition " +
+            "column; a null partition value is a stats struct without bounds.")))
+        .otherwise(valid)
+    }
+    df.where(valid)
+  }
+
+  private def hasPartitionStats(partitionSchema: StructType, protocol: Protocol): Boolean =
+    partitionSchema.nonEmpty && AMTContentStats.writesPartitionStats(protocol)
 }

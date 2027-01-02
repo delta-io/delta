@@ -30,6 +30,7 @@ import io.delta.kernel.internal.{TableConfig, TableImpl}
 import io.delta.kernel.internal.DeltaLogActionUtils.DeltaAction
 import io.delta.kernel.internal.actions.{AddFile, DeletionVectorDescriptor, GenerateIcebergCompatActionUtils, RemoveFile}
 import io.delta.kernel.internal.data.TransactionStateRow
+import io.delta.kernel.internal.tablefeatures.TableFeatures
 import io.delta.kernel.internal.util.Utils.toCloseableIterator
 import io.delta.kernel.internal.util.VectorUtils
 import io.delta.kernel.statistics.DataFileStatistics
@@ -682,14 +683,9 @@ trait AbstractCommitIcebergActionSuite extends AnyFunSuite { self: AbstractWrite
               TransactionStateRow.getPhysicalSchema(txn.getTransactionState(engine)))))
 
       // Read back the remove action and verify the values are preserved
-      val rows = Table.forPath(engine, tablePath).asInstanceOf[TableImpl]
-        .getChanges(engine, 2, 2, Set(DeltaAction.REMOVE).asJava)
-        .toSeq
-        .flatMap(_.getRows.toSeq)
-        .filterNot(row => row.isNullAt(row.getSchema.indexOf("remove")))
-
-      assert(rows.size == 1)
-      val removeFile = new RemoveFile(rows.head.getStruct(rows.head.getSchema.indexOf("remove")))
+      val removeFiles = readRemoveFiles(engine, tablePath, version = 2)
+      assert(removeFiles.size == 1)
+      val removeFile = removeFiles.head
       assert(
         removeFile.getBaseRowId.isPresent,
         "baseRowId should be present when caller provides it")
@@ -698,6 +694,156 @@ trait AbstractCommitIcebergActionSuite extends AnyFunSuite { self: AbstractWrite
         removeFile.getDefaultRowCommitVersion.isPresent,
         "defaultRowCommitVersion should be present when caller provides it")
       assert(removeFile.getDefaultRowCommitVersion.get == expectedDefaultRowCommitVersion)
+    }
+  }
+
+  /* ----- V3 deletion vectors after deletion vector creation is disabled ----- */
+
+  private val dvCreationKey = TableConfig.DELETION_VECTORS_CREATION_ENABLED.getKey
+
+  /** These tests never read the deletion vector file, so it does not exist. */
+  private def testDeletionVector(tablePath: String, fileName: String): DeletionVectorDescriptor =
+    new DeletionVectorDescriptor(
+      DeletionVectorDescriptor.PATH_DV_MARKER,
+      s"$tablePath/$fileName",
+      Optional.of(Integer.valueOf(1)),
+      34,
+      1L)
+
+  /** Reads the remove actions that the commit at `version` wrote. */
+  private def readRemoveFiles(engine: Engine, tablePath: String, version: Long): Seq[RemoveFile] =
+    Table.forPath(engine, tablePath).asInstanceOf[TableImpl]
+      .getChanges(engine, version, version, Set(DeltaAction.REMOVE).asJava)
+      .toSeq
+      .flatMap(_.getRows.toSeq)
+      .filterNot(row => row.isNullAt(row.getSchema.indexOf("remove")))
+      .map(row => new RemoveFile(row.getStruct(row.getSchema.indexOf("remove"))))
+      .toList
+
+  /** Commits file1.parquet with `dv` at version 1 and turns off DV creation at version 2. */
+  private def createV3TableWithDvAndDisableDvCreation(
+      engine: Engine,
+      tablePath: String,
+      dv: DeletionVectorDescriptor): Unit = {
+    createEmptyTable(
+      engine,
+      tablePath,
+      testSchema,
+      tableProperties = tblPropertiesIcebergWriterCompatV3Enabled ++ Map(dvCreationKey -> "true"))
+    commitSingleAction(
+      engine,
+      tablePath,
+      txn =>
+        createIcebergCompatAction(
+          "ADD",
+          "V3",
+          txn,
+          engine,
+          generateDataFileStatus(tablePath, "file1.parquet"),
+          dataChange = true,
+          deletionVector = Optional.of(dv)))
+    commitTransaction(
+      getUpdateTxn(engine, tablePath, tableProperties = Map(dvCreationKey -> "false")),
+      engine,
+      emptyIterable())
+
+    val txnState = getUpdateTxn(engine, tablePath, maxRetries = 0).getTransactionState(engine)
+    assert(TransactionStateRow.getProtocol(txnState)
+      .supportsFeature(TableFeatures.DELETION_VECTORS_RW_FEATURE))
+    assert(TransactionStateRow.getConfiguration(txnState).get(dvCreationKey) == "false")
+  }
+
+  test("V3: remove carries an existing deletion vector after deletion vector creation is " +
+    "disabled") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      val dv = testDeletionVector(tablePath, "deletion_vector_1.bin")
+      createV3TableWithDvAndDisableDvCreation(engine, tablePath, dv)
+
+      // A copy-on-write rewrite removes the file together with its deletion vector
+      commitSingleAction(
+        engine,
+        tablePath,
+        txn =>
+          createIcebergCompatAction(
+            "REMOVE",
+            "V3",
+            txn,
+            engine,
+            generateDataFileStatus(tablePath, "file1.parquet"),
+            dataChange = true,
+            deletionVector = Optional.of(dv)))
+
+      val removeFiles = readRemoveFiles(engine, tablePath, version = 3)
+      assert(removeFiles.size == 1)
+      assert(removeFiles.head.getDeletionVector == Optional.of(dv))
+      // Log replay matches the remove to the add by path and deletion vector
+      checkSparkLogReplay(tablePath, 3, Set(), "V3")
+    }
+  }
+
+  test("V3: add with a new deletion vector fails after deletion vector creation is disabled") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createV3TableWithDvAndDisableDvCreation(
+        engine,
+        tablePath,
+        testDeletionVector(tablePath, "deletion_vector_1.bin"))
+
+      val txn = getUpdateTxn(engine, tablePath, maxRetries = 0)
+      val e = intercept[UnsupportedOperationException] {
+        createIcebergCompatAction(
+          "ADD",
+          "V3",
+          txn,
+          engine,
+          generateDataFileStatus(tablePath, "file2.parquet"),
+          dataChange = true,
+          deletionVector = Optional.of(testDeletionVector(tablePath, "deletion_vector_2.bin")))
+      }
+      assert(e.getMessage ==
+        "APIs within GenerateIcebergCompatActionUtils are only supported on tables with" +
+        s" '$dvCreationKey' set to true")
+    }
+  }
+
+  test("V3: remove with a deletion vector fails when the table does not support deletion " +
+    "vectors") {
+    withTempDirAndEngine { (tablePath, engine) =>
+      createEmptyTable(
+        engine,
+        tablePath,
+        testSchema,
+        tableProperties = tblPropertiesIcebergWriterCompatV3Enabled)
+      commitSingleAction(
+        engine,
+        tablePath,
+        createIcebergCompatAction(
+          "ADD",
+          "V3",
+          _,
+          engine,
+          generateDataFileStatus(tablePath, "file1.parquet"),
+          true))
+
+      val txn = getUpdateTxn(engine, tablePath, maxRetries = 0)
+      val txnState = txn.getTransactionState(engine)
+      assert(!TransactionStateRow.getProtocol(txnState)
+        .supportsFeature(TableFeatures.DELETION_VECTORS_RW_FEATURE))
+      val fileStatus = generateDataFileStatus(tablePath, "file1.parquet")
+      val e = intercept[UnsupportedOperationException] {
+        createIcebergCompatAction(
+          "REMOVE",
+          "V3",
+          txn,
+          engine,
+          fileStatus,
+          dataChange = true,
+          deletionVector = Optional.of(testDeletionVector(tablePath, "deletion_vector_1.bin")))
+      }
+      assert(e.getMessage ==
+        s"Cannot remove file ${fileStatus.getPath} with a deletion vector from table " +
+        s"${TransactionStateRow.getTablePath(txnState)}: the table protocol does not support" +
+        " the 'deletionVectors' table feature, so the table has no deletion vectors. Remove the" +
+        " file without a deletion vector.")
     }
   }
 }

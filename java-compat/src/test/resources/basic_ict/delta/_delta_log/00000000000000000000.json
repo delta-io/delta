@@ -1,0 +1,3 @@
+{"commitInfo":{"timestamp":1712091396253,"inCommitTimestamp":1712091400000}}
+{"metaData":{"id":"ict-table-test-0001","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{"delta.enableInCommitTimestamps":"true"},"createdTime":1712091396000}}
+{"protocol":{"minReaderVersion":1,"minWriterVersion":7,"writerFeatures":["inCommitTimestamp"]}}

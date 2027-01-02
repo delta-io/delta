@@ -93,9 +93,10 @@ class DeltaTable private[tables](
    * maintaining older versions up to the given retention threshold. This method will return an
    * empty DataFrame on successful completion.
    *
-   * @param retentionHours The retention threshold in hours. Files required by the table for
-   *                       reading versions earlier than this will be preserved and the
-   *                       rest of them will be deleted.
+   * @param retentionHours The retention threshold in hours. By default, values that do not
+   *                       round to 0 are ignored and a warning is logged. If the value is
+   *                       ignored, the table property `delta.deletedFileRetentionDuration`
+   *                       is used instead. That property defaults to 7 days when unset.
    * @since 0.3.0
    */
   def vacuum(retentionHours: Double): DataFrame = {
@@ -107,7 +108,8 @@ class DeltaTable private[tables](
    * maintaining older versions up to the given retention threshold. This method will return an
    * empty DataFrame on successful completion.
    *
-   * note: This will use the default retention period of 7 days.
+   * note: Uses `delta.deletedFileRetentionDuration`. That property defaults to
+   *       7 days when unset.
    *
    * @since 0.3.0
    */

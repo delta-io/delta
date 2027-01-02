@@ -20,7 +20,8 @@ import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.UnresolvedTable
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
+import org.apache.spark.sql.delta.DataFrameUtils
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.{DeltaErrors, DeltaLog, DeltaTableIdentifier, DeltaTableUtils, UnresolvedDeltaPathOrIdentifier}
 import org.apache.spark.sql.delta.commands.DeltaCommand
@@ -33,9 +34,13 @@ import org.apache.spark.sql.types.StringType
  * The `vacuum` command implementation for Spark SQL. Example SQL:
  * {{{
  *    VACUUM ('/path/to/dir' | delta.`/path/to/dir`)
- *    [USING INVENTORY (delta.`/path/to/dir`| ( sub_query ))]
+ *    [USING INVENTORY (<table_identifier> | ( <sub_query> ))]
  *    [RETAIN number HOURS] [DRY RUN];
  * }}}
+ *
+ * The inventory source (table identifier or subquery) is consumed as a
+ * DataFrame and validated against `VacuumCommand.INVENTORY_SCHEMA`. It does
+ * not need to be a Delta table.
  */
 case class VacuumTableCommand(
     override val child: LogicalPlan,
@@ -60,9 +65,8 @@ case class VacuumTableCommand(
         "VACUUM",
         DeltaTableIdentifier(path = Some(deltaTable.path.toString)))
     }
-    val inventory = inventoryTable.map(sparkSession.sessionState.analyzer.execute)
-        .map(p => Some(getDeltaTable(p, "VACUUM").toDf(sparkSession)))
-        .getOrElse(inventoryQuery.map(sparkSession.sql))
+    val inventory = inventoryTable.map(plan => DataFrameUtils.ofRows(sparkSession, plan))
+      .orElse(inventoryQuery.map(sparkSession.sql))
     VacuumCommand.gc(sparkSession, deltaTable, dryRun, horizonHours,
       inventory, vacuumType).collect()
   }
@@ -79,7 +83,7 @@ object VacuumTableCommand {
       vacuumType: Option[String],
       options: Map[String, String]): VacuumTableCommand = {
     val child = UnresolvedDeltaPathOrIdentifier(path, table, options, "VACUUM")
-    val unresolvedInventoryTable = inventoryTable.map(rt => UnresolvedTable(rt.nameParts, "VACUUM"))
+    val unresolvedInventoryTable = inventoryTable.map(rt => UnresolvedRelation(rt.nameParts))
     VacuumTableCommand(child, horizonHours, unresolvedInventoryTable, inventoryQuery, dryRun,
       vacuumType)
   }

@@ -19,8 +19,11 @@ package org.apache.spark.sql.delta.v2.read
 import java.net.URI
 import java.sql.Timestamp
 
+import org.apache.spark.sql.delta.DeltaLog
+
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.datasources.FileFormat
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 
 private[read] trait DeltaV2MetadataReadE2ETests {
@@ -183,10 +186,122 @@ private[read] trait DeltaV2MetadataReadE2ETests {
       assertExpectedScan(df, "metadata alongside star read")
     }
   }
+
+  Seq(
+    ("string", "STRING", "'%s'", 1, "none"),
+    ("struct", "STRUCT<file_path: STRING>", "named_struct('file_path', '%s')", 1, "none"),
+    ("multiple", "STRING", "'%s'", 2, "none"),
+    ("name-mapped", "STRING", "'%s'", 1, "name"),
+    ("id-mapped", "STRING", "'%s'", 1, "id")
+  ).foreach { case (label, dataType, userValueTemplate, collisionCount, columnMappingMode) =>
+    test(s"renamed metadata preserves user columns on a $label name collision") {
+      val table = s"v2_scan_e2e_metadata_collision_${label.replace('-', '_')}"
+      val userColumns = Seq("_metadata", "__metadata").take(collisionCount)
+      val definitions = userColumns.map(name => s"$name $dataType").mkString(", ")
+      val values = userColumns.map(name => userValueTemplate.format(s"user-$name")).mkString(", ")
+      val metadataName = "_" * collisionCount + "_metadata"
+      val rowTrackingEnabled = true
+      val metadataProjection = Seq("file_path", "row_id", "row_commit_version")
+        .map(field => s"$metadataName.$field")
+        .mkString(", ")
+      withTable(table) {
+        withV1Mode {
+          sql(s"CREATE TABLE $table (id LONG, $definitions) USING $tableProvider " +
+            s"TBLPROPERTIES ('delta.enableRowTracking' = '$rowTrackingEnabled', " +
+            s"'delta.columnMapping.mode' = '$columnMappingMode')")
+          sql(s"INSERT INTO $table VALUES (1, $values), (2, $values)")
+        }
+        val metadataQuery = s"SELECT id, $metadataProjection FROM $table"
+        val query = s"SELECT id, ${userColumns.mkString(", ")}, $metadataProjection FROM $table"
+        val (expected, expectedMetadata, expectedData) = withV1Mode {
+          (sql(query).collect().toSeq,
+            sql(metadataQuery).collect().toSeq,
+            sql(s"SELECT * FROM $table").collect().toSeq)
+        }
+        DeltaLog.clearCache()
+        Seq(true, false).foreach { nestedPruning =>
+          withConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> nestedPruning.toString) {
+            val metadataOnly = sql(metadataQuery)
+            checkAnswer(metadataOnly, expectedMetadata)
+            assertExpectedScan(metadataOnly, s"$label renamed metadata read")
+            val df = sql(query)
+            checkAnswer(df, expected)
+            assertExpectedScan(df, s"$label user and generated metadata read")
+            val dataOnly = sql(s"SELECT * FROM $table")
+            assert(dataOnly.schema.fieldNames.toSeq == Seq("id") ++ userColumns)
+            checkAnswer(dataOnly, expectedData)
+            assertExpectedScan(dataOnly, s"$label user metadata columns")
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Creates a row-tracking table with column mapping, inserts three rows into a single file and
+   * then updates one of them. Deletion vectors are disabled so the UPDATE rewrites the file and
+   * physically materializes the row id and row commit version columns for every surviving row.
+   * The body gets the row ids by `id` captured before the UPDATE and the commit version of the
+   * UPDATE.
+   */
+  private def withUpdatedRowTrackingTable(
+      table: String,
+      columnMappingMode: String)(body: (Map[Long, Long], Long) => Unit): Unit = {
+    withTable(table) {
+      withV1Mode {
+        sql(s"CREATE TABLE $table (id LONG, name STRING) USING $tableProvider " +
+          s"TBLPROPERTIES ('delta.enableRowTracking' = 'true', " +
+          s"'delta.enableDeletionVectors' = 'false', " +
+          s"'delta.columnMapping.mode' = '$columnMappingMode')")
+        withSQLConf("spark.sql.leafNodeDefaultParallelism" -> "1") {
+          sql(s"INSERT INTO $table VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Charlie')")
+        }
+      }
+      val rowIdsBeforeUpdate = withV1Mode {
+        sql(s"SELECT id, _metadata.row_id FROM $table").collect()
+          .map(row => row.getLong(0) -> row.getLong(1)).toMap
+      }
+      val updateVersion = withV1Mode {
+        sql(s"UPDATE $table SET name = 'Updated' WHERE id = 1")
+        sql(s"DESCRIBE HISTORY $table LIMIT 1").select("version").head().getLong(0)
+      }
+      DeltaLog.clearCache()
+      body(rowIdsBeforeUpdate, updateVersion)
+    }
+  }
+
+  // After an UPDATE the row id and row commit version are stored in the Parquet files instead of
+  // being derived from baseRowId / the default commit version. That exercises the materialized
+  // helper columns, which column mapping has to read by their physical names.
+  Seq("name", "id").foreach { columnMappingMode =>
+    test(s"row tracking fields after UPDATE match V1 with column mapping mode $columnMappingMode") {
+      val table = s"v2_scan_e2e_metadata_update_$columnMappingMode"
+      withUpdatedRowTrackingTable(table, columnMappingMode) { (rowIdsBeforeUpdate, updateVersion) =>
+        val query =
+          s"SELECT id, name, _metadata.row_id, _metadata.row_commit_version FROM $table"
+        val expected = withV1Mode(sql(query).collect().toSeq)
+        DeltaLog.clearCache()
+
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assertExpectedScan(df, s"row tracking after UPDATE with $columnMappingMode mapping")
+
+        // The values must also be right, not just equal to V1: row ids survive the UPDATE, only
+        // the updated row gets the new commit version and the others keep the old one.
+        val rows = df.collect().map(row => row.getLong(0) -> row).toMap
+        assert(rows.keySet == Set(1L, 2L, 3L))
+        rows.foreach { case (id, row) =>
+          assert(row.getLong(2) == rowIdsBeforeUpdate(id), s"row_id changed for id $id: $row")
+          val expectedVersion = if (id == 1L) updateVersion else updateVersion - 1
+          assert(row.getLong(3) == expectedVersion, s"unexpected row_commit_version: $row")
+        }
+        assert(rows(1L).getString(1) == "Updated")
+      }
+    }
+  }
 }
 
-/** Covers Spark base `_metadata` field values and schemas shared across Delta V2 scan paths.
- * Row-tracking-only metadata fields stay outside this suite.
+/** Covers file metadata and metadata-column name collisions across Delta V2 scan paths.
  */
 class DeltaV2MetadataReadE2ESuite
   extends DeltaV2ScanE2ETestUtils

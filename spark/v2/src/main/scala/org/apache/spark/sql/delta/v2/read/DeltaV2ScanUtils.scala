@@ -16,11 +16,13 @@
 package org.apache.spark.sql.delta.v2.read
 
 import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.delta.v2.tablemanager.DeltaV2TableManager
 import io.delta.kernel.engine.{Engine => KernelEngine}
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.connector.read.{PartitionReaderFactory, ScanBuilder, Statistics}
 import org.apache.spark.sql.execution.datasources.PartitionedFile
 import org.apache.spark.sql.types.StructType
@@ -35,6 +37,7 @@ object DeltaV2ScanUtils {
     new DeltaV2ReaderFactory(readFunc, supportsColumnar)
   }
 
+  // scalastyle:off argcount
   def newScanBuilder(
       tableName: String,
       initialSnapshot: Snapshot,
@@ -45,18 +48,22 @@ object DeltaV2ScanUtils {
       partitionSchema: StructType,
       tableSchema: StructType,
       catalogStats: Option[Statistics],
-      options: CaseInsensitiveStringMap): ScanBuilder = {
-    DeltaV2ScanBuilder.create(
+      options: CaseInsensitiveStringMap,
+      recordReadFilters: Seq[Expression] => Unit,
+      recordReadFiles: Seq[AddFile] => Unit): ScanBuilder = {
+    new DeltaV2ScanBuilder(
       tableName = tableName,
       initialSnapshot = initialSnapshot,
       kernelEngine = kernelEngine,
       catalogTable = catalogTable,
-      tableManager = tableManager,
+      tableManager = Some(tableManager),
       dataSchema = dataSchema,
       partitionSchema = partitionSchema,
       tableSchema = tableSchema,
       catalogStats = catalogStats,
-      options = options
-    )
+      options = options,
+      recordReadFilters = recordReadFilters,
+      recordReadFiles = recordReadFiles)
   }
+  // scalastyle:on argcount
 }

@@ -32,6 +32,8 @@ import org.apache.spark.sql.delta.commands.{
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.metering.DeltaLogging
+import org.apache.spark.sql.delta.storage.ClosableIterator
+import org.apache.spark.sql.delta.storage.ClosableIterator.ClosableWrapper
 import org.apache.spark.sql.delta.util.{PartitionUtils, Utils}
 import org.apache.hadoop.fs.Path
 import org.json4s.{Formats, NoTypeHints}
@@ -145,18 +147,15 @@ class DeltaDataSource
       getSnapshotFromTableOrPath(sqlContext.sparkSession, new Path(path), parameters)
     // This is the analyzed schema for Delta streaming
     val readSchema = {
-      // Check if we would like to merge consecutive schema changes, this would allow customers
-      // to write queries based on their latest changes instead of an arbitrary schema in the past.
-      val shouldMergeConsecutiveSchemas = sqlContext.sparkSession.sessionState.conf.getConf(
-        DeltaSQLConf.DELTA_STREAMING_ENABLE_SCHEMA_TRACKING_MERGE_CONSECUTIVE_CHANGES
-      )
       // This method is invoked during the analysis phase and would determine the schema for the
       // streaming dataframe. We only need to merge consecutive schema changes here because the
       // process would create a new entry in the schema log such that when the schema log is
       // looked up again in the execution phase, we would use the correct schema.
-      DeltaDataSource.getMetadataTrackingLogForDeltaSource(
-          sqlContext.sparkSession, snapshot, catalogTableOpt, parameters,
-          mergeConsecutiveSchemaChanges = shouldMergeConsecutiveSchemas)
+      DeltaSourceMetadataEvolutionSupport.getMetadataTrackingLog(
+          sqlContext.sparkSession, snapshot,
+          parameters,
+          commitsReader = Some(DeltaDataSource.deltaLogCommitReader(
+            snapshot.deltaLog, catalogTableOpt)))
         .flatMap(_.getCurrentTrackedMetadata.map(_.dataSchema))
         .getOrElse(snapshot.schema)
     }
@@ -190,8 +189,9 @@ class DeltaDataSource
     val snapshot =
       getSnapshotFromTableOrPath(sqlContext.sparkSession, new Path(path), parameters)
     val schemaTrackingLogOpt =
-      DeltaDataSource.getMetadataTrackingLogForDeltaSource(
-        sqlContext.sparkSession, snapshot, catalogTableOpt, parameters,
+      DeltaSourceMetadataEvolutionSupport.getMetadataTrackingLog(
+        sqlContext.sparkSession, snapshot,
+        parameters,
         // Pass in the metadata path opt so we can use it for validation
         sourceMetadataPathOpt = Some(metadataPath))
 
@@ -504,6 +504,12 @@ object DeltaDataSource extends DatabricksLogging {
     }
   }
 
+  /** Returns the DeltaLog commit reader used for analysis-time schema merging. */
+  def deltaLogCommitReader(
+      deltaLog: DeltaLog,
+      catalogTableOpt: Option[CatalogTable]): Long => ClosableIterator[DeltaSingleCommit] =
+    version => deltaLog.getSingleCommitIterator(version, catalogTableOpt).toClosable
+
   /**
    * Extract the schema tracking location from options.
    */
@@ -513,40 +519,6 @@ object DeltaDataSource extends DatabricksLogging {
 
     Option(options.get(DeltaOptions.SCHEMA_TRACKING_LOCATION))
       .orElse(Option(options.get(DeltaOptions.SCHEMA_TRACKING_LOCATION_ALIAS)))
-  }
-
-  /**
-   * Create a schema log for Delta streaming source if possible
-   */
-  def getMetadataTrackingLogForDeltaSource(
-      spark: SparkSession,
-      sourceSnapshot: SnapshotDescriptor,
-      catalogTableOpt: Option[CatalogTable],
-      parameters: Map[String, String],
-      sourceMetadataPathOpt: Option[String] = None,
-      mergeConsecutiveSchemaChanges: Boolean = false): Option[DeltaSourceMetadataTrackingLog] = {
-
-    DeltaDataSource.extractSchemaTrackingLocationConfig(spark, parameters)
-      .map { schemaTrackingLocation =>
-        if (!spark.sessionState.conf.getConf(
-          DeltaSQLConf.DELTA_STREAMING_ENABLE_SCHEMA_TRACKING)) {
-          throw new UnsupportedOperationException(
-            "Schema tracking location is not supported for Delta streaming source")
-        }
-
-        DeltaSourceMetadataTrackingLog.create(
-          spark,
-          schemaTrackingLocation,
-          sourceSnapshot.metadata.id,
-          sourceSnapshot.dataPath.toString,
-          parameters,
-          sourceMetadataPathOpt,
-          mergeConsecutiveSchemaChanges,
-          consecutiveSchemaChangesMerger = Some(currentMetadata =>
-            DeltaSourceMetadataEvolutionSupport.getMergedConsecutiveMetadataChanges(
-              spark, sourceSnapshot.deltaLog, catalogTableOpt, currentMetadata))
-        )
-      }
   }
 
   private def verifyReadSchemaMatchesTheTableSchema(

@@ -131,7 +131,7 @@ trait DataSkippingDeltaIdColumnMapping extends DataSkippingDeltaTestsBase
 
 trait DataSkippingDeltaTestV1ColumnMappingMode extends DataSkippingDeltaIdColumnMapping {
   override protected def getStatsDf(deltaLog: DeltaLog, columns: Column*): DataFrame = {
-    deltaLog.snapshot.withStats.select("stats.*")
+    skippingSnapshot(deltaLog.snapshot).withStats.select("stats.*")
       .select(convertToPhysicalColumns(columns, deltaLog): _*)
   }
 }

@@ -22,11 +22,11 @@ import java.nio.charset.Charset
 import scala.collection.JavaConverters._
 import scala.util.Try
 
-import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, Metadata, Protocol}
 import org.apache.spark.sql.delta.sources._
 import org.apache.spark.sql.delta.test.{DeltaColumnMappingSelectedTestMixin, DeltaSQLCommandTest}
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
-import org.apache.spark.sql.delta.util.JsonUtils
+import org.apache.spark.sql.delta.util.{FileNames, JsonUtils}
 import org.apache.commons.io.FileUtils
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.fs.Path
@@ -49,10 +49,12 @@ trait StreamingSchemaEvolutionSuiteBase
 
   override protected def runOnlyTests: Seq[String] = Seq(
     "schema log initialization with additive schema changes",
+    "restart after a committed batch initializes the schema log",
     "detect incompatible schema change while streaming",
     "trigger.Once with deferred commit should work",
     "trigger.AvailableNow should work",
     "consecutive schema evolutions",
+    "schema merger keeps the last metadata and protocol actions before a file commit",
     "consecutive schema evolutions with protocol-only tail",
     "latestOffset should not progress before schema evolved"
   )
@@ -85,7 +87,7 @@ trait StreamingSchemaEvolutionSuiteBase
     }
   }
 
-  import testImplicits._
+  import deltaImplicits._
 
   protected val ExpectSchemaLogInitializationFailedException =
     ExpectFailure[DeltaRuntimeException](e =>
@@ -687,6 +689,29 @@ trait StreamingSchemaEvolutionSuiteBase
       ProcessAllAvailable(),
       CheckAnswer((10 until 15).map(_.toString).map(i => (i, i, i, i)): _*)
     )
+  }
+
+  testSchemaEvolution("restart after a committed batch initializes the schema log") {
+    implicit log =>
+      // The first run has no schema location and commits a batch with the whole table.
+      testStream(readStream())(
+        StartStream(checkpointLocation = getDefaultCheckpoint.toString),
+        ProcessAllAvailable(),
+        CheckAnswer((-1 until 5).map(_.toString).map(i => (i, i)): _*)
+      )
+      val lastReadVersion = log.update().version
+      assert(getDefaultSchemaLog().getCurrentTrackedMetadata.isEmpty)
+
+      // The restart adds a schema location and has no new data, so no batch runs: only the
+      // restart setup after the committed batch can initialize the log.
+      testStream(readStream(schemaLocation = Some(getDefaultSchemaLocation.toString)))(
+        StartStream(checkpointLocation = getDefaultCheckpoint.toString),
+        ProcessAllAvailable(),
+        CheckAnswer(Nil: _*)
+      )
+      val tracked = getDefaultSchemaLog().getCurrentTrackedMetadata
+      assert(tracked.map(_.deltaCommitVersion).contains(lastReadVersion))
+      assert(tracked.get.dataSchema == log.update().schema)
   }
 
   testSchemaEvolution("detect incompatible schema change while streaming") { implicit log =>
@@ -1385,6 +1410,39 @@ trait StreamingSchemaEvolutionSuiteBase
     }
   }
 
+  testSchemaEvolution(
+      "schema merger keeps the last metadata and protocol actions before a file commit",
+      columnMapping = false) { implicit log =>
+    // Seed tracking at a metadata-only commit so analysis reads the following version.
+    addColumn("seed")
+    val snapshot = log.update()
+    getDefaultSchemaLog().writeNewMetadata(PersistedMetadata(
+      snapshot.metadata.id, snapshot.version, snapshot.metadata, snapshot.protocol,
+      new Path(getDefaultCheckpoint, "sources/0").toString))
+
+    val version = snapshot.version + 1
+    val lastMetadata = snapshot.metadata.copy(
+      schemaString = snapshot.schema.add("extra", StringType).json)
+    val lastProtocol = Protocol(1, 4)
+    val actions = Seq(snapshot.metadata.json, Protocol(1, 2).json,
+      lastMetadata.json, lastProtocol.json)
+    def writeCommit(version: Long, actions: Seq[String]): Unit =
+      log.store.write(FileNames.unsafeDeltaFile(log.logPath, version),
+        actions.iterator, overwrite = false, log.newDeltaHadoopConf())
+    writeCommit(version, actions)
+    val file = AddFile("part.parquet", Map.empty, 1L, 0L, dataChange = true).json
+    writeCommit(version + 1, actions.reverse :+ file)
+    // Give the current snapshot an unambiguous schema distinct from the merged read schema.
+    writeCommit(version + 2, Seq(snapshot.metadata.json, snapshot.protocol.json))
+
+    assert(readStream(schemaLocation = Some(getDefaultSchemaLocation.toString)).schema ==
+      lastMetadata.schema)
+    val merged = getDefaultSchemaLog().getCurrentTrackedMetadata.get
+    assert(merged.deltaCommitVersion == version)
+    assert(merged.dataSchema == lastMetadata.schema)
+    assert(merged.protocol.contains(lastProtocol))
+  }
+
   testSchemaEvolution("consecutive schema evolutions without schema merging") { implicit log =>
     withSQLConf(
       DeltaSQLConf.DELTA_STREAMING_ENABLE_SCHEMA_TRACKING_MERGE_CONSECUTIVE_CHANGES.key
@@ -1805,7 +1863,7 @@ trait StreamingSchemaEvolutionSuiteBase
 
       def df: DataFrame = readStream(
         schemaLocation = Some(getDefaultSchemaLocation.toString), startingVersion = Some(v5))
-      def readSink: DataFrame = spark.read.format("delta").load(sink.getCanonicalPath)
+      def readSink: DataFrame = loadBatch(sink.getCanonicalPath)
 
       val e1 = ExceptionUtils.getRootCause {
         intercept[StreamingQueryException] {
@@ -2487,7 +2545,7 @@ class DeltaSourceSchemaEvolutionIdColumnMappingSuite
 trait CDCStreamingSchemaEvolutionSuiteBase extends StreamingSchemaEvolutionSuiteBase {
   override def isCdcTest: Boolean = true
 
-  import testImplicits._
+  import deltaImplicits._
 
   // This test will generate AddCDCFiles
   test("CDC streaming with schema evolution") {

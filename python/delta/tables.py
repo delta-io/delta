@@ -233,12 +233,13 @@ class DeltaTable(object):
 
         Example::
 
-            deltaTable.vacuum()     # vacuum files not required by versions more than 7 days old
+            deltaTable.vacuum()     # uses delta.deletedFileRetentionDuration (7 days if unset)
 
-            deltaTable.vacuum(100)  # vacuum files not required by versions more than 100 hours old
-
-        :param retentionHours: Optional number of hours retain history. If not specified, then the
-                               default retention period of 168 hours (7 days) will be used.
+        :param retentionHours: Optional retention threshold in hours. By default, values that do
+                               not round to 0 are ignored and a warning is logged. If omitted or
+                               ignored, the table property
+                               ``delta.deletedFileRetentionDuration`` is used. That property
+                               defaults to 168 hours (7 days) when unset.
         """
         jdt = self._jdt
         if retentionHours is None:

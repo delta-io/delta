@@ -91,6 +91,7 @@ trait DeltaV2SourceSchemaEvolutionSuiteBase extends V2ForceTest {
     "multiple delta source sharing same schema log is blocked",
     "schema log is applied",
     "schema log initialization with additive schema changes",
+    "restart after a committed batch initializes the schema log",
     "detect incompatible schema change while streaming",
     "detect incompatible schema change during first getBatch",
     "identity columns shouldn't cause schema mismatches",
@@ -110,6 +111,7 @@ trait DeltaV2SourceSchemaEvolutionSuiteBase extends V2ForceTest {
     // ========== Schema evolution scenarios ==========
     "consecutive schema evolutions without schema merging",
     "consecutive schema evolutions",
+    "schema merger keeps the last metadata and protocol actions before a file commit",
     "consecutive schema evolutions with protocol-only tail",
     "upgrade and downgrade",
     "multiple sources with schema evolution",

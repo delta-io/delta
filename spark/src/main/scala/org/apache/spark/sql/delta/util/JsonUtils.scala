@@ -24,7 +24,10 @@ import com.fasterxml.jackson.module.scala.{DefaultScalaModule, ScalaObjectMapper
 /** Useful json functions used around the Delta codebase. */
 object JsonUtils {
   /** Used to convert between classes and JSON. */
-  lazy val mapper = {
+  lazy val mapper = newMapper()
+
+  /** Creates an independent mapper with the standard Delta JSON settings. */
+  private[delta] def newMapper(): ObjectMapper with ScalaObjectMapper = {
     val _mapper = new ObjectMapper with ScalaObjectMapper
     _mapper.setSerializationInclusion(Include.NON_ABSENT)
     _mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)

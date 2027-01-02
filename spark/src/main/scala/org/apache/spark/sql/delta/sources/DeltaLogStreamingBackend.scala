@@ -18,26 +18,41 @@ package org.apache.spark.sql.delta.sources
 
 import java.sql.Timestamp
 
-import org.apache.spark.sql.delta.{DeltaHistoryManager, DeltaLog, DeltaSingleCommit, Snapshot}
+import org.apache.spark.sql.delta.{DeltaHistoryManager, DeltaLog, DeltaOptions, DeltaSingleCommit, Snapshot, SnapshotDescriptor}
+import org.apache.spark.sql.delta.actions.{Action, Protocol}
+import org.apache.spark.sql.delta.files.DeltaSourceSnapshot
+import org.apache.spark.sql.delta.storage.ClosableIterator
+import org.apache.spark.sql.delta.storage.ClosableIterator._
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.expressions.Expression
 
 /**
  * The [[DeltaStreamingBackend]] backend that reads the table through a [[DeltaLog]].
  *
  * @param catalogTableOpt returns the catalog table to use for each read. A function, because a
  *                        streaming source can refresh its catalog table while it runs.
+ * @param filters the filters that the source pushes down into its initial snapshot read.
  */
 private[delta] class DeltaLogStreamingBackend(
     deltaLog: DeltaLog,
-    catalogTableOpt: () => Option[CatalogTable]) extends DeltaStreamingBackend {
+    catalogTableOpt: () => Option[CatalogTable],
+    spark: SparkSession,
+    options: DeltaOptions,
+    filters: Seq[Expression]) extends DeltaStreamingBackend {
 
   override def update(): Snapshot = deltaLog.update(catalogTableOpt = catalogTableOpt())
 
   override def unsafeVolatileSnapshot: Snapshot = deltaLog.unsafeVolatileSnapshot
 
+  override def unsafeVolatileTableId: String = deltaLog.unsafeVolatileTableId
+
   override def getSnapshotAt(version: Long): Snapshot =
     deltaLog.getSnapshotAt(version, catalogTableOpt = catalogTableOpt())
+
+  override def getSnapshotFiles(snapshot: Snapshot): DeltaSourceSnapshot =
+    new DeltaSourceSnapshot(spark, snapshot, filters)
 
   override def checkVersionExists(
       version: Long,
@@ -64,8 +79,34 @@ private[delta] class DeltaLogStreamingBackend(
 
   override def getSnapshotToValidateProtocol(version: Long): Snapshot = getSnapshotAt(version)
 
+  override def protocolRead(protocol: Protocol, readSnapshot: SnapshotDescriptor): Unit =
+    deltaLog.protocolRead(protocol)
+
   override def getSingleCommitIterator(
       startVersion: Long,
-      failOnDataLoss: Boolean): Iterator[DeltaSingleCommit] =
-    deltaLog.getSingleCommitIterator(startVersion, catalogTableOpt(), failOnDataLoss)
+      failOnDataLoss: Boolean,
+      endOffset: Option[DeltaSourceOffset]): ClosableIterator[DeltaSingleCommit] =
+    deltaLog.getSingleCommitIterator(startVersion, catalogTableOpt(), failOnDataLoss).toClosable
+
+  override def getCommitActionsForCDC(
+      startVersion: Long,
+      failOnDataLoss: Boolean): ClosableIterator[(Long, Seq[Action])] =
+    deltaLog.getChanges(startVersion, catalogTableOpt(), failOnDataLoss,
+      skipNoDataChangeFileActions = true).toClosable
+
+  override def collectActions(
+      startVersion: Long,
+      endVersionOpt: Option[Long]): ClosableIterator[(Long, Action)] = {
+    getSingleCommitIterator(startVersion, options.failOnDataLoss).takeWhile { commit =>
+      endVersionOpt.forall(commit.version <= _)
+    }.flatMapWithClose { commit =>
+      DeltaSource.createRewindableActionIterator(spark, commit)
+        .withClose(_.map((commit.version, _)))
+    }
+  }
+
+  // A DeltaLog commit iterator holds nothing to close, so the files are returned as they are.
+  override def closeCommitsWithFiles(
+      files: ClosableIterator[IndexedFile],
+      commits: ClosableIterator[DeltaSingleCommit]): ClosableIterator[IndexedFile] = files
 }

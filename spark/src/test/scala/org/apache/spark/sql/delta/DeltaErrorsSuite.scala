@@ -196,6 +196,22 @@ trait DeltaErrorsSuiteBase
 
   test("test DeltaErrors methods -- part 1") {
     {
+      val firstTable = "`catalog`.`db`.`first`"
+      val secondTable = "`catalog`.`db`.`second`"
+      val e = intercept[DeltaUnsupportedOperationException] {
+        throw DeltaErrors.deltaV2TransactionMixedCatalogRegistrations(firstTable, secondTable)
+      }
+      checkError(e, "DELTA_V2_TRANSACTION_MIXED_CATALOG_REGISTRATIONS", "0A000",
+        Map("firstTable" -> firstTable, "secondTable" -> secondTable))
+    }
+    {
+      val e = intercept[DeltaUnsupportedOperationException] {
+        throw DeltaErrors.deltaV2TransactionMixedTableAccess(new Path(path))
+      }
+      checkError(e, "DELTA_V2_TRANSACTION_MIXED_TABLE_ACCESS", "0A000",
+        Map("tablePath" -> path))
+    }
+    {
       val e = intercept[DeltaIllegalStateException] {
         throw DeltaErrors.tableAlreadyContainsCDCColumns(Seq("col1", "col2"))
       }
@@ -3350,7 +3366,7 @@ trait DeltaErrorsSuiteBase
 
   test("catalog-managed maintenance operation uses the catalog allowlist") {
     val managedSnapshot = mock(classOf[SnapshotDescriptor])
-    when(managedSnapshot.isCatalogOwned).thenReturn(true)
+    when(managedSnapshot.isCatalogManaged).thenReturn(true)
     val property = CatalogManagedTableMaintenanceOperation.ALLOWED_OPERATIONS_PROPERTY
 
     def tableWithOperations(value: String): CatalogTable = CatalogTable(

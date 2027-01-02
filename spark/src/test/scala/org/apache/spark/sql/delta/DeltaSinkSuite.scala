@@ -27,7 +27,6 @@ import org.apache.spark.sql.delta.test.{DeltaColumnMappingSelectedTestMixin, Del
 import org.apache.spark.sql.delta.test.DeltaSQLTestUtils
 import org.apache.spark.sql.delta.test.DeltaTestImplicits._
 import org.apache.spark.sql.delta.test.shims.StreamingTestShims.{MemoryStream, MicroBatchExecution, StreamingQueryWrapper}
-import org.apache.spark.sql.delta.test.shims.VariantShreddingTestShims
 import io.delta.tables.{DeltaTable => IODeltaTable}
 import org.apache.commons.io.FileUtils
 import org.apache.parquet.hadoop.ParquetFileReader
@@ -52,7 +51,7 @@ abstract class DeltaSinkTest
   with StreamTest {
 
   override val streamingTimeout = 60.seconds
-  import testImplicits._
+  import deltaImplicits._
 
   // Before we start running the tests in this suite, we should let Spark perform all necessary set
   // up that needs to be done for streaming. Without this, the first test in the suite may be flaky
@@ -85,7 +84,7 @@ class DeltaSinkSuite
   with CatalogOwnedTestBaseSuite
   with DeltaSQLTestUtils {
 
-  import testImplicits._
+  import deltaImplicits._
 
   /**
    * When true, reads and writes route through the V2 Kernel connector (DeltaV2Table) instead of V1
@@ -144,6 +143,19 @@ class DeltaSinkSuite
   protected def deltaTableForTarget(target: String): IODeltaTable =
     if (useNameBasedAccess) IODeltaTable.forName(spark, target)
     else IODeltaTable.forPath(spark, target)
+
+  /** Runs `body`, which starts a stream, with the sink that this suite tests. */
+  protected def withSinkWrites[T](body: => T): T = {
+    body
+  }
+
+  /**
+   * Runs the read checks `f` with each read connector that this suite covers. `f` gets whether
+   * the V2 connector reads.
+   */
+  protected def foreachTargetReadConnector(f: Boolean => Unit): Unit = {
+    f(useDsv2)
+  }
 
   test("append mode") {
     failAfter(streamingTimeout) {
@@ -317,14 +329,14 @@ class DeltaSinkSuite
     withSinkTarget { (target, checkpointDir) =>
       val inputData = MemoryStream[Int]
       val ds = inputData.toDS()
-      def startPartitionedQuery(): StreamingQuery = startStream(
+      def startPartitionedQuery(): StreamingQuery = withSinkWrites(startStream(
         ds.map(i => (i, i * 1000))
           .toDF("id", "value")
           .writeStream
           .partitionBy("id")
           .option("checkpointLocation", checkpointDir.getCanonicalPath)
           .format("delta"),
-        target)
+        target))
       // `var` so the restart phase below can swap in a fresh query on the same checkpoint while
       // the `finally` still stops whichever query is currently running.
       var query = startPartitionedQuery()
@@ -339,75 +351,79 @@ class DeltaSinkSuite
         val expectedSchema = new StructType()
           .add(StructField("id", IntegerType))
           .add(StructField("value", IntegerType))
-        assert(outputDf.schema === expectedSchema)
+        foreachTargetReadConnector { readsWithV2 =>
+          // One read for the schema, connector and row checks below.
+          val output = outputDf.as[(Int, Int)]
+          assert(output.toDF().schema === expectedSchema)
 
-        // Verify the correct partitioning schema has been inferred. The V1 and V2 connectors
-        // expose it through different plan nodes, so branch on the read connector.
-        if (useDsv2) {
-          // V2: the analyzed plan holds a DataSourceV2Relation whose table advertises the
-          // partition columns as identity transforms; data columns are the rest of the schema.
-          val v2Relations = outputDf.queryExecution.analyzed.collect {
-            case r: DataSourceV2Relation => r
+          // Verify the correct partitioning schema has been inferred. The V1 and V2 connectors
+          // expose it through different plan nodes, so branch on the read connector.
+          if (readsWithV2) {
+            // V2: the analyzed plan holds a DataSourceV2Relation whose table advertises the
+            // partition columns as identity transforms; data columns are the rest of the schema.
+            val v2Relations = output.queryExecution.analyzed.collect {
+              case r: DataSourceV2Relation => r
+            }
+            assert(v2Relations.size === 1)
+            val table = v2Relations.head.table
+            val partitionCols = table.partitioning().collect {
+              case it: IdentityTransform => it.reference.fieldNames.mkString(".")
+            }.toSet
+            val dataCols = table.columns().map(_.name).toSet -- partitionCols
+            assert(partitionCols.contains("id"))
+            assert(dataCols.contains("value"))
+          } else {
+            val hadoopFsRelations = output.queryExecution.analyzed.collect {
+              case LogicalRelationWithTable(baseRelation, _) if
+                  baseRelation.isInstanceOf[HadoopFsRelation] =>
+                baseRelation.asInstanceOf[HadoopFsRelation]
+            }
+            assert(hadoopFsRelations.size === 1)
+            assert(hadoopFsRelations.head.partitionSchema.exists(_.name == "id"))
+            assert(hadoopFsRelations.head.dataSchema.exists(_.name == "value"))
           }
-          assert(v2Relations.size === 1)
-          val table = v2Relations.head.table
-          val partitionCols = table.partitioning().collect {
-            case it: IdentityTransform => it.reference.fieldNames.mkString(".")
-          }.toSet
-          val dataCols = table.columns().map(_.name).toSet -- partitionCols
-          assert(partitionCols.contains("id"))
-          assert(dataCols.contains("value"))
-        } else {
-          val hadoopFsRelations = outputDf.queryExecution.analyzed.collect {
-            case LogicalRelationWithTable(baseRelation, _) if
-                baseRelation.isInstanceOf[HadoopFsRelation] =>
-              baseRelation.asInstanceOf[HadoopFsRelation]
+
+          // Verify the data is correctly read
+          checkDatasetUnorderly(
+            output,
+            (1, 1000), (2, 2000), (3, 3000))
+
+          /** Check some condition on the partitions of the FileScanRDD generated by a DF */
+          def checkFileScanPartitions(df: DataFrame)(func: Seq[FilePartition] => Unit): Unit = {
+            val filePartitions = df.queryExecution.executedPlan.collect {
+              case scan: DataSourceScanExec if scan.inputRDDs().head.isInstanceOf[FileScanRDD] =>
+                scan.inputRDDs().head.asInstanceOf[FileScanRDD].filePartitions
+              case scan: BatchScanExec =>
+                // V2 (Kernel): DeltaV2Batch plans FilePartitions carrying the same per-file
+                // partitionValues as V1, so the assertions below are connector-agnostic.
+                scan.batch.planInputPartitions().collect { case fp: FilePartition => fp }.toSeq
+            }.flatMap(identity)
+            if (filePartitions.isEmpty) {
+              fail(s"No FileScan in query\n${df.queryExecution}")
+            }
+            func(filePartitions)
           }
-          assert(hadoopFsRelations.size === 1)
-          assert(hadoopFsRelations.head.partitionSchema.exists(_.name == "id"))
-          assert(hadoopFsRelations.head.dataSchema.exists(_.name == "value"))
-        }
 
-        // Verify the data is correctly read
-        checkDatasetUnorderly(
-          outputDf.as[(Int, Int)],
-          (1, 1000), (2, 2000), (3, 3000))
-
-        /** Check some condition on the partitions of the FileScanRDD generated by a DF */
-        def checkFileScanPartitions(df: DataFrame)(func: Seq[FilePartition] => Unit): Unit = {
-          val filePartitions = df.queryExecution.executedPlan.collect {
-            case scan: DataSourceScanExec if scan.inputRDDs().head.isInstanceOf[FileScanRDD] =>
-              scan.inputRDDs().head.asInstanceOf[FileScanRDD].filePartitions
-            case scan: BatchScanExec =>
-              // V2 (Kernel): DeltaV2Batch plans FilePartitions carrying the same per-file
-              // partitionValues as V1, so the assertions below are connector-agnostic.
-              scan.batch.planInputPartitions().collect { case fp: FilePartition => fp }.toSeq
-          }.flatMap(identity)
-          if (filePartitions.isEmpty) {
-            fail(s"No FileScan in query\n${df.queryExecution}")
+          // Read without pruning
+          checkFileScanPartitions(outputDf) { partitions =>
+            // There should be as many distinct partition values as there are distinct ids
+            assert(partitions.flatMap(_.files.map(_.partitionValues)).distinct.size === 3)
           }
-          func(filePartitions)
-        }
 
-        // Read without pruning
-        checkFileScanPartitions(outputDf) { partitions =>
-          // There should be as many distinct partition values as there are distinct ids
-          assert(partitions.flatMap(_.files.map(_.partitionValues)).distinct.size === 3)
-        }
+          // Read with pruning, should read only files in partition dir id=1
+          checkFileScanPartitions(outputDf.filter("id = 1")) { partitions =>
+            // use physical name
+            val filesToBeRead = partitions.flatMap(_.files)
+            assert(filesToBeRead.forall(_.partitionValues.getInt(0) == 1))
+            assert(filesToBeRead.map(_.partitionValues).distinct.size === 1)
+          }
 
-        // Read with pruning, should read only files in partition dir id=1
-        checkFileScanPartitions(outputDf.filter("id = 1")) { partitions =>
-          // use physical name
-          val filesToBeRead = partitions.flatMap(_.files)
-          assert(filesToBeRead.forall(_.partitionValues.getInt(0) == 1))
-          assert(filesToBeRead.map(_.partitionValues).distinct.size === 1)
-        }
-
-        // Read with pruning, should read only files in partition dir id=1 and id=2
-        checkFileScanPartitions(outputDf.filter("id in (1,2)")) { partitions =>
-          val filesToBeRead = partitions.flatMap(_.files)
-          assert(filesToBeRead.forall(_.partitionValues.getInt(0) != 3))
-          assert(filesToBeRead.map(_.partitionValues).distinct.size === 2)
+          // Read with pruning, should read only files in partition dir id=1 and id=2
+          checkFileScanPartitions(outputDf.filter("id in (1,2)")) { partitions =>
+            val filesToBeRead = partitions.flatMap(_.files)
+            assert(filesToBeRead.forall(_.partitionValues.getInt(0) != 3))
+            assert(filesToBeRead.map(_.partitionValues).distinct.size === 2)
+          }
         }
 
         // Restart from the same checkpoint: the partitioned sink must recover exactly-once. The
@@ -416,14 +432,19 @@ class DeltaSinkSuite
         query.stop()
         query = startPartitionedQuery()
         query.processAllAvailable()
-        checkDatasetUnorderly(outputDf.as[(Int, Int)], (1, 1000), (2, 2000), (3, 3000))
+        foreachTargetReadConnector { readsWithV2 =>
+          val output = outputDf.as[(Int, Int)]
+          checkDatasetUnorderly(output, (1, 1000), (2, 2000), (3, 3000))
+        }
 
         inputData.addData(4)
         failAfter(streamingTimeout) {
           query.processAllAvailable()
         }
-        checkDatasetUnorderly(
-          outputDf.as[(Int, Int)], (1, 1000), (2, 2000), (3, 3000), (4, 4000))
+        foreachTargetReadConnector { readsWithV2 =>
+          val output = outputDf.as[(Int, Int)]
+          checkDatasetUnorderly(output, (1, 1000), (2, 2000), (3, 3000), (4, 4000))
+        }
       } finally {
         if (query != null) {
           query.stop()
@@ -507,9 +528,7 @@ class DeltaSinkSuite
   }
 
   test("streaming write shreds variant columns only when the table enables it") {
-    // Runs on V1 here and, via DeltaV2SinkSuite's classification, on the V2 Kernel sink. Where this
-    // Spark version cannot infer a shredding schema nothing shreds, whatever the property says.
-    val shreddingSupported = VariantShreddingTestShims.variantInferShreddingSchemaSupported
+    // Runs on V1 here and, via DeltaV2SinkSuite's classification, on the V2 Kernel sink.
     withSQLConf("spark.sql.variant.writeShredding.enabled" -> "true") {
       Seq(true, false).foreach { shreddingEnabled =>
         withClue(s"${DeltaConfigs.ENABLE_VARIANT_SHREDDING.key}=$shreddingEnabled") {
@@ -539,7 +558,7 @@ class DeltaSinkSuite
             }
 
             assert(
-              targetHasShreddedVariant(target) == (shreddingEnabled && shreddingSupported),
+              targetHasShreddedVariant(target) == shreddingEnabled,
               "the shredded layout must follow the table property")
             checkAnswer(
               readTarget(target).selectExpr(
@@ -937,7 +956,6 @@ class DeltaSinkSuite
   }
 
   test("DeltaSink rejects streaming write to table with generated void column") {
-    assume(DeltaTestUtilsBase.nullTypeColumnsSupported)
     failAfter(streamingTimeout) {
       withSinkTarget { (target, checkpointDir) =>
         val columns = Seq(
@@ -973,7 +991,6 @@ class DeltaSinkSuite
   }
 
   test("DeltaSink allows streaming write to table with non-generated void column") {
-    assume(DeltaTestUtilsBase.nullTypeColumnsSupported)
     failAfter(streamingTimeout) {
       withSinkTarget { (target, checkpointDir) =>
         val columns = Seq(
@@ -1095,7 +1112,7 @@ class DeltaSinkWithCatalogManagedBatch100Suite extends DeltaSinkSuite {
 
 abstract class DeltaSinkColumnMappingSuiteBase extends DeltaSinkSuite
   with DeltaColumnMappingSelectedTestMixin {
-  import testImplicits._
+  import deltaImplicits._
 
   override protected def runOnlyTests = Seq(
     "append mode",

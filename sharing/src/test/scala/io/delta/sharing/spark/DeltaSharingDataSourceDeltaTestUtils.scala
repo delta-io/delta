@@ -22,7 +22,8 @@ import java.nio.charset.StandardCharsets.UTF_8
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import com.databricks.spark.util.Log4jUsageLogger
+import org.apache.spark.sql.delta.{CatalogManagedTableFeature, DeltaConfigs, DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{
   Action,
   AddCDCFile,
@@ -31,6 +32,10 @@ import org.apache.spark.sql.delta.actions.{
   Metadata,
   Protocol,
   RemoveFile
+}
+import org.apache.spark.sql.delta.coordinatedcommits.{
+  CoordinatedCommitsUsageLogs,
+  DeltaSharingSyntheticLogCommitCoordinatorProvider
 }
 import org.apache.spark.sql.delta.deletionvectors.{
   RoaringBitmapArray,
@@ -69,10 +74,97 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
 
   override protected def sparkConf: SparkConf = {
     super.sparkConf
+      .set(DeltaSharingSyntheticLogCommitCoordinatorProvider.ENABLED_CONF_KEY, "false")
       .set("spark.delta.sharing.preSignedUrl.expirationMs", "30000")
       .set("spark.delta.sharing.driver.refreshCheckIntervalMs", "3000")
       .set("spark.delta.sharing.driver.refreshThresholdMs", "10000")
       .set("spark.delta.sharing.driver.accessThresholdToExpireMs", "300000")
+  }
+
+  private var serveCatalogManaged = false
+  // The version at which the provider adds (true) or removes (false) catalogManaged.
+  private var providerCatalogManagedChange: Option[(Long, Boolean)] = None
+
+  private def servesCatalogManagedAt(version: Long): Boolean =
+    providerCatalogManagedChange.fold(serveCatalogManaged) {
+      case (changeVersion, added) => (version >= changeVersion) == added
+    }
+
+  private def servedProtocol(protocol: Protocol, version: Long): Protocol =
+    if (servesCatalogManagedAt(version)) retainCatalogManaged(protocol) else protocol
+
+  private def servedMetadata(metadata: Metadata, version: Long): Metadata =
+    if (servesCatalogManagedAt(version)) {
+      metadata.copy(configuration =
+        metadata.configuration - DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key)
+    } else metadata
+
+  /** Builds responses as a server retaining catalogManaged while omitting active ICT. */
+  protected def withServedCatalogManagedProtocol[T](f: => T): T = {
+    val previous = serveCatalogManaged
+    serveCatalogManaged = true
+    try f finally serveCatalogManaged = previous
+  }
+
+  /** Builds responses as if the provider added or removed catalogManaged at changeVersion. */
+  protected def withProviderCatalogManagedChange[T](changeVersion: Long, added: Boolean)(
+      f: => T): T = {
+    val previous = providerCatalogManagedChange
+    providerCatalogManagedChange = Some((changeVersion, added))
+    try f finally providerCatalogManagedChange = previous
+  }
+
+  // The provider's change commits a Protocol at changeVersion, which the local table lacks.
+  private def injectsProtocolAt(version: Long, versionActions: Seq[Action]): Boolean =
+    providerCatalogManagedChange.exists(_._1 == version) &&
+      !versionActions.exists(_.isInstanceOf[Protocol])
+
+  private var preparingRetainedResponses = false
+
+  // Keys the retained responses apart, so the test client can pick a variant per request.
+  private def responseBlockTable(sharedTable: String): String =
+    if (preparingRetainedResponses) {
+      TestClientForDeltaFormatSharing.retainedResponseTable(sharedTable)
+    } else sharedTable
+
+  /** Serves sharedTable as a catalogManaged provider table, retained or stripped per request. */
+  protected def withCatalogManagedProviderTable[T](sharedTable: String)(f: => T): T = {
+    val tables = TestClientForDeltaFormatSharing.catalogManagedProviderTables
+    tables.add(sharedTable)
+    try f finally tables.remove(sharedTable)
+  }
+
+  /** Prepares both the stripped and the retained responses of a catalogManaged provider table. */
+  protected def prepareCatalogManagedProviderResponses(prepare: => Unit): Unit = {
+    prepare
+    withServedCatalogManagedProtocol {
+      preparingRetainedResponses = true
+      try prepare finally preparingRetainedResponses = false
+    }
+  }
+
+  /** Sets whether the server retains catalogManaged for clients that advertise it. */
+  protected def withServerRetainingCatalogManaged[T](retain: Boolean)(f: => T): T = {
+    val previous = TestClientForDeltaFormatSharing.serverRetainsCatalogManaged
+    TestClientForDeltaFormatSharing.serverRetainsCatalogManaged = retain
+    try f finally TestClientForDeltaFormatSharing.serverRetainsCatalogManaged = previous
+  }
+
+  protected def retainCatalogManaged(protocol: Protocol): Protocol =
+    protocol.merge(Protocol(3, 7).withFeature(CatalogManagedTableFeature))
+
+  protected case class GetCommitsObservation(commitsSize: Long, latestTableVersion: Long)
+
+  protected def trackGetCommitsResponses(body: => Unit): Seq[GetCommitsObservation] = {
+    val events = {
+      Log4jUsageLogger.track(body)
+    }
+    events.filter(_.tags.get("opType")
+      .contains(CoordinatedCommitsUsageLogs.COMMIT_COORDINATOR_CLIENT_GET_COMMITS)).map { event =>
+      val data = JsonUtils.fromJson[Map[String, Any]](event.blob)
+      def asLong(key: String): Long = data(key).asInstanceOf[Number].longValue()
+      GetCommitsObservation(asLong("responseCommitsSize"), asLong("responseLatestTableVersion"))
+    }.toSeq
   }
 
   private[spark] def removePartitionPrefix(filePath: String): String = {
@@ -192,17 +284,18 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
       versionAsOf: Option[Long] = None,
       timestampAsOf: Option[String] = None): Unit = {
     val snapshotToUse = getSnapshotToUse(deltaTable, versionAsOf)
-    val dsProtocol: DeltaSharingProtocol = DeltaSharingProtocol(snapshotToUse.protocol)
+    val dsProtocol =
+      DeltaSharingProtocol(servedProtocol(snapshotToUse.protocol, snapshotToUse.version))
     val dsMetadata: DeltaSharingMetadata = DeltaSharingMetadata(
-      deltaMetadata = snapshotToUse.metadata
+      deltaMetadata = servedMetadata(snapshotToUse.metadata, snapshotToUse.version)
     )
 
     // Put the metadata in blockManager for DeltaSharingClient to return for getMetadata. The block
     // is keyed by versionAsOf/timestampAsOf so callers can mock the getMetadata pinned to a
     // specific boundary (e.g. the end of a CDF range).
     DeltaSharingUtils.overrideIteratorBlock[String](
-      blockId = TestClientForDeltaFormatSharing.getBlockId(
-        sharedTable, "getMetadata", versionAsOf = versionAsOf, timestampAsOf = timestampAsOf),
+      blockId = TestClientForDeltaFormatSharing.getBlockId(responseBlockTable(sharedTable),
+        "getMetadata", versionAsOf = versionAsOf, timestampAsOf = timestampAsOf),
       values = Seq(dsProtocol.json, dsMetadata.json).toIterator
     )
   }
@@ -442,14 +535,15 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
 
     // This is specifically to set the size of the metadata.
     val dsMetadata = DeltaSharingMetadata(
-      deltaMetadata = snapshotToUse.metadata,
+      deltaMetadata = servedMetadata(snapshotToUse.metadata, snapshotToUse.version),
       size = totalSize
     )
-    val dsProtocol = DeltaSharingProtocol(deltaProtocol = snapshotToUse.protocol)
+    val dsProtocol = DeltaSharingProtocol(
+      deltaProtocol = servedProtocol(snapshotToUse.protocol, snapshotToUse.version))
     // Put the metadata in blockManager for DeltaSharingClient to return metadata when being asked.
     DeltaSharingUtils.overrideIteratorBlock[String](
       blockId = TestClientForDeltaFormatSharing.getBlockId(
-        sharedTableName = sharedTable,
+        sharedTableName = responseBlockTable(sharedTable),
         queryType = "getMetadata",
         versionAsOf = versionAsOf,
         timestampAsOf = timestampAsOf
@@ -463,7 +557,7 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
     // http response when getFiles is called.
     DeltaSharingUtils.overrideIteratorBlock[String](
       blockId = TestClientForDeltaFormatSharing.getBlockId(
-        sharedTableName = sharedTable,
+        sharedTableName = responseBlockTable(sharedTable),
         queryType = "getFiles",
         versionAsOf = versionAsOf,
         timestampAsOf = timestampAsOf,
@@ -489,11 +583,11 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
     // The head protocol is stamped with startingVersion, matching the head metadata, mirroring how
     // the server stamps the head Protocol for historical-protocol responses.
     actionLines += DeltaSharingProtocol(
-      deltaProtocol = startingSnapshot.protocol,
+      deltaProtocol = servedProtocol(startingSnapshot.protocol, startingVersion),
       version = startingVersion
     ).json
     actionLines += DeltaSharingMetadata(
-      deltaMetadata = startingSnapshot.metadata,
+      deltaMetadata = servedMetadata(startingSnapshot.metadata, startingVersion),
       version = startingVersion
     ).json
 
@@ -509,19 +603,25 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
           maxVersion = maxVersion.max(version)
           val timestamp = f.lastModified
 
-          FileUtils.readLines(f).asScala.foreach { l =>
-            val action = Action.fromJson(l)
+          val versionActions = FileUtils.readLines(f).asScala.toSeq.map(Action.fromJson)
+          if (version > startingVersion && injectsProtocolAt(version, versionActions)) {
+            actionLines += DeltaSharingProtocol(
+              deltaProtocol = servedProtocol(deltaLog.getSnapshotAt(version).protocol, version),
+              version = version
+            ).json
+          }
+          versionActions.foreach { action =>
             action match {
               case p: Protocol if version > startingVersion =>
                 // A protocol change committed inside the range (e.g. enabling deletionVectors)
                 // is streamed as its own versioned Protocol, mirroring historical metadata.
                 actionLines += DeltaSharingProtocol(
-                  deltaProtocol = p,
+                  deltaProtocol = servedProtocol(p, version),
                   version = version
                 ).json
               case m: Metadata =>
                 actionLines += DeltaSharingMetadata(
-                  deltaMetadata = m,
+                  deltaMetadata = servedMetadata(m, version),
                   version = version
                 ).json
               case addFile: AddFile if addFile.dataChange =>
@@ -567,7 +667,7 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
 
     DeltaSharingUtils.overrideIteratorBlock[String](
       blockId = TestClientForDeltaFormatSharing.getBlockId(
-        sharedTable,
+        responseBlockTable(sharedTable),
         s"getFiles_${startingVersion}_$endingVersion"
       ),
       values = actionLines.result().toIterator
@@ -631,6 +731,13 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
           // parquet CDF reader has no such logic, so for parquet we skip those add/remove files to
           // avoid double-counting them as insert/delete.
           val versionHasCdc = versionActions.exists(_.isInstanceOf[AddCDCFile])
+          if (version > startingVersion && !parquetFormat &&
+              injectsProtocolAt(version, versionActions)) {
+            actionLines += DeltaSharingProtocol(
+              deltaProtocol = servedProtocol(deltaLog.getSnapshotAt(version).protocol, version),
+              version = version
+            ).json
+          }
           versionActions.foreach { action =>
             action match {
               case p: Protocol if version > startingVersion && !parquetFormat =>
@@ -638,7 +745,7 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
                 // streamed as its own versioned Protocol for delta-format responses, mirroring
                 // historical metadata. Parquet responses never emit historical protocols.
                 actionLines += DeltaSharingProtocol(
-                  deltaProtocol = p,
+                  deltaProtocol = servedProtocol(p, version),
                   version = version
                 ).json
               case m: Metadata =>
@@ -646,7 +753,7 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
                   actionLines += JsonUtils.toJson(getClientMetadataForParquet(m).wrap)
                 } else {
                   actionLines += DeltaSharingMetadata(
-                    deltaMetadata = m,
+                    deltaMetadata = servedMetadata(m, version),
                     version = version
                   ).json
                 }
@@ -773,11 +880,11 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
         // The head protocol is stamped with startingVersion, matching the head metadata, mirroring
         // how the server stamps the head Protocol for historical-protocol responses.
         DeltaSharingProtocol(
-          deltaProtocol = startingSnapshot.protocol,
+          deltaProtocol = servedProtocol(startingSnapshot.protocol, startingVersion),
           version = startingVersion
         ).json,
         DeltaSharingMetadata(
-          deltaMetadata = startingSnapshot.metadata,
+          deltaMetadata = servedMetadata(startingSnapshot.metadata, startingVersion),
           version = startingVersion
         ).json
       )
@@ -785,14 +892,14 @@ trait DeltaSharingDataSourceDeltaTestUtils extends SharedSparkSession {
     val resultLines = headerLines ++ actionLines.result()
 
     DeltaSharingUtils.overrideIteratorBlock[String](
-      blockId =
-        TestClientForDeltaFormatSharing.getBlockId(sharedTable, s"getCDFFiles_$startingVersion"),
+      blockId = TestClientForDeltaFormatSharing.getBlockId(
+        responseBlockTable(sharedTable), s"getCDFFiles_$startingVersion"),
       values = resultLines.toIterator
     )
     if (startingTimestamp.isDefined) {
       DeltaSharingUtils.overrideIteratorBlock[String](
         blockId = TestClientForDeltaFormatSharing.getBlockId(
-          sharedTable,
+          responseBlockTable(sharedTable),
           s"getCDFFiles_${startingTimestamp.get}"
         ),
         values = resultLines.toIterator

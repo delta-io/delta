@@ -15,6 +15,8 @@
  */
 package org.apache.spark.sql.delta.v2.read.metadata;
 
+import static org.apache.spark.sql.delta.v2.read.metadata.MetadataColumnTestUtils.metadataColumnStructField;
+import static org.apache.spark.sql.delta.v2.read.metadata.MetadataColumnTestUtils.renamedMetadataColumnStructField;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -32,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
+import org.apache.spark.sql.delta.DeltaColumnMapping;
 import org.apache.spark.sql.delta.RowCommitVersion$;
 import org.apache.spark.sql.delta.RowId$;
 import org.apache.spark.sql.execution.datasources.FileFormat$;
@@ -119,6 +122,22 @@ public class MetadataStructSchemaContextTest {
   }
 
   @Test
+  public void testMaterializedHelperColumnsAreInternalForColumnMapping() {
+    StructType readSchema =
+        readSchemaWithMetadata(
+            RowId$.MODULE$.ROW_ID(), RowCommitVersion$.MODULE$.METADATA_STRUCT_FIELD_NAME());
+    MetadataStructSchemaContext ctx = forSchema(readSchema, EMPTY_PARTITION_SCHEMA);
+
+    // Column mapping must not try to resolve the helper columns against the table schema.
+    StructType parquetSchema = ctx.getParquetReadSchema();
+    assertTrue(DeltaColumnMapping.isInternalField(parquetSchema.apply(MATERIALIZED_ROW_ID_COLUMN)));
+    assertTrue(
+        DeltaColumnMapping.isInternalField(
+            parquetSchema.apply(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN)));
+    assertFalse(DeltaColumnMapping.isInternalField(parquetSchema.apply("id")));
+  }
+
+  @Test
   public void testBaseFieldsAndRowTrackingFieldsMixed() {
     StructType readSchema =
         readSchemaWithMetadata(
@@ -147,6 +166,26 @@ public class MetadataStructSchemaContextTest {
         "Error message should reference row-tracking fallback");
   }
 
+  @Test
+  public void testCollisionRenamedMetadataStructIdentifiedByMarker() {
+    // Metadata struct renamed to physical `__metadata` (logical name still `_metadata`), colliding
+    // with a user `_metadata` column. The struct must be found by marker, not physical name.
+    StructType metadataStruct =
+        new StructType().add(FileFormat$.MODULE$.FILE_PATH(), DataTypes.StringType, true);
+    StructType readSchema =
+        new StructType()
+            .add("id", DataTypes.LongType, false)
+            .add("_metadata", DataTypes.StringType, true)
+            .add(renamedMetadataColumnStructField("__metadata", metadataStruct));
+
+    MetadataStructSchemaContext ctx = forSchema(readSchema, EMPTY_PARTITION_SCHEMA);
+
+    assertArrayEquals(
+        new String[] {FileFormat$.MODULE$.FILE_PATH()}, ctx.getPrunedMetadataStruct().fieldNames());
+    // The renamed struct is excluded from the base schema by physical name; user `_metadata` stays.
+    assertArrayEquals(new String[] {"id", "_metadata"}, ctx.getDataSchema().fieldNames());
+  }
+
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
@@ -172,7 +211,7 @@ public class MetadataStructSchemaContextTest {
                   : DataTypes.LongType,
               true);
     }
-    return BASE_TABLE_SCHEMA.add(FileFormat$.MODULE$.METADATA_NAME(), metadataSchema, false);
+    return BASE_TABLE_SCHEMA.add(metadataColumnStructField(metadataSchema));
   }
 
   private static List<Integer> toJavaOrdinals(Seq<Object> ordinals) {

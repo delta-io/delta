@@ -40,13 +40,10 @@ import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.delta.util.FileNames.{unsafeDeltaFile, DeltaFile}
 import org.apache.spark.sql.delta.util.JsonUtils
 import org.apache.spark.sql.delta.test.shims.StreamingTestShims.MemoryStream
-import io.delta.storage.LogStore
-import io.delta.storage.commit.TableDescriptor
-import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.{AnalysisException, QueryTest, SaveMode}
+import org.apache.spark.sql.{AnalysisException, QueryTest, Row, SaveMode}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.test.SharedSparkSession
@@ -160,10 +157,12 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
       assert(log.snapshot.protocol === Protocol(1, 1))
       log.upgradeProtocol(Action.supportedProtocolVersion(
         featuresToExclude =
-          Seq(CatalogOwnedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features))
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features))
       assert(log.snapshot.protocol === Action.supportedProtocolVersion(
         featuresToExclude =
-          Seq(CatalogOwnedTableFeature) ++ AdaptiveMetadataTableFeatureBase.features))
+          Seq(CatalogManagedTableFeature, RowCommitTimestampsTableFeature) ++
+            AdaptiveMetadataTableFeatureBase.features))
     }
   }
 
@@ -956,7 +955,7 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
     }
   }
 
-  import testImplicits._
+  import deltaImplicits._
   /** Creates a Delta table and checks the expected protocol version */
   private def testCreation(tableName: String, writerVersion: Int, tableInitialized: Boolean = false)
                           (fn: String => Unit): Unit = {
@@ -1308,6 +1307,228 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
           TestLegacyReaderWriterFeature,
           TestReaderWriterFeature).map(_.name))
       assertPropertiesAndShowTblProperties(deltaLog, tableHasFeatures = true)
+    }
+  }
+
+  for {
+    create <- BOOLEAN_DOMAIN
+    (property, value, defaultProperty) <- Seq(
+      (DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key, "true",
+        DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.defaultTablePropertyKey),
+      (TableFeatureProtocolUtils.propertyKey(RowCommitTimestampsTableFeature), "supported",
+        TableFeatureProtocolUtils.defaultPropertyKey(RowCommitTimestampsTableFeature)))
+    sessionDefault <- BOOLEAN_DOMAIN if create || !sessionDefault
+  } {
+    test(s"row commit timestamp support requires the flag: " +
+        s"create=$create, property=$property, sessionDefault=$sessionDefault") {
+      withTempDir { dir =>
+        val tableProvider = "delta"
+        val table = s"$tableProvider.`${dir.getCanonicalPath}`"
+        def enableFeature(): Unit = {
+          val rowTracking = if (create) "" else "'delta.enableRowTracking' = 'true', "
+          val properties = s"TBLPROPERTIES ($rowTracking'$property' = '$value')"
+          if (sessionDefault) {
+            withSQLConf(defaultProperty -> value) {
+              sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider")
+            }
+          } else if (create) {
+            sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider $properties")
+          } else {
+            sql(s"ALTER TABLE $table SET $properties")
+          }
+        }
+
+        val deltaLog = DeltaLog.forTable(spark, dir)
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "false") {
+          if (!create) {
+            sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider")
+            sql(s"INSERT INTO $table VALUES (1)")
+          }
+          val snapshotBefore = deltaLog.update()
+          assert(TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name).isEmpty)
+          RowCommitTimestampsTableFeature.requiredFeatures.foreach { feature =>
+            assert(!TableFeature.getDependentFeatures(feature)
+              .contains(RowCommitTimestampsTableFeature))
+          }
+          val error = intercept[DeltaTableFeatureException] {
+            enableFeature()
+          }
+          val expectedConfig = if (!sessionDefault && property.startsWith("delta.feature.")) {
+            property.toLowerCase(Locale.ROOT)
+          } else {
+            property
+          }
+          checkError(
+            error,
+            condition = "DELTA_UNSUPPORTED_FEATURES_IN_CONFIG",
+            sqlState = "56038",
+            parameters = Map("configs" -> expectedConfig))
+          val snapshotAfter = deltaLog.update()
+          assert(snapshotAfter.version === snapshotBefore.version,
+            "Rejected enablement must not commit a row tracking upgrade or backfill.")
+          assert(snapshotAfter.protocol === snapshotBefore.protocol)
+          assert(!snapshotAfter.protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
+        }
+
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "true") {
+          assert(TableFeature.featureNameToFeature(RowCommitTimestampsTableFeature.name)
+            .contains(RowCommitTimestampsTableFeature))
+          RowCommitTimestampsTableFeature.requiredFeatures.foreach { feature =>
+            assert(TableFeature.getDependentFeatures(feature)
+              .contains(RowCommitTimestampsTableFeature))
+          }
+          enableFeature()
+          val protocol = deltaLog.update().protocol
+          assert(protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
+          assert(protocol.isFeatureSupported(RowTrackingFeature))
+          assert(protocol.isFeatureSupported(InCommitTimestampTableFeature))
+        }
+      }
+    }
+  }
+
+  for {
+    operation <- Seq(
+      "CTAS",
+      "DataFrame")
+    sessionDefault <- BOOLEAN_DOMAIN
+  } {
+    test(s"row commit timestamp disabled enablement rejects $operation before writing files: " +
+        s"sessionDefault=$sessionDefault") {
+      val tableProvider = "delta"
+      withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "false") {
+        withTempDir { sourceDir =>
+          withTempDir { targetDir =>
+            spark.range(3).write.format(tableProvider).save(sourceDir.getCanonicalPath)
+            val source = s"$tableProvider.`${sourceDir.getCanonicalPath}`"
+            val target = s"$tableProvider.`${targetDir.getCanonicalPath}`"
+            val property = DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key
+            val defaultProperty = DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.defaultTablePropertyKey
+            def createTarget(): Unit = {
+              val properties = if (sessionDefault) "" else s"TBLPROPERTIES ('$property' = 'true')"
+              operation match {
+                case "CTAS" =>
+                  sql(s"CREATE TABLE $target USING $tableProvider " +
+                    s"$properties AS SELECT * FROM $source")
+                case "DataFrame" =>
+                  val writer = spark.range(3).write.format(tableProvider)
+                  if (!sessionDefault) writer.option(property, "true")
+                  writer.save(targetDir.getCanonicalPath)
+              }
+            }
+            val error = intercept[DeltaTableFeatureException] {
+              if (sessionDefault) {
+                withSQLConf(defaultProperty -> "true") {
+                  createTarget()
+                }
+              } else {
+                createTarget()
+              }
+            }
+            checkError(
+              error,
+              condition = "DELTA_UNSUPPORTED_FEATURES_IN_CONFIG",
+              parameters = Map("configs" -> property))
+            assert(DeltaLog.forTable(spark, targetDir).update().version === -1L)
+            val paths = Files.walk(targetDir.toPath)
+            try {
+              assert(!paths.iterator().asScala.exists(_.toString.endsWith(".parquet")),
+                "Rejected enablement must not leave data files behind.")
+            } finally {
+              paths.close()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (operation <- Seq("INSERT INTO", "OPTIMIZE")) {
+    test(s"row commit timestamp flag-off $operation reports the unsupported writer feature") {
+      val tableProvider = "delta"
+      withTempDir { dir =>
+        val table = s"$tableProvider.`${dir.getCanonicalPath}`"
+        val deltaLog = DeltaLog.forTable(spark, dir)
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "true") {
+          sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider " +
+            "TBLPROPERTIES ('delta.enableRowCommitTimestamps' = 'true')")
+          sql(s"INSERT INTO $table VALUES (1)")
+          sql(s"INSERT INTO $table VALUES (2)")
+        }
+        val versionBefore = deltaLog.update().version
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "false") {
+          val error = intercept[DeltaUnsupportedTableFeatureException] {
+            if (operation == "INSERT INTO") {
+              sql(s"INSERT INTO $table VALUES (3)")
+            } else {
+              sql(s"OPTIMIZE $table")
+            }
+          }
+          assert(error.getErrorClass === "DELTA_UNSUPPORTED_FEATURES_FOR_WRITE")
+          assert(error.getMessage.contains(RowCommitTimestampsTableFeature.name))
+          assert(deltaLog.update().version === versionBefore)
+        }
+      }
+    }
+  }
+
+  test("row commit timestamp flag-off writes accept an existing property without the feature") {
+    val tableProvider = "delta"
+    withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "false") {
+      withTempDir { dir =>
+        val table = s"$tableProvider.`${dir.getCanonicalPath}`"
+        sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider")
+        val deltaLog = DeltaLog.forTable(spark, dir)
+        val snapshot = deltaLog.update()
+        val property = DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.key
+        // Simulate an engine that stores the property without adding the protocol feature.
+        val metadata = snapshot.metadata.copy(
+          configuration = snapshot.metadata.configuration + (property -> "true"))
+        deltaLog.store.write(
+          unsafeDeltaFile(deltaLog.logPath, snapshot.version + 1),
+          Iterator(metadata.json),
+          overwrite = false,
+          deltaLog.newDeltaHadoopConf())
+        val snapshotBefore = deltaLog.update()
+        assert(DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(snapshotBefore.metadata))
+        assert(!snapshotBefore.protocol.isFeatureSupported(RowCommitTimestampsTableFeature))
+
+        // Exercise metadata validation before appending to the existing table.
+        sql(s"ALTER TABLE $table ADD COLUMNS (value BIGINT)")
+        sql(s"INSERT INTO $table VALUES (1, 2)")
+
+        checkAnswer(sql(s"SELECT * FROM $table"), Seq(Row(1L, 2L)))
+        val snapshotAfter = deltaLog.update()
+        assert(snapshotAfter.version > snapshotBefore.version)
+        assert(snapshotAfter.protocol === snapshotBefore.protocol)
+        assert(DeltaConfigs.ROW_COMMIT_TIMESTAMPS_ENABLED.fromMetaData(snapshotAfter.metadata))
+      }
+    }
+  }
+
+  for (enabled <- BOOLEAN_DOMAIN) {
+    test(s"row commit timestamp DROP FEATURE is rejected: flag=$enabled") {
+      val tableProvider = "delta"
+      withTempDir { dir =>
+        val table = s"$tableProvider.`${dir.getCanonicalPath}`"
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> "true") {
+          sql(s"CREATE TABLE $table (id BIGINT) USING $tableProvider " +
+            "TBLPROPERTIES ('delta.enableRowCommitTimestamps' = 'true')")
+        }
+        withSQLConf(DeltaSQLConf.ROW_COMMIT_TIMESTAMPS_ENABLED.key -> enabled.toString) {
+          val feature = RowCommitTimestampsTableFeature.name
+          val error = intercept[DeltaTableFeatureException] {
+            sql(s"ALTER TABLE $table DROP FEATURE $feature")
+          }
+          val expected = if (enabled) {
+            DeltaErrors.dropTableFeatureNonRemovableFeature(feature)
+          } else {
+            DeltaErrors.dropTableFeatureFeatureNotSupportedByClient(feature)
+          }
+          checkError(error, condition = expected.getErrorClass,
+            parameters = expected.getMessageParameters.asScala.toMap)
+        }
+      }
     }
   }
 
@@ -3798,10 +4019,10 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
       featureExpectedAtTheEnd: Boolean = false): Unit = {
     val featureName = VacuumProtocolCheckTableFeature.name
     withTempTable(createTable = false) { tableName =>
-      // Register a temporary InMemory-CC builder to support CatalogOwned table creation.
-      CatalogOwnedCommitCoordinatorProvider.clearBuilders()
-      CatalogOwnedCommitCoordinatorProvider.registerBuilder(
-        catalogName = CatalogOwnedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
+      // Register a temporary InMemory-CC builder to support CatalogManaged table creation.
+      CatalogManagedCommitCoordinatorProvider.clearBuilders()
+      CatalogManagedCommitCoordinatorProvider.registerBuilder(
+        catalogName = CatalogManagedTableUtils.DEFAULT_CATALOG_NAME_FOR_TESTING,
         TrackingInMemoryCommitCoordinatorBuilder(batchSize = 1)
       )
       val finalAdditionalTableProperty = if (enableFeatureInitially) {
@@ -3854,11 +4075,11 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
   }
 
   test("Removing VacuumProtocolCheckTableFeature should fail when dependent feature " +
-      "Catalog Owned is enabled") {
+      "Catalog Managed is enabled") {
     testRemoveVacuumProtocolCheckTableFeature(
       enableFeatureInitially = true,
       additionalTableProperties = Seq(
-        (s"$FEATURE_PROP_PREFIX${CatalogOwnedTableFeature.name}", "supported")),
+        (s"$FEATURE_PROP_PREFIX${CatalogManagedTableFeature.name}", "supported")),
       downgradeFailsWithException = Some("DELTA_FEATURE_DROP_DEPENDENT_FEATURE"),
       featureExpectedAtTheEnd = true)
   }
@@ -4044,162 +4265,24 @@ trait DeltaProtocolVersionSuiteBase extends QueryTest
     }
   }
 
-  // ---- Coordinated Commits Drop Feature Tests ----
-  private def setUpCoordinatedCommitsTable(dir: File, mcBuilder: CommitCoordinatorBuilder): Unit = {
-    CommitCoordinatorProvider.clearNonDefaultBuilders()
-    CommitCoordinatorProvider.registerBuilder(mcBuilder)
-    val tablePath = dir.getAbsolutePath
-    val log = DeltaLog.forTable(spark, tablePath)
-    val fs = log.logPath.getFileSystem(log.newDeltaHadoopConf())
-    val commitCoordinatorConf =
-      Map(DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.key -> mcBuilder.getName)
-    val newMetadata = Metadata().copy(configuration = commitCoordinatorConf)
-    log.startTransaction().commitManually(newMetadata)
-    assert(log.unsafeVolatileSnapshot.version === 0)
-    assert(log.unsafeVolatileSnapshot.metadata.coordinatedCommitsCoordinatorName ===
-      Some(mcBuilder.getName))
-    assert(log.unsafeVolatileSnapshot.tableCommitCoordinatorClientOpt.nonEmpty)
-    assert(log.unsafeVolatileSnapshot.metadata.coordinatedCommitsTableConf === Map.empty)
-    // upgrade commit always filesystem based
-    assert(fs.exists(FileNames.unsafeDeltaFile(log.logPath, 0)))
-
-    // Do a couple of commits on the coordinated-commits table
-    (1 to 2).foreach { version =>
-      log.startTransaction()
-        .commitManually(DeltaTestUtils.createTestAddFile(s"$version"))
-      assert(log.unsafeVolatileSnapshot.version === version)
-      assert(log.unsafeVolatileSnapshot.tableCommitCoordinatorClientOpt.nonEmpty)
-      assert(log.unsafeVolatileSnapshot.metadata.coordinatedCommitsCoordinatorName.nonEmpty)
-      assert(log.unsafeVolatileSnapshot.metadata.coordinatedCommitsCoordinatorConf === Map.empty)
-      assert(log.unsafeVolatileSnapshot.metadata.coordinatedCommitsTableConf === Map.empty)
-    }
-  }
-
-  private def validateCoordinatedCommitsDropLogs(
-      usageLogs: Seq[UsageRecord],
-      expectTablePropertiesPresent: Boolean,
-      expectUnbackfilledCommitsPresent: Boolean,
-      exceptionMessageOpt: Option[String] = None): Unit = {
-    val dropFeatureBlob = usageLogs
-      .find(_.tags.get("opType").contains("delta.coordinatedCommitsFeatureRemovalMetrics"))
-      .getOrElse(fail("Expected a log for coordinatedCommitsFeatureRemovalMetrics"))
-    val blob = JsonUtils.fromJson[Map[String, String]](dropFeatureBlob.blob)
-    assert(blob.contains("downgradeTimeMs"))
-    val expectTraceRemovalNeeded = expectTablePropertiesPresent || expectUnbackfilledCommitsPresent
-    assert(blob.get("traceRemovalNeeded").contains(expectTraceRemovalNeeded.toString))
-    Seq(
-        DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_NAME.key,
-        DeltaConfigs.COORDINATED_COMMITS_TABLE_CONF.key).foreach { prop =>
-      assert(blob.get(prop).contains(expectTablePropertiesPresent.toString))
-    }
-    // COORDINATED_COMMITS_COORDINATOR_CONF is not used by "in-memory" commit coordinator.
-    assert(blob
-      .get("postDisablementUnbackfilledCommitsPresent")
-      .contains(expectUnbackfilledCommitsPresent.toString))
-    assert(
-      blob.get(DeltaConfigs.COORDINATED_COMMITS_COORDINATOR_CONF.key).contains("false"))
-    assert(blob.get("traceRemovalSuccess").contains(exceptionMessageOpt.isEmpty.toString))
-    exceptionMessageOpt.foreach { exceptionMessage =>
-      assert(blob.get("traceRemovalException").contains(exceptionMessage))
-    }
-  }
-
-  test("basic coordinated commits feature drop") {
+  test("drop InCommitTimestamp keeps a schema change committed after the table was resolved") {
     withTempDir { dir =>
-      val mcBuilder = TrackingInMemoryCommitCoordinatorBuilder(batchSize = 1000)
-      setUpCoordinatedCommitsTable(dir, mcBuilder)
-      val log = DeltaLog.forTable(spark, dir)
-      val usageLogs = Log4jUsageLogger.track {
-        AlterTableDropFeatureDeltaCommand(
-          DeltaTableV2(spark, log.dataPath),
-          CoordinatedCommitsTableFeature.name)
-          .run(spark)
-      }
-      val snapshot = log.update()
-      assert(!CoordinatedCommitsUtils.TABLE_PROPERTY_KEYS.exists(
-        snapshot.metadata.configuration.contains(_)))
-      assert(!snapshot.protocol.writerFeatures.exists(
-        _.contains(CoordinatedCommitsTableFeature.name)))
-      validateCoordinatedCommitsDropLogs(
-        usageLogs, expectTablePropertiesPresent = true, expectUnbackfilledCommitsPresent = false)
+      val path = dir.getCanonicalPath
+      spark.sql(s"CREATE TABLE delta.`$path` (id bigint) USING delta" +
+        s" TBLPROPERTIES ('${DeltaConfigs.IN_COMMIT_TIMESTAMPS_ENABLED.key}' = 'true')")
+      val deltaLog = DeltaLog.forTable(spark, dir)
+      val table = DeltaTableV2(spark, deltaLog.dataPath)
+      // The analyzer of ALTER TABLE DROP FEATURE takes this snapshot before the ADD COLUMNS.
+      table.initialSnapshot
+      spark.sql(s"ALTER TABLE delta.`$path` ADD COLUMNS (c INT)")
+
+      AlterTableDropFeatureDeltaCommand(table, InCommitTimestampTableFeature.name).run(spark)
+
+      val snapshot = deltaLog.update()
+      assert(!snapshot.protocol.writerFeatureNames.contains(InCommitTimestampTableFeature.name))
+      assert(snapshot.schema.fieldNames.toSeq === Seq("id", "c"))
     }
   }
-
-  test("backfill failure during coordinated commits feature drop") {
-    withTempDir { dir =>
-      var shouldFailBackfill = true
-      val alternatingFailureBackfillClient =
-        new TrackingCommitCoordinatorClient(new InMemoryCommitCoordinator(1000) {
-          override def backfillToVersion(
-              logStore: LogStore,
-              hadoopConf: Configuration,
-              tableDesc: TableDescriptor,
-              startVersion: Long,
-              endVersionOpt: java.lang.Long): Unit = {
-            // Backfill fails on every other attempt.
-            if (shouldFailBackfill) {
-              shouldFailBackfill = !shouldFailBackfill
-              throw new IllegalStateException("backfill failed")
-            } else {
-              super.backfillToVersion(
-                logStore,
-                hadoopConf,
-                tableDesc,
-                startVersion,
-                endVersionOpt)
-            }
-          }
-        })
-      val mcBuilder =
-        TrackingInMemoryCommitCoordinatorBuilder(100, Some(alternatingFailureBackfillClient))
-      setUpCoordinatedCommitsTable(dir, mcBuilder)
-      val log = DeltaLog.forTable(spark, dir)
-      val usageLogs = Log4jUsageLogger.track {
-        val e = intercept[IllegalStateException] {
-          AlterTableDropFeatureDeltaCommand(
-            DeltaTableV2(spark, log.dataPath),
-            CoordinatedCommitsTableFeature.name)
-            .run(spark)
-        }
-
-        assert(e.getMessage.contains("backfill failed"))
-      }
-      validateCoordinatedCommitsDropLogs(
-        usageLogs,
-        expectTablePropertiesPresent = true,
-        expectUnbackfilledCommitsPresent = false,
-        exceptionMessageOpt = Some("backfill failed"))
-      def backfilledCommitExists(v: Long): Boolean = {
-        val fs = log.logPath.getFileSystem(log.newDeltaHadoopConf())
-        fs.exists(FileNames.unsafeDeltaFile(log.logPath, v))
-      }
-      // Backfill of the commit which disables coordinated commits failed.
-      assert(!backfilledCommitExists(3))
-      // The commit coordinator still tracks the commit that disables it.
-      val commitsFromCommitCoordinator =
-        log.snapshot.tableCommitCoordinatorClientOpt.get.getCommits(Some(3L))
-      assert(commitsFromCommitCoordinator.getCommits.asScala.exists(_.getVersion == 3))
-      // The next drop attempt will also trigger an explicit backfill.
-      val usageLogs2 = Log4jUsageLogger.track {
-        AlterTableDropFeatureDeltaCommand(
-          DeltaTableV2(spark, log.dataPath),
-          CoordinatedCommitsTableFeature.name)
-          .run(spark)
-      }
-      validateCoordinatedCommitsDropLogs(
-        usageLogs2, expectTablePropertiesPresent = false, expectUnbackfilledCommitsPresent = true)
-      val snapshot = log.update()
-      assert(snapshot.version === 4)
-      assert(backfilledCommitExists(3))
-      // The protocol downgrade commit is performed through logstore directly.
-      assert(backfilledCommitExists(4))
-      assert(!CoordinatedCommitsUtils.TABLE_PROPERTY_KEYS.exists(
-          snapshot.metadata.configuration.contains(_)))
-      assert(!snapshot.protocol.writerFeatures.exists(
-        _.contains(CoordinatedCommitsTableFeature.name)))
-    }
-  }
-  // ---- End Coordinated Commits Drop Feature Tests ----
 
   private def testRedirectFeature(
       redirectFeature: TableFeature,
