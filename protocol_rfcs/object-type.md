@@ -69,7 +69,6 @@ There are no new conflicts. The marker only changes together with the schema, in
 - Should a client that supports the feature fail if a marker is invalid, or read the column as a struct? This text requires it to fail. Reading it as a struct would allow writes that ignore the names.
 - The key `__OBJECTS` follows `__COLLATIONS`. Should it have the `delta.` prefix instead? Apache Spark already uses the key without a prefix in its own catalog and files.
 - Delta clients that don't have this feature already keep field metadata that they don't know. An engine with an object type can therefore have written `__OBJECTS` to a table that doesn't support the feature. This text requires readers to ignore it there. Alternatively, readers could be allowed to use it, and the next writer that changes the schema would add the feature.
-- This text requires a writer to fail if a value has the right attributes in another order, unless the query converts it explicitly. Should a writer be allowed to reorder them by name instead? The stored values would be correct too, but engines would then accept different writes.
 
 --------
 
