@@ -17,7 +17,6 @@
 package io.sparkuctest;
 
 import java.util.List;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledIf;
 
 /**
@@ -37,12 +36,12 @@ public class UCDeltaStaticTokenTest extends UCDeltaTableIntegrationBaseTest {
     return AuthMode.STATIC;
   }
 
-  @Test
-  public void readsAndWritesWithStaticToken() throws Exception {
+  @TestAllTableTypes
+  public void readsAndWritesWithStaticToken(TableType tableType) throws Exception {
     withNewTable(
         "static_token_tbl",
         "a INT, id BIGINT",
-        TableType.MANAGED,
+        tableType,
         fullName -> {
           sql("INSERT INTO %s VALUES (1, 10)", fullName);
           check(fullName, List.of(row("1", "10")));
