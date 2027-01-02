@@ -95,15 +95,17 @@ public final class CreateTableBuilder {
   }
 
   /**
-   * Applies optional table properties and data layout to the pre-resolved transaction builder, then
-   * builds the final Kernel {@link Transaction}. This is separated from {@link #prepare} so callers
-   * can inspect or modify the {@link DDLRequestContext} between preparation and building.
+   * Applies optional table properties, description, and data layout to the pre-resolved transaction
+   * builder, then builds the final Kernel {@link Transaction}. This is separated from {@link
+   * #prepare} so callers can inspect or modify the {@link DDLRequestContext} between preparation
+   * and building.
    */
   public static Transaction buildTransaction(DDLRequestContext request) {
     CreateTableTransactionBuilder builder = request.transactionBuilder();
     if (!request.properties().isEmpty()) {
       builder.withTableProperties(request.properties());
     }
+    request.comment().ifPresent(builder::withDescription);
     if (!request.dataLayoutSpec().hasNoDataLayoutSpec()) {
       builder.withDataLayoutSpec(request.dataLayoutSpec());
     }

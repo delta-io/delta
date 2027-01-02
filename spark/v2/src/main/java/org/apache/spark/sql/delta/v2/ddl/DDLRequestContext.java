@@ -55,8 +55,7 @@ public final class DDLRequestContext {
    * @param tablePath resolved filesystem path for the Delta table
    * @param kernelSchema Kernel-typed schema converted from Spark StructType
    * @param properties user and Delta table properties with DSv2-internal keys already stripped
-   * @param comment table description from {@code CREATE TABLE ... COMMENT 'x'}, if provided; not
-   *     yet written to the Delta log (see {@link #comment()})
+   * @param comment table description from {@code CREATE TABLE ... COMMENT 'x'}, if provided
    * @param dataLayoutSpec partitioning / clustering specification
    * @param engine Kernel engine instance (typically {@code DefaultEngine})
    * @param ucTableInfo Unity Catalog metadata when the table is UC-managed, empty otherwise
@@ -100,12 +99,7 @@ public final class DDLRequestContext {
     return properties;
   }
 
-  /**
-   * Table description from {@code COMMENT 'x'}, if provided. Not yet written to the Delta log
-   * because Kernel's {@code CreateTableTransactionBuilder} does not yet expose a {@code
-   * withDescription()} method. Preserved here for when that API becomes available. TODO(#6473):
-   * Write comment to Delta log once Kernel exposes withDescription().
-   */
+  /** Table description from {@code COMMENT 'x'}, if provided. */
   public Optional<String> comment() {
     return comment;
   }

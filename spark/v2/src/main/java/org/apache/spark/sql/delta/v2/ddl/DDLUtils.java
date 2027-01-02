@@ -61,12 +61,7 @@ public final class DDLUtils {
   private static final Set<String> KERNEL_UNSUPPORTED_PROTOCOL_KEYS =
       Set.of("delta.minReaderVersion", "delta.minWriterVersion", "delta.ignoreProtocolDefaults");
 
-  /**
-   * Extracts the table description from DSv2 properties. Kernel's transaction builders do not yet
-   * expose a {@code withDescription()} API, so the comment is preserved in {@link
-   * DDLRequestContext#comment()} for when that becomes available. TODO(#6473): Write comment to
-   * Delta log once Kernel exposes withDescription().
-   */
+  /** Extracts the table description from DSv2 properties, returning empty if absent or empty. */
   public static Optional<String> extractComment(Map<String, String> properties) {
     String comment = properties.get(TableCatalog.PROP_COMMENT);
     return Optional.ofNullable(comment).filter(c -> !c.isEmpty());
